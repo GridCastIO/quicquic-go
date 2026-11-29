@@ -155,9 +155,9 @@ type GoReleaseRecord struct {
 
 func (r *GoReleaseRecord) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		Version   string `json:"version"`
-		Stable    *bool  `json:"stable"`
-		IsFirstRC bool   `json:"is_first_rc"`
+		Version   string          `json:"version"`
+		Stable    *bool           `json:"stable"`
+		IsFirstRC json.RawMessage `json:"is_first_rc"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -168,10 +168,20 @@ func (r *GoReleaseRecord) UnmarshalJSON(data []byte) error {
 	if w.Stable == nil {
 		return errors.New("missing or null stable")
 	}
+	var isFirstRC bool
+	if len(w.IsFirstRC) > 0 {
+		trimmed := bytes.TrimSpace(w.IsFirstRC)
+		if bytes.Equal(trimmed, []byte("null")) {
+			return errors.New("null is_first_rc")
+		}
+		if err := json.Unmarshal(trimmed, &isFirstRC); err != nil {
+			return err
+		}
+	}
 	*r = GoReleaseRecord{
 		Version:   w.Version,
 		Stable:    *w.Stable,
-		IsFirstRC: w.IsFirstRC,
+		IsFirstRC: isFirstRC,
 	}
 	return nil
 }
@@ -200,6 +210,9 @@ func (s *WatchState) Validate() error {
 	}
 	if s.UpstreamAdvisories == nil || s.UpstreamReleases == nil || s.GoVulnEntries == nil || s.GoReleases == nil {
 		return newPublicError("state_missing_source_map", nil)
+	}
+	if len(s.UpstreamReleases) == 0 {
+		return newPublicError("state_empty_releases", nil)
 	}
 	for k, adv := range s.UpstreamAdvisories {
 		if k == "" || adv.GHSAID == "" || k != adv.GHSAID {

@@ -213,6 +213,15 @@ func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 			w := m["go_support_window"].(map[string]any)
 			w["supported_go_families"] = []string{"go1.27.4", "go1.26"}
 		}), wantClass: "state_invalid_supported_go_families"},
+		{name: "empty upstream_releases map", content: mutate(t, func(m map[string]any) {
+			m["upstream_releases"] = map[string]any{}
+		}), wantClass: "state_empty_releases"},
+		{name: "go release null is_first_rc", content: mutate(t, func(m map[string]any) {
+			m["go_releases"] = map[string]any{
+				"go1.27.4":  map[string]any{"version": "go1.27.4", "stable": true, "is_first_rc": nil},
+				"go1.26.11": map[string]any{"version": "go1.26.11", "stable": true},
+			}
+		}), wantClass: "state_invalid_json"},
 		{name: "trailing data", content: mustMarshal(t, sampleState()) + ` {"extra":1}`, wantClass: "state_trailing_data"},
 	}
 
@@ -773,6 +782,10 @@ func TestIssueClientDeduplicationErrorPathsAndControlledDiagnostics(t *testing.T
 			if got := r.URL.Query().Get("assignee"); got != "the-sarge" {
 				t.Errorf("expected assignee=the-sarge query filter, got %q", got)
 			}
+			if mode == "oversized" {
+				_, _ = w.Write([]byte("[]" + strings.Repeat(" ", 4<<20) + "trailing"))
+				return
+			}
 			if mode == "lookup-error" {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"message":"` + leakedBodyMarker + `"}`))
@@ -831,6 +844,15 @@ func TestIssueClientDeduplicationErrorPathsAndControlledDiagnostics(t *testing.T
 		mu.Lock()
 		defer mu.Unlock()
 		return createCalls, commentCalls
+	}
+
+	// 0. Oversized lookup with valid JSON prefix -> fails closed with zero creates.
+	setMode("oversized")
+	if _, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "upstream_releases_http_error", "2026-11-29T04:23:00Z", "", "the-sarge"); err == nil || publicDiagnostic(err) != "github_list_issues_response_too_large" {
+		t.Fatalf("expected github_list_issues_response_too_large, got %v", err)
+	}
+	if c, _ := counts(); c != 0 {
+		t.Fatalf("oversized lookup must produce 0 creates, got %d", c)
 	}
 
 	// 1. Lookup error -> returns error with zero creates and zero body marker leakage.
@@ -1145,6 +1167,10 @@ func TestWorkflowFallbackScriptWithoutCheckoutOrGo(t *testing.T) {
 				http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
 				return
 			}
+			if mode == "oversized" {
+				_, _ = w.Write([]byte("[]" + strings.Repeat(" ", 4<<20) + "trailing"))
+				return
+			}
 			if mode == "lookup-error" {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
@@ -1213,6 +1239,15 @@ func TestWorkflowFallbackScriptWithoutCheckoutOrGo(t *testing.T) {
 	}
 	if c, _, _ := snapshot(); c != 0 {
 		t.Fatalf("redirect must produce 0 creates, got %d", c)
+	}
+
+	// 0b. Oversized lookup with valid JSON prefix -> rejected, 0 issue creates.
+	setMode("oversized")
+	if out, err := runFallback(); err == nil || !strings.Contains(string(out), "github_response_too_large") {
+		t.Fatalf("expected oversized lookup rejection, got err=%v out=%s", err, out)
+	}
+	if c, _, _ := snapshot(); c != 0 {
+		t.Fatalf("oversized lookup must produce 0 creates, got %d", c)
 	}
 
 	// 1. Lookup error -> exits non-zero, 0 issue creates.

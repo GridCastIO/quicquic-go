@@ -84,9 +84,13 @@ func (c *IssueClient) doJSON(ctx context.Context, opClass, method, targetURL str
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxGitHubResponseBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes+1))
 	if err != nil {
 		return nil, newPublicError(opClass+"_read_failed", err)
+	}
+	if int64(len(data)) > maxGitHubResponseBytes {
+		return nil, newPublicError(opClass+"_response_too_large", nil)
 	}
 	if resp.StatusCode != wantStatus {
 		// Never copy raw HTTP error body bytes into public diagnostics.

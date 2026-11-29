@@ -12,16 +12,14 @@ import (
 )
 
 type config struct {
-	Mode           string
-	StateFile      string
-	GoModPath      string
-	Repo           string
-	Assignee       string
-	RunURL         string
-	DryRun         bool
-	FailureStage   string
-	FailureMessage string
-	OutputFile     string // optional GITHUB_OUTPUT file path for failure-notified marker
+	Mode       string
+	StateFile  string
+	GoModPath  string
+	Repo       string
+	Assignee   string
+	RunURL     string
+	DryRun     bool
+	OutputFile string // optional GITHUB_OUTPUT file path for failure-notified marker
 }
 
 type notifier interface {
@@ -39,15 +37,13 @@ type runner struct {
 
 func main() {
 	cfg := config{}
-	flag.StringVar(&cfg.Mode, "mode", "check", "execution mode: check, bootstrap, test-notification, or report-failure")
+	flag.StringVar(&cfg.Mode, "mode", "check", "execution mode: check, bootstrap, or test-notification")
 	flag.StringVar(&cfg.StateFile, "state-file", "state.json", "path to the durable watch state JSON file")
 	flag.StringVar(&cfg.GoModPath, "go-mod", "go.mod", "path to the repository go.mod file")
 	flag.StringVar(&cfg.Repo, "repo", envOrDefault("GITHUB_REPOSITORY", "GridCastIO/quicquic-go"), "target GitHub repository (owner/repo)")
 	flag.StringVar(&cfg.Assignee, "assignee", "the-sarge", "GitHub username assigned to notification issues")
 	flag.StringVar(&cfg.RunURL, "run-url", defaultRunURL(), "workflow run URL included in issue bodies")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "do not create GitHub issues or write state")
-	flag.StringVar(&cfg.FailureStage, "failure-stage", "workflow", "stage label for report-failure mode")
-	flag.StringVar(&cfg.FailureMessage, "failure-message", "", "public error class for report-failure mode")
 	flag.StringVar(&cfg.OutputFile, "github-output", os.Getenv("GITHUB_OUTPUT"), "optional path to write key=value outputs")
 	flag.Parse()
 
@@ -85,23 +81,6 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 			return err
 		}
 		fmt.Fprintf(r.stdout, "created test notification issue #%d: %s\n", num, htmlURL)
-		return nil
-
-	case "report-failure":
-		msg := strings.TrimSpace(cfg.FailureMessage)
-		if msg == "" {
-			msg = "workflow_step_failed"
-		}
-		if cfg.DryRun {
-			fmt.Fprintf(r.stdout, "[dry-run] would report failure (%s): %s\n", cfg.FailureStage, msg)
-			return nil
-		}
-		num, htmlURL, err := r.issues.NotifyFailure(ctx, cfg.FailureStage, msg, checkedAt, cfg.RunURL, cfg.Assignee)
-		if err != nil {
-			return err
-		}
-		r.recordOutput(cfg.OutputFile, "failure_notified", "true")
-		fmt.Fprintf(r.stdout, "reported monitoring failure on issue #%d: %s\n", num, htmlURL)
 		return nil
 
 	case "bootstrap":

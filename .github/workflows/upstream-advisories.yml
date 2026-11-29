@@ -52,7 +52,6 @@ jobs:
           fi
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.WATCH_MODE == 'test-notification' && github.ref || github.event.repository.default_branch }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -180,6 +179,8 @@ jobs:
 
           opener = urllib.request.build_opener(NoRedirectHandler())
 
+          MAX_RESPONSE_BYTES = 4 << 20
+
           def request_json(method, url, payload, want_status):
               data = None
               req_headers = dict(headers)
@@ -189,7 +190,9 @@ jobs:
               req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
               try:
                   with opener.open(req, timeout=30) as resp:
-                      body = resp.read(4 << 20)
+                      body = resp.read(MAX_RESPONSE_BYTES + 1)
+                      if len(body) > MAX_RESPONSE_BYTES:
+                          raise ControlledError("github_response_too_large")
                       if resp.status != want_status:
                           raise ControlledError(f"github_http_error (HTTP {resp.status})")
                       try:
