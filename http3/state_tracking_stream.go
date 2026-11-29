@@ -3,10 +3,12 @@ package http3
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 
 	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/internal/streamack"
 )
 
 const streamDatagramQueueLen = 32
@@ -25,9 +27,10 @@ type stateTrackingStream struct {
 	hasData      chan struct{}
 	queue        [][]byte // TODO: use a ring buffer
 
-	mx      sync.Mutex
-	sendErr error
-	recvErr error
+	mx                 sync.Mutex
+	sendErr            error
+	recvErr            error
+	rawReceiveObserved bool
 
 	clearer streamClearer
 }
@@ -186,4 +189,23 @@ start:
 
 func (s *stateTrackingStream) QUICStream() *quic.Stream {
 	return s.Stream
+}
+
+// observeRawReceiveDone registers a one-shot ReceiveStream completion callback
+// on stream takeover so callers reading EOF or calling CancelRead directly on
+// QUICStream() still release rawConn stream tracking exactly once.
+func (s *stateTrackingStream) observeRawReceiveDone() {
+	s.mx.Lock()
+	if s.recvErr != nil || s.rawReceiveObserved {
+		s.mx.Unlock()
+		return
+	}
+	s.rawReceiveObserved = true
+	s.mx.Unlock()
+	streamack.NotifyReceiveDone(s.Stream, func(err error) {
+		if err == nil {
+			err = io.EOF
+		}
+		s.closeReceive(err)
+	})
 }

@@ -214,8 +214,12 @@ type Server struct {
 	// their connections, an IdleTimeout to fire, or the Shutdown context to
 	// expire before escalating to [Server.Close].
 	//
-	// When true, Shutdown closes each admitted connection (including
-	// connections admitted via [Server.ServeQUICConn]) with H3_NO_ERROR once:
+	// When true, admitted connections (including connections admitted via
+	// [Server.ServeQUICConn]) remain server-owned from admission through setup
+	// and serving: if control-stream setup fails while the connection is still
+	// live, drained close is denied and [Server.Close] or Shutdown context
+	// escalation closes the connection; once serving, Shutdown closes each
+	// admitted connection with H3_NO_ERROR as soon as:
 	//   - GOAWAY and all preceding control-stream bytes are transport-acknowledged
 	//     (without closing the control stream),
 	//   - zero accepted streams remain active (including in-flight header reads
@@ -224,13 +228,19 @@ type Server struct {
 	//     or terminal reset.
 	//
 	// Connections rejected by [Server.ServeQUICConn] with [http.ErrServerClosed]
-	// remain caller-owned and are not closed by the server.
+	// before admission remain caller-owned and are not closed by the server.
 	//
-	// Delivery guarantee: this option waits only for QUIC transport
+	// Delivery and retry caveats: this option waits only for QUIC transport
 	// acknowledgment, never for the peer application to call Read. A slow-reading
 	// peer that has not yet consumed buffered response bytes from its receive
 	// stream can still lose unread buffered data when CONNECTION_CLOSE arrives;
 	// this option does not promise browser or peer-application immunity.
+	// Because streams opened after GOAWAY are rejected without delaying drained
+	// close, a request racing GOAWAY on an otherwise drained connection may
+	// observe CONNECTION_CLOSE(H3_NO_ERROR) before H3_REQUEST_REJECTED; clients
+	// that parsed GOAWAY can still identify unprocessed requests by the GOAWAY
+	// stream-ID cutoff, though clients whose retry logic checks only for
+	// H3_REQUEST_REJECTED on an already-open stream may surface the close error.
 	// If peer acknowledgments stall, Shutdown remains bounded by the caller's
 	// Shutdown context and any configured IdleTimeout.
 	CloseDrainedConnectionsOnShutdown bool
@@ -256,9 +266,16 @@ type Server struct {
 
 	altSvcHeader string
 
-	// Test-only synchronization hooks (nil in production).
-	testBeforeTrackStream func(*quic.Stream)
-	testAfterGoAwayAcked  func()
+	// Test-only synchronization and fault-injection hooks (nil in production).
+	testBeforeTrackStream       func(*quic.Stream)
+	testAfterWorkerDone         func()
+	testBeforeGoAwayAckWait     func(*quic.SendStream)
+	testAfterGoAwayAcked        func()
+	testOnDrainBlocked          func(pending int)
+	testOnDrainDecision         func(authorized bool)
+	testWrapTerminalAckCallback func(*quic.Stream, func(error)) func(error)
+	testAcceptStream            func(context.Context, *quic.Conn) (*quic.Stream, error)
+	testOnRawServerConn         func(*RawServerConn)
 }
 
 // ListenAndServe listens on the UDP address [Server.Addr] and calls [Server.Handler]
@@ -388,11 +405,17 @@ func (s *Server) closeListeners(work listenerCloseWork) []error {
 }
 
 // ServeQUICConn serves a single QUIC connection.
-// Once admitted, the connection is managed by the server and will be closed by
-// [Server.Close], by [Server.Shutdown] if its context expires, or by
-// [Server.Shutdown] once drained when [Server.CloseDrainedConnectionsOnShutdown]
-// is true. If ServeQUICConn rejects the connection with [http.ErrServerClosed],
-// the caller remains responsible for closing it.
+// Once admitted and serving, the connection is managed by the server and will
+// be closed by [Server.Close], by [Server.Shutdown] if its context expires, or
+// by [Server.Shutdown] once drained when [Server.CloseDrainedConnectionsOnShutdown]
+// is true. In default mode, if connection setup (opening the control stream and
+// writing SETTINGS) returns an error while the QUIC connection is still live,
+// the caller remains responsible for closing it; when
+// [Server.CloseDrainedConnectionsOnShutdown] is true, the server retains
+// ownership through setup and closes the connection on [Server.Close] or
+// [Server.Shutdown] context escalation. If ServeQUICConn rejects the connection
+// before admission with [http.ErrServerClosed], the caller remains responsible
+// for closing it.
 func (s *Server) ServeQUICConn(conn *quic.Conn) error {
 	if !s.admitConn() {
 		return http.ErrServerClosed
@@ -682,7 +705,14 @@ func (d *connDrainTracker) seal() {
 	d.mx.Unlock()
 }
 
-func (d *connDrainTracker) waitDrained(ctx context.Context) bool {
+func (d *connDrainTracker) waitDrained(ctx context.Context, onBlocked func(pending int)) bool {
+	d.mx.Lock()
+	alreadyReady := d.readyClosed
+	pending := d.pending
+	d.mx.Unlock()
+	if !alreadyReady && onBlocked != nil {
+		onBlocked(pending)
+	}
 	select {
 	case <-d.ready:
 		d.mx.Lock()
@@ -697,13 +727,50 @@ func (d *connDrainTracker) waitDrained(ctx context.Context) bool {
 // handleConn handles the HTTP/3 exchange on a QUIC connection.
 // It blocks until all HTTP handlers for all streams have returned.
 func (s *Server) handleConn(conn *quic.Conn) error {
-	hconn, ctrlStr, err := s.newRawServerConn(conn)
-	if err != nil {
-		return err
+	closeDrained := s.CloseDrainedConnectionsOnShutdown
+	var hconn *RawServerConn
+	var ctrlStr *quic.SendStream
+	var err error
+	if closeDrained {
+		stopSetupClose := context.AfterFunc(s.closeCtx, func() {
+			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+		})
+		hconn, ctrlStr, err = s.newRawServerConn(conn)
+		if err != nil {
+			if conn.Context().Err() == nil {
+				// Admitted opt-in connection failed setup while still live
+				// (e.g., zero unidirectional stream credit): retain admitted
+				// ownership, deny drained close, and wait for peer close or
+				// Close()/Shutdown escalation via s.closeCtx.
+				select {
+				case <-conn.Context().Done():
+				case <-s.closeCtx.Done():
+					conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+				}
+			}
+			stopSetupClose()
+			if s.closeCtx.Err() != nil {
+				return http.ErrServerClosed
+			}
+			return err
+		}
+		stopSetupClose()
+		if s.closeCtx.Err() != nil {
+			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			return http.ErrServerClosed
+		}
+	} else {
+		hconn, ctrlStr, err = s.newRawServerConn(conn)
+		if err != nil {
+			return err
+		}
+	}
+	if s.testOnRawServerConn != nil {
+		s.testOnRawServerConn(hconn)
 	}
 
 	var drain *connDrainTracker
-	if s.CloseDrainedConnectionsOnShutdown {
+	if closeDrained {
 		drain = newConnDrainTracker()
 		hconn.onTrackedStreamClosed = func(quic.StreamID) {
 			drain.done(nil)
@@ -732,7 +799,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		// * before graceful shutdown: s.graceCtx
 		// * after graceful shutdown: s.closeCtx
 		// This allows us to keep accepting (and resetting) streams after graceful shutdown has started.
-		str, err := conn.AcceptStream(ctx)
+		var str *quic.Stream
+		if s.testAcceptStream != nil {
+			str, err = s.testAcceptStream(ctx, conn)
+		} else {
+			str, err = conn.AcceptStream(ctx)
+		}
 		if err != nil {
 			// the underlying connection was closed (by either side)
 			if conn.Context().Err() != nil {
@@ -748,14 +820,18 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				handleErr = http.ErrServerClosed
 				break
 			}
-			inGracefulShutdown = s.graceCtx.Err() != nil
-			if !inGracefulShutdown {
+			// Graceful shutdown can only be entered once, when the initial
+			// AcceptStream(s.graceCtx) is canceled. Once accepting with s.closeCtx,
+			// any non-closeCtx error is a terminal transport/stream-map error even
+			// if conn.Context() has not yet been canceled.
+			if inGracefulShutdown || s.graceCtx.Err() == nil {
 				appErr, ok := errors.AsType[*quic.ApplicationError](err)
 				if !ok || appErr.ErrorCode != quic.ApplicationErrorCode(ErrCodeNoError) {
 					handleErr = fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
 				}
 				break
 			}
+			inGracefulShutdown = true
 
 			// gracefully closed, send GOAWAY frame and wait for requests to complete or grace period to end
 			// new requests will be rejected and shouldn't be sent
@@ -769,6 +845,9 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// Write is guaranteed to return once the connection is closed.
 			wg.Go(func() {
 				if _, err := ctrlStr.Write((&goAwayFrame{StreamID: goAwayStreamID}).Append(nil)); err != nil {
+					if drain != nil && s.testOnDrainDecision != nil {
+						s.testOnDrainDecision(false)
+					}
 					return
 				}
 				if drain == nil {
@@ -779,14 +858,24 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				defer stopConnCancel()
 				defer cancelWait()
 
+				if s.testBeforeGoAwayAckWait != nil {
+					s.testBeforeGoAwayAckWait(ctrlStr)
+				}
 				// ctrlStr is quiescent after GOAWAY (no further server control frames are written).
 				if err := streamack.WaitWrittenAcked(waitCtx, ctrlStr); err != nil {
+					if s.testOnDrainDecision != nil {
+						s.testOnDrainDecision(false)
+					}
 					return
 				}
 				if s.testAfterGoAwayAcked != nil {
 					s.testAfterGoAwayAcked()
 				}
-				if !drain.waitDrained(waitCtx) || waitCtx.Err() != nil {
+				authorized := drain.waitDrained(waitCtx, s.testOnDrainBlocked) && waitCtx.Err() == nil
+				if s.testOnDrainDecision != nil {
+					s.testOnDrainDecision(authorized)
+				}
+				if !authorized {
 					return
 				}
 				hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
@@ -805,11 +894,18 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// Reserve synchronously before launching the worker goroutine so
 			// Shutdown cannot observe zero active streams before TrackStream runs.
 			drain.addStream()
-			streamack.NotifyTerminalAck(str, func(err error) {
+			onTerminalAck := func(err error) {
 				drain.done(err)
-			})
+			}
+			if s.testWrapTerminalAckCallback != nil {
+				onTerminalAck = s.testWrapTerminalAckCallback(str, onTerminalAck)
+			}
+			streamack.NotifyTerminalAck(str, onTerminalAck)
 		}
 		wg.Go(func() {
+			if s.testAfterWorkerDone != nil {
+				defer s.testAfterWorkerDone()
+			}
 			if drain != nil {
 				defer drain.done(nil)
 			}
@@ -843,8 +939,10 @@ func (s *Server) maxHeaderBytes() int {
 // Close closes the server immediately, aborting requests and sending CONNECTION_CLOSE frames to connected clients.
 // Calling Close concurrently with [Server.ListenAndServe] may race with UDP socket creation;
 // use [Server.Serve] to avoid this.
-// Close closes all admitted connections, including those admitted via [Server.ServeQUICConn].
-// Connections rejected by [Server.ServeQUICConn] with [http.ErrServerClosed] remain the caller's responsibility to close.
+// Close closes all admitted connections, including those admitted via [Server.ServeQUICConn]
+// (except in default mode when [Server.ServeQUICConn] already returned a setup error while the
+// connection remained live). Connections rejected by [Server.ServeQUICConn] with [http.ErrServerClosed]
+// remain the caller's responsibility to close.
 func (s *Server) Close() error {
 	work, done := s.seal(true)
 	errs := s.closeListeners(work)

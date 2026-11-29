@@ -72,6 +72,7 @@ type SendStream struct {
 	cancellationFlagged bool
 	completed           bool // set when this stream no longer needs to be scheduled
 	closedForShutdown   bool // set when closeForShutdown has run (fits in existing bool padding)
+	terminalAckTracked  bool // set when a drain-tracking terminal ACK waiter was registered (fits in existing bool padding)
 
 	priorityValue atomic.Uint64
 
@@ -682,6 +683,12 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		s.mutex.Unlock()
 		return
 	}
+	// Once a drain-tracked send half has had all bytes through FIN acknowledged,
+	// its terminal disposition is irreversible (RFC 9000 Data Recvd).
+	if s.terminalAckTracked && s.completed && s.finSent && s.resetErr == nil {
+		s.mutex.Unlock()
+		return
+	}
 
 	s.cancellationFlagged = true
 
@@ -799,6 +806,12 @@ func (s *SendStream) updateSendWindow(limit protocol.ByteCount) {
 func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	s.mutex.Lock()
 	if s.shutdownErr != nil {
+		s.mutex.Unlock()
+		return
+	}
+	// Once a drain-tracked send half has had all bytes through FIN acknowledged,
+	// do not queue a fresh RESET_STREAM after the terminal FIN callback fired.
+	if s.terminalAckTracked && s.completed && s.finSent && s.resetErr == nil {
 		s.mutex.Unlock()
 		return
 	}

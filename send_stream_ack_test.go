@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"unsafe"
@@ -55,6 +56,9 @@ func TestStreamAckBridgeRejectsWrongTypes(t *testing.T) {
 	})
 	require.Panics(t, func() {
 		streamack.NotifyTerminalAck(fakeBridgeStream{}, func(error) {})
+	})
+	require.Panics(t, func() {
+		streamack.NotifyReceiveDone(fakeBridgeStream{}, func(error) {})
 	})
 }
 
@@ -437,6 +441,120 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 		done2 := make(chan error, 1)
 		streamack.NotifyTerminalAck(str2, func(err error) { done2 <- err })
 		require.Error(t, <-done2)
+	})
+
+	t.Run("FIN ACK is irreversible against later CancelWrite or STOP_SENDING", func(t *testing.T) {
+		for _, mode := range []string{"cancel_write", "stop_sending"} {
+			t.Run(mode, func(t *testing.T) {
+				str := newTestAckBidiStream(protocol.MaxByteCount, false)
+				callbacks := 0
+				var gotErr error
+				streamack.NotifyTerminalAck(str, func(err error) {
+					callbacks++
+					gotErr = err
+				})
+
+				_, err := str.Write([]byte("final"))
+				require.NoError(t, err)
+				require.NoError(t, str.Close())
+				f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+				require.NotNil(t, f.Frame)
+				require.True(t, f.Frame.Fin)
+				f.Handler.OnAcked(f.Frame)
+				require.Equal(t, 1, callbacks)
+				require.NoError(t, gotErr)
+
+				// Receive half is still open; late reset entry points must not queue fresh RESET_STREAM work.
+				switch mode {
+				case "cancel_write":
+					str.CancelWrite(88)
+				case "stop_sending":
+					str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 99})
+				}
+				_, ok, _ := str.sendStr.getControlFrame(monotime.Now())
+				require.False(t, ok, "must not queue RESET_STREAM after FIN was already acknowledged")
+				require.Equal(t, 1, callbacks)
+			})
+		}
+	})
+}
+
+func TestReceiveStreamNotifyDone(t *testing.T) {
+	t.Run("unread buffered data with FIN stays active until EOF is read", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		done := make(chan error, 2)
+		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{
+			StreamID: 4,
+			Offset:   0,
+			Data:     []byte("buffered"),
+			Fin:      true,
+		}, monotime.Now()))
+
+		select {
+		case err := <-done:
+			t.Fatalf("receive-done fired while data was still unread: %v", err)
+		default:
+		}
+
+		buf := make([]byte, 4)
+		n, err := str.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+		select {
+		case err := <-done:
+			t.Fatalf("receive-done fired before EOF was consumed: %v", err)
+		default:
+		}
+
+		rest, err := io.ReadAll(str)
+		require.NoError(t, err)
+		require.Equal(t, []byte("ered"), rest)
+		require.ErrorIs(t, <-done, io.EOF)
+		select {
+		case err := <-done:
+			t.Fatalf("receive-done fired more than once: %v", err)
+		default:
+		}
+	})
+
+	t.Run("CancelRead fires once", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		done := make(chan error, 2)
+		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+
+		str.CancelRead(42)
+		str.CancelRead(42)
+		var se *StreamError
+		require.ErrorAs(t, <-done, &se)
+		require.Equal(t, StreamErrorCode(42), se.ErrorCode)
+		select {
+		case err := <-done:
+			t.Fatalf("receive-done fired more than once: %v", err)
+		default:
+		}
+	})
+
+	t.Run("already completed fires immediately", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{StreamID: 4, Fin: true}, monotime.Now()))
+		_, err := str.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+
+		done := make(chan error, 1)
+		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+		require.ErrorIs(t, <-done, io.EOF)
+	})
+
+	t.Run("closeForShutdown fires with shutdown error", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		done := make(chan error, 1)
+		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+
+		connErr := errors.New("conn closed")
+		str.closeForShutdown(connErr)
+		require.ErrorIs(t, <-done, connErr)
 	})
 }
 

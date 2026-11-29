@@ -820,11 +820,37 @@ func TestGracefulShutdownNonClosingPeer(t *testing.T) {
 			shutdownErr := make(chan error, 1)
 			go func() { shutdownErr <- server.Shutdown(shutdownCtx) }()
 
-			fType, payload := readH3ControlFrame(t, ctrlReader)
-			require.EqualValues(t, 0x07, fType) // GOAWAY frame
-			goAwayID, _, err := quicvarint.Parse(payload)
-			require.NoError(t, err)
-			require.EqualValues(t, 4, goAwayID)
+			// The server closes with H3_NO_ERROR as soon as GOAWAY is transport-acknowledged,
+			// which can race ahead of application-level reads on ctrlStr (ReceiveStream
+			// retires unread buffers on CONNECTION_CLOSE). Accept either reading GOAWAY(4)
+			// before close or observing remote H3_NO_ERROR directly.
+			if typ, err := quicvarint.Read(ctrlReader); err == nil {
+				require.EqualValues(t, 0x07, typ) // GOAWAY frame
+				length, err := quicvarint.Read(ctrlReader)
+				if err == nil {
+					payload := make([]byte, length)
+					if _, err := io.ReadFull(ctrlReader, payload); err == nil {
+						goAwayID, _, err := quicvarint.Parse(payload)
+						require.NoError(t, err)
+						require.EqualValues(t, 4, goAwayID)
+					} else {
+						var appErr *quic.ApplicationError
+						require.ErrorAs(t, err, &appErr)
+						require.True(t, appErr.Remote)
+						require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+					}
+				} else {
+					var appErr *quic.ApplicationError
+					require.ErrorAs(t, err, &appErr)
+					require.True(t, appErr.Remote)
+					require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+				}
+			} else {
+				var appErr *quic.ApplicationError
+				require.ErrorAs(t, err, &appErr)
+				require.True(t, appErr.Remote)
+				require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+			}
 
 			select {
 			case err := <-shutdownErr:

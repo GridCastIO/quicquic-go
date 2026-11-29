@@ -55,6 +55,11 @@ type ReceiveStream struct {
 	// nil unless the connection has one. It is read only on the connection
 	// loop, when frames are admitted.
 	receivePhase *receivePhase
+
+	// receiveDoneCallback is lazily installed only when an HTTP/3 handler takes
+	// over a stream (HTTPStreamer.HTTPStream) so raw QUICStream() EOF/CancelRead
+	// still releases server stream tracking.
+	receiveDoneCallback func(error)
 }
 
 var (
@@ -155,8 +160,18 @@ func (s *ReceiveStream) read(p []byte, phase *uint64) (int, error) {
 	s.mutex.Lock()
 	queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err := s.readImpl(p, phase)
 	completed := s.isNewlyCompleted()
+	var receiveDoneCB func(error)
+	var receiveDoneErr error
+	if s.receiveDoneCallback != nil && s.errorRead {
+		receiveDoneCB = s.receiveDoneCallback
+		s.receiveDoneCallback = nil
+		receiveDoneErr = err
+	}
 	s.mutex.Unlock()
 
+	if receiveDoneCB != nil {
+		receiveDoneCB(receiveDoneErr)
+	}
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
 	}
@@ -480,8 +495,18 @@ func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 	s.mutex.Lock()
 	queuedNewControlFrame := s.cancelReadImpl(errorCode)
 	completed := s.isNewlyCompleted()
+	var receiveDoneCB func(error)
+	var receiveDoneErr error
+	if s.receiveDoneCallback != nil && s.cancelledLocally {
+		receiveDoneCB = s.receiveDoneCallback
+		s.receiveDoneCallback = nil
+		receiveDoneErr = s.receiveDoneErrLocked()
+	}
 	s.mutex.Unlock()
 
+	if receiveDoneCB != nil {
+		receiveDoneCB(receiveDoneErr)
+	}
 	if queuedNewControlFrame {
 		s.sender.onHasStreamControlFrame(s.streamID, s)
 	}
@@ -660,7 +685,12 @@ func (s *ReceiveStream) closeForShutdown(err error) {
 	s.closeForShutdownErr = err
 	s.retireReadStorage()
 	s.receiveFinalSizeCallback = nil
+	receiveDoneCB := s.receiveDoneCallback
+	s.receiveDoneCallback = nil
 	s.mutex.Unlock()
+	if receiveDoneCB != nil {
+		receiveDoneCB(err)
+	}
 	s.signalRead()
 }
 

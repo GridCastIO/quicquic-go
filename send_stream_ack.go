@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/streamack"
@@ -12,7 +13,11 @@ import (
 var errStreamClosedForShutdown = errors.New("quic: stream closed for shutdown")
 
 func init() {
-	streamack.Register(waitSendStreamWrittenAckedBridge, notifyStreamTerminalAckBridge)
+	streamack.Register(
+		waitSendStreamWrittenAckedBridge,
+		notifyStreamTerminalAckBridge,
+		notifyStreamReceiveDoneBridge,
+	)
 }
 
 func waitSendStreamWrittenAckedBridge(ctx context.Context, sendStream streamack.SendStream) error {
@@ -29,6 +34,46 @@ func notifyStreamTerminalAckBridge(stream streamack.Stream, onDone func(error)) 
 		panic(fmt.Sprintf("streamack: expected *quic.Stream, got %T", stream))
 	}
 	s.sendStr.notifyTerminalAck(onDone)
+}
+
+func notifyStreamReceiveDoneBridge(stream streamack.Stream, onDone func(error)) {
+	s, ok := stream.(*Stream)
+	if !ok {
+		panic(fmt.Sprintf("streamack: expected *quic.Stream, got %T", stream))
+	}
+	s.receiveStr.notifyReceiveDone(onDone)
+}
+
+func (s *ReceiveStream) receiveDoneErrLocked() error {
+	if s.closeForShutdownErr != nil {
+		return s.closeForShutdownErr
+	}
+	if s.cancelErr != nil {
+		return s.cancelErr
+	}
+	if s.errorRead {
+		return io.EOF
+	}
+	return errStreamClosedForShutdown
+}
+
+func (s *ReceiveStream) notifyReceiveDone(onDone func(error)) {
+	s.mutex.Lock()
+	if s.closeForShutdownErr != nil || s.errorRead || s.cancelledLocally {
+		err := s.receiveDoneErrLocked()
+		s.mutex.Unlock()
+		onDone(err)
+		return
+	}
+	if prev := s.receiveDoneCallback; prev != nil {
+		s.receiveDoneCallback = func(err error) {
+			prev(err)
+			onDone(err)
+		}
+	} else {
+		s.receiveDoneCallback = onDone
+	}
+	s.mutex.Unlock()
 }
 
 type sendStreamAckWaiter struct {
@@ -231,6 +276,7 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 
 func (s *SendStream) notifyTerminalAck(onDone func(error)) {
 	s.mutex.Lock()
+	s.terminalAckTracked = true
 	w := sendStreamAckWaiter{
 		terminal: true,
 		onDone:   onDone,

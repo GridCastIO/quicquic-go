@@ -356,6 +356,9 @@ func (w *responseWriter) writeTrailers() error {
 func (w *responseWriter) HTTPStream() *Stream {
 	w.hijacked = true
 	w.Flush()
+	if s, ok := w.str.datagramStream.(*stateTrackingStream); ok {
+		s.observeRawReceiveDone()
+	}
 	return w.str
 }
 

@@ -128,7 +128,10 @@ func (c *RawServerConn) logIdleTimer(action string) {
 // Before handshake completion, startIdleTimerAfterHandshake starts the timer.
 func (c *RawServerConn) onStreamClosed(id quic.StreamID) {
 	if c.onTrackedStreamClosed != nil {
-		c.onTrackedStreamClosed(id)
+		// Notify drain tracking after idle-timer bookkeeping finishes (including on
+		// the early-return path for streams that never entered activeRequests) so
+		// CloseWithError cannot race ahead of the final idleTimer.Reset.
+		defer c.onTrackedStreamClosed(id)
 	}
 	if _, ok := c.activeRequests[id]; !ok {
 		return

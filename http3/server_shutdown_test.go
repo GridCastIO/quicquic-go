@@ -14,8 +14,11 @@ import (
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/http3/qlog"
 	"github.com/GridCastIO/quicquic-go/internal/streamack"
+	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/quicvarint"
+	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
 )
@@ -74,6 +77,19 @@ func requireRemoteH3NoError(t *testing.T, conn *quic.Conn) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("client did not observe remote H3_NO_ERROR close")
 	}
+}
+
+func requireGoAwayQlogEvent(t *testing.T, rec *events.Recorder, expectedStreamID quic.StreamID) {
+	t.Helper()
+	var found []qlog.GoAwayFrame
+	for _, ev := range rec.Events(qlog.FrameCreated{}) {
+		fc := ev.(qlog.FrameCreated)
+		if ga, ok := fc.Frame.Frame.(qlog.GoAwayFrame); ok {
+			found = append(found, ga)
+		}
+	}
+	require.Len(t, found, 1, "expected exactly one GOAWAY FrameCreated event")
+	require.Equal(t, expectedStreamID, found[0].StreamID)
 }
 
 // udpPacketRelay relays UDP packets between one client address and a fixed
@@ -139,6 +155,16 @@ func newUDPPacketRelay(t *testing.T, serverAddr *net.UDPAddr) *udpPacketRelay {
 
 func (r *udpPacketRelay) Addr() net.Addr { return r.frontend.LocalAddr() }
 
+func (r *udpPacketRelay) drainDroppedC2S() {
+	for {
+		select {
+		case <-r.c2sDropCh:
+		default:
+			return
+		}
+	}
+}
+
 func (r *udpPacketRelay) Close() {
 	r.closeOnce.Do(func() {
 		_ = r.frontend.Close()
@@ -178,20 +204,26 @@ func newCustomConnPair(t *testing.T, clientConf, serverConf *quic.Config, useRel
 }
 
 func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
+	var serverRecorder events.Recorder
 	handlerDone := make(chan struct{})
+	goAwayAcked := make(chan struct{})
+	var goAwayAckOnce sync.Once
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(handlerDone)
 			_, _ = w.Write([]byte("ok"))
 		}),
+		testAfterGoAwayAcked: func() {
+			goAwayAckOnce.Do(func() { close(goAwayAcked) })
+		},
 	}
 
-	clientConn, serverConn := newConnPair(t)
+	clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
 	served := make(chan error, 1)
 	go func() { served <- s.ServeQUICConn(serverConn) }()
 
-	controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+	acceptServerControlStreamAndSettings(t, clientConn)
 
 	reqStr, err := clientConn.OpenStream()
 	require.NoError(t, err)
@@ -210,17 +242,27 @@ func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+	// Observe transport-acknowledged GOAWAY and remote H3_NO_ERROR close without
+	// racing controlStr application Read against CONNECTION_CLOSE.
+	select {
+	case <-goAwayAcked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GOAWAY was not transport-acknowledged")
+	}
 	require.NoError(t, waitServerResult(t, shutdownErr))
 	require.NoError(t, waitServerResult(t, served))
 	requireRemoteH3NoError(t, clientConn)
+	requireGoAwayQlogEvent(t, &serverRecorder, 4)
 }
 
 // Decisive test 1a: hold GOAWAY ACK while the response is complete and ACKed.
 // Proves the server cannot close until control-stream bytes through GOAWAY are acknowledged.
 func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	respAcked := make(chan error, 1)
+	workerDone := make(chan struct{})
+	beforeGoAwayAckWait := make(chan struct{})
 	goAwayAcked := make(chan struct{})
+	drainDecision := make(chan bool, 1)
 	var goAwayAckOnce sync.Once
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
@@ -231,8 +273,17 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 		testBeforeTrackStream: func(str *quic.Stream) {
 			streamack.NotifyTerminalAck(str, func(err error) { respAcked <- err })
 		},
+		testAfterWorkerDone: func() {
+			close(workerDone)
+		},
+		testBeforeGoAwayAckWait: func(*quic.SendStream) {
+			close(beforeGoAwayAckWait)
+		},
 		testAfterGoAwayAcked: func() {
 			goAwayAckOnce.Do(func() { close(goAwayAcked) })
+		},
+		testOnDrainDecision: func(authorized bool) {
+			drainDecision <- authorized
 		},
 	}
 
@@ -252,7 +303,12 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	require.Equal(t, []string{"200"}, hfs[":status"])
 	require.Equal(t, []byte("done"), body)
 
-	// Synchronize on transport ACK of the completed response stream before holding ACKs.
+	// Wait for worker completion AND transport ACK of the response stream before holding ACKs.
+	select {
+	case <-workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not finish")
+	}
 	select {
 	case err := <-respAcked:
 		require.NoError(t, err)
@@ -260,26 +316,38 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 		t.Fatal("response FIN was not transport-acknowledged")
 	}
 
-	// Block client->server packets so GOAWAY reaches the client, but its ACK is held.
+	// Block client->server packets after response FIN is ACKed and clear any pre-GOAWAY tokens.
 	relay.dropC2S.Store(true)
+	relay.drainDroppedC2S()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	// Confirm the client received GOAWAY and emitted at least one client->server ACK packet.
+	// Confirm GOAWAY was written, WaitWrittenAcked was entered, client received GOAWAY,
+	// and client emitted a post-GOAWAY packet (ACK) that the relay intercepted.
+	select {
+	case <-beforeGoAwayAckWait:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not enter WaitWrittenAcked for GOAWAY")
+	}
 	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
 	select {
 	case <-relay.c2sDropCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("did not observe client ACK packet for GOAWAY at relay")
+		t.Fatal("did not observe post-GOAWAY client->server packet at relay")
 	}
 
 	// While GOAWAY ACK is held, Shutdown and the connection must stay open.
 	select {
 	case <-goAwayAcked:
 		t.Fatal("GOAWAY ACK hook fired while client->server ACKs were blocked")
+	default:
+	}
+	select {
+	case auth := <-drainDecision:
+		t.Fatalf("drain decision ran (%v) before GOAWAY was acknowledged", auth)
 	default:
 	}
 	select {
@@ -297,37 +365,56 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("GOAWAY was not acknowledged after releasing relay")
 	}
+	require.True(t, <-drainDecision)
 	require.NoError(t, waitServerResult(t, shutdownErr))
 	require.NoError(t, waitServerResult(t, served))
 	requireRemoteH3NoError(t, clientConn)
 }
 
 // Decisive test 1b: hold response FIN unacknowledged (via stream flow control after
-// r.finishResponse, clearStream, and str.Close have all completed) while GOAWAY is
-// sent and transport-acknowledged. Proves the server cannot close while response FIN
-// remains unacknowledged.
+// worker return, clearStream, and str.Close have all completed) while GOAWAY is sent
+// and transport-acknowledged. Proves response FIN ACK is the sole remaining obligation
+// (pending == 1) and detects bypassed waits even under delayed shutdown-worker schedules.
 func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
-	handlerDone := make(chan struct{})
+	workerDone := make(chan struct{})
 	serverStrCh := make(chan *quic.Stream, 1)
 	goAwayAcked := make(chan struct{})
+	drainBlockedPending := make(chan int, 1)
+	drainDecision := make(chan bool, 1)
+	allowClose := make(chan struct{})
+	var allowCloseOnce sync.Once
+	releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+	t.Cleanup(releaseClose)
 	var goAwayAckOnce sync.Once
+
 	// 1024 fills the client's InitialStreamReceiveWindow; the remaining 256 bytes
-	// plus FIN stay buffered in SendStream.nextFrame so the handler returns,
-	// clearStream runs, and str.Close completes while FIN is still unacknowledged.
+	// plus FIN stay buffered in SendStream.nextFrame so the worker exits and
+	// clearStream runs while FIN is still unacknowledged.
 	payload := bytes.Repeat([]byte("a"), 1024+256)
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer close(handlerDone)
 			_, err := w.Write(payload)
 			require.NoError(t, err)
 		}),
 		testBeforeTrackStream: func(str *quic.Stream) {
 			serverStrCh <- str
 		},
+		testAfterWorkerDone: func() {
+			close(workerDone)
+		},
 		testAfterGoAwayAcked: func() {
 			goAwayAckOnce.Do(func() { close(goAwayAcked) })
+		},
+		testOnDrainBlocked: func(pending int) {
+			drainBlockedPending <- pending
+		},
+		testOnDrainDecision: func(authorized bool) {
+			drainDecision <- authorized
+			if authorized {
+				<-allowClose
+			}
 		},
 	}
 
@@ -354,18 +441,18 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 		t.Fatal("server did not accept request stream")
 	}
 
-	// Wait until Handler returned AND stateTrackingStream.Close (which runs
-	// clearStream before quic.Stream.Close cancels serverStr.Context) has finished,
-	// while the client has NOT read from reqStr so its stream receive window is full.
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler did not complete")
-	}
+	// Wait until worker goroutine returned (after defer drain.done(nil)) AND
+	// stateTrackingStream.Close/clearStream completed, while the client has NOT
+	// read from reqStr so stream flow control still holds tail+FIN.
 	select {
 	case <-serverStr.Context().Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("server stream Close did not complete")
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not complete")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -373,16 +460,22 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	// Wait until GOAWAY is BOTH received by the client AND transport-acknowledged at the server.
+	// Observe GOAWAY delivered & ACKed, AND waitDrained explicitly blocking on
+	// pending == 1 (solely the response FIN ACK obligation, zero extra obligations).
 	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
 	select {
 	case <-goAwayAcked:
 	case <-time.After(2 * time.Second):
 		t.Fatal("GOAWAY was not transport-acknowledged")
 	}
-
-	// Handler is finished and GOAWAY is ACKed, yet response FIN is unacknowledged:
-	// Shutdown and serverConn must stay open.
+	select {
+	case pending := <-drainBlockedPending:
+		require.Equal(t, 1, pending, "response FIN ACK must be the sole remaining drain obligation")
+	case auth := <-drainDecision:
+		t.Fatalf("drain decision ran (%v) without blocking on unacknowledged response FIN", auth)
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitDrained did not reach the blocked drain decision point")
+	}
 	select {
 	case err := <-shutdownErr:
 		t.Fatalf("Shutdown returned before response FIN was acknowledged: %v", err)
@@ -390,10 +483,19 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	}
 	require.NoError(t, serverConn.Context().Err(), "server closed connection before response FIN ACK")
 
-	// Now drain the response on the client, granting MAX_STREAM_DATA so FIN is sent and ACKed.
+	// Grant MAX_STREAM_DATA by reading the full response; allowClose keeps
+	// CONNECTION_CLOSE ordered after the application finishes reading the payload.
 	hfs, body := readFullResponse(t, reqStr)
 	require.Equal(t, []string{"200"}, hfs[":status"])
 	require.Equal(t, payload, body)
+
+	select {
+	case auth := <-drainDecision:
+		require.True(t, auth)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain decision did not authorize close after response FIN ACK")
+	}
+	releaseClose()
 
 	require.NoError(t, waitServerResult(t, shutdownErr))
 	require.NoError(t, waitServerResult(t, served))
@@ -410,7 +512,13 @@ func TestServerOptInShutdownWorkerPausedBeforeTrackStream(t *testing.T) {
 	unblockWorker := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
 	t.Cleanup(unblockWorker)
 
+	allowClose := make(chan struct{})
+	var allowCloseOnce sync.Once
+	releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+	t.Cleanup(releaseClose)
+
 	goAwayAcked := make(chan struct{})
+	drainBlockedPending := make(chan int, 1)
 	var goAwayAckOnce sync.Once
 
 	s := &Server{
@@ -425,6 +533,14 @@ func TestServerOptInShutdownWorkerPausedBeforeTrackStream(t *testing.T) {
 		},
 		testAfterGoAwayAcked: func() {
 			goAwayAckOnce.Do(func() { close(goAwayAcked) })
+		},
+		testOnDrainBlocked: func(pending int) {
+			drainBlockedPending <- pending
+		},
+		testOnDrainDecision: func(authorized bool) {
+			if authorized {
+				<-allowClose
+			}
 		},
 	}
 
@@ -452,15 +568,20 @@ func TestServerOptInShutdownWorkerPausedBeforeTrackStream(t *testing.T) {
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	// handleConn enters graceful shutdown, sends GOAWAY(4), and receives its ACK
-	// while the accepted stream is still untracked in rawConn.streams.
+	// handleConn enters graceful shutdown, sends GOAWAY(4), receives its ACK,
+	// and blocks in waitDrained with all 3 reserved obligations still pending.
 	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
 	select {
 	case <-goAwayAcked:
 	case <-time.After(2 * time.Second):
 		t.Fatal("GOAWAY was not transport-acknowledged")
 	}
-
+	select {
+	case pending := <-drainBlockedPending:
+		require.Equal(t, 3, pending)
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitDrained did not block while worker was paused before TrackStream")
+	}
 	select {
 	case err := <-shutdownErr:
 		t.Fatalf("Shutdown closed prematurely before worker called TrackStream: %v", err)
@@ -468,12 +589,13 @@ func TestServerOptInShutdownWorkerPausedBeforeTrackStream(t *testing.T) {
 	}
 	require.NoError(t, serverConn.Context().Err(), "server closed connection while worker paused before TrackStream")
 
-	// Release the worker; request completes cleanly and then connection drains and closes.
+	// Release the worker; read full response before releasing CONNECTION_CLOSE.
 	unblockWorker()
 
 	hfs, body := readFullResponse(t, reqStr)
 	require.Equal(t, []string{"200"}, hfs[":status"])
 	require.Equal(t, []byte("survived"), body)
+	releaseClose()
 
 	require.NoError(t, waitServerResult(t, shutdownErr))
 	require.NoError(t, waitServerResult(t, served))
@@ -552,7 +674,10 @@ func TestServerShutdownSlowReader(t *testing.T) {
 	})
 
 	t.Run("opt-in closes after transport ACK and FIN", func(t *testing.T) {
+		var serverRecorder events.Recorder
 		respAcked := make(chan error, 1)
+		goAwayAcked := make(chan struct{})
+		var goAwayAckOnce sync.Once
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -561,13 +686,16 @@ func TestServerShutdownSlowReader(t *testing.T) {
 			testBeforeTrackStream: func(str *quic.Stream) {
 				streamack.NotifyTerminalAck(str, func(err error) { respAcked <- err })
 			},
+			testAfterGoAwayAcked: func() {
+				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
 		}
 
-		clientConn, serverConn := newConnPair(t)
+		clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
 		served := make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(serverConn) }()
 
-		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+		acceptServerControlStreamAndSettings(t, clientConn)
 
 		reqStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
@@ -588,7 +716,7 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		_, err = io.ReadFull(reqStr, firstByte)
 		require.NoError(t, err)
 
-		// Synchronize on transport ACK + FIN before calling Shutdown.
+		// Synchronize on transport ACK + FIN before calling Shutdown; keep response unread.
 		select {
 		case err := <-respAcked:
 			require.NoError(t, err)
@@ -601,10 +729,15 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		shutdownErr := make(chan error, 1)
 		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		select {
+		case <-goAwayAcked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("GOAWAY was not transport-acknowledged")
+		}
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
 		requireRemoteH3NoError(t, clientConn)
+		requireGoAwayQlogEvent(t, &serverRecorder, 4)
 
 		// Record what the slow receiver observes after server close without
 		// hard-requiring truncation so future ReceiveStream improvements (#1607)
@@ -615,31 +748,128 @@ func TestServerShutdownSlowReader(t *testing.T) {
 }
 
 func TestServerOptInShutdownServeQUICConnOwnership(t *testing.T) {
+	var serverRecorder events.Recorder
+	goAwayAcked := make(chan struct{})
+	var goAwayAckOnce sync.Once
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
+		testAfterGoAwayAcked: func() {
+			goAwayAckOnce.Do(func() { close(goAwayAcked) })
+		},
 	}
 
-	admittedClient, admittedServer := newConnPair(t)
+	admittedClient, admittedServer := newConnPair(t, withServerRecorder(&serverRecorder))
 	served := make(chan error, 1)
 	go func() { served <- s.ServeQUICConn(admittedServer) }()
 
-	controlStr := acceptServerControlStreamAndSettings(t, admittedClient)
+	acceptServerControlStreamAndSettings(t, admittedClient)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	require.Equal(t, &goAwayFrame{StreamID: 0}, readControlStreamFrame(t, controlStr))
+	select {
+	case <-goAwayAcked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GOAWAY was not transport-acknowledged")
+	}
 	require.NoError(t, waitServerResult(t, shutdownErr))
 	require.NoError(t, waitServerResult(t, served))
 	requireRemoteH3NoError(t, admittedClient)
+	requireGoAwayQlogEvent(t, &serverRecorder, 0)
 
 	// Unadmitted / rejected ServeQUICConn call must return http.ErrServerClosed
 	// without closing the caller-owned connection.
 	_, rejectedServer := newConnPair(t)
 	require.ErrorIs(t, s.ServeQUICConn(rejectedServer), http.ErrServerClosed)
 	require.NoError(t, rejectedServer.Context().Err(), "rejected ServeQUICConn connection must remain caller-owned")
+}
+
+// C-011: Verify admitted connection ownership from admission through SETTINGS
+// setup under both zero uni-stream credit and flow-blocked SETTINGS writes.
+func TestServerServeQUICConnSetupOwnership(t *testing.T) {
+	t.Run("zero uni-stream credit default leaves live conn caller-owned", func(t *testing.T) {
+		clientConf := &quic.Config{MaxIncomingUniStreams: -1}
+		_, serverConn, _ := newCustomConnPair(t, clientConf, &quic.Config{}, false)
+
+		var s Server
+		err := s.ServeQUICConn(serverConn)
+		require.ErrorContains(t, err, "opening the control stream failed")
+		require.NoError(t, serverConn.Context().Err(), "default mode leaves live conn caller-owned on setup error")
+		require.NoError(t, s.Close())
+		require.NoError(t, serverConn.Context().Err())
+	})
+
+	t.Run("zero uni-stream credit opt-in retains ownership and denies drained close", func(t *testing.T) {
+		clientConf := &quic.Config{MaxIncomingUniStreams: -1}
+		clientConn, serverConn, _ := newCustomConnPair(t, clientConf, &quic.Config{}, false)
+
+		connContextEntered := make(chan struct{})
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+				close(connContextEntered)
+				return ctx
+			},
+		}
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+		<-connContextEntered
+
+		// Shutdown must NOT authorize drained close after live setup failure;
+		// instead it escalates to Close when the Shutdown context expires.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), scaleDuration(40*time.Millisecond))
+		defer cancel()
+		deadline, ok := shutdownCtx.Deadline()
+		require.True(t, ok)
+
+		err := s.Shutdown(shutdownCtx)
+		require.False(t, time.Now().Before(deadline), "opt-in Shutdown must not drain-close after setup failure")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+		requireRemoteH3NoError(t, clientConn)
+	})
+
+	t.Run("flow-blocked SETTINGS write interrupted by Close in opt-in mode", func(t *testing.T) {
+		// Build AdditionalSettings larger than MaxPacketBufferSize so ctrlStr.Write
+		// blocks against a 1-byte client stream receive window.
+		additional := make(map[uint64]uint64, 512)
+		for i := range uint64(512) {
+			additional[0x10000+i] = 1<<60 + i
+		}
+		clientConf := &quic.Config{
+			InitialStreamReceiveWindow:     1,
+			InitialConnectionReceiveWindow: 1 << 20,
+		}
+		clientConn, serverConn, _ := newCustomConnPair(t, clientConf, &quic.Config{}, false)
+
+		connContextEntered := make(chan struct{})
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			AdditionalSettings:                additional,
+			ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+				close(connContextEntered)
+				return ctx
+			},
+		}
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+		<-connContextEntered
+
+		// Wait until the server opens the control stream (meaning ctrlStr.Write is in progress/blocked).
+		acceptCtx, cancelAccept := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelAccept()
+		_, err := clientConn.AcceptUniStream(acceptCtx)
+		require.NoError(t, err)
+
+		// Escalating Shutdown context (or Close) must interrupt blocked SETTINGS without peer intervention.
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		cancelShutdown()
+		require.ErrorIs(t, s.Shutdown(shutdownCtx), context.Canceled)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+		requireRemoteH3NoError(t, clientConn)
+	})
 }
 
 func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
@@ -649,6 +879,10 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 	t.Run("completes headers then drains", func(t *testing.T) {
 		streamAccepted := make(chan struct{})
 		goAwayAcked := make(chan struct{})
+		allowClose := make(chan struct{})
+		var allowCloseOnce sync.Once
+		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+		t.Cleanup(releaseClose)
 		var goAwayAckOnce sync.Once
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -661,6 +895,11 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 			},
 			testAfterGoAwayAcked: func() {
 				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainDecision: func(authorized bool) {
+				if authorized {
+					<-allowClose
+				}
 			},
 		}
 
@@ -700,7 +939,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		}
 		require.NoError(t, serverConn.Context().Err())
 
-		// Finish sending headers -> handler runs -> connection drains cleanly.
+		// Finish sending headers -> handler runs -> read full response before releasing close.
 		_, err = reqStr.Write(fullReq[2:])
 		require.NoError(t, err)
 		require.NoError(t, reqStr.Close())
@@ -708,6 +947,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		hfs, body := readFullResponse(t, reqStr)
 		require.Equal(t, []string{"200"}, hfs[":status"])
 		require.Equal(t, []byte("headers-finished"), body)
+		releaseClose()
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
@@ -717,6 +957,10 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 	t.Run("header read failure releases drain", func(t *testing.T) {
 		streamAccepted := make(chan struct{})
 		goAwayAcked := make(chan struct{})
+		allowClose := make(chan struct{})
+		var allowCloseOnce sync.Once
+		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+		t.Cleanup(releaseClose)
 		var goAwayAckOnce sync.Once
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -726,6 +970,11 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 			},
 			testAfterGoAwayAcked: func() {
 				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainDecision: func(authorized bool) {
+				if authorized {
+					<-allowClose
+				}
 			},
 		}
 
@@ -762,6 +1011,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		// Client aborts stream mid-headers before activeRequests activation.
 		reqStr.CancelWrite(1337)
 		expectStreamReadReset(t, reqStr, quic.StreamErrorCode(ErrCodeRequestIncomplete))
+		releaseClose()
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
@@ -824,6 +1074,10 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		hijackedCh := make(chan *Stream, 1)
 		handlerReturned := make(chan struct{})
 		goAwayAcked := make(chan struct{})
+		allowClose := make(chan struct{})
+		var allowCloseOnce sync.Once
+		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+		t.Cleanup(releaseClose)
 		var goAwayAckOnce sync.Once
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -834,6 +1088,11 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 			}),
 			testAfterGoAwayAcked: func() {
 				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainDecision: func(authorized bool) {
+				if authorized {
+					<-allowClose
+				}
 			},
 		}
 
@@ -854,7 +1113,6 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("handler did not hijack stream")
 		}
-		// Wait until ServeHTTP has returned while the hijacked stream remains open.
 		<-handlerReturned
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -875,7 +1133,7 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		}
 		require.NoError(t, serverConn.Context().Err())
 
-		// Complete both directions of the hijacked stream.
+		// Complete both directions of the hijacked stream via the wrapper.
 		require.NoError(t, reqStr.Close())
 		_, err = io.ReadAll(hijacked)
 		require.NoError(t, err)
@@ -886,11 +1144,127 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		hfs, body := readFullResponse(t, reqStr)
 		require.Equal(t, []string{"200"}, hfs[":status"])
 		require.Equal(t, []byte("hijacked-reply"), body)
+		releaseClose()
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
 		requireRemoteH3NoError(t, clientConn)
 	})
+
+	// C-016 & C-018: Takeover completed through HTTPStream().QUICStream() (raw EOF
+	// and raw CancelRead), unread receive side stays active, and positive IdleTimeout
+	// timer is stopped after the final reset opportunity.
+	for _, tc := range []struct {
+		name        string
+		cancelRead  bool
+		idleTimeout time.Duration
+	}{
+		{name: "raw QUICStream EOF drains once", cancelRead: false, idleTimeout: 0},
+		{name: "raw QUICStream CancelRead drains once", cancelRead: true, idleTimeout: 0},
+		{name: "raw QUICStream EOF with positive IdleTimeout stops timer after final reset", cancelRead: false, idleTimeout: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hijackedCh := make(chan *Stream, 1)
+			workerDone := make(chan struct{})
+			rawConnCh := make(chan *RawServerConn, 1)
+			respAcked := make(chan error, 1)
+			goAwayAcked := make(chan struct{})
+			drainBlockedPending := make(chan int, 1)
+			var goAwayAckOnce sync.Once
+			s := &Server{
+				CloseDrainedConnectionsOnShutdown: true,
+				IdleTimeout:                       tc.idleTimeout,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hijackedCh <- w.(HTTPStreamer).HTTPStream()
+				}),
+				testOnRawServerConn: func(c *RawServerConn) {
+					rawConnCh <- c
+				},
+				testBeforeTrackStream: func(str *quic.Stream) {
+					streamack.NotifyTerminalAck(str, func(err error) { respAcked <- err })
+				},
+				testAfterWorkerDone: func() {
+					close(workerDone)
+				},
+				testAfterGoAwayAcked: func() {
+					goAwayAckOnce.Do(func() { close(goAwayAcked) })
+				},
+				testOnDrainBlocked: func(pending int) {
+					drainBlockedPending <- pending
+				},
+			}
+
+			clientConn, serverConn := newConnPair(t)
+			served := make(chan error, 1)
+			go func() { served <- s.ServeQUICConn(serverConn) }()
+
+			controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+			hconn := <-rawConnCh
+
+			// Client writes request + small body + FIN so unread data sits on the raw receive stream.
+			reqStr, err := clientConn.OpenStream()
+			require.NoError(t, err)
+			_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://www.example.com", bytes.NewBufferString("unread-body"))))
+			require.NoError(t, err)
+			require.NoError(t, reqStr.Close())
+
+			var hijacked *Stream
+			select {
+			case hijacked = <-hijackedCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler did not hijack stream")
+			}
+			<-workerDone
+
+			// Close the send side and wait for FIN ACK while leaving the receive side unread!
+			require.NoError(t, hijacked.QUICStream().Close())
+			select {
+			case err := <-respAcked:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("hijacked stream FIN was not acknowledged")
+			}
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+			require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+			select {
+			case <-goAwayAcked:
+			case <-time.After(2 * time.Second):
+				t.Fatal("GOAWAY was not acknowledged")
+			}
+			// Receive side is still unread -> pending == 1 (only clearStream remains).
+			select {
+			case pending := <-drainBlockedPending:
+				require.Equal(t, 1, pending)
+			case <-time.After(2 * time.Second):
+				t.Fatal("waitDrained did not block while raw receive side had unread data")
+			}
+			require.NoError(t, serverConn.Context().Err(), "unread raw receive side must keep connection open")
+
+			// Complete the receive side directly through QUICStream().
+			rawStr := hijacked.QUICStream()
+			if tc.cancelRead {
+				rawStr.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
+			} else {
+				data, err := io.ReadAll(rawStr)
+				require.NoError(t, err)
+				require.Contains(t, string(data), "unread-body")
+			}
+
+			require.NoError(t, waitServerResult(t, shutdownErr))
+			require.NoError(t, waitServerResult(t, served))
+			requireRemoteH3NoError(t, clientConn)
+
+			if tc.idleTimeout > 0 {
+				// Confirm CloseWithError stopped idleTimer AFTER onStreamClosed's final Reset.
+				require.False(t, hconn.idleTimer.Stop(), "idleTimer must already be stopped after drained close")
+			}
+		})
+	}
 
 	t.Run("context expiry escalates while hijacked stream open", func(t *testing.T) {
 		hijackedCh := make(chan *Stream, 1)
@@ -947,70 +1321,413 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 }
 
 func TestServerOptInShutdownPostGoAwayRejectedStreams(t *testing.T) {
-	handlerStarted := make(chan struct{})
-	releaseHandler := make(chan struct{})
-	var releaseOnce sync.Once
-	unblockHandler := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
-	t.Cleanup(unblockHandler)
+	t.Run("rejected streams while active request finishes", func(t *testing.T) {
+		handlerStarted := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockHandler := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+		t.Cleanup(unblockHandler)
 
-	goAwayAcked := make(chan struct{})
-	var goAwayAckOnce sync.Once
-	s := &Server{
-		CloseDrainedConnectionsOnShutdown: true,
-		IdleTimeout:                       0,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			close(handlerStarted)
-			<-releaseHandler
-			_, _ = w.Write([]byte("accepted"))
-		}),
-		testAfterGoAwayAcked: func() {
-			goAwayAckOnce.Do(func() { close(goAwayAcked) })
-		},
-	}
+		allowClose := make(chan struct{})
+		var allowCloseOnce sync.Once
+		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
+		t.Cleanup(releaseClose)
 
-	clientConn, serverConn := newConnPair(t)
-	served := make(chan error, 1)
-	go func() { served <- s.ServeQUICConn(serverConn) }()
+		goAwayAcked := make(chan struct{})
+		var goAwayAckOnce sync.Once
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(handlerStarted)
+				<-releaseHandler
+				_, _ = w.Write([]byte("accepted"))
+			}),
+			testAfterGoAwayAcked: func() {
+				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainDecision: func(authorized bool) {
+				if authorized {
+					<-allowClose
+				}
+			},
+		}
 
-	controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
 
-	reqStr, err := clientConn.OpenStream()
-	require.NoError(t, err)
-	_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
-	require.NoError(t, err)
-	require.NoError(t, reqStr.Close())
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
 
-	<-handlerStarted
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	shutdownErr := make(chan error, 1)
-	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
-
-	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
-	select {
-	case <-goAwayAcked:
-	case <-time.After(2 * time.Second):
-		t.Fatal("GOAWAY was not acknowledged")
-	}
-
-	// Open multiple post-GOAWAY streams; each must be rejected with H3_REQUEST_REJECTED
-	// and must not prevent drained close once stream 0 finishes.
-	for range 3 {
-		rejectedStr, err := clientConn.OpenStream()
+		reqStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
-		_, _ = rejectedStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
-		expectStreamReadReset(t, rejectedStr, quic.StreamErrorCode(ErrCodeRequestRejected))
-		expectStreamWriteReset(t, rejectedStr, quic.StreamErrorCode(ErrCodeRequestRejected))
-	}
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
 
-	unblockHandler()
+		<-handlerStarted
 
-	hfs, body := readFullResponse(t, reqStr)
-	require.Equal(t, []string{"200"}, hfs[":status"])
-	require.Equal(t, []byte("accepted"), body)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	require.NoError(t, waitServerResult(t, shutdownErr))
-	require.NoError(t, waitServerResult(t, served))
-	requireRemoteH3NoError(t, clientConn)
+		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		select {
+		case <-goAwayAcked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("GOAWAY was not acknowledged")
+		}
+
+		// Open multiple post-GOAWAY streams; each must be rejected with H3_REQUEST_REJECTED
+		// and must not prevent drained close once stream 0 finishes.
+		for range 3 {
+			rejectedStr, err := clientConn.OpenStream()
+			require.NoError(t, err)
+			_, _ = rejectedStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+			expectStreamReadReset(t, rejectedStr, quic.StreamErrorCode(ErrCodeRequestRejected))
+			expectStreamWriteReset(t, rejectedStr, quic.StreamErrorCode(ErrCodeRequestRejected))
+		}
+
+		unblockHandler()
+
+		hfs, body := readFullResponse(t, reqStr)
+		require.Equal(t, []string{"200"}, hfs[":status"])
+		require.Equal(t, []byte("accepted"), body)
+		releaseClose()
+
+		require.NoError(t, waitServerResult(t, shutdownErr))
+		require.NoError(t, waitServerResult(t, served))
+		requireRemoteH3NoError(t, clientConn)
+	})
+
+	// C-001: Already-open request crossing GOAWAY on an otherwise drained connection
+	// may observe either H3_REQUEST_REJECTED or CONNECTION_CLOSE(H3_NO_ERROR), and
+	// Shutdown still completes promptly independent of rejection ACKs.
+	t.Run("already-open request crossing GOAWAY on idle connection", func(t *testing.T) {
+		var serverRecorder events.Recorder
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("handler must not execute for post-GOAWAY crossing stream")
+			}),
+		}
+
+		clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		acceptServerControlStreamAndSettings(t, clientConn)
+
+		// Open stream 0 on the client before Shutdown, without writing bytes yet
+		// so the server has not accepted it yet when Shutdown seals and sends GOAWAY(0).
+		crossingStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+		// Write request bytes concurrently with GOAWAY(0) / drained close.
+		_, _ = crossingStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+
+		require.NoError(t, waitServerResult(t, shutdownErr))
+		require.NoError(t, waitServerResult(t, served))
+		requireRemoteH3NoError(t, clientConn)
+		requireGoAwayQlogEvent(t, &serverRecorder, 0)
+
+		// Allow either wire outcome on the crossing stream: H3_REQUEST_REJECTED or remote H3_NO_ERROR.
+		_, readErr := crossingStr.Read(make([]byte, 16))
+		require.Error(t, readErr)
+		var strErr *quic.StreamError
+		var appErr *quic.ApplicationError
+		if errors.As(readErr, &strErr) {
+			require.Equal(t, quic.StreamErrorCode(ErrCodeRequestRejected), strErr.ErrorCode)
+		} else if errors.As(readErr, &appErr) {
+			require.True(t, appErr.Remote)
+			require.Equal(t, quic.ApplicationErrorCode(ErrCodeNoError), appErr.ErrorCode)
+		} else {
+			t.Fatalf("unexpected error on crossing stream: %v", readErr)
+		}
+	})
 }
+
+// C-003: Entering graceful shutdown must happen at most once per connection even
+// if AcceptStream(s.closeCtx) returns a terminal error before conn.Context() cancels.
+func TestServerShutdownSingleGoAwayOnStreamMapTeardown(t *testing.T) {
+	for _, optIn := range []bool{false, true} {
+		name := "default"
+		if optIn {
+			name = "opt_in"
+		}
+		t.Run(name, func(t *testing.T) {
+			var serverRecorder events.Recorder
+			var acceptCalls atomic.Int32
+			syntheticErr := &quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError)}
+			teardownReturned := make(chan struct{})
+			s := &Server{
+				CloseDrainedConnectionsOnShutdown: optIn,
+				testAcceptStream: func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+					call := acceptCalls.Add(1)
+					if call == 1 {
+						// Initial graceful accept: wait for s.graceCtx cancellation.
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					// Simulate stream-map teardown returning a terminal error while
+					// conn.Context() is still live.
+					if call == 2 {
+						close(teardownReturned)
+					}
+					return nil, syntheticErr
+				},
+			}
+
+			clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
+			served := make(chan error, 1)
+			go func() { served <- s.ServeQUICConn(serverConn) }()
+
+			acceptServerControlStreamAndSettings(t, clientConn)
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+			select {
+			case <-teardownReturned:
+			case <-time.After(2 * time.Second):
+				t.Fatal("accept loop did not reach post-graceful teardown error")
+			}
+			// Complete the simulated teardown so AcceptUniStream exits in both modes.
+			require.NoError(t, serverConn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+
+			require.NoError(t, waitServerResult(t, shutdownErr))
+			require.NoError(t, waitServerResult(t, served))
+			require.Equal(t, int32(2), acceptCalls.Load(), "accept loop must exit on first post-graceful terminal error")
+			requireGoAwayQlogEvent(t, &serverRecorder, 0)
+		})
+	}
+}
+
+// C-015 & C-017: Verify fail-closed behavior on control-stream ACK error,
+// TrackStream registration failure, response terminal-ACK callback error
+// propagation, and connDrainTracker sticky failure / context cancellation.
+func TestServerOptInShutdownFailClosed(t *testing.T) {
+	t.Run("control stream ACK wait error denies drained close", func(t *testing.T) {
+		drainDecision := make(chan bool, 1)
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+		// Send STOP_SENDING on server's control stream so GOAWAY write or ACK wait fails.
+		controlStr.CancelRead(123)
+		// Wait until server's control stream write side observes STOP_SENDING or Shutdown triggers it.
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+		select {
+		case auth := <-drainDecision:
+			require.False(t, auth, "control-stream error must deny drained close")
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not observe fail-closed drain decision on control-stream error")
+		}
+		select {
+		case err := <-shutdownErr:
+			t.Fatalf("Shutdown returned early despite control-stream error: %v", err)
+		default:
+		}
+		require.NoError(t, serverConn.Context().Err(), "connection must stay open until Shutdown ctx escalates")
+
+		cancelShutdown()
+		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+	})
+
+	t.Run("TrackStream registration failure settles reservation and fails closed", func(t *testing.T) {
+		var serverRecorder events.Recorder
+		workerPaused := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockWorker := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
+		t.Cleanup(unblockWorker)
+
+		workerDone := make(chan struct{})
+		rawConnCh := make(chan *RawServerConn, 1)
+		drainDecision := make(chan bool, 1)
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			testOnRawServerConn: func(c *RawServerConn) {
+				rawConnCh <- c
+			},
+			testBeforeTrackStream: func(*quic.Stream) {
+				close(workerPaused)
+				<-releaseWorker
+			},
+			testAfterWorkerDone: func() {
+				close(workerDone)
+			},
+			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		acceptServerControlStreamAndSettings(t, clientConn)
+		hconn := <-rawConnCh
+
+		reqStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+
+		<-workerPaused
+		// Close the connection so conn.Context() cancels and closeQlogger seals qlog
+		// admission naturally, causing TrackStream inside the worker to fail cleanly.
+		require.NoError(t, serverConn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+		<-serverConn.Context().Done()
+		require.Eventually(t, func() bool {
+			hconn.rawConn.qloggerMx.Lock()
+			defer hconn.rawConn.qloggerMx.Unlock()
+			return hconn.rawConn.qloggerClosing
+		}, 2*time.Second, time.Millisecond)
+
+		unblockWorker()
+		<-workerDone
+
+		require.NoError(t, waitServerResult(t, served))
+		require.NoError(t, s.Shutdown(context.Background()))
+		select {
+		case auth := <-drainDecision:
+			require.False(t, auth, "TrackStream registration failure must never authorize drained close")
+		default:
+		}
+	})
+
+	// C-017: Inject a non-nil error through the ACTUAL response terminal-ACK
+	// callback created in handleConn while the drain wait is live; release all
+	// remaining obligations and confirm drained close is denied.
+	t.Run("response terminal-ACK callback error propagates to deny drained close", func(t *testing.T) {
+		handlerStarted := make(chan struct{})
+		releaseHandler := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockHandler := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+		t.Cleanup(unblockHandler)
+
+		goAwayAcked := make(chan struct{})
+		drainBlocked := make(chan int, 1)
+		drainDecision := make(chan bool, 1)
+		var goAwayAckOnce sync.Once
+		injectedErr := errors.New("injected terminal ack failure")
+
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(handlerStarted)
+				<-releaseHandler
+				_, _ = w.Write([]byte("ok"))
+			}),
+			testWrapTerminalAckCallback: func(_ *quic.Stream, cb func(error)) func(error) {
+				return func(error) {
+					cb(injectedErr)
+				}
+			},
+			testAfterGoAwayAcked: func() {
+				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainBlocked: func(pending int) {
+				drainBlocked <- pending
+			},
+			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+
+		reqStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+
+		<-handlerStarted
+
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		<-goAwayAcked
+		<-drainBlocked
+
+		// Release handler so all 3 obligations settle, with the actual handleConn
+		// terminal-ACK callback receiving injectedErr instead of nil.
+		unblockHandler()
+		hfs, body := readFullResponse(t, reqStr)
+		require.Equal(t, []string{"200"}, hfs[":status"])
+		require.Equal(t, []byte("ok"), body)
+
+		select {
+		case auth := <-drainDecision:
+			require.False(t, auth, "non-nil terminal-ACK callback error must deny drained close")
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not observe fail-closed drain decision")
+		}
+		require.NoError(t, serverConn.Context().Err(), "connection must stay open after callback error")
+
+		cancelShutdown()
+		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+	})
+
+	t.Run("connDrainTracker sticky failure and canceled wait", func(t *testing.T) {
+		// Failure before seal stays failed after seal and reaching zero pending.
+		d1 := newConnDrainTracker()
+		d1.addStream()
+		d1.done(errors.New("pre-seal fail"))
+		d1.seal()
+		d1.done(nil)
+		d1.done(nil)
+		require.False(t, d1.waitDrained(context.Background(), nil))
+
+		// Failure after seal immediately wakes waitDrained with false.
+		d2 := newConnDrainTracker()
+		d2.addStream()
+		d2.seal()
+		d2.done(errors.New("post-seal fail"))
+		require.False(t, d2.waitDrained(context.Background(), nil))
+
+		// Canceled context returns false while obligations remain pending.
+		d3 := newConnDrainTracker()
+		d3.addStream()
+		d3.seal()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.False(t, d3.waitDrained(ctx, nil))
+	})
+}
+
+var _ qlogwriter.Recorder = (*events.Recorder)(nil)

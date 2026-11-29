@@ -1,5 +1,6 @@
 // Package streamack is a private module-internal bridge between root package
-// quic and package http3 for transport-level SendStream acknowledgment signals.
+// quic and package http3 for transport-level stream acknowledgment and
+// application-observed receive completion signals.
 //
 // Root package quic registers concrete handlers during package init. Because
 // internal packages cannot import root quic, streams cross the bridge as narrow
@@ -24,15 +25,18 @@ type Stream interface {
 var (
 	waitWrittenAcked  func(ctx context.Context, sendStream SendStream) error
 	notifyTerminalAck func(stream Stream, onDone func(error))
+	notifyReceiveDone func(stream Stream, onDone func(error))
 )
 
-// Register installs the root quic implementations of the stream ACK hooks.
+// Register installs the root quic implementations of the stream hooks.
 func Register(
 	waitWritten func(ctx context.Context, sendStream SendStream) error,
 	notifyTerminal func(stream Stream, onDone func(error)),
+	notifyRecvDone func(stream Stream, onDone func(error)),
 ) {
 	waitWrittenAcked = waitWritten
 	notifyTerminalAck = notifyTerminal
+	notifyReceiveDone = notifyRecvDone
 }
 
 // WaitWrittenAcked blocks until all bytes already accepted by sendStream up to
@@ -55,4 +59,15 @@ func NotifyTerminalAck(stream Stream, onDone func(error)) {
 		panic("streamack: quic hooks not registered")
 	}
 	notifyTerminalAck(stream, onDone)
+}
+
+// NotifyReceiveDone invokes onDone at most once when stream's receive side
+// reaches application-observed completion (Read returned io.EOF or a remote
+// reset error, or CancelRead was called), or on abrupt connection shutdown.
+// Unread buffered data does not trigger onDone.
+func NotifyReceiveDone(stream Stream, onDone func(error)) {
+	if notifyReceiveDone == nil {
+		panic("streamack: quic hooks not registered")
+	}
+	notifyReceiveDone(stream, onDone)
 }
