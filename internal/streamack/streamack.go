@@ -7,7 +7,10 @@
 // interfaces and root quic asserts the concrete stream types at runtime.
 package streamack
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+)
 
 // SendStream is the narrow interface satisfied by *quic.SendStream.
 type SendStream interface {
@@ -23,20 +26,38 @@ type Stream interface {
 }
 
 var (
-	waitWrittenAcked  func(ctx context.Context, sendStream SendStream) error
-	notifyTerminalAck func(stream Stream, onDone func(error))
-	notifyReceiveDone func(stream Stream, onDone func(error))
+	waitWrittenAcked        func(ctx context.Context, sendStream SendStream) error
+	notifyTerminalAck       func(stream Stream, onDone func(error))
+	notifyReceiveDone       func(stream Stream, onDone func(err error, abrupt bool))
+	onWaitWrittenRegistered atomic.Pointer[func()]
 )
 
 // Register installs the root quic implementations of the stream hooks.
 func Register(
 	waitWritten func(ctx context.Context, sendStream SendStream) error,
 	notifyTerminal func(stream Stream, onDone func(error)),
-	notifyRecvDone func(stream Stream, onDone func(error)),
+	notifyRecvDone func(stream Stream, onDone func(err error, abrupt bool)),
 ) {
 	waitWrittenAcked = waitWritten
 	notifyTerminalAck = notifyTerminal
 	notifyReceiveDone = notifyRecvDone
+}
+
+// SetOnWaitWrittenRegisteredForTest installs a test-only callback invoked when
+// WaitWrittenAcked registers an outstanding waiter. Pass nil to clear.
+func SetOnWaitWrittenRegisteredForTest(fn func()) {
+	if fn == nil {
+		onWaitWrittenRegistered.Store(nil)
+		return
+	}
+	onWaitWrittenRegistered.Store(&fn)
+}
+
+// NotifyWaitWrittenRegistered invokes the test-only registration callback if set.
+func NotifyWaitWrittenRegistered() {
+	if p := onWaitWrittenRegistered.Load(); p != nil {
+		(*p)()
+	}
 }
 
 // WaitWrittenAcked blocks until all bytes already accepted by sendStream up to
@@ -63,9 +84,9 @@ func NotifyTerminalAck(stream Stream, onDone func(error)) {
 
 // NotifyReceiveDone invokes onDone at most once when stream's receive side
 // reaches application-observed completion (Read returned io.EOF or a remote
-// reset error, or CancelRead was called), or on abrupt connection shutdown.
-// Unread buffered data does not trigger onDone.
-func NotifyReceiveDone(stream Stream, onDone func(error)) {
+// reset error, or CancelRead was called; abrupt=false), or on abrupt connection
+// shutdown (abrupt=true). Unread buffered data does not trigger onDone.
+func NotifyReceiveDone(stream Stream, onDone func(err error, abrupt bool)) {
 	if notifyReceiveDone == nil {
 		panic("streamack: quic hooks not registered")
 	}

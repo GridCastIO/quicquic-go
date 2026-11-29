@@ -194,7 +194,9 @@ func (s *stateTrackingStream) QUICStream() *quic.Stream {
 // observeRawReceiveDone registers a one-shot ReceiveStream completion callback
 // on stream takeover so callers reading EOF or calling CancelRead directly on
 // QUICStream() still release rawConn stream tracking exactly once.
-func (s *stateTrackingStream) observeRawReceiveDone() {
+// On abrupt connection shutdown (ReceiveStream.closeForShutdown), onAbrupt is
+// invoked before closeReceive so drain tracking fails closed.
+func (s *stateTrackingStream) observeRawReceiveDone(onAbrupt func(error)) {
 	s.mx.Lock()
 	if s.recvErr != nil || s.rawReceiveObserved {
 		s.mx.Unlock()
@@ -202,7 +204,10 @@ func (s *stateTrackingStream) observeRawReceiveDone() {
 	}
 	s.rawReceiveObserved = true
 	s.mx.Unlock()
-	streamack.NotifyReceiveDone(s.Stream, func(err error) {
+	streamack.NotifyReceiveDone(s.Stream, func(err error, abrupt bool) {
+		if abrupt && onAbrupt != nil {
+			onAbrupt(err)
+		}
 		if err == nil {
 			err = io.EOF
 		}

@@ -36,7 +36,7 @@ func notifyStreamTerminalAckBridge(stream streamack.Stream, onDone func(error)) 
 	s.sendStr.notifyTerminalAck(onDone)
 }
 
-func notifyStreamReceiveDoneBridge(stream streamack.Stream, onDone func(error)) {
+func notifyStreamReceiveDoneBridge(stream streamack.Stream, onDone func(err error, abrupt bool)) {
 	s, ok := stream.(*Stream)
 	if !ok {
 		panic(fmt.Sprintf("streamack: expected *quic.Stream, got %T", stream))
@@ -57,18 +57,24 @@ func (s *ReceiveStream) receiveDoneErrLocked() error {
 	return errStreamClosedForShutdown
 }
 
-func (s *ReceiveStream) notifyReceiveDone(onDone func(error)) {
+func (s *ReceiveStream) notifyReceiveDone(onDone func(err error, abrupt bool)) {
 	s.mutex.Lock()
-	if s.closeForShutdownErr != nil || s.errorRead || s.cancelledLocally {
+	if s.closeForShutdownErr != nil {
+		err := s.closeForShutdownErr
+		s.mutex.Unlock()
+		onDone(err, true)
+		return
+	}
+	if s.errorRead || s.cancelledLocally {
 		err := s.receiveDoneErrLocked()
 		s.mutex.Unlock()
-		onDone(err)
+		onDone(err, false)
 		return
 	}
 	if prev := s.receiveDoneCallback; prev != nil {
-		s.receiveDoneCallback = func(err error) {
-			prev(err)
-			onDone(err)
+		s.receiveDoneCallback = func(err error, abrupt bool) {
+			prev(err, abrupt)
+			onDone(err, abrupt)
 		}
 	} else {
 		s.receiveDoneCallback = onDone
@@ -264,6 +270,7 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 	w.ch = ch
 	s.addAckWaiterLocked(w)
 	s.mutex.Unlock()
+	streamack.NotifyWaitWrittenRegistered()
 
 	select {
 	case err := <-ch:

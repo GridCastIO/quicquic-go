@@ -40,8 +40,9 @@ type rawConn struct {
 	rcvdQPACKDecoderStr atomic.Bool
 	controlStrHandler   func(*quic.ReceiveStream, *frameParser) // is called *after* the SETTINGS frame was parsed
 
-	onStreamsEmpty func()
-	onStreamClosed func(quic.StreamID) // called with streamMx held
+	onStreamsEmpty          func()
+	onStreamClosed          func(quic.StreamID) // called with streamMx held
+	onAbruptTakeoverReceive func(error)         // set only for opt-in drained shutdown connections
 
 	settings         *Settings
 	receivedSettings chan struct{}

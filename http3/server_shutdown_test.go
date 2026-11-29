@@ -260,7 +260,13 @@ func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
 func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	respAcked := make(chan error, 1)
 	workerDone := make(chan struct{})
-	beforeGoAwayAckWait := make(chan struct{})
+	waitRegistered := make(chan struct{})
+	var waitRegOnce sync.Once
+	streamack.SetOnWaitWrittenRegisteredForTest(func() {
+		waitRegOnce.Do(func() { close(waitRegistered) })
+	})
+	t.Cleanup(func() { streamack.SetOnWaitWrittenRegisteredForTest(nil) })
+
 	goAwayAcked := make(chan struct{})
 	drainDecision := make(chan bool, 1)
 	var goAwayAckOnce sync.Once
@@ -275,9 +281,6 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 		},
 		testAfterWorkerDone: func() {
 			close(workerDone)
-		},
-		testBeforeGoAwayAckWait: func(*quic.SendStream) {
-			close(beforeGoAwayAckWait)
 		},
 		testAfterGoAwayAcked: func() {
 			goAwayAckOnce.Do(func() { close(goAwayAcked) })
@@ -325,19 +328,15 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	shutdownErr := make(chan error, 1)
 	go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-	// Confirm GOAWAY was written, WaitWrittenAcked was entered, client received GOAWAY,
-	// and client emitted a post-GOAWAY packet (ACK) that the relay intercepted.
+	// Confirm WaitWrittenAcked actually registered an outstanding control-stream
+	// waiter (detects any mutation that bypasses WaitWrittenAcked), and confirm
+	// the client received GOAWAY while reverse ACKs are held.
 	select {
-	case <-beforeGoAwayAckWait:
+	case <-waitRegistered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("server did not enter WaitWrittenAcked for GOAWAY")
+		t.Fatal("WaitWrittenAcked did not register an outstanding control-stream waiter")
 	}
 	require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
-	select {
-	case <-relay.c2sDropCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("did not observe post-GOAWAY client->server packet at relay")
-	}
 
 	// While GOAWAY ACK is held, Shutdown and the connection must stay open.
 	select {
@@ -806,19 +805,26 @@ func TestServerServeQUICConnSetupOwnership(t *testing.T) {
 		clientConn, serverConn, _ := newCustomConnPair(t, clientConf, &quic.Config{}, false)
 
 		connContextEntered := make(chan struct{})
+		rawConnCh := make(chan *RawServerConn, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       time.Hour,
 			ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
 				close(connContextEntered)
 				return ctx
+			},
+			testOnRawServerConn: func(c *RawServerConn) {
+				rawConnCh <- c
 			},
 		}
 		served := make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(serverConn) }()
 		<-connContextEntered
+		hconn := <-rawConnCh
 
 		// Shutdown must NOT authorize drained close after live setup failure;
-		// instead it escalates to Close when the Shutdown context expires.
+		// instead it escalates to Close when the Shutdown context expires, and
+		// stops the setup-owned HTTP idle timer cleanly.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), scaleDuration(40*time.Millisecond))
 		defer cancel()
 		deadline, ok := shutdownCtx.Deadline()
@@ -829,6 +835,7 @@ func TestServerServeQUICConnSetupOwnership(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
 		requireRemoteH3NoError(t, clientConn)
+		require.False(t, hconn.idleTimer.Stop(), "setup-owned idleTimer must be stopped after escalation")
 	})
 
 	t.Run("flow-blocked SETTINGS write interrupted by Close in opt-in mode", func(t *testing.T) {
@@ -879,6 +886,8 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 	t.Run("completes headers then drains", func(t *testing.T) {
 		streamAccepted := make(chan struct{})
 		goAwayAcked := make(chan struct{})
+		drainBlocked := make(chan int, 1)
+		drainDecision := make(chan bool, 1)
 		allowClose := make(chan struct{})
 		var allowCloseOnce sync.Once
 		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
@@ -896,7 +905,11 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 			testAfterGoAwayAcked: func() {
 				goAwayAckOnce.Do(func() { close(goAwayAcked) })
 			},
+			testOnDrainBlocked: func(pending int) {
+				drainBlocked <- pending
+			},
 			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
 				if authorized {
 					<-allowClose
 				}
@@ -933,6 +946,14 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 			t.Fatal("GOAWAY was not acknowledged")
 		}
 		select {
+		case pending := <-drainBlocked:
+			require.Equal(t, 3, pending)
+		case auth := <-drainDecision:
+			t.Fatalf("drain decision ran (%v) while header read was still active", auth)
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitDrained did not report blocked while header read was active")
+		}
+		select {
 		case err := <-shutdownErr:
 			t.Fatalf("Shutdown returned while header read was active: %v", err)
 		default:
@@ -947,6 +968,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		hfs, body := readFullResponse(t, reqStr)
 		require.Equal(t, []string{"200"}, hfs[":status"])
 		require.Equal(t, []byte("headers-finished"), body)
+		require.True(t, <-drainDecision)
 		releaseClose()
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
@@ -1074,6 +1096,8 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		hijackedCh := make(chan *Stream, 1)
 		handlerReturned := make(chan struct{})
 		goAwayAcked := make(chan struct{})
+		drainBlocked := make(chan int, 1)
+		drainDecision := make(chan bool, 1)
 		allowClose := make(chan struct{})
 		var allowCloseOnce sync.Once
 		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
@@ -1089,7 +1113,11 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 			testAfterGoAwayAcked: func() {
 				goAwayAckOnce.Do(func() { close(goAwayAcked) })
 			},
+			testOnDrainBlocked: func(pending int) {
+				drainBlocked <- pending
+			},
 			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
 				if authorized {
 					<-allowClose
 				}
@@ -1127,6 +1155,14 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 			t.Fatal("GOAWAY was not acknowledged")
 		}
 		select {
+		case pending := <-drainBlocked:
+			require.Equal(t, 2, pending)
+		case auth := <-drainDecision:
+			t.Fatalf("drain decision ran (%v) while hijacked stream was still active", auth)
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitDrained did not report blocked while hijacked stream was active")
+		}
+		select {
 		case err := <-shutdownErr:
 			t.Fatalf("Shutdown returned while hijacked stream was active: %v", err)
 		default:
@@ -1144,11 +1180,59 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		hfs, body := readFullResponse(t, reqStr)
 		require.Equal(t, []string{"200"}, hfs[":status"])
 		require.Equal(t, []byte("hijacked-reply"), body)
+		require.True(t, <-drainDecision)
 		releaseClose()
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
 		requireRemoteH3NoError(t, clientConn)
+	})
+
+	t.Run("default mode raw takeover preserves existing IdleTimeout behavior", func(t *testing.T) {
+		hijackedCh := make(chan *Stream, 1)
+		rawConnCh := make(chan *RawServerConn, 1)
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: false,
+			IdleTimeout:                       scaleDuration(30 * time.Millisecond),
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hijackedCh <- w.(HTTPStreamer).HTTPStream()
+			}),
+			testOnRawServerConn: func(c *RawServerConn) {
+				rawConnCh <- c
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		acceptServerControlStreamAndSettings(t, clientConn)
+		hconn := <-rawConnCh
+
+		reqStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://www.example.com", nil)))
+		require.NoError(t, err)
+
+		var hijacked *Stream
+		select {
+		case hijacked = <-hijackedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not hijack stream")
+		}
+
+		// Close and CancelRead directly on raw QUICStream() in default mode:
+		// must NOT install raw receive observer or trigger activeRequests removal / idle-timeout close.
+		require.NoError(t, hijacked.QUICStream().Close())
+		hijacked.QUICStream().CancelRead(quic.StreamErrorCode(ErrCodeNoError))
+
+		hconn.rawConn.streamMx.Lock()
+		_, stillActive := hconn.activeRequests[hijacked.StreamID()]
+		hconn.rawConn.streamMx.Unlock()
+		require.True(t, stillActive, "default mode raw takeover must not alter activeRequests/IdleTimeout behavior")
+
+		require.NoError(t, s.Close())
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
 	})
 
 	// C-016 & C-018: Takeover completed through HTTPStream().QUICStream() (raw EOF
@@ -1414,24 +1498,34 @@ func TestServerOptInShutdownPostGoAwayRejectedStreams(t *testing.T) {
 			}),
 		}
 
-		clientConn, serverConn := newConnPair(t, withServerRecorder(&serverRecorder))
+		clientConn, serverConn, relay := newCustomConnPair(t, &quic.Config{}, &quic.Config{
+			Tracer: func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
+				return &qlogTrace{recorder: &serverRecorder}
+			},
+		}, true)
 		served := make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(serverConn) }()
 
-		acceptServerControlStreamAndSettings(t, clientConn)
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
 
-		// Open stream 0 on the client before Shutdown, without writing bytes yet
-		// so the server has not accepted it yet when Shutdown seals and sends GOAWAY(0).
+		// Hold client->server packets, queue an already-open request stream on the client,
+		// start Shutdown, and observe GOAWAY(0) while forwarding is held so the crossing
+		// request is deterministically ordered after GOAWAY(0) admission cutoff.
+		relay.dropC2S.Store(true)
 		crossingStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
+		_, err = crossingStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.NoError(t, err)
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		shutdownErr := make(chan error, 1)
 		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
-		// Write request bytes concurrently with GOAWAY(0) / drained close.
-		_, _ = crossingStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.Equal(t, &goAwayFrame{StreamID: 0}, readControlStreamFrame(t, controlStr))
+
+		// Release client->server traffic so the crossing request and GOAWAY ACK race to the server.
+		relay.dropC2S.Store(false)
 
 		require.NoError(t, waitServerResult(t, shutdownErr))
 		require.NoError(t, waitServerResult(t, served))
@@ -1441,11 +1535,9 @@ func TestServerOptInShutdownPostGoAwayRejectedStreams(t *testing.T) {
 		// Allow either wire outcome on the crossing stream: H3_REQUEST_REJECTED or remote H3_NO_ERROR.
 		_, readErr := crossingStr.Read(make([]byte, 16))
 		require.Error(t, readErr)
-		var strErr *quic.StreamError
-		var appErr *quic.ApplicationError
-		if errors.As(readErr, &strErr) {
+		if strErr, ok := errors.AsType[*quic.StreamError](readErr); ok {
 			require.Equal(t, quic.StreamErrorCode(ErrCodeRequestRejected), strErr.ErrorCode)
-		} else if errors.As(readErr, &appErr) {
+		} else if appErr, ok := errors.AsType[*quic.ApplicationError](readErr); ok {
 			require.True(t, appErr.Remote)
 			require.Equal(t, quic.ApplicationErrorCode(ErrCodeNoError), appErr.ErrorCode)
 		} else {
@@ -1517,6 +1609,13 @@ func TestServerShutdownSingleGoAwayOnStreamMapTeardown(t *testing.T) {
 // propagation, and connDrainTracker sticky failure / context cancellation.
 func TestServerOptInShutdownFailClosed(t *testing.T) {
 	t.Run("control stream ACK wait error denies drained close", func(t *testing.T) {
+		waitRegistered := make(chan struct{})
+		var waitRegOnce sync.Once
+		streamack.SetOnWaitWrittenRegisteredForTest(func() {
+			waitRegOnce.Do(func() { close(waitRegistered) })
+		})
+		t.Cleanup(func() { streamack.SetOnWaitWrittenRegisteredForTest(nil) })
+
 		drainDecision := make(chan bool, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -1526,27 +1625,37 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 			},
 		}
 
-		clientConn, serverConn := newConnPair(t)
+		clientConn, serverConn, relay := newCustomConnPair(t, &quic.Config{}, &quic.Config{}, true)
 		served := make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(serverConn) }()
 
 		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
-		// Send STOP_SENDING on server's control stream so GOAWAY write or ACK wait fails.
-		controlStr.CancelRead(123)
-		// Wait until server's control stream write side observes STOP_SENDING or Shutdown triggers it.
+
+		// Hold client->server traffic so ctrlStr.Write(GOAWAY) succeeds and
+		// WaitWrittenAcked registers its waiter BEFORE STOP_SENDING arrives.
+		relay.dropC2S.Store(true)
 		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
 		shutdownErr := make(chan error, 1)
 		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
 		select {
-		case auth := <-drainDecision:
-			require.False(t, auth, "control-stream error must deny drained close")
+		case <-waitRegistered:
 		case <-time.After(2 * time.Second):
-			t.Fatal("did not observe fail-closed drain decision on control-stream error")
+			t.Fatal("WaitWrittenAcked did not register a control-stream waiter")
+		}
+		// Send STOP_SENDING on server's control stream and release relay so WaitWrittenAcked fails.
+		controlStr.CancelRead(123)
+		relay.dropC2S.Store(false)
+
+		select {
+		case auth := <-drainDecision:
+			require.False(t, auth, "control-stream ACK wait error must deny drained close")
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not observe fail-closed drain decision on control-stream ACK wait error")
 		}
 		select {
 		case err := <-shutdownErr:
-			t.Fatalf("Shutdown returned early despite control-stream error: %v", err)
+			t.Fatalf("Shutdown returned early despite control-stream ACK error: %v", err)
 		default:
 		}
 		require.NoError(t, serverConn.Context().Err(), "connection must stay open until Shutdown ctx escalates")
@@ -1566,12 +1675,15 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 
 		workerDone := make(chan struct{})
 		rawConnCh := make(chan *RawServerConn, 1)
-		drainDecision := make(chan bool, 1)
+		drainCh := make(chan *connDrainTracker, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			IdleTimeout:                       0,
 			testOnRawServerConn: func(c *RawServerConn) {
 				rawConnCh <- c
+			},
+			testOnDrainTracker: func(d *connDrainTracker) {
+				drainCh <- d
 			},
 			testBeforeTrackStream: func(*quic.Stream) {
 				close(workerPaused)
@@ -1579,9 +1691,6 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 			},
 			testAfterWorkerDone: func() {
 				close(workerDone)
-			},
-			testOnDrainDecision: func(authorized bool) {
-				drainDecision <- authorized
 			},
 		}
 
@@ -1591,6 +1700,7 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 
 		acceptServerControlStreamAndSettings(t, clientConn)
 		hconn := <-rawConnCh
+		drain := <-drainCh
 
 		reqStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
@@ -1614,11 +1724,95 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 
 		require.NoError(t, waitServerResult(t, served))
 		require.NoError(t, s.Shutdown(context.Background()))
+
+		// Directly verify the worker's drain tracker settled all 3 obligations
+		// (balanced reservation) and stays failed (fail-closed) even after seal.
+		drain.seal()
+		drain.mx.Lock()
+		pending, failed := drain.pending, drain.failed
+		drain.mx.Unlock()
+		require.Zero(t, pending, "TrackStream failure must balance the clearStream reservation")
+		require.True(t, failed, "TrackStream failure must mark drain tracker failed")
+		require.False(t, drain.waitDrained(context.Background(), nil))
+	})
+
+	t.Run("abrupt raw receive teardown denies drained close even before conn.Context cancels", func(t *testing.T) {
+		hijackedCh := make(chan *Stream, 1)
+		workerDone := make(chan struct{})
+		rawConnCh := make(chan *RawServerConn, 1)
+		respAcked := make(chan error, 1)
+		goAwayAcked := make(chan struct{})
+		drainBlocked := make(chan int, 1)
+		drainDecision := make(chan bool, 1)
+		var goAwayAckOnce sync.Once
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			IdleTimeout:                       0,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hijackedCh <- w.(HTTPStreamer).HTTPStream()
+			}),
+			testOnRawServerConn: func(c *RawServerConn) {
+				rawConnCh <- c
+			},
+			testBeforeTrackStream: func(str *quic.Stream) {
+				streamack.NotifyTerminalAck(str, func(err error) { respAcked <- err })
+			},
+			testAfterWorkerDone: func() {
+				close(workerDone)
+			},
+			testAfterGoAwayAcked: func() {
+				goAwayAckOnce.Do(func() { close(goAwayAcked) })
+			},
+			testOnDrainBlocked: func(pending int) {
+				drainBlocked <- pending
+			},
+			testOnDrainDecision: func(authorized bool) {
+				drainDecision <- authorized
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+		hconn := <-rawConnCh
+
+		reqStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://www.example.com", bytes.NewBufferString("unread"))))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+
+		hijacked := <-hijackedCh
+		<-workerDone
+		require.NoError(t, hijacked.QUICStream().Close())
+		require.NoError(t, <-respAcked)
+
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		<-goAwayAcked
+		require.Equal(t, 1, <-drainBlocked)
+
+		// Simulate abrupt receive-side shutdown while conn.Context() is STILL live:
+		// onAbruptTakeoverReceive must fail closed before clearStream settles pending==0.
+		hconn.rawConn.onAbruptTakeoverReceive(errors.New("abrupt conn close"))
+		hconn.rawConn.clearStream(hijacked.StreamID())
+
 		select {
 		case auth := <-drainDecision:
-			require.False(t, auth, "TrackStream registration failure must never authorize drained close")
-		default:
+			require.False(t, auth, "abrupt raw receive teardown must deny drained close")
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not observe fail-closed drain decision")
 		}
+		require.NoError(t, serverConn.Context().Err(), "abrupt teardown fail-closed must not authorize H3_NO_ERROR close")
+
+		cancelShutdown()
+		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
 	})
 
 	// C-017: Inject a non-nil error through the ACTUAL response terminal-ACK

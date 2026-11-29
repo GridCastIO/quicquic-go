@@ -269,10 +269,10 @@ type Server struct {
 	// Test-only synchronization and fault-injection hooks (nil in production).
 	testBeforeTrackStream       func(*quic.Stream)
 	testAfterWorkerDone         func()
-	testBeforeGoAwayAckWait     func(*quic.SendStream)
 	testAfterGoAwayAcked        func()
 	testOnDrainBlocked          func(pending int)
 	testOnDrainDecision         func(authorized bool)
+	testOnDrainTracker          func(*connDrainTracker)
 	testWrapTerminalAckCallback func(*quic.Stream, func(error)) func(error)
 	testAcceptStream            func(context.Context, *quic.Conn) (*quic.Stream, error)
 	testOnRawServerConn         func(*RawServerConn)
@@ -633,7 +633,7 @@ func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendSt
 	// when the server is gracefully closed
 	ctrlStr, err := hconn.openControlStream(s.settings())
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening the control stream failed: %w", err)
+		return hconn, nil, fmt.Errorf("opening the control stream failed: %w", err)
 	}
 	return hconn, ctrlStr, nil
 }
@@ -693,6 +693,18 @@ func (d *connDrainTracker) done(err error) {
 	d.mx.Unlock()
 }
 
+func (d *connDrainTracker) markFailed() {
+	d.mx.Lock()
+	if !d.failed {
+		d.failed = true
+		if !d.readyClosed {
+			d.readyClosed = true
+			close(d.ready)
+		}
+	}
+	d.mx.Unlock()
+}
+
 func (d *connDrainTracker) seal() {
 	d.mx.Lock()
 	if !d.sealed {
@@ -737,18 +749,30 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		})
 		hconn, ctrlStr, err = s.newRawServerConn(conn)
 		if err != nil {
+			if s.testOnRawServerConn != nil && hconn != nil {
+				s.testOnRawServerConn(hconn)
+			}
 			if conn.Context().Err() == nil {
 				// Admitted opt-in connection failed setup while still live
 				// (e.g., zero unidirectional stream credit): retain admitted
-				// ownership, deny drained close, and wait for peer close or
-				// Close()/Shutdown escalation via s.closeCtx.
+				// ownership, preserve any configured IdleTimeout while live,
+				// deny drained close, and wait for peer close or Close()/Shutdown
+				// escalation via s.closeCtx.
 				select {
 				case <-conn.Context().Done():
 				case <-s.closeCtx.Done():
-					conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+					if hconn != nil {
+						hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+					} else {
+						conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+					}
 				}
 			}
 			stopSetupClose()
+			if hconn != nil && hconn.idleTimer != nil {
+				hconn.idleTimer.Stop()
+				hconn.logIdleTimer("stop")
+			}
 			if s.closeCtx.Err() != nil {
 				return http.ErrServerClosed
 			}
@@ -772,8 +796,14 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	var drain *connDrainTracker
 	if closeDrained {
 		drain = newConnDrainTracker()
+		if s.testOnDrainTracker != nil {
+			s.testOnDrainTracker(drain)
+		}
 		hconn.onTrackedStreamClosed = func(quic.StreamID) {
 			drain.done(nil)
+		}
+		hconn.rawConn.onAbruptTakeoverReceive = func(error) {
+			drain.markFailed()
 		}
 	}
 
@@ -858,9 +888,6 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				defer stopConnCancel()
 				defer cancelWait()
 
-				if s.testBeforeGoAwayAckWait != nil {
-					s.testBeforeGoAwayAckWait(ctrlStr)
-				}
 				// ctrlStr is quiescent after GOAWAY (no further server control frames are written).
 				if err := streamack.WaitWrittenAcked(waitCtx, ctrlStr); err != nil {
 					if s.testOnDrainDecision != nil {

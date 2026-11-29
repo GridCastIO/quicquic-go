@@ -58,7 +58,7 @@ func TestStreamAckBridgeRejectsWrongTypes(t *testing.T) {
 		streamack.NotifyTerminalAck(fakeBridgeStream{}, func(error) {})
 	})
 	require.Panics(t, func() {
-		streamack.NotifyReceiveDone(fakeBridgeStream{}, func(error) {})
+		streamack.NotifyReceiveDone(fakeBridgeStream{}, func(error, bool) {})
 	})
 }
 
@@ -480,10 +480,15 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 }
 
 func TestReceiveStreamNotifyDone(t *testing.T) {
+	type recvDoneEvent struct {
+		err    error
+		abrupt bool
+	}
+
 	t.Run("unread buffered data with FIN stays active until EOF is read", func(t *testing.T) {
 		str := newTestAckBidiStream(protocol.MaxByteCount, false)
-		done := make(chan error, 2)
-		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+		done := make(chan recvDoneEvent, 2)
+		streamack.NotifyReceiveDone(str, func(err error, abrupt bool) { done <- recvDoneEvent{err: err, abrupt: abrupt} })
 
 		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{
 			StreamID: 4,
@@ -493,8 +498,8 @@ func TestReceiveStreamNotifyDone(t *testing.T) {
 		}, monotime.Now()))
 
 		select {
-		case err := <-done:
-			t.Fatalf("receive-done fired while data was still unread: %v", err)
+		case ev := <-done:
+			t.Fatalf("receive-done fired while data was still unread: %+v", ev)
 		default:
 		}
 
@@ -503,35 +508,39 @@ func TestReceiveStreamNotifyDone(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 4, n)
 		select {
-		case err := <-done:
-			t.Fatalf("receive-done fired before EOF was consumed: %v", err)
+		case ev := <-done:
+			t.Fatalf("receive-done fired before EOF was consumed: %+v", ev)
 		default:
 		}
 
 		rest, err := io.ReadAll(str)
 		require.NoError(t, err)
 		require.Equal(t, []byte("ered"), rest)
-		require.ErrorIs(t, <-done, io.EOF)
+		ev := <-done
+		require.ErrorIs(t, ev.err, io.EOF)
+		require.False(t, ev.abrupt)
 		select {
-		case err := <-done:
-			t.Fatalf("receive-done fired more than once: %v", err)
+		case ev := <-done:
+			t.Fatalf("receive-done fired more than once: %+v", ev)
 		default:
 		}
 	})
 
 	t.Run("CancelRead fires once", func(t *testing.T) {
 		str := newTestAckBidiStream(protocol.MaxByteCount, false)
-		done := make(chan error, 2)
-		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+		done := make(chan recvDoneEvent, 2)
+		streamack.NotifyReceiveDone(str, func(err error, abrupt bool) { done <- recvDoneEvent{err: err, abrupt: abrupt} })
 
 		str.CancelRead(42)
 		str.CancelRead(42)
+		ev := <-done
 		var se *StreamError
-		require.ErrorAs(t, <-done, &se)
+		require.ErrorAs(t, ev.err, &se)
 		require.Equal(t, StreamErrorCode(42), se.ErrorCode)
+		require.False(t, ev.abrupt)
 		select {
-		case err := <-done:
-			t.Fatalf("receive-done fired more than once: %v", err)
+		case ev := <-done:
+			t.Fatalf("receive-done fired more than once: %+v", ev)
 		default:
 		}
 	})
@@ -542,19 +551,23 @@ func TestReceiveStreamNotifyDone(t *testing.T) {
 		_, err := str.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
 
-		done := make(chan error, 1)
-		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
-		require.ErrorIs(t, <-done, io.EOF)
+		done := make(chan recvDoneEvent, 1)
+		streamack.NotifyReceiveDone(str, func(err error, abrupt bool) { done <- recvDoneEvent{err: err, abrupt: abrupt} })
+		ev := <-done
+		require.ErrorIs(t, ev.err, io.EOF)
+		require.False(t, ev.abrupt)
 	})
 
-	t.Run("closeForShutdown fires with shutdown error", func(t *testing.T) {
+	t.Run("closeForShutdown fires with abrupt shutdown error", func(t *testing.T) {
 		str := newTestAckBidiStream(protocol.MaxByteCount, false)
-		done := make(chan error, 1)
-		streamack.NotifyReceiveDone(str, func(err error) { done <- err })
+		done := make(chan recvDoneEvent, 1)
+		streamack.NotifyReceiveDone(str, func(err error, abrupt bool) { done <- recvDoneEvent{err: err, abrupt: abrupt} })
 
 		connErr := errors.New("conn closed")
 		str.closeForShutdown(connErr)
-		require.ErrorIs(t, <-done, connErr)
+		ev := <-done
+		require.ErrorIs(t, ev.err, connErr)
+		require.True(t, ev.abrupt)
 	})
 }
 
