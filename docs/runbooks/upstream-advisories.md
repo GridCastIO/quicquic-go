@@ -73,7 +73,7 @@ On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step 
 - **Failure notification.** When a source cannot be read, the state cannot be loaded or saved, or a workflow step fails, the workflow notifies `the-sarge` via an open monitoring-failure issue (commenting on an existing open failure issue to avoid duplicate spam) and exits non-zero without advancing state past the failure.
 - **Privacy.** Unpublished vulnerability details never enter the workflow, its state, its logs or its issues.
 
-Enablement checks recorded on [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
+Post-merge enablement checks to record on [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
 
 1. the schedule is active;
 2. a recent scheduled run succeeded;

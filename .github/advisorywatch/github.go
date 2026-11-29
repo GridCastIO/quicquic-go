@@ -127,14 +127,21 @@ func (c *IssueClient) CreateIssue(ctx context.Context, title, body, assignee str
 	return resp.Number, resp.HTMLURL, nil
 }
 
-// FindOpenIssueByMarker finds an open non-PR issue whose body contains marker.
-func (c *IssueClient) FindOpenIssueByMarker(ctx context.Context, marker string) (int, string, bool, error) {
+// FindOpenFailureIssue finds an open non-PR monitoring-failure issue assigned
+// to assignee whose body contains marker and whose title matches the failure title.
+func (c *IssueClient) FindOpenFailureIssue(ctx context.Context, marker, title, assignee string) (int, string, bool, error) {
 	owner, repo, err := c.repoSegments()
 	if err != nil {
 		return 0, "", false, err
 	}
 	base := strings.TrimRight(c.GitHubAPIBase, "/")
-	nextURL := fmt.Sprintf("%s/repos/%s/%s/issues?state=open&per_page=100", base, url.PathEscape(owner), url.PathEscape(repo))
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("per_page", "100")
+	if strings.TrimSpace(assignee) != "" {
+		q.Set("assignee", strings.TrimSpace(assignee))
+	}
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/issues?%s", base, url.PathEscape(owner), url.PathEscape(repo), q.Encode())
 
 	for page := 0; nextURL != ""; page++ {
 		if page >= c.maxPages() {
@@ -142,6 +149,7 @@ func (c *IssueClient) FindOpenIssueByMarker(ctx context.Context, marker string) 
 		}
 		var items []struct {
 			Number      int    `json:"number"`
+			Title       string `json:"title"`
 			HTMLURL     string `json:"html_url"`
 			Body        string `json:"body"`
 			PullRequest any    `json:"pull_request"`
@@ -154,7 +162,7 @@ func (c *IssueClient) FindOpenIssueByMarker(ctx context.Context, marker string) 
 			if item.PullRequest != nil {
 				continue
 			}
-			if strings.Contains(item.Body, marker) {
+			if item.Title == title && strings.Contains(item.Body, marker) {
 				return item.Number, item.HTMLURL, true, nil
 			}
 		}
@@ -182,13 +190,13 @@ func (c *IssueClient) CommentIssue(ctx context.Context, number int, body string)
 // NotifyFailure opens a monitoring-failure issue or appends a comment to an
 // already-open failure issue so recurring outages stay grouped.
 func (c *IssueClient) NotifyFailure(ctx context.Context, stage, errSummary, checkedAt, runURL, assignee string) (int, string, error) {
-	num, existingURL, found, findErr := c.FindOpenIssueByMarker(ctx, failureIssueMarker)
+	title, body := RenderFailureIssue(stage, errSummary, checkedAt, runURL)
+	num, existingURL, found, findErr := c.FindOpenFailureIssue(ctx, failureIssueMarker, title, assignee)
 	if findErr == nil && found {
 		comment := RenderFailureComment(stage, errSummary, checkedAt, runURL)
 		if err := c.CommentIssue(ctx, num, comment); err == nil {
 			return num, existingURL, nil
 		}
 	}
-	title, body := RenderFailureIssue(stage, errSummary, checkedAt, runURL)
 	return c.CreateIssue(ctx, title, body, assignee)
 }

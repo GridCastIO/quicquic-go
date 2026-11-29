@@ -89,7 +89,7 @@ func (f *Fetcher) httpClient() *http.Client {
 func (f *Fetcher) getJSON(ctx context.Context, targetURL string, useGitHubHeaders bool, out any) (http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: build request %s: %w", targetURL, err)
+		return nil, fmt.Errorf("build request %s: %w", targetURL, err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 	if useGitHubHeaders {
@@ -104,24 +104,24 @@ func (f *Fetcher) getJSON(ctx context.Context, targetURL string, useGitHubHeader
 
 	resp, err := f.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: GET %s: %w", targetURL, err)
+		return nil, fmt.Errorf("GET %s: %w", targetURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("advisorywatch: GET %s returned HTTP %d", targetURL, resp.StatusCode)
+		return nil, fmt.Errorf("GET %s returned HTTP %d", targetURL, resp.StatusCode)
 	}
 
 	limit := f.maxBodyBytes()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: read response from %s: %w", targetURL, err)
+		return nil, fmt.Errorf("read response from %s: %w", targetURL, err)
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("advisorywatch: response from %s exceeded %d bytes", targetURL, limit)
+		return nil, fmt.Errorf("response from %s exceeded %d bytes", targetURL, limit)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return nil, fmt.Errorf("advisorywatch: decode JSON from %s: %w", targetURL, err)
+		return nil, fmt.Errorf("decode JSON from %s: %w", targetURL, err)
 	}
 	return resp.Header, nil
 }
@@ -514,13 +514,23 @@ func compareGoFamilyDesc(a, b string) int {
 }
 
 func computeOutOfWindowFamilies(supportedFamilies, repoFamilies []string) []string {
-	supported := make(map[string]struct{}, len(supportedFamilies))
+	oldestMinor := -1
 	for _, fam := range supportedFamilies {
-		supported[fam] = struct{}{}
+		p, ok := parseGoVersion(fam)
+		if !ok || p.major != 1 {
+			continue
+		}
+		if oldestMinor < 0 || p.minor < oldestMinor {
+			oldestMinor = p.minor
+		}
 	}
 	out := make([]string, 0)
+	if oldestMinor < 0 {
+		return out
+	}
 	for _, fam := range repoFamilies {
-		if _, ok := supported[fam]; !ok {
+		p, ok := parseGoVersion(fam)
+		if ok && p.major == 1 && p.minor < oldestMinor {
 			out = append(out, fam)
 		}
 	}

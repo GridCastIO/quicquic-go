@@ -165,6 +165,12 @@ func TestParseGoVersionAndReadRepoGoFamilies(t *testing.T) {
 	if strings.Join(fams, ",") != "go1.27,go1.26" {
 		t.Fatalf("got families %v, want [go1.27 go1.26]", fams)
 	}
+
+	// Ahead-of-window RC family (go1.28) must not false-alarm; older family (go1.25) must alert.
+	out := computeOutOfWindowFamilies([]string{"go1.27", "go1.26"}, []string{"go1.28", "go1.27", "go1.26", "go1.25"})
+	if strings.Join(out, ",") != "go1.25" {
+		t.Fatalf("computeOutOfWindowFamilies got %v, want [go1.25]", out)
+	}
 }
 
 func TestFetcherPaginationErrorsAndOriginChecks(t *testing.T) {
@@ -358,10 +364,21 @@ func TestIssueClientFailureDeduplication(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
-			var items []map[string]any
+			if got := r.URL.Query().Get("assignee"); got != "the-sarge" {
+				t.Errorf("expected assignee=the-sarge query filter, got %q", got)
+			}
+			items := []map[string]any{
+				{
+					"number":   444,
+					"title":    "Unrelated issue quoting marker",
+					"html_url": "https://github.com/GridCastIO/quicquic-go/issues/444",
+					"body":     failureIssueMarker + "\nquoted in discussion",
+				},
+			}
 			if openFailure {
 				items = append(items, map[string]any{
 					"number":   555,
+					"title":    "Upstream advisory watch: monitoring failure",
 					"html_url": "https://github.com/GridCastIO/quicquic-go/issues/555",
 					"body":     failureIssueMarker + "\nprevious failure",
 				})

@@ -39,6 +39,8 @@ jobs:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27.4"
@@ -61,7 +63,8 @@ jobs:
           REMOTE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
 
           set +e
-          git -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
             ls-remote --exit-code --heads "$REMOTE_URL" "refs/heads/${STATE_BRANCH}" >/dev/null
           rc=$?
           set -e
@@ -69,7 +72,8 @@ jobs:
           if [ "$rc" -eq 0 ]; then
             git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
             git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
-            git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+            git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+              -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
               fetch --no-tags --depth=1 origin "refs/heads/${STATE_BRANCH}"
             git -C "$STATE_DIR" checkout -q -B "$STATE_BRANCH" FETCH_HEAD
           elif [ "$rc" -eq 2 ]; then
@@ -108,7 +112,8 @@ jobs:
             exit 0
           fi
           git -C "$STATE_DIR" commit -q -m "chore(advisory-watch): update watch state (${WATCH_MODE})"
-          git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+          git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
             push origin "HEAD:refs/heads/${STATE_BRANCH}"
       - name: Notify on unhandled workflow failure
         if: ${{ failure() && steps.watch.outputs.failure_notified != 'true' }}
