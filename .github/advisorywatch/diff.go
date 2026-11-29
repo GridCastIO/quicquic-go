@@ -236,7 +236,7 @@ func writeGoVulnBullet(b *strings.Builder, status string, v GoVulnRecord) {
 	if v.Fixed != "" {
 		fixed = fmt.Sprintf(", fixed `%s`", v.Fixed)
 	}
-	fmt.Fprintf(b, "- **%s**: [`%s`](https://vuln.go.dev/ID/%s) (`%s`%s, modified `%s`)\n", status, v.ID, v.ID, v.Module, fixed, v.Modified)
+	fmt.Fprintf(b, "- **%s**: [`%s`](https://pkg.go.dev/vuln/%s) (`%s`%s, modified `%s`)\n", status, v.ID, v.ID, v.Module, fixed, v.Modified)
 }
 
 // RenderFailureIssue formats a public-safe monitoring-failure notification.

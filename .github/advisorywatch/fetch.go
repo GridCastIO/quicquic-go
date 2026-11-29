@@ -366,7 +366,7 @@ func (f *Fetcher) FetchGoVulnEntries(ctx context.Context) (map[string]GoVulnReco
 
 type goDLReleaseResponse struct {
 	Version string `json:"version"`
-	Stable  bool   `json:"stable"`
+	Stable  *bool  `json:"stable"`
 }
 
 // FetchGoReleases polls go.dev/dl/?mode=json&include=all, returning all parsed Go 1.x
@@ -393,12 +393,16 @@ func (f *Fetcher) FetchGoReleases(ctx context.Context) (map[string]GoReleaseReco
 		if !ok || parsed.major != 1 {
 			continue
 		}
+		if item.Stable == nil {
+			return nil, nil, newPublicError("go_releases_missing_stable", nil)
+		}
+		stable := *item.Stable
 		result[ver] = GoReleaseRecord{
 			Version:   ver,
-			Stable:    item.Stable,
+			Stable:    stable,
 			IsFirstRC: parsed.kind == "rc" && parsed.preNum == 1,
 		}
-		if item.Stable && parsed.kind == "stable" {
+		if stable && parsed.kind == "stable" {
 			stableMinors[parsed.minor] = struct{}{}
 		}
 	}

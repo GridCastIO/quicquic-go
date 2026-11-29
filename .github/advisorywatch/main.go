@@ -12,14 +12,15 @@ import (
 )
 
 type config struct {
-	Mode       string
-	StateFile  string
-	GoModPath  string
-	Repo       string
-	Assignee   string
-	RunURL     string
-	DryRun     bool
-	OutputFile string // optional GITHUB_OUTPUT file path for failure-notified marker
+	Mode              string
+	StateFile         string
+	StateBranchExists bool
+	GoModPath         string
+	Repo              string
+	Assignee          string
+	RunURL            string
+	DryRun            bool
+	OutputFile        string // optional GITHUB_OUTPUT file path for failure-notified marker
 }
 
 type notifier interface {
@@ -39,6 +40,7 @@ func main() {
 	cfg := config{}
 	flag.StringVar(&cfg.Mode, "mode", "check", "execution mode: check, bootstrap, or test-notification")
 	flag.StringVar(&cfg.StateFile, "state-file", "state.json", "path to the durable watch state JSON file")
+	flag.BoolVar(&cfg.StateBranchExists, "state-branch-exists", false, "true when the remote watch state branch already exists (prevents bootstrap from silently re-seeding lost state)")
 	flag.StringVar(&cfg.GoModPath, "go-mod", "go.mod", "path to the repository go.mod file")
 	flag.StringVar(&cfg.Repo, "repo", envOrDefault("GITHUB_REPOSITORY", "GridCastIO/quicquic-go"), "target GitHub repository (owner/repo)")
 	flag.StringVar(&cfg.Assignee, "assignee", "the-sarge", "GitHub username assigned to notification issues")
@@ -86,6 +88,8 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 	case "bootstrap":
 		// Bootstrap initializes an absent baseline only: use Lstat so a dangling
 		// symlink is treated as a corrupt existing entry rather than absent.
+		// When the remote state branch already exists, a missing state.json is
+		// lost state and must fail closed instead of silently re-seeding.
 		if _, statErr := os.Lstat(cfg.StateFile); statErr == nil {
 			if _, loadErr := LoadState(cfg.StateFile); loadErr != nil {
 				r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
@@ -95,6 +99,10 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 			return nil
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			loadErr := newPublicError("state_unreadable", statErr)
+			r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
+			return loadErr
+		} else if cfg.StateBranchExists {
+			loadErr := newPublicError("state_missing", statErr)
 			r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
 			return loadErr
 		}

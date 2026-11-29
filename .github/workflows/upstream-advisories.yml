@@ -65,6 +65,7 @@ jobs:
           test "$(go env GOTOOLCHAIN)" = local
           test "$(go env GOVERSION)" = "go1.27.4"
       - name: Prepare durable watch state checkout
+        id: state_checkout
         if: ${{ env.WATCH_MODE != 'test-notification' }}
         env:
           STATE_DIR: ${{ runner.temp }}/advisory-watch-state
@@ -84,6 +85,7 @@ jobs:
           set -e
 
           if [ "$rc" -eq 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
             git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
             git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
             git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
@@ -91,6 +93,7 @@ jobs:
               fetch --no-tags --depth=1 origin "refs/heads/${STATE_BRANCH}"
             git -C "$STATE_DIR" checkout -q -B "$STATE_BRANCH" FETCH_HEAD
           elif [ "$rc" -eq 2 ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
             if [ "$WATCH_MODE" = "bootstrap" ]; then
               git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
               git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
@@ -105,12 +108,14 @@ jobs:
         id: watch
         env:
           STATE_DIR: ${{ runner.temp }}/advisory-watch-state
+          STATE_BRANCH_EXISTS: ${{ steps.state_checkout.outputs.exists == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           go run ./.github/advisorywatch \
             -mode "$WATCH_MODE" \
             -state-file "${STATE_DIR}/state.json" \
+            -state-branch-exists="${STATE_BRANCH_EXISTS}" \
             -go-mod go.mod \
             -repo "$GITHUB_REPOSITORY" \
             -assignee the-sarge

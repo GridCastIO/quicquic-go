@@ -723,6 +723,9 @@ func TestDiffAndRenderAbsoluteRunbookLinks(t *testing.T) {
 		Modified: "2026-11-29T02:00:00Z",
 		Fixed:    "1.27.5",
 	}
+	updatedVuln := curr.GoVulnEntries["stdlib/GO-2026-6859"]
+	updatedVuln.Modified = "2026-11-29T03:00:00Z"
+	curr.GoVulnEntries["stdlib/GO-2026-6859"] = updatedVuln
 	curr.GoReleases["go1.28rc1"] = GoReleaseRecord{Version: "go1.28rc1", Stable: false, IsFirstRC: true}
 	curr.GoReleases["go1.28.0"] = GoReleaseRecord{Version: "go1.28.0", Stable: true}
 	curr.GoSupportWindow.SupportedGoFamilies = []string{"go1.28", "go1.27"}
@@ -744,7 +747,21 @@ func TestDiffAndRenderAbsoluteRunbookLinks(t *testing.T) {
 	if strings.Contains(body, "(docs/runbooks/upstream-advisories.md)") {
 		t.Fatalf("change issue still contains relative runbook link:\n%s", body)
 	}
-	for _, want := range []string{"2026-11-29", "GHSA-9999-aaaa-bbbb", "CVE-2026-9999", "v0.66.0", "GO-2026-9000", "go1.28rc1", "go1.28.0", "`go1.26`", changeIssueMarker} {
+	if strings.Contains(body, "https://vuln.go.dev/ID/") {
+		t.Fatalf("change issue must link Go vulns to pkg.go.dev/vuln, not extensionless vuln.go.dev/ID:\n%s", body)
+	}
+	for _, want := range []string{
+		"2026-11-29",
+		"GHSA-9999-aaaa-bbbb",
+		"CVE-2026-9999",
+		"v0.66.0",
+		"[`GO-2026-9000`](https://pkg.go.dev/vuln/GO-2026-9000)",
+		"[`GO-2026-6859`](https://pkg.go.dev/vuln/GO-2026-6859)",
+		"go1.28rc1",
+		"go1.28.0",
+		"`go1.26`",
+		changeIssueMarker,
+	} {
 		if !strings.Contains(title+"\n"+body, want) {
 			t.Fatalf("rendered change issue missing %q", want)
 		}
@@ -1399,5 +1416,161 @@ func TestWorkflowFallbackOmitsRawBadStatusLineMarker(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "github_transport_error") {
 		t.Fatalf("expected controlled github_transport_error diagnostic, got: %s", out)
+	}
+}
+
+// Covers C-002 (missing or null stable on recognized Go release fails closed at
+// fetch-sources, preserves baseline, and alerts properly once corrected).
+func TestGoReleasesMissingOrNullStableFailsClosedAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	modPath := filepath.Join(dir, "go.mod")
+	if err := os.WriteFile(modPath, []byte("module github.com/GridCastIO/quicquic-go\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	if err := SaveState(statePath, sampleState()); err != nil {
+		t.Fatal(err)
+	}
+	baselineBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var goDLBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/quic-go/quic-go/security-advisories":
+			_, _ = w.Write([]byte(`[{"ghsa_id":"GHSA-1111-2222-3333","cve_id":"CVE-2026-0001","state":"published","published_at":"2026-05-31T08:35:29Z","updated_at":"2026-05-31T08:35:29Z","html_url":"https://github.com/quic-go/quic-go/security/advisories/GHSA-1111-2222-3333"}]`))
+		case "/repos/quic-go/quic-go/releases":
+			_, _ = w.Write([]byte(`[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`))
+		case "/index/modules.json":
+			_, _ = w.Write([]byte(`[{"path":"github.com/quic-go/quic-go","vulns":[{"id":"GO-2026-5676","modified":"2026-07-07T16:52:19Z","fixed":"0.59.1"}]},{"path":"stdlib","vulns":[{"id":"GO-2026-6859","modified":"2026-11-11T02:51:11Z","fixed":"1.27.4"}]},{"path":"toolchain","vulns":[{"id":"GO-2026-6857","modified":"2026-11-11T02:51:11Z","fixed":"1.27.4"}]}]`))
+		case "/dl/":
+			mu.Lock()
+			body := goDLBody
+			mu.Unlock()
+			_, _ = w.Write([]byte(body))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := NewFetcher("")
+	f.Client = srv.Client()
+	f.GitHubAPIBase = srv.URL
+	f.GoVulnBase = srv.URL
+	f.GoDLBase = srv.URL
+	notifier := &fakeNotifier{}
+	r := &runner{
+		fetcher: f,
+		issues:  notifier,
+		now:     func() time.Time { return time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC) },
+		stdout:  &bytes.Buffer{},
+		stderr:  &bytes.Buffer{},
+	}
+	cfg := config{
+		Mode:      "check",
+		StateFile: statePath,
+		GoModPath: modPath,
+		Repo:      "GridCastIO/quicquic-go",
+		Assignee:  "the-sarge",
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "missing stable", body: `[{"version":"go1.28.0"},{"version":"go1.28rc1","stable":false},{"version":"go1.27.4","stable":true},{"version":"go1.26.11","stable":true}]`},
+		{name: "null stable", body: `[{"version":"go1.28.0","stable":null},{"version":"go1.28rc1","stable":false},{"version":"go1.27.4","stable":true},{"version":"go1.26.11","stable":true}]`},
+	} {
+		mu.Lock()
+		goDLBody = tc.body
+		mu.Unlock()
+		err := r.execute(context.Background(), cfg)
+		if err == nil || publicDiagnostic(err) != "go_releases_missing_stable" {
+			t.Fatalf("%s: got err=%v, want go_releases_missing_stable", tc.name, err)
+		}
+		if len(notifier.createdTitles) != 0 {
+			t.Fatalf("%s: expected 0 change issues, got %v", tc.name, notifier.createdTitles)
+		}
+		after, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(baselineBytes, after) {
+			t.Fatalf("%s: baseline modified on malformed Go release feed", tc.name)
+		}
+	}
+
+	// Corrected feed with explicit stable:true on go1.28.0 and stable:false prerelease control.
+	mu.Lock()
+	goDLBody = `[{"version":"go1.28.0","stable":true},{"version":"go1.28rc1","stable":false},{"version":"go1.27.4","stable":true},{"version":"go1.26.11","stable":true}]`
+	mu.Unlock()
+	if err := r.execute(context.Background(), cfg); err != nil {
+		t.Fatalf("corrected check failed: %v", err)
+	}
+	if len(notifier.createdTitles) != 1 {
+		t.Fatalf("expected 1 change issue on corrected feed, got %v", notifier.createdTitles)
+	}
+	body := notifier.createdBodies[0]
+	for _, want := range []string{"NEW (stable)**: `go1.28.0`", "NEW FIRST RC**: `go1.28rc1`", "`go1.26`"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("corrected change issue missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// Covers C-003 (bootstrap on an existing state branch whose state.json was lost
+// fails closed at load-state with zero feed requests and creates no state file).
+func TestBootstrapFailsOnExistingBranchWithLostStateFile(t *testing.T) {
+	dir := t.TempDir()
+	missingState := filepath.Join(dir, "state.json")
+	modPath := filepath.Join(dir, "go.mod")
+	if err := os.WriteFile(modPath, []byte("module github.com/GridCastIO/quicquic-go\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var feedCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		feedCalls++
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	f := NewFetcher("")
+	f.Client = srv.Client()
+	f.GitHubAPIBase = srv.URL
+	f.GoVulnBase = srv.URL
+	f.GoDLBase = srv.URL
+	notifier := &fakeNotifier{}
+	r := &runner{
+		fetcher: f,
+		issues:  notifier,
+		now:     func() time.Time { return time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC) },
+		stdout:  &bytes.Buffer{},
+		stderr:  &bytes.Buffer{},
+	}
+
+	err := r.execute(context.Background(), config{
+		Mode:              "bootstrap",
+		StateFile:         missingState,
+		StateBranchExists: true,
+		GoModPath:         modPath,
+		Repo:              "GridCastIO/quicquic-go",
+		Assignee:          "the-sarge",
+	})
+	if err == nil || publicDiagnostic(err) != "state_missing" {
+		t.Fatalf("expected state_missing error, got %v", err)
+	}
+	if feedCalls != 0 {
+		t.Fatalf("expected 0 feed calls when state lost on existing branch, got %d", feedCalls)
+	}
+	if len(notifier.failureStages) != 1 || notifier.failureStages[0] != "load-state" {
+		t.Fatalf("expected load-state failure notification, got %v", notifier.failureStages)
+	}
+	if _, statErr := os.Lstat(missingState); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected missing state.json to remain absent, got err=%v", statErr)
 	}
 }
