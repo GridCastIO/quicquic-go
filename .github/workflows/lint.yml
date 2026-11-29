@@ -30,6 +30,10 @@ jobs:
           test "$(go env GOVERSION)" = "go1.27.4"
       - name: Test optional commit hook
         run: go test -count=1 ./.githooks
+      - name: Test upstream advisory watch
+        run: |
+          go vet ./.github/advisorywatch
+          go test -race -count=1 ./.github/advisorywatch
       - name: Check for //go:build ignore in .go files
         run: |
           IGNORED_FILES=$(grep -rl '//go:build ignore' . --include='*.go') || true

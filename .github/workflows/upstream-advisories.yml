@@ -1,0 +1,123 @@
+name: Upstream advisories
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Watch execution mode"
+        required: true
+        default: check
+        type: choice
+        options:
+          - check
+          - bootstrap
+          - test-notification
+
+permissions: read-all
+
+concurrency:
+  group: upstream-advisory-watch
+  cancel-in-progress: false
+
+# Keep every command on the toolchain installed by setup-go.
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  upstream-advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    env:
+      WATCH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'check' }}
+      STATE_BRANCH: state/upstream-advisory-watch
+      STATE_DIR: ${{ runner.temp }}/advisory-watch-state
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          check-latest: false
+      - name: Verify selected Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          test "$(go env GOTOOLCHAIN)" = local
+          test "$(go env GOVERSION)" = "go1.27.4"
+      - name: Prepare durable watch state checkout
+        if: ${{ env.WATCH_MODE != 'test-notification' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$STATE_DIR"
+          mkdir -p "$STATE_DIR"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          REMOTE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+
+          set +e
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "$REMOTE_URL" "refs/heads/${STATE_BRANCH}" >/dev/null
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
+            git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
+            git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+              fetch --no-tags --depth=1 origin "refs/heads/${STATE_BRANCH}"
+            git -C "$STATE_DIR" checkout -q -B "$STATE_BRANCH" FETCH_HEAD
+          elif [ "$rc" -eq 2 ]; then
+            if [ "$WATCH_MODE" = "bootstrap" ]; then
+              git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
+              git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
+            else
+              echo "Watch state branch ${STATE_BRANCH} does not exist; letting advisorywatch report missing state."
+            fi
+          else
+            echo "Failed to query remote watch state branch (exit code ${rc})." >&2
+            exit "$rc"
+          fi
+      - name: Run upstream advisory watch
+        id: watch
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./.github/advisorywatch \
+            -mode "$WATCH_MODE" \
+            -state-file "${STATE_DIR}/state.json" \
+            -go-mod go.mod \
+            -repo "$GITHUB_REPOSITORY" \
+            -assignee the-sarge
+      - name: Persist updated watch state
+        if: ${{ success() && env.WATCH_MODE != 'test-notification' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -C "$STATE_DIR" config user.name "github-actions[bot]"
+          git -C "$STATE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STATE_DIR" add state.json
+          if git -C "$STATE_DIR" diff --cached --quiet; then
+            echo "No watch state diff to commit."
+            exit 0
+          fi
+          git -C "$STATE_DIR" commit -q -m "chore(advisory-watch): update watch state (${WATCH_MODE})"
+          git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+            push origin "HEAD:refs/heads/${STATE_BRANCH}"
+      - name: Notify on unhandled workflow failure
+        if: ${{ failure() && steps.watch.outputs.failure_notified != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./.github/advisorywatch \
+            -mode report-failure \
+            -failure-stage workflow \
+            -failure-message "upstream-advisories workflow failed during state checkout, execution, or state persistence" \
+            -repo "$GITHUB_REPOSITORY" \
+            -assignee the-sarge
