@@ -26,6 +26,8 @@ type RawServerConn struct {
 	idleTimer   *time.Timer
 	// Protected by rawConn.streamMx, like stream removal and idle timer resets.
 	activeRequests map[quic.StreamID]struct{}
+	// Called with rawConn.streamMx held whenever a tracked stream is cleared from rawConn.streams.
+	onTrackedStreamClosed func(quic.StreamID)
 
 	serverContext      context.Context
 	requestHandler     http.Handler
@@ -125,6 +127,9 @@ func (c *RawServerConn) logIdleTimer(action string) {
 // onStreamClosed is called with the stream map locked.
 // Before handshake completion, startIdleTimerAfterHandshake starts the timer.
 func (c *RawServerConn) onStreamClosed(id quic.StreamID) {
+	if c.onTrackedStreamClosed != nil {
+		c.onTrackedStreamClosed(id)
+	}
 	if _, ok := c.activeRequests[id]; !ok {
 		return
 	}
@@ -148,14 +153,19 @@ func (c *RawServerConn) CloseWithError(code quic.ApplicationErrorCode, msg strin
 // The stream can either be obtained by calling [quic.Conn.AcceptStream] on the underlying QUIC connection,
 // or (internally) by using the server's stream accept loop.
 func (c *RawServerConn) HandleRequestStream(str *quic.Stream) {
+	_ = c.handleRequestStreamTracked(str)
+}
+
+func (c *RawServerConn) handleRequestStreamTracked(str *quic.Stream) (tracked bool) {
 	work := c.rawConn.startQlogWork(c.qlogger, nil)
 	defer work.done()
 
 	hstr, err := c.rawConn.TrackStream(str)
 	if err != nil {
-		return
+		return false
 	}
 	c.handleRequestStream(hstr, &work)
+	return true
 }
 
 func (c *RawServerConn) requestMaxHeaderBytes() int {
