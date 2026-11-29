@@ -25,7 +25,8 @@ type RawServerConn struct {
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
 	// Protected by rawConn.streamMx, like stream removal and idle timer resets.
-	activeRequests map[quic.StreamID]struct{}
+	idleTimerClosed bool
+	activeRequests  map[quic.StreamID]struct{}
 	// Called with rawConn.streamMx held whenever a tracked stream is cleared from rawConn.streams.
 	onTrackedStreamClosed func(quic.StreamID)
 
@@ -93,11 +94,12 @@ func (c *RawServerConn) startIdleTimerAfterHandshake() {
 	}
 }
 
-// startIdleTimerIfIdle starts the idle timer unless a request stream is active.
+// startIdleTimerIfIdle starts the idle timer unless a request stream is active
+// or the connection is already closing.
 func (c *RawServerConn) startIdleTimerIfIdle() {
 	c.rawConn.streamMx.Lock()
 	defer c.rawConn.streamMx.Unlock()
-	if len(c.activeRequests) == 0 {
+	if !c.idleTimerClosed && len(c.activeRequests) == 0 {
 		c.idleTimer.Reset(c.idleTimeout)
 		c.logIdleTimer("start")
 	}
@@ -137,18 +139,26 @@ func (c *RawServerConn) onStreamClosed(id quic.StreamID) {
 		return
 	}
 	delete(c.activeRequests, id)
-	if len(c.activeRequests) == 0 && c.idleTimeout > 0 && c.handshakeComplete() {
+	if len(c.activeRequests) == 0 && c.idleTimeout > 0 && !c.idleTimerClosed && c.handshakeComplete() {
 		c.idleTimer.Reset(c.idleTimeout)
 		c.logIdleTimer("reset")
 	}
 }
 
+func (c *RawServerConn) stopIdleTimer() {
+	if c.idleTimer == nil {
+		return
+	}
+	c.rawConn.streamMx.Lock()
+	c.idleTimerClosed = true
+	c.idleTimer.Stop()
+	c.rawConn.streamMx.Unlock()
+	c.logIdleTimer("stop")
+}
+
 // CloseWithError closes the connection with the given error code and message.
 func (c *RawServerConn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
-	if c.idleTimer != nil {
-		c.idleTimer.Stop()
-		c.logIdleTimer("stop")
-	}
+	c.stopIdleTimer()
 	return c.rawConn.CloseWithError(code, msg)
 }
 

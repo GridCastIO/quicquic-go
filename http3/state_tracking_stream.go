@@ -112,6 +112,16 @@ func (s *stateTrackingStream) TryWriteAll(b []byte) error {
 }
 
 func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
+	s.mx.Lock()
+	observed := s.rawReceiveObserved
+	s.mx.Unlock()
+	if observed {
+		// For observed opt-in takeovers, ReceiveStream owns the authoritative
+		// receive disposition (local CancelRead vs. abrupt closeForShutdown)
+		// and invokes closeReceive via the registered callback.
+		s.Stream.CancelRead(e)
+		return
+	}
 	s.closeReceive(&quic.StreamError{StreamID: s.StreamID(), ErrorCode: e})
 	s.Stream.CancelRead(e)
 }
@@ -119,7 +129,12 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
 	n, err := s.Stream.Read(b)
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-		s.closeReceive(err)
+		s.mx.Lock()
+		observed := s.rawReceiveObserved
+		s.mx.Unlock()
+		if !observed {
+			s.closeReceive(err)
+		}
 	}
 	return n, err
 }

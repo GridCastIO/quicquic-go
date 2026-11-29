@@ -683,9 +683,10 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		s.mutex.Unlock()
 		return
 	}
-	// Once a drain-tracked send half has had all bytes through FIN acknowledged,
-	// its terminal disposition is irreversible (RFC 9000 Data Recvd).
-	if s.terminalAckTracked && s.completed && s.finSent && s.resetErr == nil {
+	// Once a drain-tracked send half has reached an acknowledged terminal
+	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
+	// that disposition is irreversible.
+	if s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
 		s.mutex.Unlock()
 		return
 	}
@@ -809,9 +810,10 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 		s.mutex.Unlock()
 		return
 	}
-	// Once a drain-tracked send half has had all bytes through FIN acknowledged,
-	// do not queue a fresh RESET_STREAM after the terminal FIN callback fired.
-	if s.terminalAckTracked && s.completed && s.finSent && s.resetErr == nil {
+	// Once a drain-tracked send half has reached an acknowledged terminal
+	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
+	// do not queue a fresh RESET_STREAM after the terminal callback fired.
+	if s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
 		s.mutex.Unlock()
 		return
 	}

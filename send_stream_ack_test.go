@@ -477,6 +477,34 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("RESET_STREAM_AT terminal ACK is irreversible against later STOP_SENDING", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, true)
+		callbacks := 0
+		streamack.NotifyTerminalAck(str, func(err error) {
+			require.NoError(t, err)
+			callbacks++
+		})
+
+		_, err := str.Write([]byte("reliable"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		str.CancelWrite(55)
+
+		rf, ok, _ := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		rf.Handler.OnAcked(rf.Frame)
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		f.Handler.OnAcked(f.Frame)
+		require.Equal(t, 1, callbacks)
+
+		// Receive half is still open; late STOP_SENDING must not queue a fresh RESET_STREAM.
+		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 99})
+		_, ok, _ = str.sendStr.getControlFrame(monotime.Now())
+		require.False(t, ok, "must not queue RESET_STREAM after RESET_STREAM_AT disposition was acknowledged")
+		require.Equal(t, 1, callbacks)
+	})
 }
 
 func TestReceiveStreamNotifyDone(t *testing.T) {

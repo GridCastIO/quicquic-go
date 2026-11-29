@@ -769,9 +769,8 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				}
 			}
 			stopSetupClose()
-			if hconn != nil && hconn.idleTimer != nil {
-				hconn.idleTimer.Stop()
-				hconn.logIdleTimer("stop")
+			if hconn != nil {
+				hconn.stopIdleTimer()
 			}
 			if s.closeCtx.Err() != nil {
 				return http.ErrServerClosed
@@ -789,10 +788,6 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			return err
 		}
 	}
-	if s.testOnRawServerConn != nil {
-		s.testOnRawServerConn(hconn)
-	}
-
 	var drain *connDrainTracker
 	if closeDrained {
 		drain = newConnDrainTracker()
@@ -805,6 +800,9 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		hconn.rawConn.onAbruptTakeoverReceive = func(error) {
 			drain.markFailed()
 		}
+	}
+	if s.testOnRawServerConn != nil {
+		s.testOnRawServerConn(hconn)
 	}
 
 	var wg sync.WaitGroup
