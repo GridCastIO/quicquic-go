@@ -50,6 +50,8 @@ linters:
           list-mode: lax
           files:
             - '**/http3/**'
+          allow:
+            - github.com/GridCastIO/quicquic-go/internal/streamack$
           deny:
             - pkg: 'github.com/GridCastIO/quicquic-go/internal'
               desc: 'no dependency on quic-go/internal'

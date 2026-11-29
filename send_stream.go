@@ -71,6 +71,8 @@ type SendStream struct {
 	// or because Write returned the error (for remote cancellations).
 	cancellationFlagged bool
 	completed           bool // set when this stream no longer needs to be scheduled
+	closedForShutdown   bool // set when closeForShutdown has run (fits in existing bool padding)
+	terminalAckTracked  bool // set when a drain-tracking terminal ACK waiter was registered (fits in existing bool padding)
 
 	priorityValue atomic.Uint64
 
@@ -79,6 +81,7 @@ type SendStream struct {
 	deadline  monotime.Time
 
 	flowController *streamFlowController
+	ackState       *sendStreamAckState // lazily allocated only when ACK waiters are registered
 }
 
 var (
@@ -614,8 +617,15 @@ func (s *SendStream) Close() error {
 		s.cancellationFlagged = true
 	}
 	completed := s.isNewlyCompleted()
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = s.takeSatisfiedAckWaitersLocked()
+	}
 	s.mutex.Unlock()
 
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
 	}
@@ -673,12 +683,28 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		s.mutex.Unlock()
 		return
 	}
+	// Once a drain-tracked send half has reached an acknowledged FIN without a
+	// prior reset, that terminal disposition is irreversible. If s.resetErr is
+	// already set (e.g. peer STOP_SENDING), fall through to the resetErr branch
+	// below so cancellationFlagged and onStreamCompleted still release stream
+	// credit without queueing a fresh RESET_STREAM.
+	if s.resetErr == nil && s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
+		s.mutex.Unlock()
+		return
+	}
 
 	s.cancellationFlagged = true
 
 	if s.resetErr != nil {
 		completed := s.isNewlyCompleted()
+		var ackNotifications []ackWaiterNotification
+		if s.ackState != nil {
+			ackNotifications = s.takeSatisfiedAckWaitersLocked()
+		}
 		s.mutex.Unlock()
+		if len(ackNotifications) > 0 {
+			notifyAckWaiters(ackNotifications)
+		}
 		// The user has called CancelWrite. If the previous cancellation was because of a
 		// STOP_SENDING, we don't need to flag the error to the user anymore.
 		if completed {
@@ -747,8 +773,15 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 			s.retransmissionQueue = retransmissionQueue
 		}
 	}
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = s.takeSatisfiedAckWaitersLocked()
+	}
 	s.mutex.Unlock()
 
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	s.signalWrite()
 	s.sender.onHasStreamControlFrame(s.streamID, s)
 }
@@ -779,6 +812,13 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 		s.mutex.Unlock()
 		return
 	}
+	// Once a drain-tracked send half has reached an acknowledged terminal
+	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
+	// do not queue a fresh RESET_STREAM after the terminal callback fired.
+	if s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
+		s.mutex.Unlock()
+		return
+	}
 
 	// If the stream was already cancelled (either locally, or due to a previous STOP_SENDING frame),
 	// there's nothing else to do.
@@ -803,8 +843,15 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 		FinalSize: finalSize,
 		ErrorCode: s.resetErr.ErrorCode,
 	}
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = s.takeSatisfiedAckWaitersLocked()
+	}
 	s.mutex.Unlock()
 
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	s.signalWrite()
 	s.sender.onHasStreamControlFrame(s.streamID, s)
 }
@@ -890,11 +937,19 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
+	s.closedForShutdown = true
 	if s.shutdownErr == nil && !s.finishedWriting {
 		s.shutdownErr = err
 		s.returnFramesToPool()
 	}
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = s.takeAllAckWaitersForShutdownLocked(err)
+	}
 	s.mutex.Unlock()
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	s.ctxCancel(err)
 	s.signalWrite()
 }
@@ -929,8 +984,15 @@ func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 		panic("numOutStandingFrames negative")
 	}
 	completed := (*SendStream)(s).isNewlyCompleted()
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
+	}
 	s.mutex.Unlock()
 
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
 	}
@@ -959,7 +1021,14 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 			sf.PutBack()
 			// If this frame was the last one tracked, losing it might cause the stream to be completed.
 			completed := (*SendStream)(s).isNewlyCompleted()
+			var ackNotifications []ackWaiterNotification
+			if s.ackState != nil {
+				ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
+			}
 			s.mutex.Unlock()
+			if len(ackNotifications) > 0 {
+				notifyAckWaiters(ackNotifications)
+			}
 			if completed {
 				s.sender.onStreamCompleted(s.streamID)
 			}
@@ -1001,8 +1070,15 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 		panic("numOutStandingFrames negative")
 	}
 	completed := (*SendStream)(s).isNewlyCompleted()
+	var ackNotifications []ackWaiterNotification
+	if s.ackState != nil {
+		ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
+	}
 	s.mutex.Unlock()
 
+	if len(ackNotifications) > 0 {
+		notifyAckWaiters(ackNotifications)
+	}
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
 	}

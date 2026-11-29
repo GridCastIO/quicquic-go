@@ -3,10 +3,12 @@ package http3
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 
 	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/internal/streamack"
 )
 
 const streamDatagramQueueLen = 32
@@ -25,9 +27,10 @@ type stateTrackingStream struct {
 	hasData      chan struct{}
 	queue        [][]byte // TODO: use a ring buffer
 
-	mx      sync.Mutex
-	sendErr error
-	recvErr error
+	mx                 sync.Mutex
+	sendErr            error
+	recvErr            error
+	rawReceiveObserved bool
 
 	clearer streamClearer
 }
@@ -109,6 +112,16 @@ func (s *stateTrackingStream) TryWriteAll(b []byte) error {
 }
 
 func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
+	s.mx.Lock()
+	observed := s.rawReceiveObserved
+	s.mx.Unlock()
+	if observed {
+		// For observed opt-in takeovers, ReceiveStream owns the authoritative
+		// receive disposition (local CancelRead vs. abrupt closeForShutdown)
+		// and invokes closeReceive via the registered callback.
+		s.Stream.CancelRead(e)
+		return
+	}
 	s.closeReceive(&quic.StreamError{StreamID: s.StreamID(), ErrorCode: e})
 	s.Stream.CancelRead(e)
 }
@@ -116,7 +129,12 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
 	n, err := s.Stream.Read(b)
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-		s.closeReceive(err)
+		s.mx.Lock()
+		observed := s.rawReceiveObserved
+		s.mx.Unlock()
+		if !observed {
+			s.closeReceive(err)
+		}
 	}
 	return n, err
 }
@@ -186,4 +204,28 @@ start:
 
 func (s *stateTrackingStream) QUICStream() *quic.Stream {
 	return s.Stream
+}
+
+// observeRawReceiveDone registers a one-shot ReceiveStream completion callback
+// on stream takeover so callers reading EOF or calling CancelRead directly on
+// QUICStream() still release rawConn stream tracking exactly once.
+// On abrupt connection shutdown (ReceiveStream.closeForShutdown), onAbrupt is
+// invoked before closeReceive so drain tracking fails closed.
+func (s *stateTrackingStream) observeRawReceiveDone(onAbrupt func(error)) {
+	s.mx.Lock()
+	if s.recvErr != nil || s.rawReceiveObserved {
+		s.mx.Unlock()
+		return
+	}
+	s.rawReceiveObserved = true
+	s.mx.Unlock()
+	streamack.NotifyReceiveDone(s.Stream, func(err error, abrupt bool) {
+		if abrupt && onAbrupt != nil {
+			onAbrupt(err)
+		}
+		if err == nil {
+			err = io.EOF
+		}
+		s.closeReceive(err)
+	})
 }

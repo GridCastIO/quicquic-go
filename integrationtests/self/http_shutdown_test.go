@@ -1,6 +1,7 @@
 package self_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	quic "github.com/GridCastIO/quicquic-go"
 	"github.com/GridCastIO/quicquic-go/http3"
 	quicproxy "github.com/GridCastIO/quicquic-go/integrationtests/tools/proxy"
+	"github.com/GridCastIO/quicquic-go/quicvarint"
+	"github.com/quic-go/qpack"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -691,5 +694,180 @@ func testHTTP3ListenerClosing(t *testing.T, graceful, useApplicationListener, fo
 		case <-time.After(time.Second):
 			t.Fatal("shutdown did not complete")
 		}
+	}
+}
+
+func encodeSimpleH3GetRequest(t *testing.T, host, path string) []byte {
+	t.Helper()
+	var hdr bytes.Buffer
+	enc := qpack.NewEncoder(&hdr)
+	for _, hf := range []qpack.HeaderField{
+		{Name: ":method", Value: http.MethodGet},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: host},
+		{Name: ":path", Value: path},
+	} {
+		require.NoError(t, enc.WriteField(hf))
+	}
+	var frame []byte
+	frame = quicvarint.Append(frame, 0x01) // HEADERS frame type
+	frame = quicvarint.Append(frame, uint64(hdr.Len()))
+	frame = append(frame, hdr.Bytes()...)
+	return frame
+}
+
+func readH3ControlFrame(t *testing.T, r quicvarint.Reader) (frameType uint64, payload []byte) {
+	t.Helper()
+	typ, err := quicvarint.Read(r)
+	require.NoError(t, err)
+	length, err := quicvarint.Read(r)
+	require.NoError(t, err)
+	payload = make([]byte, length)
+	_, err = io.ReadFull(r, payload)
+	require.NoError(t, err)
+	return typ, payload
+}
+
+// TestGracefulShutdownNonClosingPeer reproduces a Firefox-like HTTP/3 client
+// that leaves its QUIC connection open after receiving GOAWAY (RFC 9114 §5.2):
+// default Shutdown blocks until the Shutdown context expires, whereas
+// CloseDrainedConnectionsOnShutdown closes the drained connection promptly with
+// H3_NO_ERROR and returns nil.
+func TestGracefulShutdownNonClosingPeer(t *testing.T) {
+	for _, optIn := range []bool{false, true} {
+		name := "default_waits_until_deadline"
+		if optIn {
+			name = "opt_in_closes_drained_promptly"
+		}
+		t.Run(name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("ok"))
+			})
+			var server *http3.Server
+			port := startHTTPServer(t, mux, func(s *http3.Server) {
+				s.CloseDrainedConnectionsOnShutdown = optIn
+				server = s
+			})
+			t.Cleanup(func() { closeHTTPFixtureServer(t, server) })
+
+			dialCtx, cancelDial := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelDial()
+			tlsConf := getTLSClientConfigWithoutServerName()
+			tlsConf.NextProtos = []string{http3.NextProtoH3}
+			addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+			conn, err := quic.DialEarly(dialCtx, newUDPConnLocalhost(t), addr, tlsConf, getQuicConfig(nil))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+
+			// Accept the server's control stream and read its SETTINGS frame.
+			ctrlStr, err := conn.AcceptUniStream(dialCtx)
+			require.NoError(t, err)
+			ctrlReader := quicvarint.NewReader(ctrlStr)
+			strType, err := quicvarint.Read(ctrlReader)
+			require.NoError(t, err)
+			require.EqualValues(t, 0x00, strType) // HTTP/3 control stream
+			fType, _ := readH3ControlFrame(t, ctrlReader)
+			require.EqualValues(t, 0x04, fType) // SETTINGS frame
+
+			// Complete one HTTP/3 request and drain its response to EOF,
+			// then deliberately keep the QUIC connection open after GOAWAY.
+			reqStr, err := conn.OpenStreamSync(dialCtx)
+			require.NoError(t, err)
+			_, err = reqStr.Write(encodeSimpleH3GetRequest(t, fmt.Sprintf("localhost:%d", port), "/ok"))
+			require.NoError(t, err)
+			require.NoError(t, reqStr.Close())
+			respBytes, err := io.ReadAll(reqStr)
+			require.NoError(t, err)
+			require.Contains(t, string(respBytes), "ok")
+
+			if !optIn {
+				shutdownPeriod := scaleDuration(50 * time.Millisecond)
+				shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownPeriod)
+				defer cancelShutdown()
+				deadline, ok := shutdownCtx.Deadline()
+				require.True(t, ok)
+
+				type shutdownOutcome struct {
+					at  time.Time
+					err error
+				}
+				shutdownRes := make(chan shutdownOutcome, 1)
+				go func() {
+					err := server.Shutdown(shutdownCtx)
+					shutdownRes <- shutdownOutcome{at: time.Now(), err: err}
+				}()
+
+				// Peer receives GOAWAY(4) and leaves the connection open.
+				fType, payload := readH3ControlFrame(t, ctrlReader)
+				require.EqualValues(t, 0x07, fType) // GOAWAY frame
+				goAwayID, _, err := quicvarint.Parse(payload)
+				require.NoError(t, err)
+				require.EqualValues(t, 4, goAwayID)
+
+				select {
+				case res := <-shutdownRes:
+					require.False(t, res.at.Before(deadline), "default Shutdown returned before deadline")
+					require.ErrorIs(t, res.err, context.DeadlineExceeded)
+				case <-time.After(scaleDuration(2 * time.Second)):
+					t.Fatal("default Shutdown did not return after deadline")
+				}
+				return
+			}
+
+			shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+			defer cancelShutdown()
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- server.Shutdown(shutdownCtx) }()
+
+			// The server closes with H3_NO_ERROR as soon as GOAWAY is transport-acknowledged,
+			// which can race ahead of application-level reads on ctrlStr (ReceiveStream
+			// retires unread buffers on CONNECTION_CLOSE). Accept either reading GOAWAY(4)
+			// before close or observing remote H3_NO_ERROR directly.
+			if typ, err := quicvarint.Read(ctrlReader); err == nil {
+				require.EqualValues(t, 0x07, typ) // GOAWAY frame
+				length, err := quicvarint.Read(ctrlReader)
+				if err == nil {
+					payload := make([]byte, length)
+					if _, err := io.ReadFull(ctrlReader, payload); err == nil {
+						goAwayID, _, err := quicvarint.Parse(payload)
+						require.NoError(t, err)
+						require.EqualValues(t, 4, goAwayID)
+					} else {
+						var appErr *quic.ApplicationError
+						require.ErrorAs(t, err, &appErr)
+						require.True(t, appErr.Remote)
+						require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+					}
+				} else {
+					var appErr *quic.ApplicationError
+					require.ErrorAs(t, err, &appErr)
+					require.True(t, appErr.Remote)
+					require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+				}
+			} else {
+				var appErr *quic.ApplicationError
+				require.ErrorAs(t, err, &appErr)
+				require.True(t, appErr.Remote)
+				require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+			}
+
+			select {
+			case err := <-shutdownErr:
+				require.NoError(t, err)
+			case <-time.After(scaleDuration(2 * time.Second)):
+				t.Fatal("opt-in Shutdown did not complete promptly for drained non-closing peer")
+			}
+
+			select {
+			case <-conn.Context().Done():
+				var appErr *quic.ApplicationError
+				require.ErrorAs(t, context.Cause(conn.Context()), &appErr)
+				require.True(t, appErr.Remote)
+				require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+			case <-time.After(scaleDuration(2 * time.Second)):
+				t.Fatal("non-closing peer did not observe remote H3_NO_ERROR close")
+			}
+		})
 	}
 }
