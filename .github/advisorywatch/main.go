@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -25,7 +26,7 @@ type config struct {
 
 type notifier interface {
 	CreateIssue(ctx context.Context, title, body, assignee string) (int, string, error)
-	NotifyFailure(ctx context.Context, stage, errSummary, checkedAt, runURL, assignee string) (int, string, error)
+	NotifyFailure(ctx context.Context, stage, errClass, checkedAt, runURL, assignee string) (int, string, error)
 }
 
 type runner struct {
@@ -46,7 +47,7 @@ func main() {
 	flag.StringVar(&cfg.RunURL, "run-url", defaultRunURL(), "workflow run URL included in issue bodies")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "do not create GitHub issues or write state")
 	flag.StringVar(&cfg.FailureStage, "failure-stage", "workflow", "stage label for report-failure mode")
-	flag.StringVar(&cfg.FailureMessage, "failure-message", "", "public error summary for report-failure mode")
+	flag.StringVar(&cfg.FailureMessage, "failure-message", "", "public error class for report-failure mode")
 	flag.StringVar(&cfg.OutputFile, "github-output", os.Getenv("GITHUB_OUTPUT"), "optional path to write key=value outputs")
 	flag.Parse()
 
@@ -63,7 +64,7 @@ func main() {
 	defer cancel()
 
 	if err := r.execute(ctx, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error: %s\n", publicDiagnostic(err))
 		os.Exit(1)
 	}
 }
@@ -81,7 +82,7 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 		}
 		num, htmlURL, err := r.issues.CreateIssue(ctx, title, body, cfg.Assignee)
 		if err != nil {
-			return fmt.Errorf("create test notification issue: %w", err)
+			return err
 		}
 		fmt.Fprintf(r.stdout, "created test notification issue #%d: %s\n", num, htmlURL)
 		return nil
@@ -89,7 +90,7 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 	case "report-failure":
 		msg := strings.TrimSpace(cfg.FailureMessage)
 		if msg == "" {
-			msg = "monitoring workflow step failed; inspect workflow run log"
+			msg = "workflow_step_failed"
 		}
 		if cfg.DryRun {
 			fmt.Fprintf(r.stdout, "[dry-run] would report failure (%s): %s\n", cfg.FailureStage, msg)
@@ -97,13 +98,28 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 		}
 		num, htmlURL, err := r.issues.NotifyFailure(ctx, cfg.FailureStage, msg, checkedAt, cfg.RunURL, cfg.Assignee)
 		if err != nil {
-			return fmt.Errorf("notify failure: %w", err)
+			return err
 		}
 		r.recordOutput(cfg.OutputFile, "failure_notified", "true")
 		fmt.Fprintf(r.stdout, "reported monitoring failure on issue #%d: %s\n", num, htmlURL)
 		return nil
 
 	case "bootstrap":
+		// Bootstrap initializes an absent baseline only: inspect existing state
+		// before fetching so a manual rerun can never absorb pending advisories.
+		if _, statErr := os.Stat(cfg.StateFile); statErr == nil {
+			if _, loadErr := LoadState(cfg.StateFile); loadErr != nil {
+				r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
+				return loadErr
+			}
+			fmt.Fprintf(r.stdout, "watch state already initialized at %s; preserving existing baseline\n", cfg.StateFile)
+			return nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			loadErr := newPublicError("state_unreadable", statErr)
+			r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
+			return loadErr
+		}
+
 		curr, err := r.fetcher.FetchSnapshot(ctx, now, cfg.GoModPath)
 		if err != nil {
 			r.notifyFailureBestEffort(ctx, cfg, "bootstrap-fetch", err, checkedAt)
@@ -146,7 +162,7 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 			num, htmlURL, err := r.issues.CreateIssue(ctx, title, body, cfg.Assignee)
 			if err != nil {
 				r.notifyFailureBestEffort(ctx, cfg, "create-change-issue", err, checkedAt)
-				return fmt.Errorf("create change notification issue: %w", err)
+				return err
 			}
 			curr.LastChangedAt = checkedAt
 			fmt.Fprintf(r.stdout, "created change notification issue #%d: %s\n", num, htmlURL)
@@ -165,7 +181,7 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 		return nil
 
 	default:
-		return fmt.Errorf("advisorywatch: unsupported -mode %q", cfg.Mode)
+		return newPublicError("invalid_mode", nil)
 	}
 }
 
@@ -173,9 +189,10 @@ func (r *runner) notifyFailureBestEffort(ctx context.Context, cfg config, stage 
 	if cfg.DryRun || r.issues == nil {
 		return
 	}
-	num, htmlURL, err := r.issues.NotifyFailure(ctx, stage, cause.Error(), checkedAt, cfg.RunURL, cfg.Assignee)
+	diag := publicDiagnostic(cause)
+	num, htmlURL, err := r.issues.NotifyFailure(ctx, stage, diag, checkedAt, cfg.RunURL, cfg.Assignee)
 	if err != nil {
-		fmt.Fprintf(r.stderr, "warning: failed to deliver monitoring-failure notification: %v\n", err)
+		fmt.Fprintf(r.stderr, "warning: failed to deliver monitoring-failure notification: %s\n", publicDiagnostic(err))
 		return
 	}
 	r.recordOutput(cfg.OutputFile, "failure_notified", "true")

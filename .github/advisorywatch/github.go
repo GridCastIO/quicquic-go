@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,7 +35,7 @@ func NewIssueClient(repo, token string) *IssueClient {
 func (c *IssueClient) repoSegments() (string, string, error) {
 	parts := strings.Split(strings.TrimSpace(c.Repo), "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("advisorywatch: invalid repository %q (want owner/repo)", c.Repo)
+		return "", "", newPublicError("github_invalid_repo", nil)
 	}
 	return parts[0], parts[1], nil
 }
@@ -55,21 +54,21 @@ func (c *IssueClient) maxPages() int {
 	return 10
 }
 
-func (c *IssueClient) doJSON(ctx context.Context, method, targetURL string, payload any, wantStatus int, out any) (http.Header, error) {
+func (c *IssueClient) doJSON(ctx context.Context, opClass, method, targetURL string, payload any, wantStatus int, out any) (http.Header, error) {
 	if strings.TrimSpace(c.Token) == "" {
-		return nil, errors.New("advisorywatch: GITHUB_TOKEN is required for issue notifications")
+		return nil, newPublicError("github_missing_token", nil)
 	}
 	var bodyReader io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			return nil, fmt.Errorf("advisorywatch: marshal GitHub request: %w", err)
+			return nil, newPublicError(opClass+"_marshal_failed", err)
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: build GitHub request: %w", err)
+		return nil, newPublicError(opClass+"_request_build_failed", err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -81,20 +80,21 @@ func (c *IssueClient) doJSON(ctx context.Context, method, targetURL string, payl
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: %s %s: %w", method, targetURL, err)
+		return nil, newPublicError(opClass+"_http_request_failed", err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: read GitHub response: %w", err)
+		return nil, newPublicError(opClass+"_read_failed", err)
 	}
 	if resp.StatusCode != wantStatus {
-		return nil, fmt.Errorf("advisorywatch: %s %s returned HTTP %d: %s", method, targetURL, resp.StatusCode, sanitizeSingleLine(string(data)))
+		// Never copy raw HTTP error body bytes into public diagnostics.
+		return nil, newPublicHTTPError(opClass+"_http_error", resp.StatusCode)
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
-			return nil, fmt.Errorf("advisorywatch: decode GitHub response: %w", err)
+			return nil, newPublicError(opClass+"_invalid_json", err)
 		}
 	}
 	return resp.Header, nil
@@ -121,7 +121,7 @@ func (c *IssueClient) CreateIssue(ctx context.Context, title, body, assignee str
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 	}
-	if _, err := c.doJSON(ctx, http.MethodPost, targetURL, reqBody, http.StatusCreated, &resp); err != nil {
+	if _, err := c.doJSON(ctx, "github_create_issue", http.MethodPost, targetURL, reqBody, http.StatusCreated, &resp); err != nil {
 		return 0, "", err
 	}
 	return resp.Number, resp.HTMLURL, nil
@@ -145,7 +145,7 @@ func (c *IssueClient) FindOpenFailureIssue(ctx context.Context, marker, title, a
 
 	for page := 0; nextURL != ""; page++ {
 		if page >= c.maxPages() {
-			return 0, "", false, fmt.Errorf("advisorywatch: open issues pagination exceeded %d pages", c.maxPages())
+			return 0, "", false, newPublicError("github_list_issues_pagination_limit", nil)
 		}
 		var items []struct {
 			Number      int    `json:"number"`
@@ -154,9 +154,12 @@ func (c *IssueClient) FindOpenFailureIssue(ctx context.Context, marker, title, a
 			Body        string `json:"body"`
 			PullRequest any    `json:"pull_request"`
 		}
-		hdr, err := c.doJSON(ctx, http.MethodGet, nextURL, nil, http.StatusOK, &items)
+		hdr, err := c.doJSON(ctx, "github_list_issues", http.MethodGet, nextURL, nil, http.StatusOK, &items)
 		if err != nil {
 			return 0, "", false, err
+		}
+		if items == nil {
+			return 0, "", false, newPublicError("github_list_issues_null_page", nil)
 		}
 		for _, item := range items {
 			if item.PullRequest != nil {
@@ -168,7 +171,7 @@ func (c *IssueClient) FindOpenFailureIssue(ctx context.Context, marker, title, a
 		}
 		next, err := parseSameOriginNextLink(base, hdr.Get("Link"))
 		if err != nil {
-			return 0, "", false, err
+			return 0, "", false, newPublicError("github_list_issues_invalid_link", err)
 		}
 		nextURL = next
 	}
@@ -183,20 +186,25 @@ func (c *IssueClient) CommentIssue(ctx context.Context, number int, body string)
 	}
 	base := strings.TrimRight(c.GitHubAPIBase, "/")
 	targetURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", base, url.PathEscape(owner), url.PathEscape(repo), number)
-	_, err = c.doJSON(ctx, http.MethodPost, targetURL, map[string]string{"body": body}, http.StatusCreated, nil)
+	_, err = c.doJSON(ctx, "github_comment_issue", http.MethodPost, targetURL, map[string]string{"body": body}, http.StatusCreated, nil)
 	return err
 }
 
-// NotifyFailure opens a monitoring-failure issue or appends a comment to an
-// already-open failure issue so recurring outages stay grouped.
-func (c *IssueClient) NotifyFailure(ctx context.Context, stage, errSummary, checkedAt, runURL, assignee string) (int, string, error) {
-	title, body := RenderFailureIssue(stage, errSummary, checkedAt, runURL)
-	num, existingURL, found, findErr := c.FindOpenFailureIssue(ctx, failureIssueMarker, title, assignee)
-	if findErr == nil && found {
-		comment := RenderFailureComment(stage, errSummary, checkedAt, runURL)
-		if err := c.CommentIssue(ctx, num, comment); err == nil {
-			return num, existingURL, nil
+// NotifyFailure appends a comment to an already-open matching failure issue, or
+// creates a new issue only after a successful lookup confirms no match exists.
+// Lookup and comment errors are returned without creating duplicate issues.
+func (c *IssueClient) NotifyFailure(ctx context.Context, stage, errClass, checkedAt, runURL, assignee string) (int, string, error) {
+	title, body := RenderFailureIssue(stage, errClass, checkedAt, runURL)
+	num, existingURL, found, err := c.FindOpenFailureIssue(ctx, failureIssueMarker, title, assignee)
+	if err != nil {
+		return 0, "", err
+	}
+	if found {
+		comment := RenderFailureComment(stage, errClass, checkedAt, runURL)
+		if err := c.CommentIssue(ctx, num, comment); err != nil {
+			return 0, "", err
 		}
+		return num, existingURL, nil
 	}
 	return c.CreateIssue(ctx, title, body, assignee)
 }

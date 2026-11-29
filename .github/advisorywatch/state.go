@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +10,66 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const StateSchemaVersion = 1
+
+// PublicError carries a fixed error class and optional HTTP status suitable
+// for public logs, failure issues, and comments without echoing untrusted input.
+type PublicError struct {
+	Class      string
+	HTTPStatus int
+	Cause      error
+}
+
+func (e *PublicError) Error() string {
+	if e == nil {
+		return "internal_error"
+	}
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf("%s (HTTP %d)", e.Class, e.HTTPStatus)
+	}
+	return e.Class
+}
+
+func (e *PublicError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func newPublicError(class string, cause error) error {
+	return &PublicError{Class: class, Cause: cause}
+}
+
+func newPublicHTTPError(class string, status int) error {
+	return &PublicError{Class: class, HTTPStatus: status}
+}
+
+// publicDiagnostic returns a strictly controlled public-safe summary of err.
+func publicDiagnostic(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe *PublicError
+	if errors.As(err, &pe) {
+		return pe.Error()
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "state_missing"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "request_timeout"
+	case errors.Is(err, context.Canceled):
+		return "request_canceled"
+	default:
+		return "internal_error"
+	}
+}
 
 // WatchState is the durable, public-identifier-only snapshot persisted between
 // monitoring runs on the dedicated state branch.
@@ -28,12 +85,12 @@ type WatchState struct {
 }
 
 // AdvisoryRecord tracks public identifiers and modification markers for one
-// upstream quic-go GitHub security advisory.
+// published upstream quic-go GitHub security advisory.
 type AdvisoryRecord struct {
 	GHSAID      string `json:"ghsa_id"`
 	CVEID       string `json:"cve_id,omitempty"`
-	PublishedAt string `json:"published_at,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
+	PublishedAt string `json:"published_at"`
+	UpdatedAt   string `json:"updated_at"`
 	HTMLURL     string `json:"html_url"`
 }
 
@@ -72,68 +129,169 @@ type GoSupportWindowRecord struct {
 	OutOfWindowFamilies []string `json:"out_of_window_families"`
 }
 
-// Validate checks that a WatchState obeys the v1 schema contract.
+// Validate checks that a WatchState obeys all v1 schema and consistency invariants.
 func (s *WatchState) Validate() error {
 	if s == nil {
-		return errors.New("advisorywatch: watch state is nil")
+		return newPublicError("state_invalid_schema", nil)
 	}
 	if s.SchemaVersion != StateSchemaVersion {
-		return fmt.Errorf("advisorywatch: unsupported state schema_version %d (want %d)", s.SchemaVersion, StateSchemaVersion)
+		return newPublicError("state_unsupported_schema_version", nil)
 	}
-	if strings.TrimSpace(s.LastCheckedAt) == "" {
-		return errors.New("advisorywatch: watch state missing last_checked_at")
+	if !isValidRFC3339(s.LastCheckedAt) {
+		return newPublicError("state_invalid_timestamp", nil)
+	}
+	if s.LastChangedAt != "" && !isValidRFC3339(s.LastChangedAt) {
+		return newPublicError("state_invalid_timestamp", nil)
 	}
 	if s.UpstreamAdvisories == nil || s.UpstreamReleases == nil || s.GoVulnEntries == nil || s.GoReleases == nil {
-		return errors.New("advisorywatch: watch state missing one or more required source maps")
+		return newPublicError("state_missing_source_map", nil)
 	}
-	if len(s.GoSupportWindow.SupportedGoFamilies) < 2 {
-		return fmt.Errorf("advisorywatch: watch state must record at least 2 supported Go families, got %d", len(s.GoSupportWindow.SupportedGoFamilies))
-	}
-	if len(s.GoSupportWindow.RepoFamilies) == 0 {
-		return errors.New("advisorywatch: watch state must record at least 1 repository Go family")
+	if err := validateSupportWindow(s.GoSupportWindow); err != nil {
+		return err
 	}
 	for k, adv := range s.UpstreamAdvisories {
 		if k == "" || adv.GHSAID == "" || k != adv.GHSAID {
-			return fmt.Errorf("advisorywatch: invalid advisory key/id %q/%q", k, adv.GHSAID)
+			return newPublicError("state_invalid_advisory_key", nil)
+		}
+		if !isPublicHTTPSURL(adv.HTMLURL) {
+			return newPublicError("state_invalid_advisory_url", nil)
+		}
+		if !isValidRFC3339(adv.PublishedAt) || !isValidRFC3339(adv.UpdatedAt) {
+			return newPublicError("state_invalid_advisory_timestamp", nil)
 		}
 	}
 	for k, rel := range s.UpstreamReleases {
-		if k == "" || rel.ID <= 0 || rel.TagName == "" {
-			return fmt.Errorf("advisorywatch: invalid release entry %q", k)
+		if k == "" || rel.ID <= 0 || k != strconv.FormatInt(rel.ID, 10) || strings.TrimSpace(rel.TagName) == "" {
+			return newPublicError("state_invalid_release_key", nil)
+		}
+		if !isPublicHTTPSURL(rel.HTMLURL) {
+			return newPublicError("state_invalid_release_url", nil)
+		}
+		if !isHexSHA256(rel.BodySHA256) {
+			return newPublicError("state_invalid_release_digest", nil)
+		}
+		if rel.PublishedAt != "" && !isValidRFC3339(rel.PublishedAt) {
+			return newPublicError("state_invalid_release_timestamp", nil)
 		}
 	}
 	for k, v := range s.GoVulnEntries {
-		if k == "" || v.Module == "" || v.ID == "" {
-			return fmt.Errorf("advisorywatch: invalid Go vuln entry %q", k)
+		if k == "" || strings.TrimSpace(v.Module) == "" || strings.TrimSpace(v.ID) == "" || k != v.Module+"/"+v.ID {
+			return newPublicError("state_invalid_vuln_key", nil)
+		}
+		if !isValidRFC3339(v.Modified) {
+			return newPublicError("state_invalid_vuln_modified", nil)
 		}
 	}
 	for k, gr := range s.GoReleases {
 		if k == "" || gr.Version == "" || k != gr.Version {
-			return fmt.Errorf("advisorywatch: invalid Go release key/version %q/%q", k, gr.Version)
+			return newPublicError("state_invalid_go_release_key", nil)
+		}
+		parsed, ok := parseGoVersion(gr.Version)
+		if !ok || parsed.major != 1 {
+			return newPublicError("state_invalid_go_release_version", nil)
+		}
+		wantFirstRC := parsed.kind == "rc" && parsed.preNum == 1
+		if gr.IsFirstRC != wantFirstRC {
+			return newPublicError("state_invalid_go_release_rc_flag", nil)
 		}
 	}
 	return nil
 }
 
+func validateSupportWindow(w GoSupportWindowRecord) error {
+	if w.SupportedGoFamilies == nil || w.RepoFamilies == nil || w.OutOfWindowFamilies == nil {
+		return newPublicError("state_missing_support_window_array", nil)
+	}
+	if len(w.SupportedGoFamilies) < 2 {
+		return newPublicError("state_invalid_supported_go_families", nil)
+	}
+	if len(w.RepoFamilies) == 0 {
+		return newPublicError("state_invalid_repo_go_families", nil)
+	}
+	if !areCanonicalDistinctGoFamilies(w.SupportedGoFamilies) {
+		return newPublicError("state_invalid_supported_go_families", nil)
+	}
+	if !areCanonicalDistinctGoFamilies(w.RepoFamilies) {
+		return newPublicError("state_invalid_repo_go_families", nil)
+	}
+	if !areCanonicalDistinctGoFamilies(w.OutOfWindowFamilies) {
+		return newPublicError("state_invalid_out_of_window_go_families", nil)
+	}
+	expectedOut := computeOutOfWindowFamilies(w.SupportedGoFamilies, w.RepoFamilies)
+	actualOut := slices.Clone(w.OutOfWindowFamilies)
+	slices.SortFunc(actualOut, compareGoFamilyDesc)
+	if !slices.Equal(expectedOut, actualOut) {
+		return newPublicError("state_contradictory_support_window", nil)
+	}
+	return nil
+}
+
+func areCanonicalDistinctGoFamilies(families []string) bool {
+	seen := make(map[string]struct{}, len(families))
+	for _, fam := range families {
+		if !isCanonicalGoFamily(fam) {
+			return false
+		}
+		if _, dup := seen[fam]; dup {
+			return false
+		}
+		seen[fam] = struct{}{}
+	}
+	return true
+}
+
+func isCanonicalGoFamily(fam string) bool {
+	p, ok := parseGoVersion(fam)
+	if !ok || p.major != 1 || p.kind != "stable" {
+		return false
+	}
+	return fam == fmt.Sprintf("go1.%d", p.minor)
+}
+
+func isValidRFC3339(s string) bool {
+	if strings.TrimSpace(s) == "" || s != strings.TrimSpace(s) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 // LoadState reads and strictly validates a persisted WatchState JSON file.
-// Missing, unreadable, malformed, or schema-mismatched state fails closed.
+// Missing, unreadable, malformed, or schema-mismatched state fails closed with
+// a controlled public error class.
 func LoadState(path string) (*WatchState, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: read state file %s: %w", path, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, newPublicError("state_missing", err)
+		}
+		return nil, newPublicError("state_unreadable", err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, fmt.Errorf("advisorywatch: state file %s is empty", path)
+		return nil, newPublicError("state_empty", nil)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var st WatchState
 	if err := dec.Decode(&st); err != nil {
-		return nil, fmt.Errorf("advisorywatch: decode state file %s: %w", path, err)
+		return nil, newPublicError("state_invalid_json", err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("advisorywatch: state file %s contains trailing data", path)
+		return nil, newPublicError("state_trailing_data", nil)
 	}
 	if err := st.Validate(); err != nil {
 		return nil, err
@@ -156,17 +314,17 @@ func SaveState(path string, st *WatchState) error {
 
 	raw, err := json.MarshalIndent(&normalized, "", "  ")
 	if err != nil {
-		return fmt.Errorf("advisorywatch: marshal state: %w", err)
+		return newPublicError("state_marshal_failed", err)
 	}
 	raw = append(raw, '\n')
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("advisorywatch: create state directory %s: %w", dir, err)
+		return newPublicError("state_dir_create_failed", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
 	if err != nil {
-		return fmt.Errorf("advisorywatch: create temp state file: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -178,20 +336,20 @@ func SaveState(path string, st *WatchState) error {
 
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("advisorywatch: write temp state file: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("advisorywatch: sync temp state file: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("advisorywatch: close temp state file: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		return fmt.Errorf("advisorywatch: chmod temp state file: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("advisorywatch: rename state file into place: %w", err)
+		return newPublicError("state_write_failed", err)
 	}
 	cleanup = false
 	return nil

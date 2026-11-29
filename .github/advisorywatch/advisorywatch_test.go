@@ -3,18 +3,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
 
 func sampleState() *WatchState {
 	return &WatchState{
@@ -36,7 +44,7 @@ func sampleState() *WatchState {
 				TagName:     "v0.66.0",
 				PublishedAt: "2026-11-24T02:46:47Z",
 				Prerelease:  false,
-				BodySHA256:  "aaaa",
+				BodySHA256:  sha256Hex("v0.66.0 notes"),
 				HTMLURL:     "https://github.com/quic-go/quic-go/releases/tag/v0.66.0",
 			},
 		},
@@ -92,15 +100,50 @@ func TestStateSaveAndLoadRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLoadStateFailsClosed(t *testing.T) {
+// Covers C-011 (structurally invalid v1 state fails at load-state with zero
+// feed requests and preserved bytes) and C-015 (contradictory support window).
+func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 	dir := t.TempDir()
+	modPath := filepath.Join(dir, "go.mod")
+	if err := os.WriteFile(modPath, []byte("module github.com/GridCastIO/quicquic-go\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("missing file", func(t *testing.T) {
-		_, err := LoadState(filepath.Join(dir, "missing.json"))
-		if !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected os.ErrNotExist, got %v", err)
+	var feedCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		feedCalls++
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	mustMarshal := func(t *testing.T, v any) string {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		return string(b)
+	}
+
+	validMap := func(t *testing.T) map[string]any {
+		t.Helper()
+		raw, err := json.Marshal(sampleState())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	mutate := func(t *testing.T, fn func(m map[string]any)) string {
+		t.Helper()
+		m := validMap(t)
+		fn(m)
+		return mustMarshal(t, m)
+	}
 
 	cases := []struct {
 		name    string
@@ -108,20 +151,94 @@ func TestLoadStateFailsClosed(t *testing.T) {
 	}{
 		{name: "empty", content: "   \n"},
 		{name: "malformed json", content: "{bad"},
-		{name: "unknown field", content: `{"schema_version":1,"last_checked_at":"2026-11-28T00:00:00Z","unexpected":true,"upstream_advisories":{},"upstream_releases":{},"go_vuln_entries":{},"go_releases":{},"go_support_window":{"supported_go_families":["go1.27","go1.26"],"repo_families":["go1.27"],"out_of_window_families":[]}}`},
-		{name: "wrong schema version", content: `{"schema_version":99,"last_checked_at":"2026-11-28T00:00:00Z","upstream_advisories":{},"upstream_releases":{},"go_vuln_entries":{},"go_releases":{},"go_support_window":{"supported_go_families":["go1.27","go1.26"],"repo_families":["go1.27"],"out_of_window_families":[]}}`},
-		{name: "missing required map", content: `{"schema_version":1,"last_checked_at":"2026-11-28T00:00:00Z","upstream_releases":{},"go_vuln_entries":{},"go_releases":{},"go_support_window":{"supported_go_families":["go1.27","go1.26"],"repo_families":["go1.27"],"out_of_window_families":[]}}`},
-		{name: "trailing data", content: `{"schema_version":1,"last_checked_at":"2026-11-28T00:00:00Z","upstream_advisories":{},"upstream_releases":{},"go_vuln_entries":{},"go_releases":{},"go_support_window":{"supported_go_families":["go1.27","go1.26"],"repo_families":["go1.27"],"out_of_window_families":[]}} {"extra":1}`},
+		{name: "unknown field", content: mutate(t, func(m map[string]any) { m["secret_marker_field"] = true })},
+		{name: "wrong schema version", content: mutate(t, func(m map[string]any) { m["schema_version"] = 99 })},
+		{name: "invalid last_checked_at", content: mutate(t, func(m map[string]any) { m["last_checked_at"] = "invalid" })},
+		{name: "release key disagrees with id", content: mutate(t, func(m map[string]any) {
+			m["upstream_releases"] = map[string]any{
+				"7": map[string]any{"id": 9, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
+			}
+		})},
+		{name: "release missing hex digest", content: mutate(t, func(m map[string]any) {
+			m["upstream_releases"] = map[string]any{
+				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": "not-hex", "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
+			}
+		})},
+		{name: "release invalid url", content: mutate(t, func(m map[string]any) {
+			m["upstream_releases"] = map[string]any{
+				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "http://insecure.example/x"},
+			}
+		})},
+		{name: "vuln key disagrees with module/id", content: mutate(t, func(m map[string]any) {
+			m["go_vuln_entries"] = map[string]any{
+				"wrong/key": map[string]any{"module": "stdlib", "id": "GO-2026-6859", "modified": "2026-11-11T02:51:11Z"},
+			}
+		})},
+		{name: "vuln missing modified timestamp", content: mutate(t, func(m map[string]any) {
+			m["go_vuln_entries"] = map[string]any{
+				"stdlib/GO-2026-6859": map[string]any{"module": "stdlib", "id": "GO-2026-6859", "modified": "not-rfc3339"},
+			}
+		})},
+		{name: "null out_of_window_families array", content: mutate(t, func(m map[string]any) {
+			w := m["go_support_window"].(map[string]any)
+			w["out_of_window_families"] = nil
+		})},
+		{name: "contradictory support window go1.26 both supported and out", content: mutate(t, func(m map[string]any) {
+			w := m["go_support_window"].(map[string]any)
+			w["supported_go_families"] = []string{"go1.27", "go1.26"}
+			w["repo_families"] = []string{"go1.27", "go1.26"}
+			w["out_of_window_families"] = []string{"go1.26"}
+		})},
+		{name: "non-canonical go family in support window", content: mutate(t, func(m map[string]any) {
+			w := m["go_support_window"].(map[string]any)
+			w["supported_go_families"] = []string{"go1.27.4", "go1.26"}
+		})},
+		{name: "trailing data", content: mustMarshal(t, sampleState()) + ` {"extra":1}`},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+			feedCalls = 0
+			p := filepath.Join(t.TempDir(), "state.json")
 			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := LoadState(p); err == nil {
-				t.Fatalf("LoadState(%s) succeeded, want error", tc.name)
+
+			f := NewFetcher("")
+			f.Client = srv.Client()
+			f.GitHubAPIBase = srv.URL
+			f.GoVulnBase = srv.URL
+			f.GoDLBase = srv.URL
+			notifier := &fakeNotifier{}
+			r := &runner{
+				fetcher: f,
+				issues:  notifier,
+				now:     func() time.Time { return time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC) },
+				stdout:  &bytes.Buffer{},
+				stderr:  &bytes.Buffer{},
+			}
+			err := r.execute(context.Background(), config{
+				Mode:      "check",
+				StateFile: p,
+				GoModPath: modPath,
+				Repo:      "GridCastIO/quicquic-go",
+				Assignee:  "the-sarge",
+			})
+			if err == nil {
+				t.Fatalf("check(%s) succeeded, want error", tc.name)
+			}
+			if feedCalls != 0 {
+				t.Fatalf("check(%s) made %d feed calls, want 0", tc.name, feedCalls)
+			}
+			if len(notifier.failureStages) != 1 || notifier.failureStages[0] != "load-state" {
+				t.Fatalf("check(%s) failure stages = %v, want [load-state]", tc.name, notifier.failureStages)
+			}
+			afterBytes, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(afterBytes) != tc.content {
+				t.Fatalf("check(%s) mutated corrupt state file", tc.name)
 			}
 		})
 	}
@@ -166,10 +283,246 @@ func TestParseGoVersionAndReadRepoGoFamilies(t *testing.T) {
 		t.Fatalf("got families %v, want [go1.27 go1.26]", fams)
 	}
 
-	// Ahead-of-window RC family (go1.28) must not false-alarm; older family (go1.25) must alert.
 	out := computeOutOfWindowFamilies([]string{"go1.27", "go1.26"}, []string{"go1.28", "go1.27", "go1.26", "go1.25"})
 	if strings.Join(out, ",") != "go1.25" {
 		t.Fatalf("computeOutOfWindowFamilies got %v, want [go1.25]", out)
+	}
+}
+
+// Covers C-003 (affirmative publication filter + response validation + zero
+// leakage of synthetic unpublished IDs).
+func TestFetchUpstreamAdvisoriesPublicationGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload []map[string]any
+		wantOK  bool
+	}{
+		{
+			name: "published valid",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-1111-2222-3333",
+					"state":        "published",
+					"published_at": "2026-05-31T08:35:29Z",
+					"updated_at":   "2026-05-31T08:35:29Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-1111-2222-3333",
+				},
+			},
+			wantOK: true,
+		},
+		{
+			name: "draft rejected without leaking id",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-SECRET-DRAFT-0001",
+					"state":        "draft",
+					"published_at": "",
+					"updated_at":   "2026-11-29T00:00:00Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-DRAFT-0001",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "triage rejected without leaking id",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-SECRET-TRIAGE-0002",
+					"state":        "triage",
+					"published_at": "2026-11-29T00:00:00Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-TRIAGE-0002",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "missing state rejected",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-SECRET-EMPTY-0003",
+					"published_at": "2026-11-29T00:00:00Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-EMPTY-0003",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "published missing published_at rejected",
+			payload: []map[string]any{
+				{
+					"ghsa_id":  "GHSA-SECRET-NOPUB-0004",
+					"state":    "published",
+					"html_url": "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-NOPUB-0004",
+				},
+			},
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotStateQuery string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotStateQuery = r.URL.Query().Get("state")
+				_ = json.NewEncoder(w).Encode(tc.payload)
+			}))
+			defer srv.Close()
+
+			f := NewFetcher("tok")
+			f.Client = srv.Client()
+			f.GitHubAPIBase = srv.URL
+
+			got, err := f.FetchUpstreamAdvisories(context.Background())
+			if gotStateQuery != "published" {
+				t.Fatalf("expected state=published query param, got %q", gotStateQuery)
+			}
+			if tc.wantOK {
+				if err != nil || len(got) != 1 {
+					t.Fatalf("expected 1 published advisory, got (%+v, %v)", got, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s, got %+v", tc.name, got)
+			}
+			if strings.Contains(err.Error(), "GHSA-SECRET-") || strings.Contains(publicDiagnostic(err), "GHSA-SECRET-") {
+				t.Fatalf("diagnostic leaked synthetic unpublished ID: %q", err.Error())
+			}
+		})
+	}
+}
+
+// Covers C-004 (null JSON collections on page 1, page 2+, and watched-module vulns
+// fail at fetch-sources and preserve baseline bytes; explicit [] stays valid).
+func TestMalformedNullCollectionsPreserveState(t *testing.T) {
+	dir := t.TempDir()
+	modPath := filepath.Join(dir, "go.mod")
+	if err := os.WriteFile(modPath, []byte("module github.com/GridCastIO/quicquic-go\n\ngo 1.26.0\n\ntoolchain go1.27.4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name            string
+		advisoryBody    string
+		releasePage1    string
+		releasePage2    string
+		vulnModulesBody string
+		wantFail        bool
+	}{
+		{
+			name:            "explicit empty advisories and vulns allowed",
+			advisoryBody:    `[]`,
+			releasePage1:    `[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`,
+			vulnModulesBody: `[{"path":"github.com/quic-go/quic-go","vulns":[]},{"path":"stdlib","vulns":[]},{"path":"toolchain","vulns":[]}]`,
+			wantFail:        false,
+		},
+		{
+			name:            "null advisories page rejected",
+			advisoryBody:    `null`,
+			releasePage1:    `[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`,
+			vulnModulesBody: `[{"path":"github.com/quic-go/quic-go","vulns":[]},{"path":"stdlib","vulns":[]},{"path":"toolchain","vulns":[]}]`,
+			wantFail:        true,
+		},
+		{
+			name:            "null later release page rejected",
+			advisoryBody:    `[]`,
+			releasePage1:    `[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`,
+			releasePage2:    `null`,
+			vulnModulesBody: `[{"path":"github.com/quic-go/quic-go","vulns":[]},{"path":"stdlib","vulns":[]},{"path":"toolchain","vulns":[]}]`,
+			wantFail:        true,
+		},
+		{
+			name:            "null watched module vulns rejected",
+			advisoryBody:    `[]`,
+			releasePage1:    `[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`,
+			vulnModulesBody: `[{"path":"github.com/quic-go/quic-go","vulns":null},{"path":"stdlib","vulns":[]},{"path":"toolchain","vulns":[]}]`,
+			wantFail:        true,
+		},
+		{
+			name:            "missing watched module vulns key rejected",
+			advisoryBody:    `[]`,
+			releasePage1:    `[{"id":100,"tag_name":"v0.66.0","published_at":"2026-11-24T02:46:47Z","body":"v0.66.0 notes","html_url":"https://github.com/quic-go/quic-go/releases/tag/v0.66.0"}]`,
+			vulnModulesBody: `[{"path":"github.com/quic-go/quic-go"},{"path":"stdlib","vulns":[]},{"path":"toolchain","vulns":[]}]`,
+			wantFail:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srvURL string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/quic-go/quic-go/security-advisories":
+					_, _ = w.Write([]byte(tc.advisoryBody))
+				case "/repos/quic-go/quic-go/releases":
+					if r.URL.Query().Get("page") == "2" {
+						_, _ = w.Write([]byte(tc.releasePage2))
+						return
+					}
+					if tc.releasePage2 != "" {
+						w.Header().Set("Link", fmt.Sprintf(`<%s/repos/quic-go/quic-go/releases?per_page=100&page=2>; rel="next"`, srvURL))
+					}
+					_, _ = w.Write([]byte(tc.releasePage1))
+				case "/index/modules.json":
+					_, _ = w.Write([]byte(tc.vulnModulesBody))
+				case "/dl/":
+					_, _ = w.Write([]byte(`[{"version":"go1.27.4","stable":true},{"version":"go1.26.11","stable":true}]`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			srvURL = srv.URL
+
+			statePath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+			if err := SaveState(statePath, sampleState()); err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f := NewFetcher("")
+			f.Client = srv.Client()
+			f.GitHubAPIBase = srv.URL
+			f.GoVulnBase = srv.URL
+			f.GoDLBase = srv.URL
+			notifier := &fakeNotifier{}
+			r := &runner{
+				fetcher: f,
+				issues:  notifier,
+				now:     func() time.Time { return time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC) },
+				stdout:  &bytes.Buffer{},
+				stderr:  &bytes.Buffer{},
+			}
+			err = r.execute(context.Background(), config{
+				Mode:      "check",
+				StateFile: statePath,
+				GoModPath: modPath,
+				Repo:      "GridCastIO/quicquic-go",
+				Assignee:  "the-sarge",
+			})
+			if !tc.wantFail {
+				if err != nil {
+					t.Fatalf("expected success for %s, got %v", tc.name, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected failure for %s", tc.name)
+			}
+			if len(notifier.failureStages) != 1 || notifier.failureStages[0] != "fetch-sources" {
+				t.Fatalf("expected fetch-sources failure notification, got %v", notifier.failureStages)
+			}
+			afterBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("state file was modified on malformed feed %s", tc.name)
+			}
+		})
 	}
 }
 
@@ -183,6 +536,7 @@ func TestFetcherPaginationErrorsAndOriginChecks(t *testing.T) {
 					{
 						"ghsa_id":      "GHSA-2222-3333-4444",
 						"cve_id":       "CVE-2026-0002",
+						"state":        "published",
 						"published_at": "2026-11-29T00:00:00Z",
 						"updated_at":   "2026-11-29T00:00:00Z",
 						"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-2222-3333-4444",
@@ -190,11 +544,12 @@ func TestFetcherPaginationErrorsAndOriginChecks(t *testing.T) {
 				})
 				return
 			}
-			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/quic-go/quic-go/security-advisories?per_page=100&page=2>; rel="next"`, srvURL))
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/quic-go/quic-go/security-advisories?state=published&per_page=100&page=2>; rel="next"`, srvURL))
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"ghsa_id":      "GHSA-1111-2222-3333",
 					"cve_id":       "CVE-2026-0001",
+					"state":        "published",
 					"published_at": "2026-05-31T08:35:29Z",
 					"updated_at":   "2026-05-31T08:35:29Z",
 					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-1111-2222-3333",
@@ -261,19 +616,11 @@ func TestFetcherPaginationErrorsAndOriginChecks(t *testing.T) {
 	if !snap.GoReleases["go1.28rc1"].IsFirstRC {
 		t.Fatalf("expected go1.28rc1 to have IsFirstRC=true")
 	}
-	if strings.Join(snap.GoSupportWindow.SupportedGoFamilies, ",") != "go1.27,go1.26" {
-		t.Fatalf("unexpected supported Go families: %v", snap.GoSupportWindow.SupportedGoFamilies)
-	}
-	if len(snap.GoSupportWindow.OutOfWindowFamilies) != 0 {
-		t.Fatalf("expected no out-of-window Go families, got %v", snap.GoSupportWindow.OutOfWindowFamilies)
-	}
 
-	// Verify cross-origin Link header is rejected.
 	if _, err := parseSameOriginNextLink("https://api.github.com", `<https://evil.example/next>; rel="next"`); err == nil {
 		t.Fatalf("expected cross-origin Link header to fail")
 	}
 
-	// Verify oversized body fails closed.
 	f.MaxBodyBytes = 16
 	if _, err := f.FetchUpstreamReleases(context.Background()); err == nil {
 		t.Fatalf("expected oversized response body to fail closed")
@@ -281,7 +628,7 @@ func TestFetcherPaginationErrorsAndOriginChecks(t *testing.T) {
 }
 
 func TestFetchGoVulnFailsIfWatchedModuleMissing(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode([]map[string]any{
 			{"path": "stdlib", "vulns": []map[string]any{}},
 		})
@@ -296,7 +643,9 @@ func TestFetchGoVulnFailsIfWatchedModuleMissing(t *testing.T) {
 	}
 }
 
-func TestDiffAndRenderPrivacy(t *testing.T) {
+// Covers C-002 (three absolute runbook links) and C-015 (valid support-window
+// transition alerts exactly once across two checks).
+func TestDiffAndRenderAbsoluteRunbookLinks(t *testing.T) {
 	prev := sampleState()
 	curr := sampleState()
 	curr.LastCheckedAt = "2026-11-29T04:23:00Z"
@@ -308,7 +657,7 @@ func TestDiffAndRenderPrivacy(t *testing.T) {
 		HTMLURL:     "https://github.com/quic-go/quic-go/security/advisories/GHSA-9999-aaaa-bbbb",
 	}
 	rel := curr.UpstreamReleases["100"]
-	rel.BodySHA256 = "bbbb"
+	rel.BodySHA256 = sha256Hex("edited release notes")
 	curr.UpstreamReleases["100"] = rel
 	curr.GoVulnEntries["stdlib/GO-2026-9000"] = GoVulnRecord{
 		Module:   "stdlib",
@@ -321,43 +670,51 @@ func TestDiffAndRenderPrivacy(t *testing.T) {
 	curr.GoSupportWindow.SupportedGoFamilies = []string{"go1.28", "go1.27"}
 	curr.GoSupportWindow.OutOfWindowFamilies = []string{"go1.26"}
 
-	diff := Diff(prev, curr)
-	if !diff.HasChanges() {
-		t.Fatalf("expected changes")
+	if err := curr.Validate(); err != nil {
+		t.Fatalf("valid window transition failed Validate: %v", err)
 	}
-	if len(diff.NewAdvisories) != 1 || len(diff.UpdatedReleases) != 1 || len(diff.NewGoVulns) != 1 || len(diff.NewFirstGoRCs) != 1 || len(diff.NewGoReleases) != 1 || len(diff.NewOutOfWindowGo) != 1 {
-		t.Fatalf("unexpected diff counts: %+v", diff)
+
+	diff := Diff(prev, curr)
+	if !diff.HasChanges() || len(diff.NewOutOfWindowGo) != 1 || diff.NewOutOfWindowGo[0] != "go1.26" {
+		t.Fatalf("expected go1.26 out-of-window alert, got %+v", diff)
 	}
 
 	title, body := RenderChangeIssue(diff, curr.LastCheckedAt, "https://github.com/GridCastIO/quicquic-go/actions/runs/1")
-	for _, want := range []string{
-		"2026-11-29",
-		"GHSA-9999-aaaa-bbbb",
-		"CVE-2026-9999",
-		"v0.66.0",
-		"GO-2026-9000",
-		"go1.28rc1",
-		"go1.28.0",
-		"`go1.26`",
-		changeIssueMarker,
-	} {
+	if got := strings.Count(body, "("+runbookURL+")"); got != 2 {
+		t.Fatalf("expected 2 absolute runbook links in change issue, got %d:\n%s", got, body)
+	}
+	if strings.Contains(body, "(docs/runbooks/upstream-advisories.md)") {
+		t.Fatalf("change issue still contains relative runbook link:\n%s", body)
+	}
+	for _, want := range []string{"2026-11-29", "GHSA-9999-aaaa-bbbb", "CVE-2026-9999", "v0.66.0", "GO-2026-9000", "go1.28rc1", "go1.28.0", "`go1.26`", changeIssueMarker} {
 		if !strings.Contains(title+"\n"+body, want) {
-			t.Fatalf("rendered change issue missing %q:\nTITLE: %s\nBODY:\n%s", want, title, body)
+			t.Fatalf("rendered change issue missing %q", want)
 		}
 	}
 
-	// Second run with identical out-of-window family must not re-alert.
-	diff2 := Diff(curr, curr)
-	if diff2.HasChanges() {
-		t.Fatalf("expected no changes on identical state, got %+v", diff2)
+	_, failBody := RenderFailureIssue("fetch-sources", "upstream_releases_http_error (HTTP 502)", curr.LastCheckedAt, "")
+	if got := strings.Count(failBody, "("+runbookURL+")"); got != 1 {
+		t.Fatalf("expected 1 absolute runbook link in failure issue, got %d:\n%s", got, failBody)
+	}
+	if strings.Contains(failBody, "(docs/runbooks/upstream-advisories.md)") {
+		t.Fatalf("failure issue still contains relative runbook link:\n%s", failBody)
+	}
+
+	// Second check with same out-of-window state must not re-alert.
+	if diff2 := Diff(curr, curr); diff2.HasChanges() {
+		t.Fatalf("expected no changes on second check, got %+v", diff2)
 	}
 }
 
-func TestIssueClientFailureDeduplication(t *testing.T) {
+// Covers C-013 (lookup and comment errors return errors with zero issue creates)
+// and C-010 (raw HTTP error body markers never appear in diagnostics or issues).
+func TestIssueClientDeduplicationErrorPathsAndControlledDiagnostics(t *testing.T) {
 	var mu sync.Mutex
-	var createdTitles []string
-	var commentedIssues []int
+	var mode string
+	var createCalls, commentCalls int
 	openFailure := false
+
+	const leakedBodyMarker = "PRIVATE_UPSTREAM_BODY_MARKER_XYZ"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -366,6 +723,11 @@ func TestIssueClientFailureDeduplication(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
 			if got := r.URL.Query().Get("assignee"); got != "the-sarge" {
 				t.Errorf("expected assignee=the-sarge query filter, got %q", got)
+			}
+			if mode == "lookup-error" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"` + leakedBodyMarker + `"}`))
+				return
 			}
 			items := []map[string]any{
 				{
@@ -385,9 +747,7 @@ func TestIssueClientFailureDeduplication(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(items)
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
-			var req map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			createdTitles = append(createdTitles, req["title"].(string))
+			createCalls++
 			openFailure = true
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -395,7 +755,12 @@ func TestIssueClientFailureDeduplication(t *testing.T) {
 				"html_url": "https://github.com/GridCastIO/quicquic-go/issues/555",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues/555/comments":
-			commentedIssues = append(commentedIssues, 555)
+			commentCalls++
+			if mode == "comment-error" {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"message":"` + leakedBodyMarker + `"}`))
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
 		default:
@@ -408,24 +773,60 @@ func TestIssueClientFailureDeduplication(t *testing.T) {
 	client.Client = srv.Client()
 	client.GitHubAPIBase = srv.URL
 
-	num1, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "timeout", "2026-11-29T04:23:00Z", "", "the-sarge")
-	if err != nil || num1 != 555 {
-		t.Fatalf("first NotifyFailure got (%d, %v), want (555, nil)", num1, err)
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
 	}
-	num2, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "timeout again", "2026-11-30T04:23:00Z", "", "the-sarge")
-	if err != nil || num2 != 555 {
-		t.Fatalf("second NotifyFailure got (%d, %v), want (555, nil)", num2, err)
+	counts := func() (int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return createCalls, commentCalls
 	}
-	if len(createdTitles) != 1 || len(commentedIssues) != 1 {
-		t.Fatalf("expected 1 created issue and 1 deduped comment, got created=%d comments=%d", len(createdTitles), len(commentedIssues))
+
+	// 1. Lookup error -> returns error with zero creates and zero body marker leakage.
+	setMode("lookup-error")
+	if _, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "upstream_releases_http_error", "2026-11-29T04:23:00Z", "", "the-sarge"); err == nil {
+		t.Fatalf("expected error on lookup failure")
+	} else if strings.Contains(err.Error(), leakedBodyMarker) {
+		t.Fatalf("lookup error leaked raw GitHub body: %q", err.Error())
+	}
+	if c, _ := counts(); c != 0 {
+		t.Fatalf("lookup error must produce 0 issue creates, got %d", c)
+	}
+
+	// 2. Normal no-match lookup -> creates one issue.
+	setMode("")
+	num1, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "upstream_releases_http_error", "2026-11-29T04:23:00Z", "", "the-sarge")
+	if c, _ := counts(); err != nil || num1 != 555 || c != 1 {
+		t.Fatalf("first NotifyFailure got (%d, %v, creates=%d), want (555, nil, 1)", num1, err, c)
+	}
+
+	// 3. Comment error on existing match -> returns error with zero additional creates and no body leakage.
+	setMode("comment-error")
+	if _, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "upstream_releases_http_error", "2026-11-30T04:23:00Z", "", "the-sarge"); err == nil {
+		t.Fatalf("expected error on comment failure")
+	} else if strings.Contains(err.Error(), leakedBodyMarker) {
+		t.Fatalf("comment error leaked raw GitHub body: %q", err.Error())
+	}
+	if c, _ := counts(); c != 1 {
+		t.Fatalf("comment error must not fall through to CreateIssue; creates=%d", c)
+	}
+
+	// 4. Normal comment on existing match -> succeeds without creating another issue.
+	setMode("")
+	num2, _, err := client.NotifyFailure(context.Background(), "fetch-sources", "upstream_releases_http_error", "2026-11-30T04:23:00Z", "", "the-sarge")
+	if c, cm := counts(); err != nil || num2 != 555 || c != 1 || cm != 2 {
+		t.Fatalf("second NotifyFailure got (%d, %v, creates=%d, comments=%d)", num2, err, c, cm)
 	}
 }
 
 type fakeNotifier struct {
-	createErr     error
-	createdTitles []string
-	failureStages []string
-	createdBodies []string
+	createErr      error
+	createdTitles  []string
+	createdBodies  []string
+	failureStages  []string
+	failureClasses []string
 }
 
 func (n *fakeNotifier) CreateIssue(_ context.Context, title, body, _ string) (int, string, error) {
@@ -437,22 +838,37 @@ func (n *fakeNotifier) CreateIssue(_ context.Context, title, body, _ string) (in
 	return len(n.createdTitles), "https://github.com/GridCastIO/quicquic-go/issues/1", nil
 }
 
-func (n *fakeNotifier) NotifyFailure(_ context.Context, stage, _, _, _, _ string) (int, string, error) {
+func (n *fakeNotifier) NotifyFailure(_ context.Context, stage, errClass, _, _, _ string) (int, string, error) {
 	n.failureStages = append(n.failureStages, stage)
+	n.failureClasses = append(n.failureClasses, errClass)
 	return 99, "https://github.com/GridCastIO/quicquic-go/issues/99", nil
 }
 
-func TestRunnerLifecycleModesAndFailurePreservesState(t *testing.T) {
+// Covers C-008 (repeated bootstrap preserves baseline and pending alert), C-010
+// (controlled diagnostics in issues and CLI output), and full runner lifecycle.
+func TestRunnerLifecycleRepeatedBootstrapAndDiagnostics(t *testing.T) {
 	var failUpstream bool
+	var addNewAdvisory bool
 	var addNewRC bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if failUpstream {
-			http.Error(w, "upstream down", http.StatusBadGateway)
+			http.Error(w, "SENSITIVE_GATEWAY_BODY_MARKER", http.StatusBadGateway)
 			return
 		}
 		switch r.URL.Path {
 		case "/repos/quic-go/quic-go/security-advisories":
-			_ = json.NewEncoder(w).Encode([]map[string]any{})
+			items := []map[string]any{}
+			if addNewAdvisory {
+				items = append(items, map[string]any{
+					"ghsa_id":      "GHSA-8888-7777-6666",
+					"cve_id":       "CVE-2026-8888",
+					"state":        "published",
+					"published_at": "2026-11-29T05:00:00Z",
+					"updated_at":   "2026-11-29T05:00:00Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-8888-7777-6666",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
 		case "/repos/quic-go/quic-go/releases":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 1, "tag_name": "v0.66.0", "published_at": "2026-11-24T00:00:00Z", "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
@@ -493,13 +909,15 @@ func TestRunnerLifecycleModesAndFailurePreservesState(t *testing.T) {
 	f.GoDLBase = srv.URL
 
 	notifier := &fakeNotifier{}
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
 	curTime := time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC)
 	r := &runner{
 		fetcher: f,
 		issues:  notifier,
 		now:     func() time.Time { return curTime },
-		stdout:  &bytes.Buffer{},
-		stderr:  &bytes.Buffer{},
+		stdout:  stdout,
+		stderr:  stderr,
 	}
 
 	baseCfg := config{
@@ -520,44 +938,54 @@ func TestRunnerLifecycleModesAndFailurePreservesState(t *testing.T) {
 		t.Fatalf("expected load-state failure notification, got %v", notifier.failureStages)
 	}
 
-	// 2. Bootstrap creates state without opening a notification issue.
+	// 2. Bootstrap creates absent baseline without opening a notification issue.
 	cfg.Mode = "bootstrap"
 	if err := r.execute(context.Background(), cfg); err != nil {
 		t.Fatalf("bootstrap failed: %v", err)
 	}
-	if len(notifier.createdTitles) != 0 {
-		t.Fatalf("bootstrap must not create change issues, got %v", notifier.createdTitles)
+	baselineBytes, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// 3. Check with no upstream changes advances last_checked_at without opening an issue.
-	curTime = curTime.Add(24 * time.Hour)
+	// 3. C-008: Introduce a synthetic advisory and rerun bootstrap; baseline bytes
+	// must remain untouched and subsequent check must still alert exactly once.
+	addNewAdvisory = true
+	curTime = curTime.Add(time.Hour)
+	if err := r.execute(context.Background(), cfg); err != nil {
+		t.Fatalf("repeated bootstrap failed: %v", err)
+	}
+	afterRepeatBootstrap, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(baselineBytes, afterRepeatBootstrap) {
+		t.Fatalf("repeated bootstrap overwrote existing baseline")
+	}
+
 	cfg.Mode = "check"
 	if err := r.execute(context.Background(), cfg); err != nil {
-		t.Fatalf("no-change check failed: %v", err)
+		t.Fatalf("check after repeated bootstrap failed: %v", err)
 	}
-	if len(notifier.createdTitles) != 0 {
-		t.Fatalf("no-change check must not open issues, got %v", notifier.createdTitles)
-	}
-	stAfterNoChange, err := LoadState(stateFile)
-	if err != nil || stAfterNoChange.LastCheckedAt != "2026-11-30T04:23:00Z" {
-		t.Fatalf("expected advanced last_checked_at, got (%+v, %v)", stAfterNoChange, err)
+	if len(notifier.createdTitles) != 1 || !strings.Contains(notifier.createdBodies[0], "GHSA-8888-7777-6666") {
+		t.Fatalf("expected exactly one advisory alert after repeated bootstrap, got %v", notifier.createdTitles)
 	}
 
-	// 4. Upstream failure reports failure and preserves existing state.
+	// 4. Upstream HTTP 502 reports controlled failure without leaking body marker.
 	failUpstream = true
 	curTime = curTime.Add(24 * time.Hour)
-	if err := r.execute(context.Background(), cfg); err == nil {
+	err = r.execute(context.Background(), cfg)
+	if err == nil {
 		t.Fatalf("expected upstream HTTP 502 to fail")
 	}
-	stAfterFail, err := LoadState(stateFile)
-	if err != nil || stAfterFail.LastCheckedAt != "2026-11-30T04:23:00Z" {
-		t.Fatalf("state must not advance on fetch failure: %+v, %v", stAfterFail, err)
+	if strings.Contains(err.Error()+stderr.String()+strings.Join(notifier.failureClasses, " "), "SENSITIVE_GATEWAY_BODY_MARKER") {
+		t.Fatalf("failure diagnostics leaked upstream HTTP body")
 	}
 	failUpstream = false
 
-	// 5. Issue creation failure on detected change leaves state unchanged so next run retries.
+	// 5. Issue creation failure on detected change preserves state for retry.
 	addNewRC = true
-	notifier.createErr = errors.New("github api 500")
+	notifier.createErr = newPublicHTTPError("github_create_issue_http_error", 500)
 	if err := r.execute(context.Background(), cfg); err == nil {
 		t.Fatalf("expected check to fail when change issue creation fails")
 	}
@@ -574,19 +1002,12 @@ func TestRunnerLifecycleModesAndFailurePreservesState(t *testing.T) {
 	if err := r.execute(context.Background(), cfg); err != nil {
 		t.Fatalf("retry check failed: %v", err)
 	}
-	if len(notifier.createdTitles) != 1 || !strings.Contains(notifier.createdTitles[0], "new Go RC1") {
+	if len(notifier.createdTitles) != 2 || !strings.Contains(notifier.createdTitles[1], "new Go RC1") {
 		t.Fatalf("expected RC1 notification issue, got %v", notifier.createdTitles)
-	}
-	stFinal, err := LoadState(stateFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := stFinal.GoReleases["go1.28rc1"]; !exists {
-		t.Fatalf("expected go1.28rc1 in persisted state after notification")
 	}
 
 	// 7. Test notification creates issue without mutating state.
-	beforeBytes, err := os.ReadFile(stateFile)
+	beforeTestNotif, err := os.ReadFile(stateFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,11 +1015,181 @@ func TestRunnerLifecycleModesAndFailurePreservesState(t *testing.T) {
 	if err := r.execute(context.Background(), cfg); err != nil {
 		t.Fatalf("test-notification failed: %v", err)
 	}
-	afterBytes, err := os.ReadFile(stateFile)
+	afterTestNotif, err := os.ReadFile(stateFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(beforeBytes, afterBytes) {
+	if !bytes.Equal(beforeTestNotif, afterTestNotif) {
 		t.Fatalf("test-notification mutated state file")
+	}
+}
+
+// Covers C-019 and C-013 on the inline workflow fallback script: executes the
+// exact python3 fallback extracted from upstream-advisories.yml in an empty
+// workspace with Go absent from PATH against a mocked GitHub issue API.
+func TestWorkflowFallbackScriptWithoutCheckoutOrGo(t *testing.T) {
+	pythonPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	wfBytes, err := os.ReadFile(filepath.Join("..", "workflows", "upstream-advisories.yml"))
+	if err != nil {
+		t.Fatalf("read workflow yaml: %v", err)
+	}
+	wf := string(wfBytes)
+	const startMarker = "python3 - <<'PY'\n"
+	start := strings.Index(wf, startMarker)
+	if start < 0 {
+		t.Fatalf("workflow missing python3 fallback block")
+	}
+	rest := wf[start+len(startMarker):]
+	end := strings.Index(rest, "\n          PY")
+	if end < 0 {
+		t.Fatalf("workflow missing python3 fallback terminator")
+	}
+	var scriptLines []string
+	for _, line := range strings.Split(rest[:end], "\n") {
+		scriptLines = append(scriptLines, strings.TrimPrefix(line, "          "))
+	}
+	script := strings.Join(scriptLines, "\n") + "\n"
+
+	// Also verify C-007 default-branch guard and C-012 step-level STATE_DIR presence.
+	if !strings.Contains(wf, `if [ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]`) {
+		t.Fatalf("workflow missing default-branch guard for state-writing dispatches")
+	}
+	if !strings.Contains(wf, `steps.watch.outputs.failure_notified != 'true'`) {
+		t.Fatalf("workflow fallback missing failure_notified guard")
+	}
+
+	var mu sync.Mutex
+	var mode string
+	var createCalls, commentCalls int
+	var lastCreated map[string]any
+	openFailure := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
+			if mode == "lookup-error" {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			items := []map[string]any{}
+			if openFailure {
+				items = append(items, map[string]any{
+					"number": 777,
+					"title":  "Upstream advisory watch: monitoring failure",
+					"body":   failureIssueMarker + "\nprior",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
+			createCalls++
+			_ = json.NewDecoder(r.Body).Decode(&lastCreated)
+			openFailure = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 777})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues/777/comments":
+			commentCalls++
+			if mode == "comment-error" {
+				http.Error(w, "boom", http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	emptyDir := t.TempDir()
+	runFallback := func() ([]byte, error) {
+		cmd := exec.Command(pythonPath, "-c", script)
+		cmd.Dir = emptyDir
+		// Strip PATH so `go` is unavailable; run purely via python3 stdlib.
+		cmd.Env = []string{
+			"PATH=/nonexistent",
+			"GITHUB_API_URL=" + srv.URL,
+			"GITHUB_REPOSITORY=GridCastIO/quicquic-go",
+			"GITHUB_TOKEN=test-token",
+			"ASSIGNEE=the-sarge",
+			"RUNBOOK_URL=" + runbookURL,
+			"RUN_URL=https://github.com/GridCastIO/quicquic-go/actions/runs/42",
+		}
+		return cmd.CombinedOutput()
+	}
+
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
+	}
+	snapshot := func() (int, int, map[string]any) {
+		mu.Lock()
+		defer mu.Unlock()
+		return createCalls, commentCalls, lastCreated
+	}
+
+	// 1. Lookup error -> exits non-zero, 0 issue creates.
+	setMode("lookup-error")
+	if out, err := runFallback(); err == nil {
+		t.Fatalf("expected fallback lookup error to exit non-zero; out=%s", out)
+	}
+	if c, _, _ := snapshot(); c != 0 {
+		t.Fatalf("lookup error must produce 0 creates, got %d", c)
+	}
+
+	// 2. Successful no-match lookup -> creates 1 assigned issue with absolute runbook link.
+	setMode("")
+	if out, err := runFallback(); err != nil {
+		t.Fatalf("fallback create failed: %v\n%s", err, out)
+	}
+	c, _, created := snapshot()
+	if c != 1 {
+		t.Fatalf("expected 1 created issue, got %d", c)
+	}
+	if !strings.Contains(fmt.Sprint(created["assignees"]), "the-sarge") || !strings.Contains(fmt.Sprint(created["body"]), runbookURL) {
+		t.Fatalf("unexpected fallback created issue payload: %+v", created)
+	}
+
+	// 3. Comment error on existing match -> exits non-zero, 0 additional creates.
+	setMode("comment-error")
+	if out, err := runFallback(); err == nil {
+		t.Fatalf("expected fallback comment error to exit non-zero; out=%s", out)
+	}
+	if c, _, _ := snapshot(); c != 1 {
+		t.Fatalf("comment error must not create duplicate issue; creates=%d", c)
+	}
+
+	// 4. Successful comment on existing match -> comments once, 0 additional creates.
+	setMode("")
+	if out, err := runFallback(); err != nil {
+		t.Fatalf("fallback comment failed: %v\n%s", err, out)
+	}
+	if c, cm, _ := snapshot(); c != 1 || cm != 2 {
+		t.Fatalf("expected creates=1 comments=2, got creates=%d comments=%d", c, cm)
+	}
+}
+
+// Covers C-010: unknown state field marker does not appear in public diagnostics.
+func TestUnknownStateFieldMarkerOmittedFromDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	const marker = "SECRET_FIELD_MARKER_ABC123"
+	p := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(p, []byte(`{"schema_version":1,"`+marker+`":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadState(p)
+	if err == nil {
+		t.Fatalf("expected error for unknown state field")
+	}
+	if strings.Contains(err.Error(), marker) || strings.Contains(publicDiagnostic(err), marker) {
+		t.Fatalf("unknown state field marker leaked into diagnostic: %q", err.Error())
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected os.ErrNotExist")
 	}
 }

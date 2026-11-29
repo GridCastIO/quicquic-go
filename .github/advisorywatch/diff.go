@@ -10,6 +10,7 @@ const (
 	failureIssueMarker = "<!-- upstream-advisory-watch:failure -->"
 	testIssueMarker    = "<!-- upstream-advisory-watch:test -->"
 	changeIssueMarker  = "<!-- upstream-advisory-watch:change -->"
+	runbookURL         = "https://github.com/GridCastIO/quicquic-go/blob/main/docs/runbooks/upstream-advisories.md"
 )
 
 // DiffResult summarizes all new or changed public items between two watch snapshots.
@@ -148,7 +149,7 @@ func RenderChangeIssue(d *DiffResult, checkedAt, runURL string) (string, string)
 
 	var b strings.Builder
 	b.WriteString(changeIssueMarker + "\n\n")
-	b.WriteString("Automated daily check under [`docs/runbooks/upstream-advisories.md`](docs/runbooks/upstream-advisories.md) detected public upstream changes requiring assessment. This issue contains only public identifiers and links; keep any unpublished vulnerability analysis private.\n\n")
+	fmt.Fprintf(&b, "Automated daily check under [`docs/runbooks/upstream-advisories.md`](%s) detected public upstream changes requiring assessment. This issue contains only public identifiers and links; keep any unpublished vulnerability analysis private.\n\n", runbookURL)
 
 	if len(d.NewAdvisories) > 0 || len(d.UpdatedAdvisories) > 0 {
 		b.WriteString("## Upstream `quic-go` security advisories\n\n")
@@ -207,7 +208,7 @@ func RenderChangeIssue(d *DiffResult, checkedAt, runURL string) (string, string)
 	}
 
 	b.WriteString("## Next steps\n\n")
-	b.WriteString("- Assess applicability against current `GridCastIO/quicquic-go` code per [`docs/runbooks/upstream-advisories.md`](docs/runbooks/upstream-advisories.md).\n")
+	fmt.Fprintf(&b, "- Assess applicability against current `GridCastIO/quicquic-go` code per [`docs/runbooks/upstream-advisories.md`](%s).\n", runbookURL)
 	if runURL != "" {
 		fmt.Fprintf(&b, "- Workflow run: %s\n", runURL)
 	}
@@ -239,26 +240,26 @@ func writeGoVulnBullet(b *strings.Builder, status string, v GoVulnRecord) {
 }
 
 // RenderFailureIssue formats a public-safe monitoring-failure notification.
-func RenderFailureIssue(stage, errSummary, checkedAt, runURL string) (string, string) {
+func RenderFailureIssue(stage, errClass, checkedAt, runURL string) (string, string) {
 	title := "Upstream advisory watch: monitoring failure"
 	var b strings.Builder
 	b.WriteString(failureIssueMarker + "\n\n")
-	fmt.Fprintf(&b, "The daily upstream-advisory monitoring workflow failed during `%s` at `%s`.\n\n", stage, checkedAt)
-	fmt.Fprintf(&b, "- **Error:** `%s`\n", sanitizeSingleLine(errSummary))
+	fmt.Fprintf(&b, "The daily upstream-advisory monitoring workflow failed during `%s` at `%s`.\n\n", sanitizeSingleLine(stage), checkedAt)
+	fmt.Fprintf(&b, "- **Diagnostic:** `%s`\n", sanitizeSingleLine(errClass))
 	if runURL != "" {
 		fmt.Fprintf(&b, "- **Workflow run:** %s\n", runURL)
 	}
-	b.WriteString("- **Runbook:** [`docs/runbooks/upstream-advisories.md`](docs/runbooks/upstream-advisories.md)\n")
+	fmt.Fprintf(&b, "- **Runbook:** [`docs/runbooks/upstream-advisories.md`](%s)\n", runbookURL)
 	b.WriteString("\nWatch state was not advanced past this failure. Investigate the run log and restore monitoring.\n")
 	return title, b.String()
 }
 
 // RenderFailureComment formats an update comment appended to an already-open
 // monitoring-failure issue so multi-day outages do not create duplicate issues.
-func RenderFailureComment(stage, errSummary, checkedAt, runURL string) string {
+func RenderFailureComment(stage, errClass, checkedAt, runURL string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Monitoring failure persisted during `%s` at `%s`.\n\n", stage, checkedAt)
-	fmt.Fprintf(&b, "- **Error:** `%s`\n", sanitizeSingleLine(errSummary))
+	fmt.Fprintf(&b, "Monitoring failure persisted during `%s` at `%s`.\n\n", sanitizeSingleLine(stage), checkedAt)
+	fmt.Fprintf(&b, "- **Diagnostic:** `%s`\n", sanitizeSingleLine(errClass))
 	if runURL != "" {
 		fmt.Fprintf(&b, "- **Workflow run:** %s\n", runURL)
 	}
@@ -284,8 +285,8 @@ func sanitizeSingleLine(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "`", "'")
 	s = strings.TrimSpace(s)
-	if len(s) > 400 {
-		s = s[:400] + "..."
+	if len(s) > 200 {
+		s = s[:200] + "..."
 	}
 	return s
 }

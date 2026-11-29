@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,10 +85,10 @@ func (f *Fetcher) httpClient() *http.Client {
 	return &http.Client{Timeout: 30 * time.Second}
 }
 
-func (f *Fetcher) getJSON(ctx context.Context, targetURL string, useGitHubHeaders bool, out any) (http.Header, error) {
+func (f *Fetcher) getJSON(ctx context.Context, sourceClass, targetURL string, useGitHubHeaders bool, out any) (http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build request %s: %w", targetURL, err)
+		return nil, newPublicError(sourceClass+"_request_build_failed", err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 	if useGitHubHeaders {
@@ -104,24 +103,24 @@ func (f *Fetcher) getJSON(ctx context.Context, targetURL string, useGitHubHeader
 
 	resp, err := f.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", targetURL, err)
+		return nil, newPublicError(sourceClass+"_http_request_failed", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned HTTP %d", targetURL, resp.StatusCode)
+		return nil, newPublicHTTPError(sourceClass+"_http_error", resp.StatusCode)
 	}
 
 	limit := f.maxBodyBytes()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response from %s: %w", targetURL, err)
+		return nil, newPublicError(sourceClass+"_read_failed", err)
 	}
 	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response from %s exceeded %d bytes", targetURL, limit)
+		return nil, newPublicError(sourceClass+"_response_too_large", nil)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return nil, fmt.Errorf("decode JSON from %s: %w", targetURL, err)
+		return nil, newPublicError(sourceClass+"_invalid_json", err)
 	}
 	return resp.Header, nil
 }
@@ -172,49 +171,67 @@ func (f *Fetcher) FetchSnapshot(ctx context.Context, now time.Time, goModPath st
 type githubAdvisoryResponse struct {
 	GHSAID      string `json:"ghsa_id"`
 	CVEID       string `json:"cve_id"`
+	State       string `json:"state"`
 	PublishedAt string `json:"published_at"`
 	UpdatedAt   string `json:"updated_at"`
 	HTMLURL     string `json:"html_url"`
 }
 
-// FetchUpstreamAdvisories fetches all published security advisories for the upstream repository.
+// FetchUpstreamAdvisories fetches only affirmatively published security
+// advisories for the upstream repository.
 func (f *Fetcher) FetchUpstreamAdvisories(ctx context.Context) (map[string]AdvisoryRecord, error) {
 	base := strings.TrimRight(f.GitHubAPIBase, "/")
-	nextURL := fmt.Sprintf("%s/repos/%s/%s/security-advisories?per_page=100", base, url.PathEscape(f.UpstreamOwner), url.PathEscape(f.UpstreamRepo))
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/security-advisories?state=published&per_page=100",
+		base, url.PathEscape(f.UpstreamOwner), url.PathEscape(f.UpstreamRepo))
 	result := make(map[string]AdvisoryRecord)
 
 	for page := 0; nextURL != ""; page++ {
 		if page >= f.maxPages() {
-			return nil, fmt.Errorf("advisorywatch: upstream advisories pagination exceeded %d pages", f.maxPages())
+			return nil, newPublicError("upstream_advisories_pagination_limit", nil)
 		}
 		var items []githubAdvisoryResponse
-		hdr, err := f.getJSON(ctx, nextURL, true, &items)
+		hdr, err := f.getJSON(ctx, "upstream_advisories", nextURL, true, &items)
 		if err != nil {
-			return nil, fmt.Errorf("upstream advisories: %w", err)
+			return nil, err
+		}
+		if items == nil {
+			return nil, newPublicError("upstream_advisories_null_page", nil)
 		}
 		for _, item := range items {
+			// Require affirmative publication before reading or retaining any field.
+			if strings.TrimSpace(item.State) != "published" || !isValidRFC3339(strings.TrimSpace(item.PublishedAt)) {
+				return nil, newPublicError("upstream_advisories_not_published", nil)
+			}
 			id := strings.TrimSpace(item.GHSAID)
 			if id == "" {
-				return nil, errors.New("upstream advisories: entry missing ghsa_id")
+				return nil, newPublicError("upstream_advisories_missing_id", nil)
+			}
+			publishedAt := strings.TrimSpace(item.PublishedAt)
+			updatedAt := strings.TrimSpace(item.UpdatedAt)
+			if updatedAt == "" {
+				updatedAt = publishedAt
+			}
+			if !isValidRFC3339(updatedAt) {
+				return nil, newPublicError("upstream_advisories_invalid_timestamp", nil)
 			}
 			htmlURL := strings.TrimSpace(item.HTMLURL)
 			if htmlURL == "" {
 				htmlURL = fmt.Sprintf("https://github.com/%s/%s/security/advisories/%s", f.UpstreamOwner, f.UpstreamRepo, id)
 			}
 			if !isPublicHTTPSURL(htmlURL) {
-				return nil, fmt.Errorf("upstream advisories: invalid html_url for %s", id)
+				return nil, newPublicError("upstream_advisories_invalid_url", nil)
 			}
 			result[id] = AdvisoryRecord{
 				GHSAID:      id,
 				CVEID:       strings.TrimSpace(item.CVEID),
-				PublishedAt: strings.TrimSpace(item.PublishedAt),
-				UpdatedAt:   strings.TrimSpace(item.UpdatedAt),
+				PublishedAt: publishedAt,
+				UpdatedAt:   updatedAt,
 				HTMLURL:     htmlURL,
 			}
 		}
 		next, err := parseSameOriginNextLink(base, hdr.Get("Link"))
 		if err != nil {
-			return nil, fmt.Errorf("upstream advisories: %w", err)
+			return nil, newPublicError("upstream_advisories_invalid_link", err)
 		}
 		nextURL = next
 	}
@@ -239,12 +256,15 @@ func (f *Fetcher) FetchUpstreamReleases(ctx context.Context) (map[string]Release
 
 	for page := 0; nextURL != ""; page++ {
 		if page >= f.maxPages() {
-			return nil, fmt.Errorf("advisorywatch: upstream releases pagination exceeded %d pages", f.maxPages())
+			return nil, newPublicError("upstream_releases_pagination_limit", nil)
 		}
 		var items []githubReleaseResponse
-		hdr, err := f.getJSON(ctx, nextURL, true, &items)
+		hdr, err := f.getJSON(ctx, "upstream_releases", nextURL, true, &items)
 		if err != nil {
-			return nil, fmt.Errorf("upstream releases: %w", err)
+			return nil, err
+		}
+		if items == nil {
+			return nil, newPublicError("upstream_releases_null_page", nil)
 		}
 		for _, item := range items {
 			if item.Draft {
@@ -252,21 +272,25 @@ func (f *Fetcher) FetchUpstreamReleases(ctx context.Context) (map[string]Release
 			}
 			tag := strings.TrimSpace(item.TagName)
 			if item.ID <= 0 || tag == "" {
-				return nil, errors.New("upstream releases: entry missing id or tag_name")
+				return nil, newPublicError("upstream_releases_invalid_entry", nil)
+			}
+			publishedAt := strings.TrimSpace(item.PublishedAt)
+			if publishedAt != "" && !isValidRFC3339(publishedAt) {
+				return nil, newPublicError("upstream_releases_invalid_timestamp", nil)
 			}
 			htmlURL := strings.TrimSpace(item.HTMLURL)
 			if htmlURL == "" {
 				htmlURL = fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", f.UpstreamOwner, f.UpstreamRepo, url.PathEscape(tag))
 			}
 			if !isPublicHTTPSURL(htmlURL) {
-				return nil, fmt.Errorf("upstream releases: invalid html_url for %s", tag)
+				return nil, newPublicError("upstream_releases_invalid_url", nil)
 			}
 			sum := sha256.Sum256([]byte(item.Body))
 			key := strconv.FormatInt(item.ID, 10)
 			result[key] = ReleaseRecord{
 				ID:          item.ID,
 				TagName:     tag,
-				PublishedAt: strings.TrimSpace(item.PublishedAt),
+				PublishedAt: publishedAt,
 				Prerelease:  item.Prerelease,
 				BodySHA256:  hex.EncodeToString(sum[:]),
 				HTMLURL:     htmlURL,
@@ -274,12 +298,12 @@ func (f *Fetcher) FetchUpstreamReleases(ctx context.Context) (map[string]Release
 		}
 		next, err := parseSameOriginNextLink(base, hdr.Get("Link"))
 		if err != nil {
-			return nil, fmt.Errorf("upstream releases: %w", err)
+			return nil, newPublicError("upstream_releases_invalid_link", err)
 		}
 		nextURL = next
 	}
 	if len(result) == 0 {
-		return nil, errors.New("upstream releases: feed returned zero published releases")
+		return nil, newPublicError("upstream_releases_empty", nil)
 	}
 	return result, nil
 }
@@ -298,8 +322,11 @@ func (f *Fetcher) FetchGoVulnEntries(ctx context.Context) (map[string]GoVulnReco
 	base := strings.TrimRight(f.GoVulnBase, "/")
 	targetURL := base + "/index/modules.json"
 	var modules []vulnModuleEntry
-	if _, err := f.getJSON(ctx, targetURL, false, &modules); err != nil {
-		return nil, fmt.Errorf("go vuln database: %w", err)
+	if _, err := f.getJSON(ctx, "go_vuln_db", targetURL, false, &modules); err != nil {
+		return nil, err
+	}
+	if modules == nil {
+		return nil, newPublicError("go_vuln_db_null_index", nil)
 	}
 
 	watched := make(map[string]bool, len(f.WatchedModules))
@@ -312,12 +339,15 @@ func (f *Fetcher) FetchGoVulnEntries(ctx context.Context) (map[string]GoVulnReco
 		if _, ok := watched[mod.Path]; !ok {
 			continue
 		}
+		if mod.Vulns == nil {
+			return nil, newPublicError("go_vuln_db_null_vulns", nil)
+		}
 		watched[mod.Path] = true
 		for _, v := range mod.Vulns {
 			id := strings.TrimSpace(v.ID)
 			modTime := strings.TrimSpace(v.Modified)
-			if id == "" || modTime == "" {
-				return nil, fmt.Errorf("go vuln database: entry in %s missing id or modified", mod.Path)
+			if id == "" || !isValidRFC3339(modTime) {
+				return nil, newPublicError("go_vuln_db_invalid_entry", nil)
 			}
 			key := mod.Path + "/" + id
 			result[key] = GoVulnRecord{
@@ -331,7 +361,7 @@ func (f *Fetcher) FetchGoVulnEntries(ctx context.Context) (map[string]GoVulnReco
 
 	for _, modPath := range f.WatchedModules {
 		if !watched[modPath] {
-			return nil, fmt.Errorf("go vuln database: watched module %q absent from index", modPath)
+			return nil, newPublicError("go_vuln_db_missing_watched_module", nil)
 		}
 	}
 	return result, nil
@@ -348,8 +378,11 @@ func (f *Fetcher) FetchGoReleases(ctx context.Context) (map[string]GoReleaseReco
 	base := strings.TrimRight(f.GoDLBase, "/")
 	targetURL := base + "/dl/?mode=json&include=all"
 	var items []goDLReleaseResponse
-	if _, err := f.getJSON(ctx, targetURL, false, &items); err != nil {
-		return nil, nil, fmt.Errorf("go releases: %w", err)
+	if _, err := f.getJSON(ctx, "go_releases", targetURL, false, &items); err != nil {
+		return nil, nil, err
+	}
+	if items == nil {
+		return nil, nil, newPublicError("go_releases_null_feed", nil)
 	}
 
 	result := make(map[string]GoReleaseRecord)
@@ -373,7 +406,7 @@ func (f *Fetcher) FetchGoReleases(ctx context.Context) (map[string]GoReleaseReco
 		}
 	}
 	if len(stableMinors) < 2 {
-		return nil, nil, fmt.Errorf("go releases: expected at least 2 stable Go 1.x families, found %d", len(stableMinors))
+		return nil, nil, newPublicError("go_releases_insufficient_stable_families", nil)
 	}
 
 	minors := make([]int, 0, len(stableMinors))
@@ -418,7 +451,6 @@ func parseGoVersion(v string) (parsedGoVersion, bool) {
 	for _, kind := range []string{"rc", "beta"} {
 		if idx := strings.Index(afterMajor, kind); idx > 0 {
 			minorPart := afterMajor[:idx]
-			// Handle optional ".0" before rc/beta (e.g. "1.27.0rc1" if ever emitted)
 			minorPart = strings.TrimSuffix(minorPart, ".0")
 			minor, err1 := strconv.Atoi(minorPart)
 			preNum, err2 := strconv.Atoi(afterMajor[idx+len(kind):])
@@ -452,7 +484,7 @@ func parseGoVersion(v string) (parsedGoVersion, bool) {
 func ReadRepoGoFamilies(goModPath string) ([]string, error) {
 	f, err := os.Open(goModPath)
 	if err != nil {
-		return nil, fmt.Errorf("advisorywatch: open %s: %w", goModPath, err)
+		return nil, newPublicError("go_mod_unreadable", err)
 	}
 	defer f.Close()
 
@@ -481,16 +513,16 @@ func ReadRepoGoFamilies(goModPath string) ([]string, error) {
 		}
 		parsed, ok := parseGoVersion(ver)
 		if !ok || parsed.major != 1 {
-			return nil, fmt.Errorf("advisorywatch: unrecognized Go version %q in %s", fields[1], goModPath)
+			return nil, newPublicError("go_mod_invalid_version", nil)
 		}
 		fam := fmt.Sprintf("go1.%d", parsed.minor)
 		seen[fam] = struct{}{}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("advisorywatch: scan %s: %w", goModPath, err)
+		return nil, newPublicError("go_mod_read_failed", err)
 	}
 	if len(seen) == 0 {
-		return nil, fmt.Errorf("advisorywatch: no go or toolchain directive found in %s", goModPath)
+		return nil, newPublicError("go_mod_missing_go_directive", nil)
 	}
 
 	families := make([]string, 0, len(seen))
@@ -547,7 +579,7 @@ func parseSameOriginNextLink(baseURL, linkHeader string) (string, error) {
 	}
 	baseParsed, err := url.Parse(baseURL)
 	if err != nil {
-		return "", fmt.Errorf("invalid base URL %q: %w", baseURL, err)
+		return "", newPublicError("invalid_base_url", err)
 	}
 	for _, part := range strings.Split(linkHeader, ",") {
 		segments := strings.Split(strings.TrimSpace(part), ";")
@@ -571,10 +603,10 @@ func parseSameOriginNextLink(baseURL, linkHeader string) (string, error) {
 		nextStr := strings.TrimSuffix(strings.TrimPrefix(rawTarget, "<"), ">")
 		nextParsed, err := url.Parse(nextStr)
 		if err != nil {
-			return "", fmt.Errorf("invalid Link next URL %q: %w", nextStr, err)
+			return "", newPublicError("invalid_link_url", err)
 		}
 		if nextParsed.Scheme != baseParsed.Scheme || !strings.EqualFold(nextParsed.Host, baseParsed.Host) {
-			return "", fmt.Errorf("refusing cross-origin Link next URL %q (base %q)", nextStr, baseURL)
+			return "", newPublicError("cross_origin_link_rejected", nil)
 		}
 		return nextStr, nil
 	}
