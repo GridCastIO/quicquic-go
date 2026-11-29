@@ -65,19 +65,17 @@ Then read the fixed code at the candidate, find existing regression tests, and s
 
 ## Monitoring runner
 
-On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step ([#1109 decision receipt](https://github.com/the-sarge/quic-go-fast/issues/1109#issuecomment-6940490276)): a daily GitHub Actions scheduled workflow beside the existing `govulncheck` workflow. It does not exist yet. It is built and enabled at the final repository home as a follow-up after [#1111](https://github.com/the-sarge/quic-go-fast/issues/1111), under the ordinary review process. Its design:
+On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step ([#1109 decision receipt](https://github.com/the-sarge/quic-go-fast/issues/1109#issuecomment-6940490276)): a daily GitHub Actions scheduled workflow beside the existing `govulncheck` workflow. It is implemented in [`.github/workflows/upstream-advisories.yml`](../../.github/workflows/upstream-advisories.yml) and [`.github/advisorywatch/`](../../.github/advisorywatch/) under [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
 
-- **Sources.** Upstream quic-go's published security advisories and release notes, Go security announcements, and the release history, to detect the first release candidate of each new Go release.
-- **Durable watch state.** For each source, the identifiers last seen and their last-modified markers, persisted between runs. Only a new or changed item notifies. A missing or unreadable state is reported as a monitoring failure, not treated as "nothing new".
-- **Notification.** A GitHub issue in this repository, assigned to Josh, carrying only public identifiers and links. No routine no-change issues.
-- **Failure notification.** When a source cannot be read, the state cannot be loaded or saved, or the run fails, the workflow notifies Josh the same way.
+- **Sources.** Upstream `quic-go` published security advisories and published releases (GitHub REST API), Go Vulnerability Database entries (`vuln.go.dev/index/modules.json`) for `github.com/quic-go/quic-go`, `stdlib`, and `toolchain`, and Go release history (`go.dev/dl/?mode=json&include=all`) to detect new releases, the first release candidate (`go1.Xrc1`) of each new Go release, and any `go.mod`-declared Go family leaving Go's two-release security-support window.
+- **Durable watch state.** A canonical `state.json` persisted on the dedicated orphan branch `state/upstream-advisory-watch` with `concurrency` serialization. Only new or changed public items notify. In `check` mode, a missing, unreadable, or schema-invalid state is reported as a monitoring failure, not treated as "nothing new". One-time initialization uses manual `workflow_dispatch` with `mode: bootstrap`.
+- **Notification.** A GitHub issue in this repository, assigned to `the-sarge`, carrying only public identifiers and links. No routine no-change issues.
+- **Failure notification.** When a source cannot be read, the state cannot be loaded or saved, or a workflow step fails, the workflow notifies `the-sarge` via an open monitoring-failure issue (commenting on an existing open failure issue to avoid duplicate spam) and exits non-zero without advancing state past the failure.
 - **Privacy.** Unpublished vulnerability details never enter the workflow, its state, its logs or its issues.
 
-Enablement checks after the workflow is built:
+Post-merge enablement checks to record on [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
 
 1. the schedule is active;
 2. a recent scheduled run succeeded;
 3. the watch state advanced across runs;
-4. a test notification reached Josh.
-
-Record these checks where the follow-up is tracked.
+4. a test notification (`workflow_dispatch` with `mode: test-notification`) reached Josh.

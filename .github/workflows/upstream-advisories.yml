@@ -1,0 +1,295 @@
+name: Upstream advisories
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Watch execution mode"
+        required: true
+        default: check
+        type: choice
+        options:
+          - check
+          - bootstrap
+          - test-notification
+
+permissions: read-all
+
+concurrency:
+  group: upstream-advisory-watch
+  cancel-in-progress: false
+
+# Keep every command on the toolchain installed by setup-go.
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  upstream-advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    env:
+      WATCH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'check' }}
+      STATE_BRANCH: state/upstream-advisory-watch
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Enforce default branch for state-writing dispatches
+        id: branch_guard
+        if: ${{ github.event_name == 'workflow_dispatch' && env.WATCH_MODE != 'test-notification' }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "branch_rejected=true" >> "$GITHUB_OUTPUT"
+            echo "Mode ${WATCH_MODE} may only run from refs/heads/${DEFAULT_BRANCH} (got ${GITHUB_REF})." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+          check-latest: false
+      - name: Verify selected Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          test "$(go env GOTOOLCHAIN)" = local
+          test "$(go env GOVERSION)" = "go1.27.4"
+      - name: Prepare durable watch state checkout
+        id: state_checkout
+        if: ${{ env.WATCH_MODE != 'test-notification' }}
+        env:
+          STATE_DIR: ${{ runner.temp }}/advisory-watch-state
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$STATE_DIR"
+          mkdir -p "$STATE_DIR"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          REMOTE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+
+          set +e
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "$REMOTE_URL" "refs/heads/${STATE_BRANCH}" >/dev/null
+          rc=$?
+          set -e
+
+          if [ "$rc" -eq 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
+            git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
+            git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+              -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+              fetch --no-tags --depth=1 origin "refs/heads/${STATE_BRANCH}"
+            git -C "$STATE_DIR" checkout -q -B "$STATE_BRANCH" FETCH_HEAD
+          elif [ "$rc" -eq 2 ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            if [ "$WATCH_MODE" = "bootstrap" ]; then
+              git -C "$STATE_DIR" init -q -b "$STATE_BRANCH"
+              git -C "$STATE_DIR" remote add origin "$REMOTE_URL"
+            else
+              echo "Watch state branch ${STATE_BRANCH} does not exist; letting advisorywatch report missing state."
+            fi
+          else
+            echo "Failed to query remote watch state branch (exit code ${rc})." >&2
+            exit "$rc"
+          fi
+      - name: Run upstream advisory watch
+        id: watch
+        env:
+          STATE_DIR: ${{ runner.temp }}/advisory-watch-state
+          STATE_BRANCH_EXISTS: ${{ steps.state_checkout.outputs.exists == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./.github/advisorywatch \
+            -mode "$WATCH_MODE" \
+            -state-file "${STATE_DIR}/state.json" \
+            -state-branch-exists="${STATE_BRANCH_EXISTS}" \
+            -go-mod go.mod \
+            -repo "$GITHUB_REPOSITORY" \
+            -assignee the-sarge
+      - name: Persist updated watch state
+        if: ${{ success() && env.WATCH_MODE != 'test-notification' }}
+        env:
+          STATE_DIR: ${{ runner.temp }}/advisory-watch-state
+        shell: bash
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -C "$STATE_DIR" config user.name "github-actions[bot]"
+          git -C "$STATE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STATE_DIR" add state.json
+          if git -C "$STATE_DIR" diff --cached --quiet; then
+            echo "No watch state diff to commit."
+            exit 0
+          fi
+          git -C "$STATE_DIR" commit -q -m "chore(advisory-watch): update watch state (${WATCH_MODE})"
+          git -C "$STATE_DIR" -c "http.${GITHUB_SERVER_URL}/.extraheader=" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=${AUTH_HEADER}" \
+            push origin "HEAD:refs/heads/${STATE_BRANCH}"
+      - name: Notify on unhandled workflow failure
+        if: ${{ failure() && steps.watch.outputs.failure_notified != 'true' && steps.branch_guard.outputs.branch_rejected != 'true' }}
+        env:
+          ASSIGNEE: the-sarge
+          RUNBOOK_URL: https://github.com/GridCastIO/quicquic-go/blob/main/docs/runbooks/upstream-advisories.md
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          MARKER = "<!-- upstream-advisory-watch:failure -->"
+          TITLE = "Upstream advisory watch: monitoring failure"
+          api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"].strip()
+          token = os.environ["GITHUB_TOKEN"].strip()
+          assignee = os.environ.get("ASSIGNEE", "the-sarge").strip()
+          runbook = os.environ["RUNBOOK_URL"].strip()
+          run_url = os.environ.get("RUN_URL", "").strip()
+          checked_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          owner, name = repo.split("/", 1)
+          base_parsed = urllib.parse.urlparse(api_base)
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "User-Agent": "quicquic-go-advisorywatch-fallback/1",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          class ControlledError(RuntimeError):
+              pass
+
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise ControlledError("github_redirect_rejected")
+
+          opener = urllib.request.build_opener(NoRedirectHandler())
+
+          MAX_RESPONSE_BYTES = 4 << 20
+
+          def request_json(method, url, payload, want_status):
+              data = None
+              req_headers = dict(headers)
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  req_headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      body = resp.read(MAX_RESPONSE_BYTES + 1)
+                      if len(body) > MAX_RESPONSE_BYTES:
+                          raise ControlledError("github_response_too_large")
+                      if resp.status != want_status:
+                          raise ControlledError(f"github_http_error (HTTP {resp.status})")
+                      try:
+                          parsed = json.loads(body.decode("utf-8"))
+                      except Exception:
+                          raise ControlledError("github_invalid_json") from None
+                      return resp.headers, parsed
+              except ControlledError:
+                  raise
+              except urllib.error.HTTPError as exc:
+                  raise ControlledError(f"github_http_error (HTTP {exc.code})") from None
+              except Exception:
+                  raise ControlledError("github_transport_error") from None
+
+          def next_same_origin_link(link_hdr):
+              if not link_hdr:
+                  return ""
+              for part in link_hdr.split(","):
+                  segs = [s.strip() for s in part.split(";")]
+                  if len(segs) < 2 or not (segs[0].startswith("<") and segs[0].endswith(">")):
+                      continue
+                  if 'rel="next"' not in segs[1:]:
+                      continue
+                  nxt = segs[0][1:-1]
+                  p = urllib.parse.urlparse(nxt)
+                  if p.scheme != base_parsed.scheme or p.netloc.lower() != base_parsed.netloc.lower():
+                      raise ControlledError("cross_origin_link_rejected")
+                  return nxt
+              return ""
+
+          def main():
+              q = urllib.parse.urlencode({"state": "open", "per_page": "100", "assignee": assignee})
+              next_url = f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues?{q}"
+              matched_number = None
+              pages = 0
+              while next_url:
+                  if pages >= 10:
+                      raise ControlledError("github_list_issues_pagination_limit")
+                  pages += 1
+                  hdrs, items = request_json("GET", next_url, None, 200)
+                  if not isinstance(items, list):
+                      raise ControlledError("github_list_issues_invalid_page")
+                  for item in items:
+                      if item.get("pull_request") is not None:
+                          continue
+                      if item.get("title") == TITLE and MARKER in (item.get("body") or ""):
+                          matched_number = item["number"]
+                          break
+                  if matched_number is not None:
+                      break
+                  next_url = next_same_origin_link(hdrs.get("Link", ""))
+
+              if matched_number is not None:
+                  comment = (
+                      f"Monitoring failure persisted during `workflow` at `{checked_at}`.\n\n"
+                      f"- **Diagnostic:** `workflow_step_failed`\n"
+                  )
+                  if run_url:
+                      comment += f"- **Workflow run:** {run_url}\n"
+                  request_json(
+                      "POST",
+                      f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues/{matched_number}/comments",
+                      {"body": comment},
+                      201,
+                  )
+                  print(f"commented on open failure issue #{matched_number}")
+              else:
+                  body = (
+                      f"{MARKER}\n\n"
+                      f"The daily upstream-advisory monitoring workflow failed during `workflow` at `{checked_at}`.\n\n"
+                      f"- **Diagnostic:** `workflow_step_failed`\n"
+                  )
+                  if run_url:
+                      body += f"- **Workflow run:** {run_url}\n"
+                  body += (
+                      f"- **Runbook:** [`docs/runbooks/upstream-advisories.md`]({runbook})\n\n"
+                      "Watch state was not advanced past this failure. Investigate the run log and restore monitoring.\n"
+                  )
+                  _, created = request_json(
+                      "POST",
+                      f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues",
+                      {"title": TITLE, "body": body, "assignees": [assignee]},
+                      201,
+                  )
+                  print(f"created failure issue #{created['number']}")
+
+          try:
+              main()
+          except ControlledError as exc:
+              print(f"fallback error: {exc}", file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              print("fallback error: unexpected_error", file=sys.stderr)
+              sys.exit(1)
+          PY
