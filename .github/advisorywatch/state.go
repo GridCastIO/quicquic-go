@@ -9,11 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var rfc3339StrictPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$`)
 
 const StateSchemaVersion = 1
 
@@ -336,7 +339,7 @@ func isCanonicalGoFamily(fam string) bool {
 }
 
 func isValidRFC3339(s string) bool {
-	if strings.TrimSpace(s) == "" || s != strings.TrimSpace(s) {
+	if !rfc3339StrictPattern.MatchString(s) {
 		return false
 	}
 	_, err := time.Parse(time.RFC3339, s)

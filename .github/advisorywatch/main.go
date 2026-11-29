@@ -105,9 +105,9 @@ func (r *runner) execute(ctx context.Context, cfg config) error {
 		return nil
 
 	case "bootstrap":
-		// Bootstrap initializes an absent baseline only: inspect existing state
-		// before fetching so a manual rerun can never absorb pending advisories.
-		if _, statErr := os.Stat(cfg.StateFile); statErr == nil {
+		// Bootstrap initializes an absent baseline only: use Lstat so a dangling
+		// symlink is treated as a corrupt existing entry rather than absent.
+		if _, statErr := os.Lstat(cfg.StateFile); statErr == nil {
 			if _, loadErr := LoadState(cfg.StateFile); loadErr != nil {
 				r.notifyFailureBestEffort(ctx, cfg, "load-state", loadErr, checkedAt)
 				return loadErr

@@ -171,9 +171,12 @@ jobs:
               "X-GitHub-Api-Version": "2022-11-28",
           }
 
+          class ControlledError(RuntimeError):
+              pass
+
           class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
-                  raise RuntimeError("github_redirect_rejected")
+                  raise ControlledError("github_redirect_rejected")
 
           opener = urllib.request.build_opener(NoRedirectHandler())
 
@@ -188,10 +191,18 @@ jobs:
                   with opener.open(req, timeout=30) as resp:
                       body = resp.read(4 << 20)
                       if resp.status != want_status:
-                          raise RuntimeError(f"github_http_error (HTTP {resp.status})")
-                      return resp.headers, json.loads(body.decode("utf-8"))
+                          raise ControlledError(f"github_http_error (HTTP {resp.status})")
+                      try:
+                          parsed = json.loads(body.decode("utf-8"))
+                      except Exception:
+                          raise ControlledError("github_invalid_json") from None
+                      return resp.headers, parsed
+              except ControlledError:
+                  raise
               except urllib.error.HTTPError as exc:
-                  raise RuntimeError(f"github_http_error (HTTP {exc.code})") from None
+                  raise ControlledError(f"github_http_error (HTTP {exc.code})") from None
+              except Exception:
+                  raise ControlledError("github_transport_error") from None
 
           def next_same_origin_link(link_hdr):
               if not link_hdr:
@@ -205,62 +216,72 @@ jobs:
                   nxt = segs[0][1:-1]
                   p = urllib.parse.urlparse(nxt)
                   if p.scheme != base_parsed.scheme or p.netloc.lower() != base_parsed.netloc.lower():
-                      raise RuntimeError("cross_origin_link_rejected")
+                      raise ControlledError("cross_origin_link_rejected")
                   return nxt
               return ""
 
-          q = urllib.parse.urlencode({"state": "open", "per_page": "100", "assignee": assignee})
-          next_url = f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues?{q}"
-          matched_number = None
-          pages = 0
-          while next_url:
-              if pages >= 10:
-                  raise RuntimeError("github_list_issues_pagination_limit")
-              pages += 1
-              hdrs, items = request_json("GET", next_url, None, 200)
-              if not isinstance(items, list):
-                  raise RuntimeError("github_list_issues_invalid_page")
-              for item in items:
-                  if item.get("pull_request") is not None:
-                      continue
-                  if item.get("title") == TITLE and MARKER in (item.get("body") or ""):
-                      matched_number = item["number"]
+          def main():
+              q = urllib.parse.urlencode({"state": "open", "per_page": "100", "assignee": assignee})
+              next_url = f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues?{q}"
+              matched_number = None
+              pages = 0
+              while next_url:
+                  if pages >= 10:
+                      raise ControlledError("github_list_issues_pagination_limit")
+                  pages += 1
+                  hdrs, items = request_json("GET", next_url, None, 200)
+                  if not isinstance(items, list):
+                      raise ControlledError("github_list_issues_invalid_page")
+                  for item in items:
+                      if item.get("pull_request") is not None:
+                          continue
+                      if item.get("title") == TITLE and MARKER in (item.get("body") or ""):
+                          matched_number = item["number"]
+                          break
+                  if matched_number is not None:
                       break
-              if matched_number is not None:
-                  break
-              next_url = next_same_origin_link(hdrs.get("Link", ""))
+                  next_url = next_same_origin_link(hdrs.get("Link", ""))
 
-          if matched_number is not None:
-              comment = (
-                  f"Monitoring failure persisted during `workflow` at `{checked_at}`.\n\n"
-                  f"- **Diagnostic:** `workflow_step_failed`\n"
-              )
-              if run_url:
-                  comment += f"- **Workflow run:** {run_url}\n"
-              request_json(
-                  "POST",
-                  f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues/{matched_number}/comments",
-                  {"body": comment},
-                  201,
-              )
-              print(f"commented on open failure issue #{matched_number}")
-          else:
-              body = (
-                  f"{MARKER}\n\n"
-                  f"The daily upstream-advisory monitoring workflow failed during `workflow` at `{checked_at}`.\n\n"
-                  f"- **Diagnostic:** `workflow_step_failed`\n"
-              )
-              if run_url:
-                  body += f"- **Workflow run:** {run_url}\n"
-              body += (
-                  f"- **Runbook:** [`docs/runbooks/upstream-advisories.md`]({runbook})\n\n"
-                  "Watch state was not advanced past this failure. Investigate the run log and restore monitoring.\n"
-              )
-              _, created = request_json(
-                  "POST",
-                  f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues",
-                  {"title": TITLE, "body": body, "assignees": [assignee]},
-                  201,
-              )
-              print(f"created failure issue #{created['number']}")
+              if matched_number is not None:
+                  comment = (
+                      f"Monitoring failure persisted during `workflow` at `{checked_at}`.\n\n"
+                      f"- **Diagnostic:** `workflow_step_failed`\n"
+                  )
+                  if run_url:
+                      comment += f"- **Workflow run:** {run_url}\n"
+                  request_json(
+                      "POST",
+                      f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues/{matched_number}/comments",
+                      {"body": comment},
+                      201,
+                  )
+                  print(f"commented on open failure issue #{matched_number}")
+              else:
+                  body = (
+                      f"{MARKER}\n\n"
+                      f"The daily upstream-advisory monitoring workflow failed during `workflow` at `{checked_at}`.\n\n"
+                      f"- **Diagnostic:** `workflow_step_failed`\n"
+                  )
+                  if run_url:
+                      body += f"- **Workflow run:** {run_url}\n"
+                  body += (
+                      f"- **Runbook:** [`docs/runbooks/upstream-advisories.md`]({runbook})\n\n"
+                      "Watch state was not advanced past this failure. Investigate the run log and restore monitoring.\n"
+                  )
+                  _, created = request_json(
+                      "POST",
+                      f"{api_base}/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues",
+                      {"title": TITLE, "body": body, "assignees": [assignee]},
+                      201,
+                  )
+                  print(f"created failure issue #{created['number']}")
+
+          try:
+              main()
+          except ControlledError as exc:
+              print(f"fallback error: {exc}", file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              print("fallback error: unexpected_error", file=sys.stderr)
+              sys.exit(1)
           PY

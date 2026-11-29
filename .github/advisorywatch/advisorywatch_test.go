@@ -146,71 +146,74 @@ func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 	}
 
 	cases := []struct {
-		name    string
-		content string
+		name      string
+		content   string
+		wantClass string
 	}{
-		{name: "empty", content: "   \n"},
-		{name: "malformed json", content: "{bad"},
-		{name: "unknown field", content: mutate(t, func(m map[string]any) { m["secret_marker_field"] = true })},
-		{name: "wrong schema version", content: mutate(t, func(m map[string]any) { m["schema_version"] = 99 })},
-		{name: "invalid last_checked_at", content: mutate(t, func(m map[string]any) { m["last_checked_at"] = "invalid" })},
+		{name: "empty", content: "   \n", wantClass: "state_empty"},
+		{name: "malformed json", content: "{bad", wantClass: "state_invalid_json"},
+		{name: "unknown field", content: mutate(t, func(m map[string]any) { m["secret_marker_field"] = true }), wantClass: "state_invalid_json"},
+		{name: "wrong schema version", content: mutate(t, func(m map[string]any) { m["schema_version"] = 99 }), wantClass: "state_unsupported_schema_version"},
+		{name: "invalid last_checked_at", content: mutate(t, func(m map[string]any) { m["last_checked_at"] = "invalid" }), wantClass: "state_invalid_timestamp"},
+		{name: "rfc3339 out of range offset", content: mutate(t, func(m map[string]any) { m["last_checked_at"] = "2026-11-29T04:23:00+24:60" }), wantClass: "state_invalid_timestamp"},
+		{name: "rfc3339 single digit hour", content: mutate(t, func(m map[string]any) { m["last_checked_at"] = "2026-11-29T4:23:00Z" }), wantClass: "state_invalid_timestamp"},
 		{name: "release key disagrees with id", content: mutate(t, func(m map[string]any) {
 			m["upstream_releases"] = map[string]any{
-				"7": map[string]any{"id": 9, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
+				"7": map[string]any{"id": 9, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "prerelease": false, "body_sha256": sha256Hex("x"), "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
 			}
-		})},
+		}), wantClass: "state_invalid_release_key"},
 		{name: "release missing hex digest", content: mutate(t, func(m map[string]any) {
 			m["upstream_releases"] = map[string]any{
-				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": "not-hex", "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
+				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "prerelease": false, "body_sha256": "not-hex", "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
 			}
-		})},
+		}), wantClass: "state_invalid_release_digest"},
 		{name: "release invalid url", content: mutate(t, func(m map[string]any) {
 			m["upstream_releases"] = map[string]any{
 				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "prerelease": false, "body_sha256": sha256Hex("x"), "html_url": "http://insecure.example/x"},
 			}
-		})},
+		}), wantClass: "state_invalid_release_url"},
 		{name: "release missing prerelease bool", content: mutate(t, func(m map[string]any) {
 			m["upstream_releases"] = map[string]any{
 				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
 			}
-		})},
+		}), wantClass: "state_invalid_json"},
 		{name: "go release null stable bool", content: mutate(t, func(m map[string]any) {
 			m["go_releases"] = map[string]any{
 				"go1.27.4":  map[string]any{"version": "go1.27.4", "stable": nil},
 				"go1.26.11": map[string]any{"version": "go1.26.11", "stable": true},
 			}
-		})},
+		}), wantClass: "state_invalid_json"},
 		{name: "vuln key disagrees with module/id", content: mutate(t, func(m map[string]any) {
 			m["go_vuln_entries"] = map[string]any{
 				"wrong/key": map[string]any{"module": "stdlib", "id": "GO-2026-6859", "modified": "2026-11-11T02:51:11Z"},
 			}
-		})},
+		}), wantClass: "state_invalid_vuln_key"},
 		{name: "vuln missing modified timestamp", content: mutate(t, func(m map[string]any) {
 			m["go_vuln_entries"] = map[string]any{
 				"stdlib/GO-2026-6859": map[string]any{"module": "stdlib", "id": "GO-2026-6859", "modified": "not-rfc3339"},
 			}
-		})},
+		}), wantClass: "state_invalid_vuln_modified"},
 		{name: "null out_of_window_families array", content: mutate(t, func(m map[string]any) {
 			w := m["go_support_window"].(map[string]any)
 			w["out_of_window_families"] = nil
-		})},
+		}), wantClass: "state_missing_support_window_array"},
 		{name: "contradictory support window go1.26 both supported and out", content: mutate(t, func(m map[string]any) {
 			w := m["go_support_window"].(map[string]any)
 			w["supported_go_families"] = []string{"go1.27", "go1.26"}
 			w["repo_families"] = []string{"go1.27", "go1.26"}
 			w["out_of_window_families"] = []string{"go1.26"}
-		})},
+		}), wantClass: "state_contradictory_support_window"},
 		{name: "supported_go_families contradicts saved go_releases", content: mutate(t, func(m map[string]any) {
 			w := m["go_support_window"].(map[string]any)
 			w["supported_go_families"] = []string{"go1.28", "go1.27"}
 			w["repo_families"] = []string{"go1.27", "go1.26"}
 			w["out_of_window_families"] = []string{"go1.26"}
-		})},
+		}), wantClass: "state_contradictory_supported_go_families"},
 		{name: "non-canonical go family in support window", content: mutate(t, func(m map[string]any) {
 			w := m["go_support_window"].(map[string]any)
 			w["supported_go_families"] = []string{"go1.27.4", "go1.26"}
-		})},
-		{name: "trailing data", content: mustMarshal(t, sampleState()) + ` {"extra":1}`},
+		}), wantClass: "state_invalid_supported_go_families"},
+		{name: "trailing data", content: mustMarshal(t, sampleState()) + ` {"extra":1}`, wantClass: "state_trailing_data"},
 	}
 
 	for _, tc := range cases {
@@ -242,7 +245,10 @@ func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 				Assignee:  "the-sarge",
 			})
 			if err == nil {
-				t.Fatalf("check(%s) succeeded, want error", tc.name)
+				t.Fatalf("check(%s) succeeded, want error %q", tc.name, tc.wantClass)
+			}
+			if got := publicDiagnostic(err); got != tc.wantClass {
+				t.Fatalf("check(%s) diagnostic = %q, want %q", tc.name, got, tc.wantClass)
 			}
 			if feedCalls != 0 {
 				t.Fatalf("check(%s) made %d feed calls, want 0", tc.name, feedCalls)
@@ -1267,5 +1273,96 @@ func TestUnknownStateFieldMarkerOmittedFromDiagnostics(t *testing.T) {
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected os.ErrNotExist")
+	}
+}
+
+func TestBootstrapRejectsDanglingSymlinkAndPreservesLink(t *testing.T) {
+	dir := t.TempDir()
+	linkPath := filepath.Join(dir, "state.json")
+	if err := os.Symlink(filepath.Join(dir, "nonexistent-target.json"), linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	notifier := &fakeNotifier{}
+	r := &runner{
+		fetcher: NewFetcher(""),
+		issues:  notifier,
+		now:     func() time.Time { return time.Date(2026, 11, 29, 4, 23, 0, 0, time.UTC) },
+		stdout:  &bytes.Buffer{},
+		stderr:  &bytes.Buffer{},
+	}
+	err := r.execute(context.Background(), config{
+		Mode:      "bootstrap",
+		StateFile: linkPath,
+		GoModPath: filepath.Join(dir, "go.mod"),
+		Repo:      "GridCastIO/quicquic-go",
+		Assignee:  "the-sarge",
+	})
+	if err == nil {
+		t.Fatalf("expected bootstrap to fail on dangling state.json symlink")
+	}
+	if len(notifier.failureStages) != 1 || notifier.failureStages[0] != "load-state" {
+		t.Fatalf("expected load-state failure notification, got %v", notifier.failureStages)
+	}
+	info, lerr := os.Lstat(linkPath)
+	if lerr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected dangling symlink to be preserved, got info=%v err=%v", info, lerr)
+	}
+}
+
+func TestWorkflowFallbackOmitsRawBadStatusLineMarker(t *testing.T) {
+	pythonPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	wfBytes, err := os.ReadFile(filepath.Join("..", "workflows", "upstream-advisories.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := string(wfBytes)
+	const startMarker = "python3 - <<'PY'\n"
+	start := strings.Index(wf, startMarker)
+	rest := wf[start+len(startMarker):]
+	end := strings.Index(rest, "\n          PY")
+	var scriptLines []string
+	for _, line := range strings.Split(rest[:end], "\n") {
+		scriptLines = append(scriptLines, strings.TrimPrefix(line, "          "))
+	}
+	script := strings.Join(scriptLines, "\n") + "\n"
+
+	const rawMarker = "RAW_BAD_STATUS_LINE_MARKER_999"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("NOT_HTTP " + rawMarker + "\r\n\r\n")
+		_ = buf.Flush()
+	}))
+	defer srv.Close()
+
+	cmd := exec.Command(pythonPath, "-c", script)
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{
+		"PATH=/nonexistent",
+		"GITHUB_API_URL=" + srv.URL,
+		"GITHUB_REPOSITORY=GridCastIO/quicquic-go",
+		"GITHUB_TOKEN=test-token",
+		"ASSIGNEE=the-sarge",
+		"RUNBOOK_URL=" + runbookURL,
+	}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected fallback to exit nonzero on bad status line; out=%s", out)
+	}
+	if strings.Contains(string(out), rawMarker) {
+		t.Fatalf("fallback leaked raw bad status line marker: %s", out)
+	}
+	if !strings.Contains(string(out), "github_transport_error") {
+		t.Fatalf("expected controlled github_transport_error diagnostic, got: %s", out)
 	}
 }
