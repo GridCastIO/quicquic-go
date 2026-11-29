@@ -1196,7 +1196,7 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		rawConnCh := make(chan *RawServerConn, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: false,
-			IdleTimeout:                       scaleDuration(30 * time.Millisecond),
+			IdleTimeout:                       time.Hour,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hijackedCh <- w.(HTTPStreamer).HTTPStream()
 			}),
@@ -1228,6 +1228,17 @@ func TestServerOptInShutdownWaitsForHijackedStream(t *testing.T) {
 		// must NOT install raw receive observer or trigger activeRequests removal / idle-timeout close.
 		require.NoError(t, hijacked.QUICStream().Close())
 		hijacked.QUICStream().CancelRead(quic.StreamErrorCode(ErrCodeNoError))
+
+		// Wait until the asynchronous send-side context.AfterFunc has recorded
+		// closeSend before checking activeRequests so a false receive observer
+		// would deterministically clear the stream here.
+		sts, ok := hijacked.datagramStream.(*stateTrackingStream)
+		require.True(t, ok)
+		require.Eventually(t, func() bool {
+			sts.mx.Lock()
+			defer sts.mx.Unlock()
+			return sts.sendErr != nil
+		}, 2*time.Second, time.Millisecond)
 
 		hconn.rawConn.streamMx.Lock()
 		_, stillActive := hconn.activeRequests[hijacked.StreamID()]
@@ -1815,6 +1826,7 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 
 	t.Run("abrupt raw receive teardown denies drained close even with concurrent wrapper CancelRead", func(t *testing.T) {
 		hijackedCh := make(chan *Stream, 1)
+		rawConnCh := make(chan *RawServerConn, 1)
 		workerDone := make(chan struct{})
 		respAcked := make(chan error, 1)
 		goAwayAcked := make(chan struct{})
@@ -1828,11 +1840,12 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
-			IdleTimeout:                       0,
+			IdleTimeout:                       time.Hour,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hijackedCh <- w.(HTTPStreamer).HTTPStream()
 			}),
 			testOnRawServerConn: func(c *RawServerConn) {
+				rawConnCh <- c
 				// Wrap onAbruptTakeoverReceive before any stream is accepted so
 				// HTTPStream() captures this wrapper and we can pause real abrupt
 				// ReceiveStream teardown right before drain.markFailed() runs.
@@ -1865,6 +1878,7 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 		go func() { served <- s.ServeQUICConn(serverConn) }()
 
 		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+		hconn := <-rawConnCh
 
 		reqStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
@@ -1914,6 +1928,12 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 		cancelShutdown()
 		_ = waitServerResult(t, shutdownErr)
 		_ = waitServerResult(t, served)
+
+		hconn.rawConn.streamMx.Lock()
+		idleTimerClosed := hconn.idleTimerClosed
+		hconn.rawConn.streamMx.Unlock()
+		require.True(t, idleTimerClosed)
+		require.False(t, hconn.idleTimer.Stop(), "idle timer must stay stopped after abrupt peer teardown")
 	})
 
 	// C-017: Inject a non-nil error through the ACTUAL response terminal-ACK

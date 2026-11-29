@@ -790,6 +790,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	}
 	var drain *connDrainTracker
 	if closeDrained {
+		defer hconn.stopIdleTimer()
 		drain = newConnDrainTracker()
 		if s.testOnDrainTracker != nil {
 			s.testOnDrainTracker(drain)

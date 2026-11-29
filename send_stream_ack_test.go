@@ -33,6 +33,15 @@ func (fakeBridgeStream) Read([]byte) (int, error)  { return 0, nil }
 func (fakeBridgeStream) Write([]byte) (int, error) { return 0, nil }
 func (fakeBridgeStream) Context() context.Context  { return context.Background() }
 
+type countingAckStreamSender struct {
+	noopAckStreamSender
+	completed int
+}
+
+func (s *countingAckStreamSender) onStreamCompleted(protocol.StreamID) {
+	s.completed++
+}
+
 func newTestAckSendStream(window protocol.ByteCount, resetStreamAt bool) *SendStream {
 	fc := newTestStreamFlowControllerWithSendWindow(4, window)
 	return newSendStream(context.Background(), 4, noopAckStreamSender{}, fc, resetStreamAt)
@@ -346,8 +355,10 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 	})
 
 	t.Run("remote STOP_SENDING without app Close or Write", func(t *testing.T) {
-		str := newTestAckBidiStream(protocol.MaxByteCount, false)
-		done := make(chan error, 1)
+		sender := &countingAckStreamSender{}
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, false)
+		done := make(chan error, 2)
 		streamack.NotifyTerminalAck(str, func(err error) { done <- err })
 
 		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 12})
@@ -361,6 +372,24 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 
 		rf.Handler.OnAcked(rf.Frame)
 		require.NoError(t, <-done)
+
+		// Finish the receive half, then consume the peer-initiated cancellation
+		// via CancelWrite: transport completion must fire exactly once to return
+		// stream credit, without queueing a second RESET_STREAM or re-firing done.
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 0}, monotime.Now()))
+		str.CancelRead(0)
+		require.Zero(t, sender.completed)
+		str.CancelWrite(99)
+		require.Equal(t, 1, sender.completed)
+		str.CancelWrite(100)
+		require.Equal(t, 1, sender.completed)
+		_, ok, _ = str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		select {
+		case err := <-done:
+			t.Fatalf("terminal ACK callback fired a second time: %v", err)
+		default:
+		}
 	})
 
 	t.Run("reset ACK arrives before blocked Write resumes", func(t *testing.T) {

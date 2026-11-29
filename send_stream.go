@@ -683,10 +683,12 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		s.mutex.Unlock()
 		return
 	}
-	// Once a drain-tracked send half has reached an acknowledged terminal
-	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
-	// that disposition is irreversible.
-	if s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
+	// Once a drain-tracked send half has reached an acknowledged FIN without a
+	// prior reset, that terminal disposition is irreversible. If s.resetErr is
+	// already set (e.g. peer STOP_SENDING), fall through to the resetErr branch
+	// below so cancellationFlagged and onStreamCompleted still release stream
+	// credit without queueing a fresh RESET_STREAM.
+	if s.resetErr == nil && s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
 		s.mutex.Unlock()
 		return
 	}
