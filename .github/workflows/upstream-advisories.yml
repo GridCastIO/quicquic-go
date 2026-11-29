@@ -171,6 +171,12 @@ jobs:
               "X-GitHub-Api-Version": "2022-11-28",
           }
 
+          class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError("github_redirect_rejected")
+
+          opener = urllib.request.build_opener(NoRedirectHandler())
+
           def request_json(method, url, payload, want_status):
               data = None
               req_headers = dict(headers)
@@ -179,7 +185,7 @@ jobs:
                   req_headers["Content-Type"] = "application/json"
               req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
               try:
-                  with urllib.request.urlopen(req, timeout=30) as resp:
+                  with opener.open(req, timeout=30) as resp:
                       body = resp.read(4 << 20)
                       if resp.status != want_status:
                           raise RuntimeError(f"github_http_error (HTTP {resp.status})")

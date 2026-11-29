@@ -166,7 +166,18 @@ func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 		})},
 		{name: "release invalid url", content: mutate(t, func(m map[string]any) {
 			m["upstream_releases"] = map[string]any{
-				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "http://insecure.example/x"},
+				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "prerelease": false, "body_sha256": sha256Hex("x"), "html_url": "http://insecure.example/x"},
+			}
+		})},
+		{name: "release missing prerelease bool", content: mutate(t, func(m map[string]any) {
+			m["upstream_releases"] = map[string]any{
+				"100": map[string]any{"id": 100, "tag_name": "v0.66.0", "published_at": "2026-11-24T02:46:47Z", "body_sha256": sha256Hex("x"), "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.66.0"},
+			}
+		})},
+		{name: "go release null stable bool", content: mutate(t, func(m map[string]any) {
+			m["go_releases"] = map[string]any{
+				"go1.27.4":  map[string]any{"version": "go1.27.4", "stable": nil},
+				"go1.26.11": map[string]any{"version": "go1.26.11", "stable": true},
 			}
 		})},
 		{name: "vuln key disagrees with module/id", content: mutate(t, func(m map[string]any) {
@@ -186,6 +197,12 @@ func TestLoadStateStructuralAndSupportWindowValidation(t *testing.T) {
 		{name: "contradictory support window go1.26 both supported and out", content: mutate(t, func(m map[string]any) {
 			w := m["go_support_window"].(map[string]any)
 			w["supported_go_families"] = []string{"go1.27", "go1.26"}
+			w["repo_families"] = []string{"go1.27", "go1.26"}
+			w["out_of_window_families"] = []string{"go1.26"}
+		})},
+		{name: "supported_go_families contradicts saved go_releases", content: mutate(t, func(m map[string]any) {
+			w := m["go_support_window"].(map[string]any)
+			w["supported_go_families"] = []string{"go1.28", "go1.27"}
 			w["repo_families"] = []string{"go1.27", "go1.26"}
 			w["out_of_window_families"] = []string{"go1.26"}
 		})},
@@ -350,9 +367,35 @@ func TestFetchUpstreamAdvisoriesPublicationGate(t *testing.T) {
 			name: "published missing published_at rejected",
 			payload: []map[string]any{
 				{
-					"ghsa_id":  "GHSA-SECRET-NOPUB-0004",
-					"state":    "published",
-					"html_url": "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-NOPUB-0004",
+					"ghsa_id":    "GHSA-SECRET-NOPUB-0004",
+					"state":      "published",
+					"updated_at": "2026-11-29T00:00:00Z",
+					"html_url":   "https://github.com/quic-go/quic-go/security/advisories/GHSA-SECRET-NOPUB-0004",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "published missing updated_at rejected",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-1111-2222-3333",
+					"state":        "published",
+					"published_at": "2026-05-31T08:35:29Z",
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-1111-2222-3333",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "published null updated_at rejected",
+			payload: []map[string]any{
+				{
+					"ghsa_id":      "GHSA-1111-2222-3333",
+					"state":        "published",
+					"published_at": "2026-05-31T08:35:29Z",
+					"updated_at":   nil,
+					"html_url":     "https://github.com/quic-go/quic-go/security/advisories/GHSA-1111-2222-3333",
 				},
 			},
 			wantOK: false,
@@ -971,6 +1014,19 @@ func TestRunnerLifecycleRepeatedBootstrapAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected exactly one advisory alert after repeated bootstrap, got %v", notifier.createdTitles)
 	}
 
+	// 3b. Unchanged-feed check advances last_checked_at without opening an issue.
+	curTime = curTime.Add(time.Hour)
+	if err := r.execute(context.Background(), cfg); err != nil {
+		t.Fatalf("no-change check failed: %v", err)
+	}
+	if len(notifier.createdTitles) != 1 {
+		t.Fatalf("no-change check must not open issues, got %v", notifier.createdTitles)
+	}
+	stAfterNoChange, err := LoadState(stateFile)
+	if err != nil || stAfterNoChange.LastCheckedAt != curTime.Format(time.RFC3339) {
+		t.Fatalf("expected advanced last_checked_at=%s, got (%+v, %v)", curTime.Format(time.RFC3339), stAfterNoChange, err)
+	}
+
 	// 4. Upstream HTTP 502 reports controlled failure without leaking body marker.
 	failUpstream = true
 	curTime = curTime.Add(24 * time.Hour)
@@ -997,13 +1053,20 @@ func TestRunnerLifecycleRepeatedBootstrapAndDiagnostics(t *testing.T) {
 		t.Fatalf("state must not record unnotified go1.28rc1 after issue-creation failure")
 	}
 
-	// 6. Retry succeeds: creates issue and advances state.
+	// 6. Retry succeeds: creates issue and advances state with go1.28rc1 persisted.
 	notifier.createErr = nil
 	if err := r.execute(context.Background(), cfg); err != nil {
 		t.Fatalf("retry check failed: %v", err)
 	}
 	if len(notifier.createdTitles) != 2 || !strings.Contains(notifier.createdTitles[1], "new Go RC1") {
 		t.Fatalf("expected RC1 notification issue, got %v", notifier.createdTitles)
+	}
+	stFinal, err := LoadState(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := stFinal.GoReleases["go1.28rc1"]; !exists {
+		t.Fatalf("expected go1.28rc1 in persisted state after successful retry")
 	}
 
 	// 7. Test notification creates issue without mutating state.
@@ -1072,6 +1135,10 @@ func TestWorkflowFallbackScriptWithoutCheckoutOrGo(t *testing.T) {
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/GridCastIO/quicquic-go/issues":
+			if mode == "redirect" {
+				http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+				return
+			}
 			if mode == "lookup-error" {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
@@ -1131,6 +1198,15 @@ func TestWorkflowFallbackScriptWithoutCheckoutOrGo(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		return createCalls, commentCalls, lastCreated
+	}
+
+	// 0. Redirect -> rejected before following, 0 issue creates.
+	setMode("redirect")
+	if out, err := runFallback(); err == nil || !strings.Contains(string(out), "github_redirect_rejected") {
+		t.Fatalf("expected redirect rejection, got err=%v out=%s", err, out)
+	}
+	if c, _, _ := snapshot(); c != 0 {
+		t.Fatalf("redirect must produce 0 creates, got %d", c)
 	}
 
 	// 1. Lookup error -> exits non-zero, 0 issue creates.

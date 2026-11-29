@@ -208,9 +208,6 @@ func (f *Fetcher) FetchUpstreamAdvisories(ctx context.Context) (map[string]Advis
 			}
 			publishedAt := strings.TrimSpace(item.PublishedAt)
 			updatedAt := strings.TrimSpace(item.UpdatedAt)
-			if updatedAt == "" {
-				updatedAt = publishedAt
-			}
 			if !isValidRFC3339(updatedAt) {
 				return nil, newPublicError("upstream_advisories_invalid_timestamp", nil)
 			}

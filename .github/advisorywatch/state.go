@@ -105,6 +105,35 @@ type ReleaseRecord struct {
 	HTMLURL     string `json:"html_url"`
 }
 
+func (r *ReleaseRecord) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		ID          int64  `json:"id"`
+		TagName     string `json:"tag_name"`
+		PublishedAt string `json:"published_at"`
+		Prerelease  *bool  `json:"prerelease"`
+		BodySHA256  string `json:"body_sha256"`
+		HTMLURL     string `json:"html_url"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var w wire
+	if err := dec.Decode(&w); err != nil {
+		return err
+	}
+	if w.Prerelease == nil {
+		return errors.New("missing or null prerelease")
+	}
+	*r = ReleaseRecord{
+		ID:          w.ID,
+		TagName:     w.TagName,
+		PublishedAt: w.PublishedAt,
+		Prerelease:  *w.Prerelease,
+		BodySHA256:  w.BodySHA256,
+		HTMLURL:     w.HTMLURL,
+	}
+	return nil
+}
+
 // GoVulnRecord tracks one entry from vuln.go.dev/index/modules.json for a
 // watched module path.
 type GoVulnRecord struct {
@@ -119,6 +148,29 @@ type GoReleaseRecord struct {
 	Version   string `json:"version"`
 	Stable    bool   `json:"stable"`
 	IsFirstRC bool   `json:"is_first_rc,omitempty"`
+}
+
+func (r *GoReleaseRecord) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Version   string `json:"version"`
+		Stable    *bool  `json:"stable"`
+		IsFirstRC bool   `json:"is_first_rc"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var w wire
+	if err := dec.Decode(&w); err != nil {
+		return err
+	}
+	if w.Stable == nil {
+		return errors.New("missing or null stable")
+	}
+	*r = GoReleaseRecord{
+		Version:   w.Version,
+		Stable:    *w.Stable,
+		IsFirstRC: w.IsFirstRC,
+	}
+	return nil
 }
 
 // GoSupportWindowRecord records the two latest stable Go major families and any
@@ -145,9 +197,6 @@ func (s *WatchState) Validate() error {
 	}
 	if s.UpstreamAdvisories == nil || s.UpstreamReleases == nil || s.GoVulnEntries == nil || s.GoReleases == nil {
 		return newPublicError("state_missing_source_map", nil)
-	}
-	if err := validateSupportWindow(s.GoSupportWindow); err != nil {
-		return err
 	}
 	for k, adv := range s.UpstreamAdvisories {
 		if k == "" || adv.GHSAID == "" || k != adv.GHSAID {
@@ -195,14 +244,17 @@ func (s *WatchState) Validate() error {
 			return newPublicError("state_invalid_go_release_rc_flag", nil)
 		}
 	}
+	if err := validateSupportWindow(s.GoSupportWindow, s.GoReleases); err != nil {
+		return err
+	}
 	return nil
 }
 
-func validateSupportWindow(w GoSupportWindowRecord) error {
+func validateSupportWindow(w GoSupportWindowRecord, goReleases map[string]GoReleaseRecord) error {
 	if w.SupportedGoFamilies == nil || w.RepoFamilies == nil || w.OutOfWindowFamilies == nil {
 		return newPublicError("state_missing_support_window_array", nil)
 	}
-	if len(w.SupportedGoFamilies) < 2 {
+	if len(w.SupportedGoFamilies) != 2 {
 		return newPublicError("state_invalid_supported_go_families", nil)
 	}
 	if len(w.RepoFamilies) == 0 {
@@ -217,13 +269,48 @@ func validateSupportWindow(w GoSupportWindowRecord) error {
 	if !areCanonicalDistinctGoFamilies(w.OutOfWindowFamilies) {
 		return newPublicError("state_invalid_out_of_window_go_families", nil)
 	}
-	expectedOut := computeOutOfWindowFamilies(w.SupportedGoFamilies, w.RepoFamilies)
+	expectedSupported, ok := deriveSupportedGoFamilies(goReleases)
+	if !ok {
+		return newPublicError("state_insufficient_stable_go_releases", nil)
+	}
+	actualSupported := slices.Clone(w.SupportedGoFamilies)
+	slices.SortFunc(actualSupported, compareGoFamilyDesc)
+	if !slices.Equal(expectedSupported, actualSupported) {
+		return newPublicError("state_contradictory_supported_go_families", nil)
+	}
+	expectedOut := computeOutOfWindowFamilies(expectedSupported, w.RepoFamilies)
 	actualOut := slices.Clone(w.OutOfWindowFamilies)
 	slices.SortFunc(actualOut, compareGoFamilyDesc)
 	if !slices.Equal(expectedOut, actualOut) {
 		return newPublicError("state_contradictory_support_window", nil)
 	}
 	return nil
+}
+
+func deriveSupportedGoFamilies(goReleases map[string]GoReleaseRecord) ([]string, bool) {
+	stableMinors := make(map[int]struct{})
+	for _, gr := range goReleases {
+		if !gr.Stable {
+			continue
+		}
+		parsed, ok := parseGoVersion(gr.Version)
+		if !ok || parsed.major != 1 || parsed.kind != "stable" {
+			continue
+		}
+		stableMinors[parsed.minor] = struct{}{}
+	}
+	if len(stableMinors) < 2 {
+		return nil, false
+	}
+	minors := make([]int, 0, len(stableMinors))
+	for m := range stableMinors {
+		minors = append(minors, m)
+	}
+	slices.Sort(minors)
+	return []string{
+		fmt.Sprintf("go1.%d", minors[len(minors)-1]),
+		fmt.Sprintf("go1.%d", minors[len(minors)-2]),
+	}, true
 }
 
 func areCanonicalDistinctGoFamilies(families []string) bool {
