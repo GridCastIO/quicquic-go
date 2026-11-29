@@ -302,16 +302,18 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	requireRemoteH3NoError(t, clientConn)
 }
 
-// Decisive test 1b: hold response FIN ACK (via stream flow control after the handler
-// has finished and clearStream has run) while GOAWAY is sent and transport-acknowledged.
-// Proves the server cannot close while response FIN remains unacknowledged.
+// Decisive test 1b: hold response FIN unacknowledged (via stream flow control after
+// r.finishResponse, clearStream, and str.Close have all completed) while GOAWAY is
+// sent and transport-acknowledged. Proves the server cannot close while response FIN
+// remains unacknowledged.
 func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	handlerDone := make(chan struct{})
+	serverStrCh := make(chan *quic.Stream, 1)
 	goAwayAcked := make(chan struct{})
 	var goAwayAckOnce sync.Once
 	// 1024 fills the client's InitialStreamReceiveWindow; the remaining 256 bytes
-	// plus FIN stay buffered in SendStream.nextFrame so the handler returns and
-	// clearStream runs while FIN is still unsent/unacknowledged.
+	// plus FIN stay buffered in SendStream.nextFrame so the handler returns,
+	// clearStream runs, and str.Close completes while FIN is still unacknowledged.
 	payload := bytes.Repeat([]byte("a"), 1024+256)
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
@@ -321,6 +323,9 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 			_, err := w.Write(payload)
 			require.NoError(t, err)
 		}),
+		testBeforeTrackStream: func(str *quic.Stream) {
+			serverStrCh <- str
+		},
 		testAfterGoAwayAcked: func() {
 			goAwayAckOnce.Do(func() { close(goAwayAcked) })
 		},
@@ -342,12 +347,25 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reqStr.Close())
 
-	// Wait until the handler has finished and returned (clearStream has run),
+	var serverStr *quic.Stream
+	select {
+	case serverStr = <-serverStrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not accept request stream")
+	}
+
+	// Wait until Handler returned AND stateTrackingStream.Close (which runs
+	// clearStream before quic.Stream.Close cancels serverStr.Context) has finished,
 	// while the client has NOT read from reqStr so its stream receive window is full.
 	select {
 	case <-handlerDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler did not complete")
+	}
+	select {
+	case <-serverStr.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("server stream Close did not complete")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
