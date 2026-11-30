@@ -186,6 +186,7 @@ Run only with owner authorization for task-owned installation inside `infra-garm
 ```bash
 LIMA_HOME=/Volumes/infra-2TB/infra/lima limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
 set -euo pipefail
+test "$HOME" = /home/josh.guest
 PREFIX="$HOME/.local/share/quicquic-go-mp-arm-a0/toolchains"
 mkdir -p "$PREFIX"
 
@@ -221,6 +222,7 @@ Confines all Go cache and config writes to an ephemeral scratch directory remove
 ```bash
 LIMA_HOME=/Volumes/infra-2TB/infra/lima limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
 set -euo pipefail
+test "$HOME" = /home/josh.guest
 PREFIX="$HOME/.local/share/quicquic-go-mp-arm-a0/toolchains"
 SCRATCH="$(mktemp -d)"
 trap '\''rm -rf "$SCRATCH"'\'' EXIT
@@ -233,15 +235,15 @@ check_pin() {
   local goroot="${PREFIX}/${ver}"
   local gobin="${goroot}/bin/go"
   test -x "$gobin"
+  printf "%s  %s\n%s  %s\n%s  %s\n" \
+    "$bin_sha"     "${goroot}/bin/go" \
+    "$compile_sha" "${goroot}/pkg/tool/linux_arm64/compile" \
+    "$poll_sha"    "${goroot}/src/internal/poll/fd_unix.go" | sha256sum -c -
   test "$(GOTOOLCHAIN=local "$gobin" version)" = "go version ${ver} linux/arm64"
   test "$(GOTOOLCHAIN=local "$gobin" env GOVERSION)" = "$ver"
   test "$(GOTOOLCHAIN=local "$gobin" env GOROOT)" = "$goroot"
   test "$(GOTOOLCHAIN=local "$gobin" env GOOS)" = "linux"
   test "$(GOTOOLCHAIN=local "$gobin" env GOARCH)" = "arm64"
-  printf "%s  %s\n%s  %s\n%s  %s\n" \
-    "$bin_sha"     "${goroot}/bin/go" \
-    "$compile_sha" "${goroot}/pkg/tool/linux_arm64/compile" \
-    "$poll_sha"    "${goroot}/src/internal/poll/fd_unix.go" | sha256sum -c -
 
   # Ephemeral native build-identity check inside SCRATCH (cleaned up on EXIT)
   local probe_dir="${SCRATCH}/probe-${ver}"
@@ -265,7 +267,7 @@ EOF
     GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-buildvcs=false "$gobin" build -o "${probe_dir}/a0probe" .
   )
   test "$("${probe_dir}/a0probe")" = "a0-probe-ok"
-  GOTOOLCHAIN=local "$gobin" version -m "${probe_dir}/a0probe" | grep -q ": ${ver}$"
+  GOTOOLCHAIN=local "$gobin" version -m "${probe_dir}/a0probe" | grep ": ${ver}$" >/dev/null
   python3 -c "
 import struct, sys
 magic, ei_class, ei_data, _, e_machine = struct.unpack_from(\"<4sBB10xHH\", open(sys.argv[1], \"rb\").read(64), 0)
