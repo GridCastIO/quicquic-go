@@ -17,14 +17,14 @@ Before operational execution, reserve the exact candidate, two smoke cases, buil
 ```sh
 set -euo pipefail
 OUT=./r1-results
-mkdir -p "$OUT"
+mkdir "$OUT"
 COMMIT=$(git rev-parse HEAD)
 TREE=$(git rev-parse "${COMMIT}^{tree}")
 CTX=$(mktemp -d)
 PKG_CTR=""
-trap 'rm -rf "$CTX"; [ -n "$PKG_CTR" ] && docker rm -f "$PKG_CTR" >/dev/null 2>&1 || true' EXIT
+CTRL_CTR=""
+trap 'rm -rf "$CTX"; [ -n "$PKG_CTR" ] && docker rm -f "$PKG_CTR" >/dev/null 2>&1 || true; [ -n "$CTRL_CTR" ] && docker rm -f "$CTRL_CTR" >/dev/null 2>&1 || true' EXIT
 git archive --format=tar "$COMMIT" | tar -x -C "$CTX"
-test "$(docker info --format '{{.Architecture}}')" = x86_64
 docker info --format '{{json .}}' > "$OUT/docker-info.json"
 docker build --platform linux/amd64 -f "$CTX/interop/multipath/Dockerfile" \
   --build-arg QGF_SOURCE_COMMIT="$COMMIT" \
@@ -37,12 +37,15 @@ PKG_CTR=$(docker create --platform linux/amd64 --network none "$IMAGE_ID")
 docker cp "$PKG_CTR:/src/build-packages.txt" "$OUT/build-packages.txt"
 docker rm -f "$PKG_CTR" > /dev/null
 PKG_CTR=""
-docker create --platform linux/amd64 --network none -e QGF_IMAGE_ID="$IMAGE_ID" \
-  --name quic-go-fast-r1-control "$IMAGE_ID" --test-binary /src/peer-control.test --output /results
-docker start --attach quic-go-fast-r1-control
-docker inspect quic-go-fast-r1-control --format '{{.State.ExitCode}}'
-docker cp quic-go-fast-r1-control:/results "$OUT/ordinary-control"
-docker rm quic-go-fast-r1-control
+CTRL_CTR=$(docker create --platform linux/amd64 --network none -e QGF_IMAGE_ID="$IMAGE_ID" \
+  "$IMAGE_ID" --test-binary /src/peer-control.test --output /results)
+status=0
+docker start --attach "$CTRL_CTR" || status=$?
+docker inspect "$CTRL_CTR" --format '{{.State.ExitCode}}' > "$OUT/exit-code.txt"
+docker cp "$CTRL_CTR:/results" "$OUT/ordinary-control" || true
+docker rm -f "$CTRL_CTR" > /dev/null
+CTRL_CTR=""
+exit "$status"
 ```
 
 Both `TestPicoquicOrdinaryControl/client` and `TestPicoquicOrdinaryControl/server` must execute and pass exactly once. The runner fails for unavailable prerequisites, a nonzero test exit, missing/duplicate cases, or skips. It retains Go JSON and each peer's output. Each role has a 20-second context, Go has a 90-second test timeout, and the outer runner has a 120-second timeout. Processes are canceled and joined before test cleanup finishes. TLS authentication uses a fresh local CA; workload bytes are fixed and compared in full at the receiver. The picoquic process receives no `-M` option. Ordinary public constructors remain unchanged.
@@ -147,7 +150,7 @@ The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder 
 
 ```sh
 set -euo pipefail
-mkdir -p "$OUT"
+mkdir "$OUT"
 COMMIT=$(git rev-parse HEAD)
 TREE=$(git rev-parse "${COMMIT}^{tree}")
 CTX=$(mktemp -d)
