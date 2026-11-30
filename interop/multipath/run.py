@@ -53,6 +53,12 @@ DOCKER_BASE_MANIFESTS = {
 }
 DEBIAN_SNAPSHOT = "20261031T000000Z"
 DEFAULT_BUILD_PACKAGES = Path("/src/build-packages.txt")
+DOCKER_ARTIFACTS = {
+    "ordinary-control": (Path("/usr/local/bin/picoquicdemo"), Path("/src/peer-control.test")),
+    "matrix-discovery": (None, Path("/src/peer-matrix.test")),
+    "matrix": (Path("/usr/local/bin/qgf-r17-peer"), Path("/src/peer-matrix.test")),
+    "negotiated-zero": (Path("/usr/local/bin/qgf-r17-peer"), Path("/src/peer-matrix.test")),
+}
 ELF_MACHINES = {62: "x86_64", 183: "aarch64"}
 NATIVE_PROFILE = "darwin-native"
 PEER_BINARIES = ("picoquicdemo", "qgf-r17-peer")
@@ -267,7 +273,7 @@ def docker_identity_schema(profile, with_peer=True, require_test_binary=True):
     return schema
 
 
-def execution_identity(binary, test_binary, profile="linux-docker", build_packages=DEFAULT_BUILD_PACKAGES):
+def execution_identity(binary, test_binary, profile="linux-docker", build_packages=None, mode=None, artifacts=None):
     if profile not in DOCKER_PROFILES:
         raise ValueError(f"unsupported Linux Docker profile: {profile}")
     goarch, elf_machine, go_archive_sha256 = DOCKER_PROFILES[profile]
@@ -276,7 +282,7 @@ def execution_identity(binary, test_binary, profile="linux-docker", build_packag
     image = os.environ.get("QGF_IMAGE_ID", "")
     if not is_hex(candidate, 40) or not is_hex(tree, 40) or not is_sha256_digest(image):
         raise ValueError("Docker execution requires exact QGF_SOURCE_COMMIT, QGF_SOURCE_TREE and QGF_IMAGE_ID")
-    packages_path = Path(build_packages)
+    packages_path = Path(build_packages) if build_packages is not None else DEFAULT_BUILD_PACKAGES
     if not packages_path.is_file() or packages_path.stat().st_size == 0:
         raise ValueError(f"missing or empty build-packages record: {packages_path}")
     version = subprocess.check_output(["go", "version"], text=True, timeout=10).strip()
@@ -288,6 +294,21 @@ def execution_identity(binary, test_binary, profile="linux-docker", build_packag
         check_elf_machine(test_binary, elf_machine, "test binary")
         info = subprocess.check_output(["go", "version", "-m", str(test_binary)], text=True, timeout=10)
         check_test_binary_settings(info, "linux", goarch, "go1.27.4")
+    if mode is not None:
+        artifact_map = DOCKER_ARTIFACTS if artifacts is None else artifacts
+        if mode not in artifact_map:
+            raise ValueError(f"unsupported Docker execution mode: {mode}")
+        expected_peer, expected_test = artifact_map[mode]
+        if binary is not None:
+            if expected_peer is None or not Path(expected_peer).is_file():
+                raise ValueError(f"missing image peer artifact for {mode}: {expected_peer}")
+            if digest(binary) != digest(expected_peer):
+                raise ValueError(f"peer binary does not match image artifact {expected_peer}: {binary}")
+        if test_binary is not None:
+            if expected_test is None or not Path(expected_test).is_file():
+                raise ValueError(f"missing image test artifact for {mode}: {expected_test}")
+            if digest(test_binary) != digest(expected_test):
+                raise ValueError(f"test binary does not match image artifact {expected_test}: {test_binary}")
     identity = {
         "candidate": candidate,
         "tree": tree,
@@ -616,8 +637,57 @@ DOCKER_SHARED_IDENTITY = tuple(
 )
 
 
+def check_docker_evidence(root, profile, identity):
+    """Require host execution-daemon info, inspected image metadata and retained build-packages.txt."""
+    goarch = DOCKER_PROFILES[profile][0]
+    _, machines = PROFILES[profile]
+    info_path, inspect_path, packages_path = root / "docker-info.json", root / "image-inspect.json", root / "build-packages.txt"
+    missing = [str(path) for path in (info_path, inspect_path, packages_path) if not path.is_file()]
+    if missing:
+        raise ValueError(f"missing {profile} daemon/image/package evidence: {missing}")
+    if packages_path.stat().st_size == 0:
+        raise ValueError(f"empty retained build-packages.txt: {packages_path}")
+    packages_sha = digest(packages_path)
+    if packages_sha != identity["build_packages_sha256"]:
+        raise ValueError("retained build-packages.txt digest does not match receipt build_packages_sha256")
+    try:
+        info = json.loads(info_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"unreadable docker-info.json: {error}") from error
+    if not isinstance(info, dict):
+        raise ValueError("malformed docker-info.json: expected JSON object")
+    daemon = {
+        "os_type": info.get("OSType"),
+        "architecture": info.get("Architecture"),
+        "kernel_version": info.get("KernelVersion"),
+        "operating_system": info.get("OperatingSystem"),
+    }
+    if daemon["os_type"] != "linux" or daemon["architecture"] not in machines:
+        raise ValueError(f"execution daemon {daemon['os_type']}/{daemon['architecture']} does not match {profile}")
+    if daemon["kernel_version"] != identity["kernel"]["release"]:
+        raise ValueError(f"execution daemon kernel {daemon['kernel_version']!r} does not match receipt kernel {identity['kernel']['release']!r}")
+    if not text(daemon["operating_system"]):
+        raise ValueError("malformed docker-info.json OperatingSystem")
+    try:
+        inspected = json.loads(inspect_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"unreadable image-inspect.json: {error}") from error
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+        raise ValueError("malformed image-inspect.json: expected one image inspection object")
+    image = {
+        "id": inspected[0].get("Id"),
+        "os": inspected[0].get("Os"),
+        "architecture": inspected[0].get("Architecture"),
+    }
+    if image["os"] != "linux" or image["architecture"] != goarch:
+        raise ValueError(f"inspected image {image['os']}/{image['architecture']} does not match {profile}")
+    if image["id"] != identity["image"]:
+        raise ValueError(f"inspected image {image['id']!r} does not match receipt image {identity['image']!r}")
+    return daemon, image, packages_sha
+
+
 def check_docker_control(root, profile):
-    """Read back Linux Docker ordinary-control and matrix-discovery receipts; neither substitutes for the other."""
+    """Read back Linux Docker ordinary-control and matrix-discovery receipts with daemon, image and package evidence."""
     if profile not in DOCKER_PROFILES:
         raise ValueError(f"unsupported Linux Docker profile: {profile}")
     control, discovery = root / "ordinary-control", root / "matrix-discovery"
@@ -633,7 +703,9 @@ def check_docker_control(root, profile):
     identities = [ordinary["identity"], found["identity"]]
     if any(identities[0][key] != identities[1][key] for key in DOCKER_SHARED_IDENTITY):
         raise ValueError(f"{profile} receipts do not share one candidate/image/toolchain/package identity")
+    daemon, image, packages_sha = check_docker_evidence(root, profile, identities[0])
     return {"profile": profile, "status": "pass",
+            "daemon": daemon, "image": image, "build_packages_sha256": packages_sha,
             "ordinary_control": {"executed": EXPECTED, "identity": identities[0]},
             "matrix_discovery": {"listed": listed, "executed": [], "identity": identities[1]},
             "guarantee": f"example-level {profile} build, ordinary control and matrix discovery; no multipath executed"}
@@ -702,11 +774,11 @@ def main():
     parser.add_argument("--binary")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--profile", choices=tuple(PROFILES), default="linux-docker",
-                        help="explicit execution identity; linux-arm64-docker and darwin-native run the ordinary control, "
-                             "matrix discovery, matrix cases and negotiated-zero evidence, never the R14 smoke")
+                        help="explicit execution identity; linux-arm64-docker executes ordinary control and matrix discovery "
+                             "in P1 (public matrix and controlled negotiated-zero pass receipts require Q2 ARM64 admission) "
+                             "and refuses R14 smoke; darwin-native runs ordinary control, matrix discovery, matrix cases "
+                             "and negotiated-zero evidence, never R14 smoke")
     parser.add_argument("--build-identity", type=Path, help="darwin-native build record from native_build.py")
-    parser.add_argument("--build-packages", type=Path,
-                        help="Linux Docker build-packages.txt pin record; default: /src/build-packages.txt")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true", help="run R14's two-path smoke instead of the ordinary control")
     modes.add_argument("--matrix", action="store_true", help="run exactly one R17 scenario/role")
@@ -729,8 +801,6 @@ def main():
         parser.error("--source belongs to the darwin-native profile")
     if args.build_identity is not None and not native:
         parser.error("--build-identity requires --profile darwin-native")
-    if args.build_packages is not None and native:
-        parser.error("--build-packages belongs to Linux Docker profiles")
     if (native or arm64_docker) and args.smoke:
         parser.error(f"{args.profile} runs no R14 smoke; the matrix cases are its multipath evidence")
     if args.policy == "aggregate" and (args.controller != "bbrv3" or not (args.matrix or args.validate_matrix)):
@@ -771,7 +841,6 @@ def main():
     args.test_binary = args.test_binary.resolve() if args.test_binary else None
     args.build_identity = args.build_identity.resolve() if args.build_identity else None
     args.binary = str(Path(args.binary).resolve()) if args.binary else None
-    build_packages = (args.build_packages or DEFAULT_BUILD_PACKAGES).resolve() if not native else None
     check_prerequisites(args.binary, platform.system(), platform.machine(), args.profile)
     for executable in required_executables(args.profile):
         if shutil.which(executable) is None:
@@ -784,7 +853,7 @@ def main():
     elif args.smoke:
         identity = None
     else:
-        identity = execution_identity(args.binary, args.test_binary, profile=args.profile, build_packages=build_packages)
+        identity = execution_identity(args.binary, args.test_binary, profile=args.profile, mode=run_mode(args))
     args.output.mkdir(parents=True, exist_ok=False)
     started = datetime.now(timezone.utc).isoformat()
     before = time.monotonic()

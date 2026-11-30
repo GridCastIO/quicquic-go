@@ -15,16 +15,33 @@ python3 -m unittest discover -s interop/multipath -p 'test_*.py'
 Before operational execution, reserve the exact candidate, two smoke cases, build/setup cost, timeout and remaining capacity in the [program ledger](../../docs/adr/2026-10-24-multipath-reno-plan.md#candidate-and-run-ledger). Every failed attempt counts. Stop at the first unresolved prerequisite or budget failure; do not repeat until passing. The following commands are a single explicit invocation, not an automatic per-push campaign:
 
 ```sh
-docker build --platform linux/amd64 -f interop/multipath/Dockerfile \
-  --build-arg QGF_SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg QGF_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
-  -t quic-go-fast-r1 .
-IMAGE_ID=$(docker image inspect quic-go-fast-r1 --format '{{.Id}}')
+set -euo pipefail
+OUT=./r1-results
+mkdir -p "$OUT"
+COMMIT=$(git rev-parse HEAD)
+TREE=$(git rev-parse "${COMMIT}^{tree}")
+CTX=$(mktemp -d)
+PKG_CTR=""
+trap 'rm -rf "$CTX"; [ -n "$PKG_CTR" ] && docker rm -f "$PKG_CTR" >/dev/null 2>&1 || true' EXIT
+git archive --format=tar "$COMMIT" | tar -x -C "$CTX"
+test "$(docker info --format '{{.Architecture}}')" = x86_64
+docker info --format '{{json .}}' > "$OUT/docker-info.json"
+docker build --platform linux/amd64 -f "$CTX/interop/multipath/Dockerfile" \
+  --build-arg QGF_SOURCE_COMMIT="$COMMIT" \
+  --build-arg QGF_SOURCE_TREE="$TREE" \
+  --iidfile "$OUT/image-id.txt" "$CTX"
+IMAGE_ID=$(cat "$OUT/image-id.txt")
+docker image inspect "$IMAGE_ID" > "$OUT/image-inspect.json"
+test "$(docker image inspect "$IMAGE_ID" --format '{{.Architecture}}')" = amd64
+PKG_CTR=$(docker create --platform linux/amd64 --network none "$IMAGE_ID")
+docker cp "$PKG_CTR:/src/build-packages.txt" "$OUT/build-packages.txt"
+docker rm -f "$PKG_CTR" > /dev/null
+PKG_CTR=""
 docker create --platform linux/amd64 --network none -e QGF_IMAGE_ID="$IMAGE_ID" \
-  --name quic-go-fast-r1-control quic-go-fast-r1 --test-binary /src/peer-control.test --output /results
+  --name quic-go-fast-r1-control "$IMAGE_ID" --test-binary /src/peer-control.test --output /results
 docker start --attach quic-go-fast-r1-control
 docker inspect quic-go-fast-r1-control --format '{{.State.ExitCode}}'
-docker cp quic-go-fast-r1-control:/results ./r1-results
+docker cp quic-go-fast-r1-control:/results "$OUT/ordinary-control"
 docker rm quic-go-fast-r1-control
 ```
 
@@ -126,17 +143,30 @@ The ordinary control must pass `TestPicoquicOrdinaryControl/client` and `/server
 
 [MP-ARM-P1 (#1507)](https://github.com/GridCastIO/quicquic-go/issues/1507) extends the same dispatcher and Go tuple/launch helpers with an explicit `linux-arm64-docker` execution profile for the unchanged picoquic (`fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7`) and PicoTLS (`e446233b4100ebcdec60901c05bfb7f4cd369c5d`) pins and Debian `20261031T000000Z` snapshot. The pinned multi-arch base index (`golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9`) resolves to `sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390` on `linux/amd64` and `sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb` on `linux/arm64/v8`; the `Dockerfile` checks `dpkg --print-architecture`, `BUILDARCH` and `TARGETARCH` (when set), `uname -m`, the architecture-specific Go 1.27.4 archive SHA256 (`3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92` for `linux/arm64`), and `go version`.
 
-The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder (no binfmt/QEMU substitution). `run.py` checks host architecture, `go version`, 64-bit little-endian ELF machine headers (`EM_AARCH64` on `linux-arm64-docker`, `EM_X86_64` on `linux-docker`) for both the peer binary and compiled test binary, `go version -m` build settings (`GOOS`, `GOARCH`, `-tags=picoquic`, `go1.27.4`), and `/src/build-packages.txt`, recording candidate, tree, image ID, base index/manifest, Debian snapshot, Go archive digest, kernel, peer pins, package digest and binary hashes in `ordinary-control`, `matrix-discovery`, `matrix` and `negotiated-zero` receipts. `--smoke` is refused.
+The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder (no binfmt/QEMU substitution). `run.py` checks host architecture, `go version`, 64-bit little-endian ELF machine headers (`EM_AARCH64` on `linux-arm64-docker`, `EM_X86_64` on `linux-docker`) for both the peer binary and compiled test binary, `go version -m` build settings (`GOOS`, `GOARCH`, `-tags=picoquic`, `go1.27.4`), image-owned mode artifacts (`/usr/local/bin/picoquicdemo` and `/src/peer-control.test` for ordinary control; `/src/peer-matrix.test` for matrix discovery; `/usr/local/bin/qgf-r17-peer` and `/src/peer-matrix.test` for matrix and negotiated-zero), and `/src/build-packages.txt`, recording candidate, tree, image ID, base index/manifest, Debian snapshot, Go archive digest, kernel, peer pins, package digest and binary hashes in `ordinary-control`, `matrix-discovery`, `matrix` and `negotiated-zero` receipts. `--smoke` is refused. `--validate-native` also checks the retained `docker-info.json`, `image-inspect.json`, and `build-packages.txt` from the selected immutable image against both receipts.
 
 ```sh
-test "$(docker info --format '{{.Architecture}}')" = aarch64
-docker build --platform linux/arm64 -f interop/multipath/Dockerfile \
-  --build-arg QGF_SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg QGF_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
-  -t qgf-arm64-peer .
-test "$(docker image inspect qgf-arm64-peer --format '{{.Architecture}}')" = arm64
-IMAGE_ID=$(docker image inspect qgf-arm64-peer --format '{{.Id}}')
+set -euo pipefail
 mkdir -p "$OUT"
+COMMIT=$(git rev-parse HEAD)
+TREE=$(git rev-parse "${COMMIT}^{tree}")
+CTX=$(mktemp -d)
+PKG_CTR=""
+trap 'rm -rf "$CTX"; [ -n "$PKG_CTR" ] && docker rm -f "$PKG_CTR" >/dev/null 2>&1 || true' EXIT
+git archive --format=tar "$COMMIT" | tar -x -C "$CTX"
+test "$(docker info --format '{{.Architecture}}')" = aarch64
+docker info --format '{{json .}}' > "$OUT/docker-info.json"
+docker build --platform linux/arm64 -f "$CTX/interop/multipath/Dockerfile" \
+  --build-arg QGF_SOURCE_COMMIT="$COMMIT" \
+  --build-arg QGF_SOURCE_TREE="$TREE" \
+  --iidfile "$OUT/image-id.txt" "$CTX"
+IMAGE_ID=$(cat "$OUT/image-id.txt")
+docker image inspect "$IMAGE_ID" > "$OUT/image-inspect.json"
+test "$(docker image inspect "$IMAGE_ID" --format '{{.Architecture}}')" = arm64
+PKG_CTR=$(docker create --platform linux/arm64 --network none "$IMAGE_ID")
+docker cp "$PKG_CTR:/src/build-packages.txt" "$OUT/build-packages.txt"
+docker rm -f "$PKG_CTR" > /dev/null
+PKG_CTR=""
 docker run --rm --platform linux/arm64 --network none \
   -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$OUT:/results" "$IMAGE_ID" \
