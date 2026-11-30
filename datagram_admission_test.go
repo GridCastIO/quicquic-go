@@ -1,0 +1,764 @@
+package quic
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/GridCastIO/quicquic-go/internal/handshake"
+	"github.com/GridCastIO/quicquic-go/internal/mocks"
+	mockackhandler "github.com/GridCastIO/quicquic-go/internal/mocks/ackhandler"
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
+	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/utils"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+)
+
+func newAEAD16ShortSealer(ctrl *gomock.Controller) *mocks.MockShortHeaderSealer {
+	s := mocks.NewMockShortHeaderSealer(ctrl)
+	s.EXPECT().KeyPhase().Return(protocol.KeyPhaseOne).AnyTimes()
+	s.EXPECT().Overhead().Return(16).AnyTimes()
+	s.EXPECT().EncryptHeader(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	s.EXPECT().Seal(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_, src []byte, _ protocol.PacketNumber, _ []byte) ([]byte, error) {
+			return append(src, bytes.Repeat([]byte{'t'}, 16)...), nil
+		},
+	).AnyTimes()
+	return s
+}
+
+func newSinglePathDatagramConn(t *testing.T, ctrl *gomock.Controller, dcidLen int, initialMTU uint16, ceiling protocol.ByteCount) (*Conn, *testPacketPacker, *mocks.MockShortHeaderSealer) {
+	t.Helper()
+	conf := populateConfig(&Config{
+		EnableDatagrams:   true,
+		InitialPacketSize: initialMTU,
+	})
+	dcid := protocol.ParseConnectionID(bytes.Repeat([]byte{0xaa}, dcidLen))
+	scid := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6})
+	mockSender := NewMockSender(ctrl)
+	mockSender.EXPECT().WouldBlock().Return(false).AnyTimes()
+	mockSender.EXPECT().Close().AnyTimes()
+	mockConn := NewMockSendConn(ctrl)
+	mockConn.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+	mockConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}).AnyTimes()
+	mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
+	mockRunner := NewMockConnRunner(ctrl)
+	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+
+	pktCeiling := packetCeiling(max(ceiling, protocol.MaxPacketBufferSize))
+	c := newClientConnection(
+		context.Background(),
+		mockConn,
+		mockRunner,
+		dcid,
+		scid,
+		&protocol.DefaultConnectionIDGenerator{ConnLen: scid.Len()},
+		newStatelessResetter(nil),
+		conf,
+		&tls.Config{},
+		0,
+		false,
+		false,
+		false,
+		nil,
+		utils.DefaultLogger,
+		protocol.Version1,
+		pktCeiling,
+	).Conn
+	c.emission.queue = mockSender
+
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+	tp.packer.getDestConnID = c.connIDManager.Get
+	tp.packer.datagramQueue = c.datagramQueue
+	c.emission.packer = tp.packer
+
+	params := &wire.TransportParameters{
+		InitialSourceConnectionID:       dcid,
+		OriginalDestinationConnectionID: dcid,
+		MaxUDPPayloadSize:               pktCeiling.size(),
+		MaxDatagramFrameSize:            wire.MaxDatagramSize,
+		ActiveConnectionIDLimit:         protocol.MaxActiveConnectionIDs,
+	}
+	require.NoError(t, c.handleTransportParameters(params))
+	c.applyTransportParameters()
+
+	sealer := newAEAD16ShortSealer(ctrl)
+	return c, tp, sealer
+}
+
+func TestDatagramAdmissionSinglePathLongDCID(t *testing.T) {
+	cases := []struct {
+		name       string
+		mtu        protocol.ByteCount
+		dcidLen    int
+		pnLen      protocol.PacketNumberLen
+		wantLimit  int64
+		wantPacked protocol.ByteCount
+	}{
+		{"short_4B_pn2_preserved", 1200, 4, protocol.PacketNumberLen2, 1163, 1189},
+		{"dcid14_pn4", 1200, 14, protocol.PacketNumberLen4, 1162, 1200},
+		{"dcid15_pn3", 1200, 15, protocol.PacketNumberLen3, 1161, 1199},
+		{"dcid16_pn2", 1200, 16, protocol.PacketNumberLen2, 1160, 1198},
+		{"dcid20_pn2", 1200, 20, protocol.PacketNumberLen2, 1156, 1198},
+		{"dcid20_pn3", 1200, 20, protocol.PacketNumberLen3, 1156, 1199},
+		{"dcid20_pn4", 1200, 20, protocol.PacketNumberLen4, 1156, 1200},
+		{"jumbo8972_dcid20_pn4", 8972, 20, protocol.PacketNumberLen4, 8928, 8972},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, tp, sealer := newSinglePathDatagramConn(t, ctrl, tc.dcidLen, uint16(tc.mtu), tc.mtu)
+
+			var tooLarge *DatagramTooLargeError
+			require.ErrorAs(t, c.SendDatagram(make([]byte, tc.wantLimit+1)), &tooLarge)
+			require.Equal(t, tc.wantLimit, tooLarge.MaxDatagramPayloadSize)
+			require.Nil(t, c.datagramQueue.Peek())
+
+			require.NoError(t, c.SendDatagram(make([]byte, tc.wantLimit)))
+			require.NotNil(t, c.datagramQueue.Peek())
+
+			buf := getPacketBufferForCeiling(packetCeiling(tc.mtu))
+			defer buf.Release()
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+			tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(10), tc.pnLen)
+			tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(10))
+			tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+			tp.framer.EXPECT().HasData().Return(false)
+
+			pkt, err := tp.packer.AppendPacket(buf, tc.mtu, monotime.Now(), protocol.Version1)
+			require.NoError(t, err)
+			require.Len(t, pkt.Frames, 1)
+			require.Equal(t, tc.wantPacked, buf.Len())
+			require.Nil(t, c.datagramQueue.Peek())
+			require.Zero(t, c.datagramQueue.sendDrops.Load())
+		})
+	}
+}
+
+func TestDatagramAdmissionJumboFallbackLongDCID(t *testing.T) {
+	t.Run("dcid20_prunes_and_rejects_post_fallback_without_rotating_cid", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, sealer := newSinglePathDatagramConn(t, ctrl, 20, 4000, 8972)
+		const fallbackMTU protocol.ByteCount = 1438
+
+		// Arm a queued CID and complete the handshake so a speculative Get() would rotate.
+		var controlFrames []wire.Frame
+		c.connIDManager.queueControlFrame = func(f wire.Frame) { controlFrames = append(controlFrames, f) }
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+			StatelessResetToken: protocol.StatelessResetToken{1},
+		}))
+		c.connIDManager.SetHandshakeComplete()
+
+		require.NoError(t, c.SendDatagram(make([]byte, 1401)))
+		require.NotNil(t, c.datagramQueue.Peek())
+
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(5), protocol.PacketNumberLen2)
+		c.reducePacketSizeForRecovery(monotime.Now(), fallbackMTU)
+
+		// Queued 1401B frame pruned (room=1399 < 1404), and CID did NOT speculatively rotate.
+		require.Nil(t, c.datagramQueue.Peek())
+		require.EqualValues(t, 1, c.datagramQueue.sendDrops.Load())
+		require.Empty(t, controlFrames, "fallback shrink must not speculatively rotate CID via Get()")
+
+		// Post-fallback admission rejects 1401B and 1395B with limit 1394.
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1401)), &tooLarge)
+		require.EqualValues(t, 1394, tooLarge.MaxDatagramPayloadSize)
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1395)), &tooLarge)
+		require.EqualValues(t, 1394, tooLarge.MaxDatagramPayloadSize)
+
+		// 1394B is admitted and fits even at pnLen=4.
+		require.NoError(t, c.SendDatagram(make([]byte, 1394)))
+		buf := getPacketBuffer()
+		defer buf.Release()
+		// Keep CID pinned to 20B for the packing check.
+		tp.packer.getDestConnID = func() protocol.ConnectionID {
+			return protocol.ParseConnectionID(bytes.Repeat([]byte{0xaa}, 20))
+		}
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(6), protocol.PacketNumberLen4)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(6))
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+		tp.framer.EXPECT().HasData().Return(false)
+
+		pkt, err := tp.packer.AppendPacket(buf, fallbackMTU, monotime.Now(), protocol.Version1)
+		require.NoError(t, err)
+		require.Len(t, pkt.Frames, 1)
+		require.Equal(t, fallbackMTU, buf.Len())
+		require.Nil(t, c.datagramQueue.Peek())
+	})
+
+	t.Run("dcid4_preserves_1405B_survivor_ordering", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, sealer := newSinglePathDatagramConn(t, ctrl, 4, 4000, 8972)
+		const fallbackMTU protocol.ByteCount = 1438
+
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'a'}, 2000)))
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'b'}, 1405)))
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'c'}, 1401)))
+
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(5), protocol.PacketNumberLen2)
+		c.reducePacketSizeForRecovery(monotime.Now(), fallbackMTU)
+
+		require.EqualValues(t, 1, c.datagramQueue.sendDrops.Load())
+		require.Equal(t, 1405, len(c.datagramQueue.Peek().Data))
+		c.datagramQueue.Pop()
+		require.Equal(t, 1401, len(c.datagramQueue.Peek().Data))
+		c.datagramQueue.Pop()
+		require.Nil(t, c.datagramQueue.Peek())
+
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1405)), &tooLarge)
+		require.EqualValues(t, 1401, tooLarge.MaxDatagramPayloadSize)
+	})
+}
+
+func TestDatagramAdmissionCIDTransitions(t *testing.T) {
+	shortCID := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	longCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xbb}, 20))
+	shortCID2 := protocol.ParseConnectionID([]byte{5, 6, 7, 8})
+
+	t.Run("ChangeInitialConnID_growth_and_shrink", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+
+		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
+		c.datagramQueue.Pop()
+
+		c.connIDManager.ChangeInitialConnID(longCID)
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1163)), &tooLarge)
+		require.EqualValues(t, 1156, tooLarge.MaxDatagramPayloadSize)
+		require.NoError(t, c.SendDatagram(make([]byte, 1156)))
+		c.datagramQueue.Pop()
+
+		c.connIDManager.ChangeInitialConnID(shortCID)
+		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
+		c.datagramQueue.Pop()
+	})
+
+	t.Run("RetirePriorTo_growth_and_shrink", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			RetirePriorTo:       1,
+			ConnectionID:        longCID,
+			StatelessResetToken: protocol.StatelessResetToken{1},
+		}))
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1163)), &tooLarge)
+		require.EqualValues(t, 1156, tooLarge.MaxDatagramPayloadSize)
+
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      2,
+			RetirePriorTo:       2,
+			ConnectionID:        shortCID2,
+			StatelessResetToken: protocol.StatelessResetToken{2},
+		}))
+		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
+	})
+
+	t.Run("Get_rotation_growth_and_shrink", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        longCID,
+			StatelessResetToken: protocol.StatelessResetToken{1},
+		}))
+		c.connIDManager.SetHandshakeComplete()
+		// Before Get(), limit is still 1163 (no speculative rotation).
+		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
+		c.datagramQueue.Pop()
+
+		// Get() rotates seq 0 -> seq 1 (20B).
+		require.Equal(t, longCID, c.connIDManager.Get())
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, c.SendDatagram(make([]byte, 1163)), &tooLarge)
+		require.EqualValues(t, 1156, tooLarge.MaxDatagramPayloadSize)
+
+		// Queue enough CIDs and packets so Get() rotates back to a 4B CID.
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      2,
+			ConnectionID:        shortCID2,
+			StatelessResetToken: protocol.StatelessResetToken{2},
+		}))
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      3,
+			ConnectionID:        protocol.ParseConnectionID([]byte{9, 10, 11, 12}),
+			StatelessResetToken: protocol.StatelessResetToken{3},
+		}))
+		c.connIDManager.packetsSinceLastChange = c.connIDManager.packetsPerConnectionID
+		require.Equal(t, shortCID2, c.connIDManager.Get())
+		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
+	})
+
+	t.Run("closed_or_missing_path0_cid_skips_publication", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 20, 1200, 1452)
+		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+
+		c.connIDManager.Close()
+		c.applyTransportParameters()
+		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load(), "closed connIDManager must not publish 0-length CID estimate")
+	})
+}
+
+func TestDatagramAdmissionServerPreFinderAndApplyParams(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	dcid := protocol.ParseConnectionID(bytes.Repeat([]byte{0xcc}, 20))
+	scid := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	mockConn := NewMockSendConn(ctrl)
+	mockConn.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+	mockConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}).AnyTimes()
+	mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
+	mockRunner := NewMockConnRunner(ctrl)
+	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	c := newConnection(
+		ctx,
+		cancel,
+		mockConn,
+		mockRunner,
+		dcid,
+		nil,
+		dcid,
+		dcid,
+		scid,
+		&protocol.DefaultConnectionIDGenerator{ConnLen: scid.Len()},
+		newStatelessResetter(nil),
+		populateConfig(&Config{EnableDatagrams: true, InitialPacketSize: 1452}),
+		&tls.Config{},
+		handshake.NewTokenGenerator(handshake.TokenProtectorKey{}),
+		true,
+		10*time.Millisecond,
+		nil,
+		utils.DefaultLogger,
+		protocol.Version1,
+		packetCeiling(protocol.MaxPacketBufferSize),
+	).Conn
+
+	// Before applyTransportParameters installs mtuDiscoverer, server maxPacketSize() is 1200.
+	require.EqualValues(t, 1200, c.maxPacketSize())
+	require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+
+	// Once client transport parameters arrive, server installs finder at 1452 and republishes.
+	require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+		InitialSourceConnectionID: dcid,
+		MaxUDPPayloadSize:         1452,
+		MaxDatagramFrameSize:      wire.MaxDatagramSize,
+		ActiveConnectionIDLimit:   2,
+	}))
+	require.EqualValues(t, 1452, c.maxPacketSize())
+	require.EqualValues(t, 1408, c.maxPayloadSizeEstimate.Load())
+}
+
+func TestDatagramAdmissionAckPathPreservesTightenedLimit(t *testing.T) {
+	t.Run("single_path_long_dcid_not_overwritten_by_ack", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 20, 1200, 1452)
+		c.cryptoStreamHandler = cs
+		c.handshakeConfirmed = true
+		c.mtuDiscoverer = c.newPathMTUFinder(1200, 1452)
+		sph := mockackhandler.NewMockSentPacketHandler(ctrl)
+		c.sentPacketHandler = sph
+
+		// ACK without MTU growth must NOT overwrite 1156 with estimateMaxPayloadSize(1200)=1163.
+		sph.EXPECT().ReceivedAck(gomock.Any(), protocol.Encryption1RTT, gomock.Any()).Return(protocol.ApplicationKeyReceipt{Valid: true}, nil)
+		cs.EXPECT().Set1RTTAcked(gomock.Any(), gomock.Any())
+		require.NoError(t, c.handleAckFrame(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 1}}}, protocol.Encryption1RTT, monotime.Now()))
+		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+
+		// ACK with MTU growth 1200 -> 1400 raises limit to 1356 (not 1363) and keeps accounting independent.
+		sph.EXPECT().ReceivedAck(gomock.Any(), protocol.Encryption1RTT, gomock.Any()).DoAndReturn(func(*wire.AckFrame, protocol.EncryptionLevel, monotime.Time) (protocol.ApplicationKeyReceipt, error) {
+			c.mtuDiscoverer.init(1400, 1400)
+			return protocol.ApplicationKeyReceipt{Valid: true}, nil
+		})
+		sph.EXPECT().SetMaxDatagramSize(protocol.ByteCount(1400))
+		cs.EXPECT().Set1RTTAcked(gomock.Any(), gomock.Any())
+		require.NoError(t, c.handleAckFrame(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 2, Largest: 2}}}, protocol.Encryption1RTT, monotime.Now()))
+		require.EqualValues(t, 1356, c.maxPayloadSizeEstimate.Load())
+		select {
+		case <-c.PathMTUSettledV1():
+		default:
+			t.Fatal("expected PathMTUSettledV1 to close on concluding ACK")
+		}
+	})
+
+	t.Run("multipath_non_carrying_zero_does_not_overwrite_survivor_limit", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			f := newReliableFixture(t, protocol.PerspectiveServer)
+			c := f.c
+			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+			// Make path 0 larger than surviving path 1, then mark path 0 suspect (!zeroCarries()).
+			f.setPathMTU(0, 1400)
+			f.setPathMTU(1, 1250)
+			c.pathCredit.members[0].suspect = true
+			c.emission.selectRoute(monotime.Now())
+			require.False(t, c.pathCredit.zeroCarries())
+			survivorLimit := c.maxPayloadSizeEstimate.Load()
+			require.EqualValues(t, estimateMaxPayloadSize(1250), survivorLimit)
+
+			// Path 0 ACK and path-0 reset must not overwrite the surviving path's limit.
+			now := monotime.Now()
+			c.resetPathPacketSize(now, now)
+			require.Equal(t, survivorLimit, c.maxPayloadSizeEstimate.Load())
+		})
+	})
+}
+
+func TestDatagramAdmissionPeerMaxDatagramFrameSizeBoundary(t *testing.T) {
+	type sendOp struct {
+		name string
+		call func(c *Conn, ctx context.Context, p []byte) error
+	}
+	ops := []sendOp{
+		{"SendDatagram", func(c *Conn, _ context.Context, p []byte) error { return c.SendDatagram(p) }},
+		{"SendDatagramContext", func(c *Conn, ctx context.Context, p []byte) error { return c.SendDatagramContext(ctx, p) }},
+		{"SendDatagramOwnedContextV1", func(c *Conn, ctx context.Context, p []byte) error { return c.SendDatagramOwnedContextV1(ctx, p) }},
+	}
+
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+
+			setLimit := func(limit protocol.ByteCount) {
+				require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            limit,
+					ActiveConnectionIDLimit:         2,
+				}))
+			}
+
+			// Limit 0: disabled.
+			setLimit(0)
+			require.False(t, c.ConnectionState().SupportsDatagrams.Remote)
+			require.EqualError(t, op.call(c, context.Background(), []byte{}), "datagram support disabled")
+			require.EqualError(t, op.call(c, context.Background(), []byte{1}), "datagram support disabled")
+
+			// Limit 1: Remote supported per RFC 9221 §3, but both empty and nonempty rejected with one plain error.
+			setLimit(1)
+			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+			emptyErr := op.call(c, context.Background(), []byte{})
+			require.Error(t, emptyErr)
+			var tooLarge *DatagramTooLargeError
+			require.False(t, errors.As(emptyErr, &tooLarge), "limit=1 must not return DatagramTooLargeError")
+			require.NotEqual(t, "datagram support disabled", emptyErr.Error())
+
+			owned := []byte{0x42}
+			nonEmptyErr := op.call(c, context.Background(), owned)
+			require.EqualError(t, nonEmptyErr, emptyErr.Error())
+			require.False(t, errors.As(nonEmptyErr, &tooLarge))
+			require.Equal(t, []byte{0x42}, owned, "rejected payload remains caller-owned and unmodified")
+			require.Nil(t, c.datagramQueue.Peek())
+
+			// Cancellation precedence preserved at limit 1 for context variants.
+			if op.name != "SendDatagram" {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				require.ErrorIs(t, op.call(c, ctx, []byte{0x42}), context.Canceled)
+			}
+
+			// Limit 2: empty succeeds and serializes 0x31 0x00; nonempty returns DatagramTooLargeError{0}.
+			setLimit(2)
+			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+			require.NoError(t, op.call(c, context.Background(), []byte{}))
+			f := c.datagramQueue.Peek()
+			require.NotNil(t, f)
+			raw, err := f.Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0x31, 0x00}, raw)
+			c.datagramQueue.Pop()
+
+			require.ErrorAs(t, op.call(c, context.Background(), []byte{1}), &tooLarge)
+			require.Zero(t, tooLarge.MaxDatagramPayloadSize)
+			require.Nil(t, c.datagramQueue.Peek())
+		})
+	}
+}
+
+func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
+	t.Run("0rtt_rejection_downgrade_prunes_queued_frames", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			newLimit      protocol.ByteCount
+			wantSurviving int
+			wantDrops     uint64
+		}{
+			{"disabled_zero", 0, 0, 3},
+			{"omitted_invalid", protocol.InvalidByteCount, 0, 3},
+			{"framing_limit_one", 1, 0, 3},
+			{"lowered_200", 200, 2, 1}, // 0B (len 2) and 100B (len 103) survive; 500B (len 503) dropped
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+				// Simulate restored 0-RTT transport parameters.
+				c.restoreTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            wire.MaxDatagramSize,
+					ActiveConnectionIDLimit:         2,
+				})
+				require.NoError(t, c.SendDatagram(make([]byte, 500)))
+				require.NoError(t, c.SendDatagram(make([]byte, 100)))
+				require.NoError(t, c.SendDatagram([]byte{}))
+
+				// 0-RTT rejected -> newly negotiated transport parameters arrive.
+				require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            tc.newLimit,
+					ActiveConnectionIDLimit:         2,
+				}))
+
+				require.Equal(t, tc.wantSurviving, c.datagramQueue.sendQueue.Len())
+				require.Equal(t, tc.wantDrops, c.datagramQueue.sendDrops.Load())
+				for {
+					f := c.datagramQueue.Peek()
+					if f == nil {
+						break
+					}
+					require.LessOrEqual(t, f.Length(protocol.Version1), tc.newLimit)
+					c.datagramQueue.Pop()
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_early_send_race_across_param_replacement", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			MaxUDPPayloadSize:               1452,
+			MaxDatagramFrameSize:            wire.MaxDatagramSize,
+			ActiveConnectionIDLimit:         2,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		// Drain queue concurrently so senders stay active.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				if c.datagramQueue.Peek() != nil {
+					c.datagramQueue.Pop()
+				}
+			}
+		}()
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 200; i++ {
+					_ = c.SendDatagram(make([]byte, 500))
+					_ = c.SendDatagramContext(ctx, make([]byte, 100))
+					_ = c.SendDatagramOwnedContextV1(ctx, make([]byte, 50))
+					_ = c.ConnectionState()
+				}
+			}()
+		}
+
+		for _, limit := range []protocol.ByteCount{200, 1, 0} {
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            limit,
+				ActiveConnectionIDLimit:         2,
+			}))
+		}
+		cancel()
+		wg.Wait()
+
+		// After final downgrade to 0, no frame can be admitted or left queued.
+		require.Nil(t, c.datagramQueue.Peek())
+		require.EqualError(t, c.SendDatagram([]byte{}), "datagram support disabled")
+	})
+
+	t.Run("blocked_sender_downgrade_owned_rejected_and_fitting_waiter_proceeds", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+			c.restoreTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            wire.MaxDatagramSize,
+				ActiveConnectionIDLimit:         2,
+			})
+
+			// Fill the queue with fitting 50B frames so both waiters block in addContext.
+			defer c.datagramQueue.CloseWithError(errors.New("test cleanup"))
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'q'}, 50)))
+			}
+
+			ownedPayload := bytes.Repeat([]byte{'o'}, 500)
+			ownedErrCh := make(chan error, 1)
+			go func() {
+				ownedErrCh <- c.SendDatagramOwnedContextV1(context.Background(), ownedPayload)
+			}()
+			synctest.Wait()
+
+			fittingPayload := bytes.Repeat([]byte{'f'}, 100)
+			fittingErrCh := make(chan error, 1)
+			go func() {
+				fittingErrCh <- c.SendDatagramContext(context.Background(), fittingPayload)
+			}()
+			synctest.Wait()
+
+			// Downgrade peer MaxDatagramFrameSize to 200 (the 128 queued 50B frames all survive).
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            200,
+				ActiveConnectionIDLimit:         2,
+			}))
+			require.Equal(t, maxDatagramSendQueueLen, c.datagramQueue.sendQueue.Len())
+
+			// Pop ONE slot. Even if the 500B owned waiter wakes first, it must reject without
+			// taking ownership and forward the h.sent wakeup so the 100B fitting waiter proceeds.
+			c.datagramQueue.Pop()
+			synctest.Wait()
+
+			var tooLarge *DatagramTooLargeError
+			require.ErrorAs(t, <-ownedErrCh, &tooLarge)
+			require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			require.Equal(t, bytes.Repeat([]byte{'o'}, 500), ownedPayload, "rejected owned payload remains caller-owned")
+			require.NoError(t, <-fittingErrCh)
+
+			// Drain queue and verify no 500B frame ever entered while the 100B fitting frame did.
+			foundFitting := false
+			for {
+				f := c.datagramQueue.Peek()
+				if f == nil {
+					break
+				}
+				require.LessOrEqual(t, f.Length(protocol.Version1), protocol.ByteCount(200))
+				if len(f.Data) == 100 {
+					foundFitting = true
+				}
+				c.datagramQueue.Pop()
+			}
+			require.True(t, foundFitting, "fitting waiter's frame must be queued after owned waiter rejection")
+		})
+	})
+}
+
+func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
+	for _, mode := range []string{"handshake_fallback", "path_migration_reset"} {
+		t.Run(mode, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			var initialMTU uint16 = 1452
+			var oversized int = 1400
+			if mode == "handshake_fallback" {
+				initialMTU = 0 // unset -> InitialPacketSize (1280)
+				oversized = 1240
+			}
+			c, tp, sealer := newSinglePathDatagramConn(t, ctrl, 4, initialMTU, 1452)
+
+			// Arm a queued CID and complete handshake so speculative Get() during shrink would rotate.
+			var controlFrames []wire.Frame
+			c.connIDManager.queueControlFrame = func(f wire.Frame) { controlFrames = append(controlFrames, f) }
+			require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        protocol.ParseConnectionID([]byte{9, 9, 9, 9}),
+				StatelessResetToken: protocol.StatelessResetToken{9},
+			}))
+			c.connIDManager.SetHandshakeComplete()
+
+			if mode == "path_migration_reset" {
+				c.effectiveInitialPacketSize = 1200
+				c.mtuDiscoverer.init(1452, 1452)
+				c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(1452)))
+			}
+
+			require.NoError(t, c.SendDatagram(make([]byte, oversized)))
+			require.NoError(t, c.SendDatagram(make([]byte, oversized)))
+			require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'f'}, 500)))
+
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+			tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+			if mode == "handshake_fallback" {
+				c.lowerUnsetInitialPacketSize()
+			} else {
+				now := monotime.Now()
+				c.resetPathPacketSize(now, now)
+			}
+
+			require.Empty(t, controlFrames, "shrink pruning must not speculatively rotate CID via Get()")
+			require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
+			require.EqualValues(t, 2, c.datagramQueue.sendDrops.Load())
+
+			// Fitting 500B frame leaves on the very first eligible send opportunity (even with an ACK).
+			buf := getPacketBuffer()
+			defer buf.Release()
+			tp.packer.getDestConnID = func() protocol.ConnectionID { return protocol.ParseConnectionID([]byte{0xaa, 0xaa, 0xaa, 0xaa}) }
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+			tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(2), protocol.PacketNumberLen2)
+			tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(2))
+			tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 1}}})
+			tp.framer.EXPECT().HasData().Return(false)
+
+			pkt, err := tp.packer.AppendPacket(buf, 1200, monotime.Now(), protocol.Version1)
+			require.NoError(t, err)
+			require.Len(t, pkt.Frames, 1)
+			require.Equal(t, 500, len(pkt.Frames[0].Frame.(*wire.DatagramFrame).Data))
+			require.Nil(t, c.datagramQueue.Peek())
+		})
+	}
+
+	t.Run("multipath_path0_migration_skips_discardOversized", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			f := newReliableFixture(t, protocol.PerspectiveServer)
+			c := f.c
+			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+			// Path 0 grows to 1452, path 1 stays 1452 so 1400B is admitted.
+			f.setPathMTU(0, 1452)
+			f.setPathMTU(1, 1452)
+			c.emission.selectRoute(monotime.Now())
+			require.NoError(t, c.SendDatagram(make([]byte, 1400)))
+
+			// Path-0 migration resets path 0 to 1200; under multipath, resetPathPacketSize must NOT
+			// call discardOversized because path 1 can still carry the 1400B frame (placeDatagram owns drops).
+			now := monotime.Now()
+			c.resetPathPacketSize(now, now)
+			require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
+			require.Zero(t, c.datagramQueue.sendDrops.Load())
+		})
+	})
+}
