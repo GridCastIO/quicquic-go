@@ -145,13 +145,13 @@ limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
 set -euo pipefail
 test "$(uname -s)" = "Linux"
 test "$(uname -m)" = "aarch64"
+case "$(uname -r)" in
+  *linuxkit*) echo "ERROR: LinuxKit kernel is Docker Desktop, not the Lima Ubuntu guest" >&2; exit 1 ;;
+esac
 test "$(uname -r)" = "6.8.0-142-generic"
 test "$(dpkg --print-architecture)" = "arm64"
 test "$(getconf LONG_BIT)" = "64"
 python3 -c "import sys; assert sys.byteorder == \"little\""
-case "$(uname -r)" in
-  *linuxkit*) echo "ERROR: LinuxKit kernel is Docker Desktop, not the Lima Ubuntu guest" >&2; exit 1 ;;
-esac
 test "$(cat /sys/devices/system/cpu/online)" = "0-11"
 echo "Guest verified: $(uname -r) ($(uname -m), CPUs $(cat /sys/devices/system/cpu/online))"
 '
@@ -192,9 +192,9 @@ install_pin go1.27.4  3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aa
 '
 ```
 
-### 3. Verify prepared toolchains, digests, and guest hygiene (read-only)
+### 3. Verify prepared toolchains, build identities, hygiene, and read-only prerequisites
 
-Rejects wrong architecture, wrong `GOVERSION`, wrong `GOROOT`, missing compiler, checksum mismatch, or global `PATH` / `/usr/local/go` drift:
+Rejects wrong architecture, wrong `GOVERSION`, wrong `GOROOT`, missing compiler, checksum mismatch, wrong ELF target, or global `PATH` / `/usr/local/go` drift, and prints the read-only privilege/capability and interface offload state for Q1 without executing any privileged operation:
 
 ```bash
 LIMA_HOME=/Volumes/infra-2TB/infra/lima limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
@@ -215,6 +215,36 @@ check_pin() {
     "$bin_sha"     "${goroot}/bin/go" \
     "$compile_sha" "${goroot}/pkg/tool/linux_arm64/compile" \
     "$poll_sha"    "${goroot}/src/internal/poll/fd_unix.go" | sha256sum -c -
+
+  # Ephemeral native build-identity check (cleaned up on subshell exit)
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  (
+    trap "rm -rf \"${tmpdir}\"" EXIT
+    cat > "${tmpdir}/go.mod" <<EOF
+module example.com/a0probe
+
+go 1.26
+EOF
+    cat > "${tmpdir}/main.go" <<EOF
+package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("a0-probe-ok")
+}
+EOF
+    cd "${tmpdir}"
+    GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-buildvcs=false "$gobin" build -o "${tmpdir}/a0probe" .
+    test "$("${tmpdir}/a0probe")" = "a0-probe-ok"
+    GOTOOLCHAIN=local "$gobin" version -m "${tmpdir}/a0probe" | grep -q ": ${ver}$"
+    python3 -c "
+import struct, sys
+magic, ei_class, ei_data, _, e_machine = struct.unpack_from(\"<4sBB10xHH\", open(sys.argv[1], \"rb\").read(64), 0)
+assert magic == b\"\\x7fELF\" and ei_class == 2 and ei_data == 1 and e_machine == 183, (magic, ei_class, ei_data, e_machine)
+" "${tmpdir}/a0probe"
+  )
 }
 
 check_pin go1.26.11 \
@@ -236,6 +266,13 @@ test "$(GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.0 
 for t in strace sudo unshare ip nft ethtool python3; do
   command -v "$t" >/dev/null
 done
+
+# Read-only privilege, capability, and offload observation (no privileged mutations)
+grep -E "^(Cap|NoNewPrivs|Seccomp)" /proc/self/status
+cat /proc/sys/kernel/yama/ptrace_scope /proc/sys/kernel/unprivileged_userns_clone /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+sudo -n -l || echo "sudo -n -l unavailable (exit=$?)"
+ethtool -k eth0 | grep -E "udp-segmentation|generic-segmentation|generic-receive|tx-checksumming|rx-udp-gro-forwarding"
+ethtool -k lo   | grep -E "udp-segmentation|generic-segmentation|generic-receive|tx-checksumming|rx-udp-gro-forwarding"
 echo "A0 verification checklist passed"
 '
 ```
