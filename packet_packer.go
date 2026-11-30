@@ -470,7 +470,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v, nil)
+			oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, now, v, nil)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -668,7 +668,7 @@ func (p *packetPacker) appendPacket(
 	context, numbers, connID := p.shortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, now, v, nil)
+	pl := p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, true, now, v, nil)
 	if pl.length == 0 {
 		return shortHeaderPacket{}, errNothingToPack
 	}
@@ -709,7 +709,7 @@ func (p *packetPacker) appendPreparedPacketProtected(route *pathRoute, acks ackh
 			return err
 		}
 	} else {
-		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, now, v, prepared.StreamStorage())
+		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, true, now, v, prepared.StreamStorage())
 		if pl.length == 0 {
 			return errNothingToPack
 		}
@@ -828,7 +828,7 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(sealer sealer, maxSize proto
 
 	hdr := p.getLongHeader(protocol.Encryption0RTT, v)
 	maxPayloadSize := maxSize - hdr.GetLength(v) - protocol.ByteCount(sealer.Overhead())
-	return hdr, p.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, maxPayloadSize, false, false, maxSize > protocol.MaxPacketBufferSize, now, v, nil)
+	return hdr, p.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, maxPayloadSize, false, false, maxSize > protocol.MaxPacketBufferSize, false, now, v, nil)
 }
 
 func (p *packetPacker) maybeGetShortHeaderPacket(
@@ -836,25 +836,25 @@ func (p *packetPacker) maybeGetShortHeaderPacket(
 	acks ackhandler.AckCarriage,
 	sealer handshake.ShortHeaderSealer,
 	hdrLen, maxPacketSize protocol.ByteCount,
-	onlyAck bool,
+	onlyAck, allowDatagramDiscard bool,
 	now monotime.Time,
 	v protocol.Version,
 	streamStorage []ackhandler.StreamFrame,
 ) payload {
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
-	return p.maybeGetAppDataPacket(route, acks, maxPayloadSize, onlyAck, true, maxPacketSize > protocol.MaxPacketBufferSize, now, v, streamStorage)
+	return p.maybeGetAppDataPacket(route, acks, maxPayloadSize, onlyAck, true, maxPacketSize > protocol.MaxPacketBufferSize, allowDatagramDiscard, now, v, streamStorage)
 }
 
 func (p *packetPacker) maybeGetAppDataPacket(
 	route *pathRoute,
 	acks ackhandler.AckCarriage,
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed, packDatagrams bool,
+	onlyAck, ackAllowed, packDatagrams, allowDatagramDiscard bool,
 	now monotime.Time,
 	v protocol.Version,
 	streamStorage []ackhandler.StreamFrame,
 ) payload {
-	pl := p.composeNextPacket(route, acks, maxPayloadSize, onlyAck, ackAllowed, packDatagrams, now, v, streamStorage)
+	pl := p.composeNextPacket(route, acks, maxPayloadSize, onlyAck, ackAllowed, packDatagrams, allowDatagramDiscard, now, v, streamStorage)
 
 	// check if we have anything to send
 	count := p.pingCount(route)
@@ -881,7 +881,7 @@ func (p *packetPacker) composeNextPacket(
 	route *pathRoute,
 	acks ackhandler.AckCarriage,
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed, packDatagrams bool,
+	onlyAck, ackAllowed, packDatagrams, allowDatagramDiscard bool,
 	now monotime.Time,
 	v protocol.Version,
 	streamStorage []ackhandler.StreamFrame,
@@ -927,13 +927,14 @@ func (p *packetPacker) composeNextPacket(
 				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
 				pl.length += size
 				p.datagramQueue.Pop()
-			} else if !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0 {
+			} else if allowDatagramDiscard && !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0 {
 				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK.
 				// Discard this frame. There's no point in retrying this in the next packet,
 				// as it's unlikely that the available packet size will increase.
 				p.datagramQueue.Pop()
 			}
-			// If the DATAGRAM frame was too large and the packet contained an ACK, we'll try to send it out later.
+			// If the DATAGRAM frame was too large and the packet contained an ACK,
+			// or discard is disabled for coalesced/0-RTT packing, we'll try to send it out later.
 		}
 	}
 
@@ -1079,7 +1080,7 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 	context, numbers, connID := p.shortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetAppDataPacket(route, acks, maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, maxPacketSize > protocol.MaxPacketBufferSize, now, v, nil)
+	pl := p.maybeGetAppDataPacket(route, acks, maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, maxPacketSize > protocol.MaxPacketBufferSize, true, now, v, nil)
 	if pl.length == 0 {
 		if !addPingIfEmpty {
 			return nil, nil
@@ -1115,7 +1116,7 @@ func (p *packetPacker) packPingPacket1RTT(route *pathRoute, acks ackhandler.AckC
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	ping := &wire.PingFrame{}
-	pl := p.composeNextPacket(route, acks, maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen-ping.Length(v), true, true, false, now, v, nil)
+	pl := p.composeNextPacket(route, acks, maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen-ping.Length(v), true, true, false, false, now, v, nil)
 	pl.frames = append(pl.frames, ackhandler.Frame{Frame: ping, Handler: emptyHandler{}})
 	pl.length += ping.Length(v)
 	*p.pingCount(route) = 0

@@ -918,3 +918,413 @@ func newCoalescedSendLoopConn(
 	return c, tp, q
 }
 
+func TestDatagramAdmissionCoalesced1RTTSendLoopTransition(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveServer, 4)
+	sealer := newAEAD16ShortSealer(ctrl)
+
+	require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'d'}, 1100)))
+	tp.handshakeStream.Write(make([]byte, 200))
+
+	tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+	tp.sealingManager.EXPECT().GetHandshakeSealer().Return(aead16LongSealer{}, nil).AnyTimes()
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+	now := monotime.Now()
+	// Pass 1: Handshake packet (243B) coalesces first; 1100B DATAGRAM does not fit the
+	// 957B coalesced remainder and must stay held rather than being silently popped.
+	res1 := c.triggerSending(now)
+	require.NoError(t, res1.err)
+	require.True(t, res1.progress)
+	require.Equal(t, deadlineSendImmediately, res1.deadline, "coalesced send must schedule next standalone 1-RTT pass")
+	require.Len(t, q.queue, 1)
+	pkt1 := <-q.queue
+	pkt1.buf.Release()
+	require.NotNil(t, c.datagramQueue.Peek(), "held DATAGRAM must remain queued after failed coalesced 1-RTT fit")
+
+	// Pass 2: real send loop advances with NO further application write and packs the
+	// held 1100B DATAGRAM into a standalone 1-RTT packet.
+	res2 := c.triggerSending(now)
+	require.NoError(t, res2.err)
+	require.True(t, res2.progress)
+	require.Len(t, q.queue, 1)
+	pkt2 := <-q.queue
+	require.EqualValues(t, 1126, pkt2.buf.Len(), "standalone 1-RTT packet carries the 1100B DATAGRAM")
+	pkt2.buf.Release()
+	require.Nil(t, c.datagramQueue.Peek())
+
+	// Pass 3: nothing left to pack -> supplyExhausted with no spin.
+	res3 := c.triggerSending(now)
+	require.NoError(t, res3.err)
+	require.False(t, res3.progress)
+	require.True(t, res3.supplyExhausted)
+	require.Zero(t, res3.deadline)
+	require.False(t, res3.retry)
+	require.Empty(t, q.queue)
+}
+
+func TestDatagramAdmission0RTTHoldAndKeyTransitionSendLoop(t *testing.T) {
+	t.Run("held_in_0rtt_emitted_once_in_1rtt_with_fifo_hol_tradeoff", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 8)
+		sealer := newAEAD16ShortSealer(ctrl)
+
+		// Restore 0-RTT transport parameters.
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			MaxUDPPayloadSize:               1452,
+			MaxDatagramFrameSize:            wire.MaxDatagramSize,
+			ActiveConnectionIDLimit:         2,
+		})
+
+		// Admit a 1163B DATAGRAM (fits 1-RTT at 1193B, exceeds 0-RTT long header) followed
+		// by a small 50B DATAGRAM. Accepting the 0-RTT FIFO HOL trade-off, the trailing 50B
+		// frame waits behind the held 1163B head until 1-RTT keys arrive.
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'h'}, 1163)))
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'t'}, 50)))
+
+		var have1RTT bool
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+		tp.sealingManager.EXPECT().Get1RTTSealer().DoAndReturn(func() (handshake.ShortHeaderSealer, error) {
+			if !have1RTT {
+				return nil, handshake.ErrKeysNotYetAvailable
+			}
+			return sealer, nil
+		}).AnyTimes()
+		tp.sealingManager.EXPECT().Get0RTTSealer().DoAndReturn(func() (handshake.LongHeaderSealer, error) {
+			if have1RTT {
+				return nil, handshake.ErrKeysDropped
+			}
+			return aead16LongSealer{}, nil
+		}).AnyTimes()
+
+		now := monotime.Now()
+		// During 0-RTT: head does not fit 0-RTT long header; both frames remain queued in FIFO order,
+		// and emission stops cleanly with supplyExhausted (no send loop).
+		res0 := c.triggerSending(now)
+		require.NoError(t, res0.err)
+		require.False(t, res0.progress)
+		require.True(t, res0.supplyExhausted)
+		require.Zero(t, res0.deadline)
+		require.False(t, res0.retry)
+		require.Empty(t, q.queue)
+		require.Equal(t, 2, c.datagramQueue.sendQueue.Len())
+		require.Equal(t, 1163, len(c.datagramQueue.Peek().Data))
+
+		// Simulate 0-RTT rejection where newly negotiated parameters still allow the held frames,
+		// followed by 1-RTT keys becoming available with NO further application write.
+		require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			MaxUDPPayloadSize:               1452,
+			MaxDatagramFrameSize:            wire.MaxDatagramSize,
+			ActiveConnectionIDLimit:         2,
+		}))
+		c.applyTransportParameters()
+		have1RTT = true
+
+		// Pass 1 in 1-RTT: emits the held 1163B head and schedules the next pass.
+		res1 := c.triggerSending(now)
+		require.NoError(t, res1.err)
+		require.True(t, res1.progress)
+		require.Equal(t, deadlineSendImmediately, res1.deadline)
+		require.Len(t, q.queue, 1)
+		pkt1 := <-q.queue
+		require.EqualValues(t, 1193, pkt1.buf.Len(), "held 1163B DATAGRAM sent once in standalone 1-RTT")
+		pkt1.buf.Release()
+
+		// Pass 2 in 1-RTT: emits the trailing 50B DATAGRAM.
+		res2 := c.triggerSending(now)
+		require.NoError(t, res2.err)
+		require.True(t, res2.progress)
+		require.Len(t, q.queue, 1)
+		pkt2 := <-q.queue
+		pkt2.buf.Release()
+		require.Nil(t, c.datagramQueue.Peek())
+
+		// Pass 3: queue empty, supplyExhausted with no spin.
+		res3 := c.triggerSending(now)
+		require.NoError(t, res3.err)
+		require.False(t, res3.progress)
+		require.True(t, res3.supplyExhausted)
+		require.Zero(t, res3.deadline)
+		require.False(t, res3.retry)
+		require.Empty(t, q.queue)
+	})
+
+	t.Run("running_conn_parks_then_emits_fifo_on_handshake_flight", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			dcid := protocol.ParseConnectionID(bytes.Repeat([]byte{0xaa}, 8))
+			scid := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+
+			var emittedMx sync.Mutex
+			var emitted [][]byte
+			mockSender := NewMockSender(ctrl)
+			mockSender.EXPECT().Run().Return(nil).AnyTimes()
+			mockSender.EXPECT().WouldBlock().Return(false).AnyTimes()
+			mockSender.EXPECT().Close().AnyTimes()
+			mockSender.EXPECT().Send(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Do(func(p *packetBuffer, _ uint16, _ protocol.ECN, _ sendMetadata) {
+				emittedMx.Lock()
+				emitted = append(emitted, bytes.Clone(p.Data))
+				emittedMx.Unlock()
+				p.Release()
+			}).AnyTimes()
+
+			mockConn := NewMockSendConn(ctrl)
+			mockConn.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+			mockConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}).AnyTimes()
+			mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
+
+			mockRunner := NewMockConnRunner(ctrl)
+			mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+			mockRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			mockRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+
+			conf := populateConfig(&Config{
+				EnableDatagrams:         true,
+				InitialPacketSize:       1200,
+				DisablePathMTUDiscovery: true,
+				MaxIdleTimeout:          time.Minute,
+			})
+			c := newClientConnection(
+				context.Background(),
+				mockConn,
+				mockRunner,
+				dcid,
+				scid,
+				&protocol.DefaultConnectionIDGenerator{ConnLen: scid.Len()},
+				newStatelessResetter(nil),
+				conf,
+				&tls.Config{},
+				0,
+				true,
+				false,
+				false,
+				nil,
+				utils.DefaultLogger,
+				protocol.Version1,
+				packetCeiling(protocol.MaxPacketBufferSize),
+			).Conn
+			c.emission.queue = mockSender
+
+			params := &wire.TransportParameters{
+				InitialSourceConnectionID:       dcid,
+				OriginalDestinationConnectionID: dcid,
+				MaxIdleTimeout:                  time.Minute,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            wire.MaxDatagramSize,
+				ActiveConnectionIDLimit:         2,
+			}
+
+			var events []handshake.Event
+			events = append(events, handshake.Event{Kind: handshake.EventRestoredTransportParameters, TransportParameters: params})
+			var have1RTT bool
+			sealer := newAEAD16ShortSealer(ctrl)
+
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
+			cs.EXPECT().NextEvent().DoAndReturn(func() handshake.Event {
+				if len(events) == 0 {
+					return handshake.Event{Kind: handshake.EventNoEvent}
+				}
+				ev := events[0]
+				events = events[1:]
+				return ev
+			}).AnyTimes()
+			cs.EXPECT().HandleMessage(gomock.Any(), protocol.EncryptionHandshake).DoAndReturn(func([]byte, protocol.EncryptionLevel) error {
+				have1RTT = true
+				events = append(events,
+					handshake.Event{Kind: handshake.EventDiscard0RTTKeys},
+					handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: params},
+					handshake.Event{Kind: handshake.EventHandshakeComplete},
+				)
+				return nil
+			})
+			cs.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+			cs.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+			cs.EXPECT().Get1RTTSealer().DoAndReturn(func() (handshake.ShortHeaderSealer, error) {
+				if !have1RTT {
+					return nil, handshake.ErrKeysNotYetAvailable
+				}
+				return sealer, nil
+			}).AnyTimes()
+			cs.EXPECT().Get0RTTSealer().DoAndReturn(func() (handshake.LongHeaderSealer, error) {
+				if have1RTT {
+					return nil, handshake.ErrKeysDropped
+				}
+				return aead16LongSealer{}, nil
+			}).AnyTimes()
+			cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+			cs.EXPECT().Close().Return(nil).AnyTimes()
+			c.cryptoStreamHandler = cs
+			c.emission.packer.cryptoSetup = cs
+
+			unpacker := NewMockUnpacker(ctrl)
+			cryptoPayload, err := (&wire.CryptoFrame{Offset: 0, Data: []byte("finished")}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(&unpackedPacket{
+				encryptionLevel: protocol.EncryptionHandshake,
+				hdr: &wire.ExtendedHeader{
+					Header: wire.Header{
+						Type:             protocol.PacketTypeHandshake,
+						DestConnectionID: scid,
+						SrcConnectionID:  dcid,
+						Version:          protocol.Version1,
+					},
+					PacketNumber:    1,
+					PacketNumberLen: protocol.PacketNumberLen2,
+				},
+				data: cryptoPayload,
+			}, nil)
+			c.unpacker = unpacker
+
+			runDone := make(chan error, 1)
+			go func() { runDone <- c.run() }()
+			defer func() {
+				c.destroy(nil)
+				synctest.Wait()
+				<-runDone
+			}()
+
+			<-c.earlyConnReadyChan
+			synctest.Wait()
+			// Ignore initial NEW_CONNECTION_ID control packet emitted after restoring 0-RTT parameters.
+			emittedMx.Lock()
+			emitted = nil
+			emittedMx.Unlock()
+
+			headPayload := bytes.Repeat([]byte{'H'}, 1163)
+			followerPayload := bytes.Repeat([]byte{'F'}, 50)
+			require.NoError(t, c.SendDatagram(headPayload))
+			require.NoError(t, c.SendDatagram(followerPayload))
+			synctest.Wait()
+
+			// Conn.run must park idle with both payloads still queued in FIFO order.
+			emittedMx.Lock()
+			require.Empty(t, emitted, "neither payload should leave while head is held in 0-RTT")
+			emittedMx.Unlock()
+			require.Equal(t, 2, c.datagramQueue.sendQueue.Len())
+
+			time.Sleep(5 * time.Millisecond)
+			synctest.Wait()
+			emittedMx.Lock()
+			require.Empty(t, emitted, "Conn.run must stay parked during 0-RTT idle interval")
+			emittedMx.Unlock()
+
+			// Deliver the handshake packet completing the handshake with NO further application
+			// write and NO manual triggerSending call.
+			pkt := getLongHeaderPacket(t, mockConn.RemoteAddr(), &wire.ExtendedHeader{
+				Header: wire.Header{
+					Type:             protocol.PacketTypeHandshake,
+					DestConnectionID: scid,
+					SrcConnectionID:  dcid,
+					Length:           protocol.ByteCount(len(cryptoPayload) + 18),
+					Version:          protocol.Version1,
+				},
+				PacketNumber:    1,
+				PacketNumberLen: protocol.PacketNumberLen2,
+			}, append(cryptoPayload, make([]byte, 16)...))
+			c.handlePacket(pkt)
+			synctest.Wait()
+
+			require.Nil(t, c.datagramQueue.Peek(), "both held DATAGRAMs must drain automatically via Conn.run")
+			emittedMx.Lock()
+			headIdx, followerIdx := -1, -1
+			headCount, followerCount := 0, 0
+			for i, raw := range emitted {
+				if bytes.Contains(raw, headPayload) {
+					headIdx = i
+					headCount++
+				}
+				if bytes.Contains(raw, followerPayload) {
+					followerIdx = i
+					followerCount++
+				}
+			}
+			afterHandshake := len(emitted)
+			emittedMx.Unlock()
+
+			require.Equal(t, 1, headCount, "held 1163B head must be emitted exactly once")
+			require.Equal(t, 1, followerCount, "held 50B follower must be emitted exactly once")
+			require.Less(t, headIdx, followerIdx, "held payloads must be emitted in FIFO order")
+
+			// Verify Conn.run stays idle after both deliveries (no send loop / spin).
+			time.Sleep(5 * time.Millisecond)
+			synctest.Wait()
+			emittedMx.Lock()
+			require.Equal(t, afterHandshake, len(emitted), "no extra packets emitted after draining held queue")
+			emittedMx.Unlock()
+		})
+	})
+
+	t.Run("fitting_0rtt_and_coalesced_1rtt_pack_immediately", func(t *testing.T) {
+		// Fitting 0-RTT frame packs immediately.
+		{
+			ctrl := gomock.NewController(t)
+			c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 8)
+			require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'z'}, 100)))
+
+			tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+			tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+			tp.sealingManager.EXPECT().Get0RTTSealer().Return(aead16LongSealer{}, nil)
+
+			res := c.triggerSending(monotime.Now())
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Len(t, q.queue, 1)
+			pkt := <-q.queue
+			pkt.buf.Release()
+			require.Nil(t, c.datagramQueue.Peek())
+		}
+
+		// Fitting coalesced 1-RTT frame packs alongside Handshake in the same UDP datagram.
+		{
+			ctrl := gomock.NewController(t)
+			c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveServer, 4)
+			sealer := newAEAD16ShortSealer(ctrl)
+			require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'c'}, 100)))
+			tp.handshakeStream.Write(make([]byte, 200))
+
+			tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+			tp.sealingManager.EXPECT().GetHandshakeSealer().Return(aead16LongSealer{}, nil)
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+
+			res := c.triggerSending(monotime.Now())
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Len(t, q.queue, 1)
+			pkt := <-q.queue
+			pkt.buf.Release()
+			require.Nil(t, c.datagramQueue.Peek(), "fitting DATAGRAM packed immediately in coalesced 1-RTT")
+		}
+	})
+
+	t.Run("standalone_full_mtu_1rtt_discard_unchanged", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveServer, 4)
+		sealer := newAEAD16ShortSealer(ctrl)
+
+		// Enqueue an oversized frame directly (cannot fit standalone 1200B 1-RTT).
+		require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{
+			DataLenPresent: true,
+			Data:           make([]byte, 1250),
+		}))
+
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysDropped)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+
+		res := c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.False(t, res.progress)
+		require.True(t, res.supplyExhausted)
+		require.Empty(t, q.queue)
+		require.Nil(t, c.datagramQueue.Peek(), "standalone full-MTU 1-RTT still discards non-fitting frame")
+	})
+}
