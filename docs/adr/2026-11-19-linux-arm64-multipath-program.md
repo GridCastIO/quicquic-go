@@ -1,6 +1,6 @@
 # Linux ARM64 multipath program
 
-**Date:** 2026-11-19. **Identity:** MP-ARM-20261119. **Status:** Accepted handoff; no ARM implementation dispatched. **Tracking issue:** pending. **Audit history:** [Source/slice audit](../audits/2026-11-19-linux-arm64-handoff/README.md).
+**Date:** 2026-11-19. **Identity:** MP-ARM-20261119. **Status:** Readiness in progress. **Tracking issue:** pending. **Audit history:** [Source/slice audit](../audits/2026-11-19-linux-arm64-handoff/README.md).
 
 ## Purpose
 
@@ -8,22 +8,22 @@ Package the full-parity outcome from [planning issue #1395](https://github.com/G
 
 ## Track and frontier
 
-| Track | Normative plan | Parent issue | Size | Initial frontier | Status |
+| Track | Normative plan | Parent issue | Size | Current frontier | Status |
 | --- | --- | --- | --- | --- | --- |
-| MP-ARM — Linux ARM64 multipath parity | [Implementation plan](2026-11-19-linux-arm64-multipath-implementation-plan.md) | pending | 6 ARM-owned slices / intended PRs | A0 | Not implemented |
+| MP-ARM — Linux ARM64 multipath parity | [Implementation plan](2026-11-19-linux-arm64-multipath-implementation-plan.md) | pending | 6 ARM-owned slices / intended PRs | A0 | Readiness in progress |
 
 | ARM slice | Blocked by | State |
 | --- | --- | --- |
 | A0 — Bind the native venue and prepared toolchains | None | FRONTIER |
 | E1 — Adapt the native endpoint fixture and build attribution | A0 | BLOCKED |
-| P1 — Build the pinned native ARM64 peer and ordinary controls | [Shared peer P1 (#1488)](https://github.com/GridCastIO/quicquic-go/issues/1488) | BLOCKED |
+| P1 — Build the pinned native ARM64 peer and ordinary controls | None | COMPLETE ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) |
 | C1 — Adapt matched ordinary workloads and ARM64 metrics | A0, [shared lifecycle C2 (#1491)](https://github.com/GridCastIO/quicquic-go/issues/1491), [shared comparison C4 (#1493)](https://github.com/GridCastIO/quicquic-go/issues/1493) | BLOCKED |
 | Q1 — Approve the concrete native execution protocol | E1, P1, C1, [shared ingress P2 (#1489)](https://github.com/GridCastIO/quicquic-go/issues/1489) | BLOCKED |
 | Q2 — Qualify and activate the complete Linux ARM64 profile | Q1 | BLOCKED |
 
 The [shared metrics C1 (#1490)](https://github.com/GridCastIO/quicquic-go/issues/1490) is a transitive prerequisite through shared C2/C4. The [shared relay C3 (#1492)](https://github.com/GridCastIO/quicquic-go/issues/1492) is a transitive prerequisite through shared C4 (#1493). The implementation plan links each existing shared contract at verified default-branch commit `24cd8a12dbf63bdd8bfbffdcfc07ca987739e465`. Its future implementation must still merge and meet that contract; no draft is grandfathered as a baseline. Keep shared issue/task ownership in the existing program and create no duplicate ARM P2/C2/C3/C4 or adoption-only PR.
 
-A0 can proceed alongside the externally owned shared work. E1 follows A0 independently of peer/metric work. ARM P1 becomes parallel-safe with E1/C1 after shared P1 (#1488) completes; ARM C1 follows A0 and the final shared C2 (#1491)/C4 (#1493) consumers. It carries the bounded Linux ARM64 profile/identity/CPU-placement seam through those entrypoints, reusing their algorithms and records. Q1 consumes that completed applicability. These edges consume actual profile/identity/placement interfaces. They are not convenience ordering and do not depend on macOS public activation. No integration branch is needed.
+ARM P1 is complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)). A0 remains on the ARM frontier; E1 follows A0 independently of peer/metric work, and ARM C1 follows A0 and the final shared C2 (#1491)/C4 (#1493) consumers. It carries the bounded Linux ARM64 profile/identity/CPU-placement seam through those entrypoints, reusing their algorithms and records. Q1 consumes that completed applicability. These edges consume actual profile/identity/placement interfaces. They are not convenience ordering and do not depend on macOS public activation. No integration branch is needed.
 
 Q1 cannot complete without actual merged shared methods and the concrete owner-approved venue/privilege, operational inventory and selected continuing-aid decisions. Q2 cannot be ready merely because tools compile. This handoff allocates no native campaign, repeated-run allowance or doubled hosted peer matrix, and launches no implementation agent.
 
