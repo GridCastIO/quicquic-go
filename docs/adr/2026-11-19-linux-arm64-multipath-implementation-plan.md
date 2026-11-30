@@ -58,7 +58,7 @@ The shared contracts are already published at default-branch plan commit `24cd8a
 | --- | --- | --- | --- | --- |
 | A0 | New; frontier | Prepared native venue/toolchain identities and prerequisite receipt | None | None |
 | E1 | New; blocked | Native ARM64 endpoint fixture and exact build/case accounting | A0 | None |
-| P1 | Complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) | Native Linux ARM64 peer image/profile and ordinary controls | None | None |
+| P1 | Complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) | Native Linux ARM64 peer image/profile and ordinary controls | Shared P1 #1488 | None |
 | C1 | New ARM delta; blocked | Linux ARM64 profile/identity/placement through shared measurement consumers | A0, shared C2 #1491, C4 #1493 | None |
 | Q1 | New; blocked | Concrete approved ARM64 execution protocol | E1, P1, C1, shared P2 #1489 | None |
 | Q2 | New; blocked | Native qualification and complete support decision | Q1 | None |

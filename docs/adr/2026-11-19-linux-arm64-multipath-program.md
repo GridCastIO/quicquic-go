@@ -16,7 +16,7 @@ Package the full-parity outcome from [planning issue #1395](https://github.com/G
 | --- | --- | --- |
 | A0 — Bind the native venue and prepared toolchains | None | FRONTIER |
 | E1 — Adapt the native endpoint fixture and build attribution | A0 | BLOCKED |
-| P1 — Build the pinned native ARM64 peer and ordinary controls | None | COMPLETE ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) |
+| P1 — Build the pinned native ARM64 peer and ordinary controls | [Shared peer P1 (#1488)](https://github.com/GridCastIO/quicquic-go/issues/1488) | COMPLETE ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) |
 | C1 — Adapt matched ordinary workloads and ARM64 metrics | A0, [shared lifecycle C2 (#1491)](https://github.com/GridCastIO/quicquic-go/issues/1491), [shared comparison C4 (#1493)](https://github.com/GridCastIO/quicquic-go/issues/1493) | BLOCKED |
 | Q1 — Approve the concrete native execution protocol | E1, P1, C1, [shared ingress P2 (#1489)](https://github.com/GridCastIO/quicquic-go/issues/1489) | BLOCKED |
 | Q2 — Qualify and activate the complete Linux ARM64 profile | Q1 | BLOCKED |

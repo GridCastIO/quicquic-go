@@ -7,8 +7,10 @@ FROM golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b666
 
 
 # Refresh only Go; retain the exact OS, native tools and package snapshot.
+ARG BUILDARCH
 ARG TARGETARCH
 RUN arch="$(dpkg --print-architecture)" && \
+    if [ -n "${BUILDARCH}" ]; then test "${BUILDARCH}" = "${arch}"; fi && \
     if [ -n "${TARGETARCH}" ]; then test "${TARGETARCH}" = "${arch}"; fi && \
     case "${arch}" in \
       amd64) expected_machine=x86_64; go_sha256='7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840' ;; \

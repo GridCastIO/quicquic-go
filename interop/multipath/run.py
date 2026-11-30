@@ -31,7 +31,7 @@ MATRIX_SCENARIOS = (
 MATRIX_EXPECTED = [f"TestPicoquicMultipathMatrix/{scenario}/{role}"
                    for scenario in MATRIX_SCENARIOS for role in ("client", "server")]
 ZERO_EXPECTED = ["TestMultipathNegotiatedZeroVectors", "TestMultipathNegotiatedZeroControlledPeer"]
-# Native discovery lists the compiled matrix without executing it; --matrix executes its cases.
+# Matrix discovery lists the compiled matrix without executing it; --matrix executes its cases.
 DISCOVERY_EXPECTED = ["TestPicoquicMultipathMatrix"]
 PICOQUIC_PIN = "fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7"
 PICOTLS_PIN = "e446233b4100ebcdec60901c05bfb7f4cd369c5d"
@@ -237,13 +237,17 @@ NATIVE_RECEIPT_SCHEMAS = {
 }
 
 
+def is_sha256_digest(value):
+    return isinstance(value, str) and len(value) == 71 and value.startswith("sha256:") and is_hex(value[7:], 64)
+
+
 def docker_identity_schema(profile, with_peer=True, require_test_binary=True):
     goarch, _, go_archive_sha256 = DOCKER_PROFILES[profile]
     _, machines = PROFILES[profile]
     schema = {
         "candidate": hex_text(40),
         "tree": hex_text(40),
-        "image": lambda value: isinstance(value, str) and len(value) == 71 and value.startswith("sha256:") and is_hex(value[7:], 64),
+        "image": is_sha256_digest,
         "base_image": exactly(DOCKER_BASE_IMAGE),
         "base_manifest": exactly(DOCKER_BASE_MANIFESTS[profile]),
         "debian_snapshot": exactly(DEBIAN_SNAPSHOT),
@@ -270,8 +274,7 @@ def execution_identity(binary, test_binary, profile="linux-docker", build_packag
     candidate = os.environ.get("QGF_SOURCE_COMMIT", "")
     tree = os.environ.get("QGF_SOURCE_TREE", "")
     image = os.environ.get("QGF_IMAGE_ID", "")
-    if (not is_hex(candidate, 40) or not is_hex(tree, 40)
-            or len(image) != 71 or not image.startswith("sha256:") or not is_hex(image[7:], 64)):
+    if not is_hex(candidate, 40) or not is_hex(tree, 40) or not is_sha256_digest(image):
         raise ValueError("Docker execution requires exact QGF_SOURCE_COMMIT, QGF_SOURCE_TREE and QGF_IMAGE_ID")
     packages_path = Path(build_packages)
     if not packages_path.is_file() or packages_path.stat().st_size == 0:
@@ -385,7 +388,7 @@ def load_build_identity(path, system, machine, binary=None, peer=None):
 
 
 def check_test_binary_settings(build_info, goos, goarch, toolchain=None):
-    """Require `go version -m` build settings of a picoquic-tagged native test binary.
+    """Require `go version -m` build settings of a picoquic-tagged test binary.
 
     When toolchain is given (such as "go1.27.4"), the binary must have been built by it.
     """
@@ -590,7 +593,8 @@ def docker_receipt_schema(profile, mode):
         "ordinary-control": run_schema | {
             "mode": exactly("ordinary-control"), "policy": exactly("primary-backup"), "controller": exactly("reno"),
             "executed": exactly(EXPECTED),
-            "identity": docker_identity_schema(profile, with_peer=True, require_test_binary=True)},
+            "identity": docker_identity_schema(profile, with_peer=True,
+                                               require_test_binary=(profile == "linux-arm64-docker"))},
         "matrix-discovery": run_schema | {
             "mode": exactly("matrix-discovery"), "listed": exactly(DISCOVERY_EXPECTED), "executed": exactly([]),
             "identity": docker_identity_schema(profile, with_peer=False, require_test_binary=True)},
@@ -680,14 +684,16 @@ NATIVE_PEERS = {"ordinary-control": "picoquicdemo", "matrix-discovery": None,
                 "matrix": "qgf-r17-peer", "negotiated-zero": "qgf-r17-peer"}
 
 
-def native_mode(args):
-    """The label a native receipt carries, one per mode."""
+def run_mode(args):
+    """The execution mode selected by CLI flags."""
     if args.discover_matrix:
         return "matrix-discovery"
     if args.matrix:
         return "matrix"
     if args.zero_vectors:
         return "negotiated-zero"
+    if args.smoke:
+        return "smoke"
     return "ordinary-control"
 
 
@@ -774,7 +780,7 @@ def main():
         raise ValueError(f"missing executable test binary: {args.test_binary}")
     if native:
         identity = native_identity(args.build_identity, args.binary, args.test_binary, args.source or SOURCE,
-                                   peer=NATIVE_PEERS[native_mode(args)])
+                                   peer=NATIVE_PEERS[run_mode(args)])
     elif args.smoke:
         identity = None
     else:
@@ -812,7 +818,7 @@ def main():
             command = ["go", "tool", "test2json", "-t", "-p", SMOKE_PACKAGE, str(args.test_binary),
                        "-test.v=test2json", f"-test.run={expression}", "-test.count=1", "-test.timeout=90s"]
         package, expected = SMOKE_PACKAGE, ZERO_EXPECTED
-    mode = native_mode(args)
+    mode = run_mode(args)
     tagged_receipt = native or arm64_docker or mode == "ordinary-control"
     attempt = {"policy": args.policy, "controller": args.controller, "expected": expected, "identity": identity, "command": command, "started": started}
     if tagged_receipt:
