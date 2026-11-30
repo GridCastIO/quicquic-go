@@ -199,6 +199,14 @@ type Conn struct {
 	handshakeTimeoutsPath uint64 // the pathGeneration that handshakeTimeouts counts for
 
 	maxPayloadSizeEstimate atomic.Uint32
+	// pathZeroDestConnIDLen caches path zero's active destination CID length
+	// on the connection run loop so ACK-path MTU updates avoid manager lookups.
+	pathZeroDestConnIDLen int
+	// peerDatagramFrameLimit publishes the peer's max_datagram_frame_size for
+	// lock-free reads by sendDatagram and ConnectionState. Zero means unpublished
+	// (direct-struct unit tests fall back to peerParams), negative means disabled
+	// (<= 0), and positive values are the exact peer limit.
+	peerDatagramFrameLimit atomic.Int64
 	// pathPayloadLimit is the smallest DATAGRAM payload limit over the eligible paths,
 	// and stays zero without path admission. Emission stores it.
 	pathPayloadLimit atomic.Uint32
@@ -351,6 +359,7 @@ var newConnection = func(
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
 		runner.RemoveResetToken,
 		s.queueControlFrame,
+		s.onActiveConnIDChange,
 	)
 	s.connIDGenerator = newConnIDGenerator(
 		runner,
@@ -378,7 +387,8 @@ var newConnection = func(
 	if s.packetCeiling.size() > protocol.MaxPacketBufferSize {
 		ackhandler.ObservePacketSize(s.sentPacketHandler, s.confirmPacketSizeFallback, s.notePacketSizeLoss)
 	}
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.pathZeroDestConnIDLen = destConnID.Len()
+	s.publishPathZeroDatagramLimit(s.maxPacketSize(), s.pathZeroDestConnIDLen)
 	s.pathMTUSettled = newPathMTUSettled()
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
@@ -486,6 +496,7 @@ var newClientConnection = func(
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
 		runner.RemoveResetToken,
 		s.queueControlFrame,
+		s.onActiveConnIDChange,
 	)
 	s.connIDGenerator = newConnIDGenerator(
 		runner,
@@ -513,7 +524,8 @@ var newClientConnection = func(
 	if s.packetCeiling.size() > protocol.MaxPacketBufferSize {
 		ackhandler.ObservePacketSize(s.sentPacketHandler, s.confirmPacketSizeFallback, s.notePacketSizeLoss)
 	}
-	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
+	s.pathZeroDestConnIDLen = destConnID.Len()
+	s.publishPathZeroDatagramLimit(s.maxPacketSize(), s.pathZeroDestConnIDLen)
 	s.pathMTUSettled = newPathMTUSettled()
 	if initialPacketSizeLowered {
 		// The connection that Version Negotiation replaced had lowered its unset size.
@@ -920,7 +932,7 @@ func (c *Conn) Context() context.Context {
 }
 
 func (c *Conn) supportsDatagrams() bool {
-	return c.peerParams.MaxDatagramFrameSize > 0
+	return c.peerDatagramLimit() > 0
 }
 
 // ConnectionState returns basic details about the QUIC connection.
@@ -1145,6 +1157,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 // now is recovery event time; cutover is the run-loop time for a newly armed
 // retry cooldown. The caller starts discovery once the new path is in place.
 func (c *Conn) resetPathPacketSize(now, cutover monotime.Time) {
+	previous := c.maxPacketSize()
 	size := c.effectiveInitialPacketSize
 	c.mtuRetry.running = false
 	c.mtuRetry.awaitingStandard = c.mtuFallback.started != 0
@@ -1155,7 +1168,10 @@ func (c *Conn) resetPathPacketSize(now, cutover monotime.Time) {
 	c.mtuWatch = packetSizeWatch{}
 	c.mtuDiscoverer.Reset(size, c.discoveryPacketCeiling())
 	c.sentPacketHandler.MigratedPath(now, size)
-	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(size)))
+	c.publishCurrentPathZeroDatagramLimit(size)
+	if size < previous {
+		c.pruneSinglePathDatagrams(size)
+	}
 	// The first path's search is over. Settle after the reset, so the limit read
 	// afterwards is the initial size. Reset invalidates old probe callbacks before
 	// MigratedPath retires their recovery state.
@@ -2602,9 +2618,11 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
-		maxPayloadSize := estimateMaxPayloadSize(mtu)
-		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
-			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
+		if c.pathZeroOwnsSharedDatagramLimit() {
+			maxPayloadSize := datagramPayloadLimitForLen(mtu, c.pathZeroDestConnIDLen)
+			if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
+				c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
+			}
 		}
 		// Aggregate admission can already reflect a larger surviving path. Observe
 		// this finder's ACK transition independently of that shared estimate.
@@ -2900,6 +2918,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	}
 
 	c.peerParams = params
+	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
 	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
 	if c.pathSurface == nil {
@@ -2928,6 +2947,7 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 	}
 
 	c.peerParams = params
+	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	c.pathMTUEffectiveCeiling.Store(uint32(c.effectivePacketCeiling()))
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
@@ -3004,6 +3024,7 @@ func (c *Conn) applyTransportParameters() {
 		c.connIDManager.AddFromPreferredAddress(params.PreferredAddress.ConnectionID, params.PreferredAddress.StatelessResetToken)
 	}
 	c.mtuDiscoverer = c.newPathMTUFinder(c.effectiveInitialPacketSize, c.effectivePacketCeiling())
+	c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
 }
 
 // newPathMTUFinder attaches the connection's settled signal to every finder, so a
@@ -3062,7 +3083,8 @@ func (c *Conn) lowerUnsetInitialPacketSize() {
 		// No probes exist before confirmation, so a fresh finder suffices; confirmation starts it.
 		c.mtuDiscoverer = c.newPathMTUFinder(protocol.MinInitialPacketSize, c.mtuDiscoverer.ceiling)
 	}
-	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.MinInitialPacketSize)))
+	c.publishCurrentPathZeroDatagramLimit(protocol.MinInitialPacketSize)
+	c.pruneSinglePathDatagrams(protocol.MinInitialPacketSize)
 }
 
 func (c *Conn) triggerSending(now monotime.Time) emissionResult {
@@ -3370,12 +3392,16 @@ func (c *Conn) recordStreamPriorityUpdated(id protocol.StreamID, urgency int8, i
 // The payload of the datagram needs to fit into a single QUIC packet.
 // In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
 // If the payload is too large to be sent at the current time, a [DatagramTooLargeError] is returned.
+// As an exception, if the peer advertised a max_datagram_frame_size of 1 byte
+// (too small for length-prefixed framing), both empty and nonempty sends return
+// a plain non-[DatagramTooLargeError] error even though ConnectionState().SupportsDatagrams.Remote is true.
 func (c *Conn) SendDatagram(p []byte) error {
 	return c.sendDatagram(context.Background(), p, true)
 }
 
 // SendDatagramContext sends a datagram with the same validation and delivery
-// semantics as SendDatagram, but permits cancellation while waiting for queue capacity.
+// semantics as SendDatagram (including the plain error when the peer's
+// max_datagram_frame_size is 1 byte), but permits cancellation while waiting for queue capacity.
 // The context must not be nil. An already-canceled context returns ctx.Err()
 // before payload validation; later cancellation can lose to validation or admission.
 // A context error guarantees that the datagram was not admitted. Cancellation
@@ -3388,7 +3414,8 @@ func (c *Conn) SendDatagramContext(ctx context.Context, p []byte) error {
 	return c.sendDatagram(ctx, p, true)
 }
 
-// SendDatagramOwnedContextV1 admits an owned payload with the same validation,
+// SendDatagramOwnedContextV1 admits an owned payload with the same validation
+// (including the plain error when the peer's max_datagram_frame_size is 1 byte),
 // cancellation and unreliable delivery contract as SendDatagramContext. On
 // success the caller transfers p and must never access or reuse it again.
 // On error the payload was not admitted and remains caller-owned. ctx is non-nil.
@@ -3418,15 +3445,19 @@ func (c *Conn) SealDatagramAdmissionV1(reason error) {
 }
 
 func (c *Conn) sendDatagram(ctx context.Context, p []byte, copyPayload bool) error {
-	if !c.supportsDatagrams() {
-		return errors.New("datagram support disabled")
+	maxFrameSize := c.peerDatagramLimit()
+	if maxFrameSize <= 0 {
+		return errDatagramSupportDisabled
+	}
+	if maxFrameSize < 2 {
+		return errDatagramPeerFrameLimitSmall
 	}
 
 	f := &wire.DatagramFrame{DataLenPresent: true}
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
 	maxDataLen := min(
-		f.MaxDataLen(c.peerParams.MaxDatagramFrameSize, c.version),
+		f.MaxDataLen(maxFrameSize, c.version),
 		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
 	)
 	if limit := protocol.ByteCount(c.pathPayloadLimit.Load()); limit != 0 {
@@ -3436,7 +3467,7 @@ func (c *Conn) sendDatagram(ctx context.Context, p []byte, copyPayload bool) err
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
 	f.Data = p
-	return c.datagramQueue.addContext(ctx, f, copyPayload)
+	return c.datagramQueue.addContext(ctx, f, c.version, copyPayload)
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
@@ -3575,4 +3606,101 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 // connection ID length), and the size of the encryption tag.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
 	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+}
+
+// datagramPayloadLimitForLen is the payload a path with the given MTU and
+// destination CID length can always carry in a fresh 1-RTT packet with a 4-byte
+// packet number and length-prefixed DATAGRAM frame header, never exceeding
+// estimateMaxPayloadSize(mtu).
+func datagramPayloadLimitForLen(mtu protocol.ByteCount, connIDLen int) protocol.ByteCount {
+	const tag, frameHeader = 16, 1 + 2 // AEAD tag + frame type and 2-byte length varint
+	shortHdrLen := 1 + protocol.ByteCount(connIDLen) + protocol.ByteCount(protocol.PacketNumberLen4)
+	return min(estimateMaxPayloadSize(mtu), mtu-shortHdrLen-tag-frameHeader)
+}
+
+func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
+	if c.connIDManager == nil {
+		return protocol.ConnectionID{}, true
+	}
+	return c.connIDManager.currentDestConnID()
+}
+
+// onActiveConnIDChange updates path zero's cached DCID length and admission limit.
+// connIDManager.Add invokes this callback while holding pathMx, so it must never
+// call back into connIDManager.
+func (c *Conn) onActiveConnIDChange(connID protocol.ConnectionID) {
+	c.pathZeroDestConnIDLen = connID.Len()
+	c.publishPathZeroDatagramLimit(c.maxPacketSize(), c.pathZeroDestConnIDLen)
+}
+
+// pathZeroOwnsSharedDatagramLimit reports whether path zero may write to
+// maxPayloadSizeEstimate. Under multipath, path zero only writes when it is
+// carrying and eligible for ordinary traffic; a suspect, retired, or
+// non-carrying path zero must not cap sends on a surviving path.
+func (c *Conn) pathZeroOwnsSharedDatagramLimit() bool {
+	if c.pathCredit == nil || !c.pathCredit.hasAdmission() {
+		return true
+	}
+	zero := c.pathCredit.members[0]
+	return zero != nil && c.pathCredit.zeroCarries() && c.pathCredit.primaryEligible(zero)
+}
+
+func (c *Conn) publishPathZeroDatagramLimit(mtu protocol.ByteCount, connIDLen int) {
+	if !c.pathZeroOwnsSharedDatagramLimit() {
+		return
+	}
+	c.maxPayloadSizeEstimate.Store(uint32(datagramPayloadLimitForLen(mtu, connIDLen)))
+}
+
+func (c *Conn) publishCurrentPathZeroDatagramLimit(mtu protocol.ByteCount) {
+	cid, ok := c.activeDestConnID()
+	if !ok {
+		return
+	}
+	c.pathZeroDestConnIDLen = cid.Len()
+	c.publishPathZeroDatagramLimit(mtu, c.pathZeroDestConnIDLen)
+}
+
+func (c *Conn) publishPeerDatagramLimit(limit protocol.ByteCount) {
+	encoded := int64(-1)
+	if limit > 0 {
+		encoded = int64(limit)
+	}
+	if c.datagramQueue != nil {
+		c.datagramQueue.setPeerFrameLimit(limit, c.version, func() {
+			c.peerDatagramFrameLimit.Store(encoded)
+		})
+		return
+	}
+	c.peerDatagramFrameLimit.Store(encoded)
+}
+
+func (c *Conn) peerDatagramLimit() protocol.ByteCount {
+	if v := c.peerDatagramFrameLimit.Load(); v != 0 {
+		if v < 0 {
+			return 0
+		}
+		return protocol.ByteCount(v)
+	}
+	if c.peerParams == nil {
+		return 0
+	}
+	return c.peerParams.MaxDatagramFrameSize
+}
+
+func (c *Conn) pruneSinglePathDatagrams(size protocol.ByteCount) {
+	if c.datagramQueue == nil || c.emission.packer == nil || c.emission.packer.holdDatagrams ||
+		(c.pathCredit != nil && c.pathCredit.hasAdmission()) {
+		return
+	}
+	if c.datagramQueue.Peek() == nil {
+		return
+	}
+	cid, ok := c.activeDestConnID()
+	if !ok {
+		return
+	}
+	if room, ok := c.emission.packer.datagramRoomForConnID(cid, size); ok {
+		c.datagramQueue.discardOversized(room, c.version)
+	}
 }

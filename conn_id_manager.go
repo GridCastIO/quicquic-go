@@ -42,6 +42,7 @@ type connIDManager struct {
 	addStatelessResetToken    func(protocol.StatelessResetToken)
 	removeStatelessResetToken func(protocol.StatelessResetToken)
 	queueControlFrame         func(wire.Frame)
+	onActiveConnIDChange      func(protocol.ConnectionID)
 
 	closed bool
 }
@@ -51,12 +52,14 @@ func newConnIDManager(
 	addStatelessResetToken func(protocol.StatelessResetToken),
 	removeStatelessResetToken func(protocol.StatelessResetToken),
 	queueControlFrame func(wire.Frame),
+	onActiveConnIDChange func(protocol.ConnectionID),
 ) *connIDManager {
 	return &connIDManager{
 		activeConnectionID:        initialDestConnID,
 		addStatelessResetToken:    addStatelessResetToken,
 		removeStatelessResetToken: removeStatelessResetToken,
 		queueControlFrame:         queueControlFrame,
+		onActiveConnIDChange:      onActiveConnIDChange,
 		queue:                     make([]newConnID, 0, protocol.MaxActiveConnectionIDs),
 	}
 }
@@ -191,6 +194,9 @@ func (h *connIDManager) updateConnectionID() {
 	h.packetsSinceLastChange = 0
 	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
 	h.addStatelessResetToken(*h.activeStatelessResetToken)
+	if h.onActiveConnIDChange != nil {
+		h.onActiveConnIDChange(h.activeConnectionID)
+	}
 }
 
 func (h *connIDManager) Close() {
@@ -224,10 +230,14 @@ func (h *connIDManager) ChangeInitialConnID(newConnID protocol.ConnectionID) {
 	if h.activeSequenceNumber != 0 {
 		panic("expected first connection ID to have sequence number 0")
 	}
-	if h.activeConnectionID != newConnID {
+	changed := h.activeConnectionID != newConnID
+	if changed {
 		h.activeConnectionIDUsed = false
 	}
 	h.activeConnectionID = newConnID
+	if changed && h.onActiveConnIDChange != nil {
+		h.onActiveConnIDChange(newConnID)
+	}
 }
 
 // is called when the server provides a stateless reset token in the transport parameters
@@ -270,6 +280,27 @@ func (h *connIDManager) shouldUpdateConnID() bool {
 	// 2. We sent at least PacketsPerConnectionID packets
 	return 2*len(h.queue) >= protocol.MaxActiveConnectionIDs &&
 		h.packetsSinceLastChange >= h.packetsPerConnectionID
+}
+
+// currentDestConnID returns the currently active path-0 destination CID without
+// rotating it. It returns false when closed or when path 0 has no active record,
+// so callers never mistake a reclaimed path-0 CID for a valid 0-length CID.
+func (h *connIDManager) currentDestConnID() (protocol.ConnectionID, bool) {
+	if h.closed {
+		return protocol.ConnectionID{}, false
+	}
+	if h.pathCIDs != nil {
+		set := h.pathCIDs[0]
+		if set == nil {
+			return protocol.ConnectionID{}, false
+		}
+		entry, ok := set.records[set.active]
+		if !ok {
+			return protocol.ConnectionID{}, false
+		}
+		return entry.ConnectionID, true
+	}
+	return h.activeConnectionID, true
 }
 
 func (h *connIDManager) Get() protocol.ConnectionID {

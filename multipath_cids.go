@@ -115,6 +115,11 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 				set.active = seq
 			}
 		}
+		if f.PathID == 0 && h.onActiveConnIDChange != nil {
+			if active, ok := set.records[set.active]; ok && !active.retired {
+				h.onActiveConnIDChange(active.ConnectionID)
+			}
+		}
 	}
 	return nil
 }
@@ -190,6 +195,9 @@ func (h *connIDManager) activatePathDestination(id protocol.PathID, cid protocol
 			set.active = seq
 			if old != cid {
 				h.retirePathDestination(id, old, expiry)
+				if id == 0 && h.onActiveConnIDChange != nil {
+					h.onActiveConnIDChange(cid)
+				}
 			}
 			return
 		}
