@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -22,6 +23,24 @@ const (
 	maxReusableDatagramPayloadSize = 1280
 )
 
+var (
+	errDatagramSupportDisabled     = errors.New("datagram support disabled")
+	errDatagramPeerFrameLimitSmall = errors.New("peer DATAGRAM frame limit is too small for length-prefixed framing")
+)
+
+func validatePeerDatagramFrameLimit(limit protocol.ByteCount, f *wire.DatagramFrame, version protocol.Version) error {
+	if limit <= 0 {
+		return errDatagramSupportDisabled
+	}
+	if limit < 2 {
+		return errDatagramPeerFrameLimitSmall
+	}
+	if f.Length(version) > limit {
+		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(f.MaxDataLen(limit, version))}
+	}
+	return nil
+}
+
 type datagramQueue struct {
 	closeOnce sync.Once
 	sendMx    sync.Mutex
@@ -31,6 +50,10 @@ type datagramQueue struct {
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
 	sendPayloadCache []*[maxReusableDatagramPayloadSize]byte
+	// Peer max_datagram_frame_size enforced under sendMx so blocked 0-RTT waiters
+	// re-validate against downgraded transport parameters before taking ownership.
+	peerLimitSet   bool
+	peerFrameLimit protocol.ByteCount
 
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
@@ -66,10 +89,10 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 }
 
 func (h *datagramQueue) AddContext(ctx context.Context, f *wire.DatagramFrame) error {
-	return h.addContext(ctx, f, false)
+	return h.addContext(ctx, f, protocol.Version1, false)
 }
 
-func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, copyPayload bool) error {
+func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, version protocol.Version, copyPayload bool) error {
 	h.sendMx.Lock()
 
 	for {
@@ -89,6 +112,20 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, c
 			h.sendMx.Unlock()
 			return h.closeErr
 		default:
+		}
+		// Recheck the peer's current frame limit before taking ownership or
+		// committing the frame, closing the 0-RTT blocked-sender downgrade window.
+		if h.peerLimitSet {
+			if err := validatePeerDatagramFrameLimit(h.peerFrameLimit, f, version); err != nil {
+				if h.sendQueue.Len() < maxDatagramSendQueueLen {
+					select {
+					case h.sent <- struct{}{}:
+					default:
+					}
+				}
+				h.sendMx.Unlock()
+				return err
+			}
 		}
 		if h.sendQueue.Len() < maxDatagramSendQueueLen {
 			if copyPayload {
@@ -286,12 +323,35 @@ func (h *datagramQueue) sealAdmission(reason error) {
 	h.sendMx.Unlock()
 }
 
+// setPeerFrameLimit installs the peer's max_datagram_frame_size, prunes queued
+// frames that no longer fit, and invokes publish (if non-nil) while holding
+// sendMx so concurrent senders cannot observe an upgraded limit before the queue
+// enforces it.
+func (h *datagramQueue) setPeerFrameLimit(limit protocol.ByteCount, version protocol.Version, publish func()) {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	h.peerLimitSet = true
+	h.peerFrameLimit = limit
+	pruneRoom := limit
+	if pruneRoom < 2 {
+		pruneRoom = 0
+	}
+	h.discardOversizedLocked(pruneRoom, version)
+	if publish != nil {
+		publish()
+	}
+}
+
 // discardOversized preserves the order of surviving queued messages. A sender
 // racing the size change can still admit using its earlier estimate; the packer
 // retains its existing final fit check for that case.
 func (h *datagramQueue) discardOversized(room protocol.ByteCount, version protocol.Version) {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
+	h.discardOversizedLocked(room, version)
+}
+
+func (h *datagramQueue) discardOversizedLocked(room protocol.ByteCount, version protocol.Version) {
 	dropped := false
 	for range h.sendQueue.Len() {
 		frame := h.sendQueue.PopFront()

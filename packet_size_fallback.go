@@ -118,12 +118,8 @@ func (c *Conn) reducePacketSizeForRecovery(now monotime.Time, fallback protocol.
 	// Pin discovery at the tested size while fallback awaits confirmation.
 	c.mtuDiscoverer.Reset(fallback, fallback)
 	ackhandler.ResetForMTUReduction(c.sentPacketHandler, now, fallback, c.confirmPacketSizeFallback)
-	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(fallback)))
-	if c.datagramQueue != nil {
-		if room, ok := c.emission.packer.datagramRoom(nil, fallback); ok {
-			c.datagramQueue.discardOversized(room, c.version)
-		}
-	}
+	c.publishCurrentPathZeroDatagramLimit(fallback)
+	c.pruneSinglePathDatagrams(fallback)
 	c.emission.resetLocalPath(c.pathGeneration, now)
 	c.pacingDeadline = deadlineSendImmediately
 	c.scheduleSending()

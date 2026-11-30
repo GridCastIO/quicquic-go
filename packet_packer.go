@@ -614,6 +614,35 @@ func (p *packetPacker) datagramRoom(route *pathRoute, maxSize protocol.ByteCount
 	return maxSize - wire.ShortHeaderLen(connID, pnLen) - protocol.ByteCount(sealer.Overhead()), true
 }
 
+// datagramRoomForConnID is the frame length a fresh path-zero 1-RTT packet with
+// an already-observed connID can carry at maxSize, without calling getDestConnID
+// (which can rotate the connection ID). When 1-RTT keys are not yet available on
+// a client, it uses the 0-RTT sealer's AEAD overhead (or the RFC 9001 16-byte
+// short-header AEAD tag overhead after 0-RTT keys are dropped on rejection) so
+// handshake fallback still prunes frames that can never fit a fresh 1-RTT packet.
+func (p *packetPacker) datagramRoomForConnID(connID protocol.ConnectionID, maxSize protocol.ByteCount) (protocol.ByteCount, bool) {
+	var overhead int
+	sealer, err := p.cryptoSetup.Get1RTTSealer()
+	if err == nil {
+		overhead = sealer.Overhead()
+	} else if err == handshake.ErrKeysNotYetAvailable && p.perspective == protocol.PerspectiveClient {
+		zeroRTTSealer, zeroErr := p.cryptoSetup.Get0RTTSealer()
+		switch zeroErr {
+		case nil:
+			overhead = zeroRTTSealer.Overhead()
+		case handshake.ErrKeysDropped:
+			// RFC 9001 §5.3: every QUIC 1-RTT AEAD suite uses a 16-byte tag.
+			overhead = 16
+		default:
+			return 0, false
+		}
+	} else {
+		return 0, false
+	}
+	_, pnLen := p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
+	return maxSize - wire.ShortHeaderLen(connID, pnLen) - protocol.ByteCount(overhead), true
+}
+
 // shortHeaderIdentity is the one seam between a selected route and packing: context,
 // packet numbers and destination CID. The sealer follows the context.
 func (p *packetPacker) shortHeaderIdentity(route *pathRoute) (ackhandler.PacketContext, packetNumberManager, protocol.ConnectionID) {

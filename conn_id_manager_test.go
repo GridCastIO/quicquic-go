@@ -12,7 +12,7 @@ import (
 )
 
 func TestConnIDManagerInitialConnID(t *testing.T) {
-	m := newConnIDManager(protocol.ParseConnectionID([]byte{1, 2, 3, 4}), nil, nil, nil)
+	m := newConnIDManager(protocol.ParseConnectionID([]byte{1, 2, 3, 4}), nil, nil, nil, nil)
 	require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4}), m.Get())
 	require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4}), m.Get())
 	m.ChangeInitialConnID(protocol.ParseConnectionID([]byte{5, 6, 7, 8}))
@@ -25,6 +25,7 @@ func TestConnIDManagerAddConnIDs(t *testing.T) {
 		func(protocol.StatelessResetToken) {},
 		func(protocol.StatelessResetToken) {},
 		func(wire.Frame) {},
+		nil,
 	)
 	f1 := &wire.NewConnectionIDFrame{
 		SequenceNumber:      1,
@@ -74,6 +75,7 @@ func TestConnIDManagerLimit(t *testing.T) {
 		func(protocol.StatelessResetToken) {},
 		func(protocol.StatelessResetToken) {},
 		func(f wire.Frame) {},
+		nil,
 	)
 	for i := uint8(1); i < protocol.MaxActiveConnectionIDs; i++ {
 		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
@@ -96,6 +98,7 @@ func TestConnIDManagerRetiringConnectionIDs(t *testing.T) {
 		func(protocol.StatelessResetToken) {},
 		func(protocol.StatelessResetToken) {},
 		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		nil,
 	)
 	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
 		SequenceNumber: 10,
@@ -136,6 +139,7 @@ func TestConnIDManagerHandshakeCompletion(t *testing.T) {
 		func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
 		func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
 		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		nil,
 	)
 	m.SetStatelessResetToken(protocol.StatelessResetToken{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
 	require.Equal(t, []protocol.StatelessResetToken{{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}}, addedTokens)
@@ -168,6 +172,7 @@ func TestConnIDManagerConnIDRotation(t *testing.T) {
 		func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
 		func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
 		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		nil,
 	)
 	// the first connection ID is used as soon as the handshake is complete
 	m.SetHandshakeComplete()
@@ -238,6 +243,7 @@ func TestConnIDManagerPathMigration(t *testing.T) {
 		func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
 		func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
 		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		nil,
 	)
 
 	// no connection ID available yet
@@ -342,6 +348,7 @@ func TestConnIDManagerZeroLengthConnectionID(t *testing.T) {
 		func(protocol.StatelessResetToken) {},
 		func(protocol.StatelessResetToken) {},
 		func(f wire.Frame) {},
+		nil,
 	)
 	require.Equal(t, protocol.ConnectionID{}, m.Get())
 	for range 5 * protocol.PacketsPerConnectionID {
@@ -374,6 +381,7 @@ func TestConnIDManagerClose(t *testing.T) {
 		func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
 		func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
 		func(f wire.Frame) {},
+		nil,
 	)
 	m.SetStatelessResetToken(protocol.StatelessResetToken{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
 	require.Equal(t, []protocol.StatelessResetToken{{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1}}, addedTokens)
@@ -399,6 +407,7 @@ func benchmarkConnIDManager(b *testing.B, reordered bool) {
 		func(protocol.StatelessResetToken) {},
 		func(protocol.StatelessResetToken) {},
 		func(f wire.Frame) {},
+		nil,
 	)
 	connIDs := make([]protocol.ConnectionID, 0, protocol.MaxActiveConnectionIDs)
 	statelessResetTokens := make([]protocol.StatelessResetToken, 0, protocol.MaxActiveConnectionIDs)
@@ -432,4 +441,76 @@ func benchmarkConnIDManager(b *testing.B, reordered bool) {
 			m.updateConnectionID()
 		}
 	}
+}
+
+func TestConnIDManagerCurrentDestConnIDAndCallback(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	changed := protocol.ParseConnectionID([]byte{5, 6, 7, 8, 9, 10})
+	retired := protocol.ParseConnectionID([]byte{11, 12, 13, 14, 15, 16, 17, 18})
+	rotated := protocol.ParseConnectionID([]byte{21, 22})
+
+	var observed []protocol.ConnectionID
+	var controlFrames []wire.Frame
+	m := newConnIDManager(
+		initial,
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		func(f wire.Frame) { controlFrames = append(controlFrames, f) },
+		func(cid protocol.ConnectionID) { observed = append(observed, cid) },
+	)
+
+	cid, ok := m.currentDestConnID()
+	require.True(t, ok)
+	require.Equal(t, initial, cid)
+
+	// Same initial CID does not fire callback.
+	m.ChangeInitialConnID(initial)
+	require.Empty(t, observed)
+
+	m.ChangeInitialConnID(changed)
+	require.Equal(t, []protocol.ConnectionID{changed}, observed)
+
+	// Queue seq 1 and complete handshake; currentDestConnID must not rotate.
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        rotated,
+		StatelessResetToken: protocol.StatelessResetToken{1},
+	}))
+	m.SetHandshakeComplete()
+	cid, ok = m.currentDestConnID()
+	require.True(t, ok)
+	require.Equal(t, changed, cid)
+	require.Empty(t, controlFrames, "currentDestConnID must not trigger rotation")
+
+	// Get() rotates seq 0 -> seq 1 and fires callback.
+	require.Equal(t, rotated, m.Get())
+	require.Equal(t, []protocol.ConnectionID{changed, rotated}, observed)
+
+	// RetirePriorTo rotates immediately and fires callback.
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      2,
+		RetirePriorTo:       2,
+		ConnectionID:        retired,
+		StatelessResetToken: protocol.StatelessResetToken{2},
+	}))
+	require.Equal(t, []protocol.ConnectionID{changed, rotated, retired}, observed)
+
+	// Multipath pathCIDs[0] missing or empty records return false.
+	m.enablePathCIDs()
+	cid, ok = m.currentDestConnID()
+	require.True(t, ok)
+	require.Equal(t, retired, cid)
+
+	clear(m.pathCIDs[0].records)
+	_, ok = m.currentDestConnID()
+	require.False(t, ok, "missing active path-0 record must return false")
+
+	delete(m.pathCIDs, 0)
+	_, ok = m.currentDestConnID()
+	require.False(t, ok, "nil path-0 set must return false")
+
+	// Closed manager returns false.
+	m.Close()
+	_, ok = m.currentDestConnID()
+	require.False(t, ok, "closed manager must return false")
 }

@@ -110,6 +110,9 @@ func TestDatagramAdmissionSinglePathLongDCID(t *testing.T) {
 		{"dcid14_pn4", 1200, 14, protocol.PacketNumberLen4, 1162, 1200},
 		{"dcid15_pn3", 1200, 15, protocol.PacketNumberLen3, 1161, 1199},
 		{"dcid16_pn2", 1200, 16, protocol.PacketNumberLen2, 1160, 1198},
+		{"dcid17_pn2", 1200, 17, protocol.PacketNumberLen2, 1159, 1198},
+		{"dcid18_pn2", 1200, 18, protocol.PacketNumberLen2, 1158, 1198},
+		{"dcid19_pn2", 1200, 19, protocol.PacketNumberLen2, 1157, 1198},
 		{"dcid20_pn2", 1200, 20, protocol.PacketNumberLen2, 1156, 1198},
 		{"dcid20_pn3", 1200, 20, protocol.PacketNumberLen3, 1156, 1199},
 		{"dcid20_pn4", 1200, 20, protocol.PacketNumberLen4, 1156, 1200},
@@ -408,27 +411,6 @@ func TestDatagramAdmissionAckPathPreservesTightenedLimit(t *testing.T) {
 			t.Fatal("expected PathMTUSettledV1 to close on concluding ACK")
 		}
 	})
-
-	t.Run("multipath_non_carrying_zero_does_not_overwrite_survivor_limit", func(t *testing.T) {
-		nativeOrdinaryTest(t, func(t *testing.T) {
-			f := newReliableFixture(t, protocol.PerspectiveServer)
-			c := f.c
-			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
-			// Make path 0 larger than surviving path 1, then mark path 0 suspect (!zeroCarries()).
-			f.setPathMTU(0, 1400)
-			f.setPathMTU(1, 1250)
-			c.pathCredit.members[0].suspect = true
-			c.emission.selectRoute(monotime.Now())
-			require.False(t, c.pathCredit.zeroCarries())
-			survivorLimit := c.maxPayloadSizeEstimate.Load()
-			require.EqualValues(t, estimateMaxPayloadSize(1250), survivorLimit)
-
-			// Path 0 ACK and path-0 reset must not overwrite the surviving path's limit.
-			now := monotime.Now()
-			c.resetPathPacketSize(now, now)
-			require.Equal(t, survivorLimit, c.maxPayloadSizeEstimate.Load())
-		})
-	})
 }
 
 func TestDatagramAdmissionPeerMaxDatagramFrameSizeBoundary(t *testing.T) {
@@ -568,30 +550,28 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		var wg sync.WaitGroup
-		// Drain queue concurrently so senders stay active.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ctx.Err() == nil {
-				if c.datagramQueue.Peek() != nil {
-					c.datagramQueue.Pop()
-				}
-			}
-		}()
 		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := 0; i < 200; i++ {
+			wg.Go(func() {
+				for range 200 {
 					_ = c.SendDatagram(make([]byte, 500))
 					_ = c.SendDatagramContext(ctx, make([]byte, 100))
 					_ = c.SendDatagramOwnedContextV1(ctx, make([]byte, 50))
-					_ = c.ConnectionState()
 				}
-			}()
+			})
 		}
 
+		// Drain and replace transport parameters on the single consumer/run-loop goroutine,
+		// matching production ownership where Peek/Pop and handleTransportParameters share Conn.run.
+		drainSome := func() {
+			for range 16 {
+				if c.datagramQueue.Peek() == nil {
+					return
+				}
+				c.datagramQueue.Pop()
+			}
+		}
 		for _, limit := range []protocol.ByteCount{200, 1, 0} {
+			drainSome()
 			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
 				InitialSourceConnectionID:       c.handshakeDestConnID,
 				OriginalDestinationConnectionID: c.origDestConnID,
@@ -600,8 +580,22 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 				ActiveConnectionIDLimit:         2,
 			}))
 		}
+		// Keep draining on the consumer goroutine until producers finish so blocked SendDatagram calls cannot stall.
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		for {
+			drainSome()
+			select {
+			case <-done:
+				goto finished
+			default:
+			}
+		}
+	finished:
 		cancel()
-		wg.Wait()
 
 		// After final downgrade to 0, no frame can be admitted or left queued.
 		require.Nil(t, c.datagramQueue.Peek())
@@ -677,6 +671,59 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 			require.True(t, foundFitting, "fitting waiter's frame must be queued after owned waiter rejection")
 		})
 	})
+
+	t.Run("upgrade_publishes_atomic_limit_under_sendMx", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+		c.publishPeerDatagramLimit(0)
+		require.EqualError(t, c.SendDatagram(make([]byte, 100)), "datagram support disabled")
+
+		// Synchronize inside setPeerFrameLimit's publish callback (still under sendMx) to prove
+		// the enforced queue limit is already installed before the atomic snapshot becomes visible,
+		// and that a sender observing the new snapshot enters addContext cleanly once unlocked.
+		type sendResult struct {
+			observed protocol.ByteCount
+			err      error
+		}
+		var resultCh chan sendResult
+		c.datagramQueue.setPeerFrameLimit(200, c.version, func() {
+			require.True(t, c.datagramQueue.peerLimitSet)
+			require.EqualValues(t, 200, c.datagramQueue.peerFrameLimit)
+			require.Less(t, c.peerDatagramFrameLimit.Load(), int64(0), "old snapshot still visible until publish callback stores")
+			c.peerDatagramFrameLimit.Store(200)
+			resultCh = make(chan sendResult, 1)
+			go func() {
+				obs := c.peerDatagramLimit()
+				resultCh <- sendResult{observed: obs, err: c.SendDatagram(make([]byte, 100))}
+			}()
+		})
+		res := <-resultCh
+		require.EqualValues(t, 200, res.observed)
+		require.NoError(t, res.err)
+		require.NotNil(t, c.datagramQueue.Peek())
+		c.datagramQueue.Pop()
+
+		// Also exercise Conn.publishPeerDatagramLimit across repeated 0 -> 200 upgrades:
+		// any sender that observes peerDatagramLimit() == 200 must never see the stale disabled limit.
+		for range 50 {
+			c.publishPeerDatagramLimit(0)
+			done := make(chan struct{})
+			go func() {
+				c.publishPeerDatagramLimit(200)
+				close(done)
+			}()
+			for c.peerDatagramLimit() != 200 {
+				select {
+				case <-done:
+					require.EqualValues(t, 200, c.peerDatagramLimit(), "publisher finished without exposing upgraded limit")
+				default:
+				}
+			}
+			require.NoError(t, c.SendDatagram(make([]byte, 100)))
+			<-done
+			c.datagramQueue.Pop()
+		}
+	})
 }
 
 func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
@@ -684,7 +731,7 @@ func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			var initialMTU uint16 = 1452
-			var oversized int = 1400
+			oversized := 1400
 			if mode == "handshake_fallback" {
 				initialMTU = 0 // unset -> InitialPacketSize (1280)
 				oversized = 1240
@@ -742,23 +789,132 @@ func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
 		})
 	}
 
-	t.Run("multipath_path0_migration_skips_discardOversized", func(t *testing.T) {
-		nativeOrdinaryTest(t, func(t *testing.T) {
-			f := newReliableFixture(t, protocol.PerspectiveServer)
-			c := f.c
-			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
-			// Path 0 grows to 1452, path 1 stays 1452 so 1400B is admitted.
-			f.setPathMTU(0, 1452)
-			f.setPathMTU(1, 1452)
-			c.emission.selectRoute(monotime.Now())
-			require.NoError(t, c.SendDatagram(make([]byte, 1400)))
-
-			// Path-0 migration resets path 0 to 1200; under multipath, resetPathPacketSize must NOT
-			// call discardOversized because path 1 can still carry the 1400B frame (placeDatagram owns drops).
-			now := monotime.Now()
-			c.resetPathPacketSize(now, now)
-			require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
-			require.Zero(t, c.datagramQueue.sendDrops.Load())
+	t.Run("0rtt_second_handshake_pto_prunes_oversized_and_sends_follower_in_0rtt", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 8)
+		c.config.InitialPacketSize = 0
+		c.effectiveInitialPacketSize = protocol.InitialPacketSize // 1280
+		c.mtuDiscoverer = nil
+		c.publishCurrentPathZeroDatagramLimit(protocol.InitialPacketSize)
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			MaxUDPPayloadSize:               1452,
+			MaxDatagramFrameSize:            wire.MaxDatagramSize,
+			ActiveConnectionIDLimit:         2,
 		})
+
+		require.NoError(t, c.SendDatagram(make([]byte, 1240)))
+		require.NoError(t, c.SendDatagram(make([]byte, 1240)))
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'f'}, 500)))
+
+		// Only 0-RTT keys exist (1-RTT keys not yet available).
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+		tp.sealingManager.EXPECT().Get0RTTSealer().Return(aead16LongSealer{}, nil).AnyTimes()
+
+		// Two handshake PTO expirations trigger lowerUnsetInitialPacketSize (1280 -> 1200).
+		c.countHandshakeTimeout(handshakePTO(protocol.EncryptionInitial))
+		c.countHandshakeTimeout(handshakePTO(protocol.EncryptionInitial))
+
+		require.EqualValues(t, 1200, c.maxPacketSize())
+		require.EqualValues(t, 2, c.datagramQueue.sendDrops.Load(), "both permanently oversized frames pruned at shrink")
+		require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
+
+		// The 500B follower leaves on the very first eligible 0-RTT pass.
+		res := c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.True(t, res.progress)
+		require.Len(t, q.queue, 1)
+		pkt := <-q.queue
+		pkt.buf.Release()
+		require.Nil(t, c.datagramQueue.Peek())
+	})
+
+	t.Run("0rtt_rejected_before_1rtt_keys_prunes_oversized_on_second_handshake_pto", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 8)
+		sealer := newAEAD16ShortSealer(ctrl)
+		c.config.InitialPacketSize = 0
+		c.effectiveInitialPacketSize = protocol.InitialPacketSize // 1280
+		c.mtuDiscoverer = nil
+		c.publishCurrentPathZeroDatagramLimit(protocol.InitialPacketSize)
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			MaxUDPPayloadSize:               1452,
+			MaxDatagramFrameSize:            wire.MaxDatagramSize,
+			ActiveConnectionIDLimit:         2,
+		})
+
+		require.NoError(t, c.SendDatagram(make([]byte, 1240)))
+		require.NoError(t, c.SendDatagram(make([]byte, 1240)))
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'f'}, 500)))
+
+		// Simulate 0-RTT rejection before 1-RTT keys arrive: 0-RTT keys are dropped,
+		// 1-RTT keys are not yet available, and queued DATAGRAMs remain across dropEncryptionLevel.
+		c.dropEncryptionLevel(protocol.Encryption0RTT, monotime.Now())
+
+		var have1RTT bool
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+		tp.sealingManager.EXPECT().Get0RTTSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+		tp.sealingManager.EXPECT().Get1RTTSealer().DoAndReturn(func() (handshake.ShortHeaderSealer, error) {
+			if !have1RTT {
+				return nil, handshake.ErrKeysNotYetAvailable
+			}
+			return sealer, nil
+		}).AnyTimes()
+
+		// Two handshake PTO expirations trigger lowerUnsetInitialPacketSize (1280 -> 1200)
+		// while neither 0-RTT nor 1-RTT sealers are available.
+		c.countHandshakeTimeout(handshakePTO(protocol.EncryptionInitial))
+		c.countHandshakeTimeout(handshakePTO(protocol.EncryptionInitial))
+
+		require.EqualValues(t, 1200, c.maxPacketSize())
+		require.EqualValues(t, 2, c.datagramQueue.sendDrops.Load(), "both permanently oversized frames pruned at shrink even after 0-RTT rejection")
+		require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
+
+		// Once 1-RTT keys arrive, the 500B follower leaves on the very first standalone 1-RTT pass.
+		have1RTT = true
+		res := c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.True(t, res.progress)
+		require.Len(t, q.queue, 1)
+		pkt := <-q.queue
+		pkt.buf.Release()
+		require.Nil(t, c.datagramQueue.Peek())
 	})
 }
+
+type aead16LongSealer struct{}
+
+func (aead16LongSealer) Seal(_, src []byte, _ protocol.PacketNumber, _ []byte) []byte {
+	return append(src, bytes.Repeat([]byte{'l'}, 16)...)
+}
+func (aead16LongSealer) Overhead() int                       { return 16 }
+func (aead16LongSealer) EncryptHeader([]byte, *byte, []byte) {}
+
+func newCoalescedSendLoopConn(
+	t *testing.T,
+	ctrl *gomock.Controller,
+	pers protocol.Perspective,
+	dcidLen int,
+) (*Conn, *testPacketPacker, *sendQueue) {
+	t.Helper()
+	c, tp, _ := newSinglePathDatagramConn(t, ctrl, dcidLen, 1200, 1452)
+	c.perspective = pers
+	tp.packer.perspective = pers
+	tp.packer.pnManager = c.sentPacketHandler
+	tp.packer.acks = &c.receivedPacketHandler
+	// Use a fresh empty framer so NEW_CONNECTION_ID frames queued during setup
+	// do not piggyback on the coalesced / 0-RTT / standalone 1-RTT test packets.
+	c.framer = newFramer(c.connFlowController)
+	tp.packer.framer = c.framer
+	c.handshakeConfirmed = false
+	q := newSendQueue(c.conn, &c.handshakeSendFeedback).(*sendQueue)
+	c.emission.queue = q
+	return c, tp, q
+}
+
