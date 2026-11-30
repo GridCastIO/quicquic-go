@@ -166,8 +166,8 @@ os_pretty="$(. /etc/os-release && printf "%s" "$PRETTY_NAME")"
 check_live_identity "/etc/os-release PRETTY_NAME" "$os_pretty" "Ubuntu 24.04.4 LTS"
 cloud_serial="$(awk -F": *" '\''$1 == "serial" { print $2; exit }'\'' /etc/cloud/build.info)"
 check_live_identity "/etc/cloud/build.info serial" "$cloud_serial" "20260814"
-kernel_pkg_ver="$(dpkg-query -W -f='\''${Version}'\'' "linux-image-$(uname -r)")"
-check_live_identity "linux-image-$(uname -r) package version" "$kernel_pkg_ver" "6.8.0-142.142"
+kernel_pkg_state="$(dpkg-query -W -f='\''${db:Status-Status} ${Version}'\'' "linux-image-$(uname -r)")"
+check_live_identity "linux-image-$(uname -r) package state/version" "$kernel_pkg_state" "installed 6.8.0-142.142"
 
 online_cpus="$(cat /sys/devices/system/cpu/online)"
 allowed_cpus="$(awk -F":\t" '\''$1 == "Cpus_allowed_list" { print $2; exit }'\'' /proc/self/status)"
@@ -175,7 +175,7 @@ affinity_cpus="$(python3 -c "import os; print(\",\".join(map(str, sorted(os.sche
 check_live_identity "online CPUs" "$online_cpus" "0-11"
 check_live_identity "session Cpus_allowed_list" "$allowed_cpus" "0-11"
 check_live_identity "session sched_getaffinity" "$affinity_cpus" "0,1,2,3,4,5,6,7,8,9,10,11"
-echo "Guest verified: ${os_pretty}, kernel $(uname -r) (${kernel_pkg_ver}), cloud serial ${cloud_serial}, arch $(uname -m), online CPUs ${online_cpus}, session CPUs ${allowed_cpus}"
+echo "Guest verified: ${os_pretty}, kernel $(uname -r) (${kernel_pkg_state}), cloud serial ${cloud_serial}, arch $(uname -m), online CPUs ${online_cpus}, session CPUs ${allowed_cpus}"
 '
 ```
 
