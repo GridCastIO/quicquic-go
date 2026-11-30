@@ -1,6 +1,6 @@
 # Linux ARM64 multipath implementation plan
 
-**Date:** 2026-11-19. **Identity:** MP-ARM, track 1 of 1 in MP-ARM-20261119. **Status:** Accepted handoff; not implemented. **Depends on:** Selected shared tooling children from the macOS program, listed below; no macOS activation or support decision dependency. **Normative scope:** Current outcomes, invariants, boundaries, acceptance evidence, blockers and stop conditions. **Audit history:** [Source and slice audit](../audits/2026-11-19-linux-arm64-handoff/README.md). **Program:** [Index](2026-11-19-linux-arm64-multipath-program.md).
+**Date:** 2026-11-19. **Identity:** MP-ARM, track 1 of 1 in MP-ARM-20261119. **Status:** Readiness in progress. **Depends on:** Selected shared tooling children from the macOS program, listed below; no macOS activation or support decision dependency. **Normative scope:** Current outcomes, invariants, boundaries, acceptance evidence, blockers and stop conditions. **Audit history:** [Source and slice audit](../audits/2026-11-19-linux-arm64-handoff/README.md). **Program:** [Index](2026-11-19-linux-arm64-multipath-program.md).
 
 ## Goal and settled profile
 
@@ -58,12 +58,12 @@ The shared contracts are already published at default-branch plan commit `24cd8a
 | --- | --- | --- | --- | --- |
 | A0 | New; frontier | Prepared native venue/toolchain identities and prerequisite receipt | None | None |
 | E1 | New; blocked | Native ARM64 endpoint fixture and exact build/case accounting | A0 | None |
-| P1 | New ARM delta; blocked | Native Linux ARM64 peer image/profile and ordinary controls | Shared P1 #1488 | None |
+| P1 | Complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) | Native Linux ARM64 peer image/profile and ordinary controls | Shared P1 #1488 | None |
 | C1 | New ARM delta; blocked | Linux ARM64 profile/identity/placement through shared measurement consumers | A0, shared C2 #1491, C4 #1493 | None |
 | Q1 | New; blocked | Concrete approved ARM64 execution protocol | E1, P1, C1, shared P2 #1489 | None |
 | Q2 | New; blocked | Native qualification and complete support decision | Q1 | None |
 
-A0 is the ARM-owned frontier. After A0, E1 can run while shared tooling proceeds. ARM P1 becomes independent of E1/C1 once shared P1 merges; ARM C1 follows A0 and the final shared lifecycle/comparison consumers; their shared metrics and relay dependencies are transitive. Q1 consumes the three ARM readiness outputs plus shared ingress P2; C1 supplies the verified consumer applicability. These are consumed interfaces/authority, not file-order dependencies. None waits for macOS public activation. No integration branch is needed.
+A0 is the ARM-owned frontier; ARM P1 is complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)). After A0, E1 can run while shared tooling proceeds; ARM C1 follows A0 and the final shared lifecycle/comparison consumers; their shared metrics and relay dependencies are transitive. Q1 consumes the three ARM readiness outputs plus shared ingress P2; C1 supplies the verified consumer applicability. These are consumed interfaces/authority, not file-order dependencies. None waits for macOS public activation. No integration branch is needed.
 
 For shared ingress, the independent peer receive callback must bind each fresh offer nonce/sequence to its actual ingress path in both roles, with both paths live/active during the bounded phase. A Go receive trace is supporting counter evidence only: echoes returning over two paths cannot turn one-path offer ingress into a pass. The existing one-path negative covers that distinction. Five shared fixture cases and role wiring remain readiness evidence; the first planned live ARM aggregate observation belongs to Q2, an explicit untraced live-integration effect until then.
 

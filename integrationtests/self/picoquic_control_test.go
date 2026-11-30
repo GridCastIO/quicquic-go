@@ -32,9 +32,9 @@ import (
 // This control deliberately uses ordinary public constructors and never enables
 // picoquic's -M option. Multipath cases are added by their owning slices.
 func TestPicoquicOrdinaryControl(t *testing.T) {
-	// The Linux Docker profile and the explicit darwin-native profile are the
-	// only execution identities; anything else fails rather than skipping.
-	require.Contains(t, []string{"linux/amd64", "darwin/arm64"}, runtime.GOOS+"/"+runtime.GOARCH,
+	// The Linux Docker profiles (amd64 and arm64) and the explicit darwin-native
+	// profile are the only execution identities; anything else fails rather than skipping.
+	require.Contains(t, []string{"linux/amd64", "linux/arm64", "darwin/arm64"}, runtime.GOOS+"/"+runtime.GOARCH,
 		"required peer control cannot skip prerequisites")
 	require.Equal(t, quic.Version1, version)
 	binary := os.Getenv("PICOQUIC_BINARY")

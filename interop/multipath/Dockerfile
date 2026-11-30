@@ -1,15 +1,28 @@
 # The driver structure follows qoke/mp-quic-go at 084c13ea3834fbe58cedb63db9208951d714f839 (MIT).
 # Ordinary control, R14 smoke and R17's fixed independent matrix share these pins.
+# Multi-arch index resolves to:
+#   linux/amd64:    sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390
+#   linux/arm64/v8: sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb
 FROM golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9
 
 
 # Refresh only Go; retain the exact OS, native tools and package snapshot.
-RUN test "$(dpkg --print-architecture)" = amd64 && \
-    curl --fail --silent --show-error --location https://go.dev/dl/go1.27.4.linux-amd64.tar.gz -o /tmp/go1274.tar.gz && \
-    printf '%s\n' '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go1274.tar.gz' | sha256sum -c - && \
+ARG BUILDARCH
+ARG TARGETARCH
+RUN arch="$(dpkg --print-architecture)" && \
+    if [ -n "${TARGETARCH}" ]; then test "${TARGETARCH}" = "${arch}"; fi && \
+    if [ "${arch}" = arm64 ] && [ -n "${BUILDARCH}" ]; then test "${BUILDARCH}" = arm64; fi && \
+    case "${arch}" in \
+      amd64) expected_machine=x86_64; go_sha256='7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840' ;; \
+      arm64) expected_machine=aarch64; go_sha256='3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92' ;; \
+      *) echo "unsupported Linux architecture: ${arch}" >&2; exit 1 ;; \
+    esac && \
+    test "$(uname -m)" = "${expected_machine}" && \
+    curl --fail --silent --show-error --location "https://go.dev/dl/go1.27.4.linux-${arch}.tar.gz" -o /tmp/go1274.tar.gz && \
+    printf '%s  %s\n' "${go_sha256}" /tmp/go1274.tar.gz | sha256sum -c - && \
     rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go1274.tar.gz && \
     rm /tmp/go1274.tar.gz && \
-    test "$(GOTOOLCHAIN=local /usr/local/go/bin/go version)" = 'go version go1.27.4 linux/amd64'
+    test "$(GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.4 linux/${arch}"
 
 # Freeze package resolution as well as the image and both protocol dependencies.
 RUN rm -f /etc/apt/sources.list.d/debian.sources && \
