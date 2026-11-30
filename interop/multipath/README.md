@@ -167,6 +167,9 @@ trap 'rm -rf "$CTX"; [ -n "$PKG_CTR" ] && docker rm -f "$PKG_CTR" >/dev/null 2>&
 git archive --format=tar "$COMMIT" | tar -x -C "$CTX"
 test "$(docker info --format '{{.Architecture}}')" = aarch64
 docker info --format '{{json .}}' > "$OUT/docker-info.json"
+CONTAINER_USER=$(python3 -B -c \
+  'import json, pathlib, sys; opts = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("SecurityOptions"); print("0:0" if isinstance(opts, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in opts) else sys.argv[2])' \
+  "$OUT/docker-info.json" "$(id -u):$(id -g)")
 docker build --platform linux/arm64 -f "$CTX/interop/multipath/Dockerfile" \
   --build-arg QGF_SOURCE_COMMIT="$COMMIT" \
   --build-arg QGF_SOURCE_TREE="$TREE" \
@@ -179,14 +182,14 @@ docker cp "$PKG_CTR:/src/build-packages.txt" "$OUT/build-packages.txt"
 docker rm -f "$PKG_CTR" > /dev/null
 PKG_CTR=""
 docker run --rm --platform linux/arm64 --network none \
-  --user "$(id -u):$(id -g)" \
+  --user "$CONTAINER_USER" \
   -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
   -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
   -v "$OUT:/results" "$IMAGE_ID" \
   --profile linux-arm64-docker --binary /usr/local/bin/picoquicdemo \
   --test-binary /src/peer-control.test --output /results/ordinary-control
 docker run --rm --platform linux/arm64 --network none --entrypoint python3 \
-  --user "$(id -u):$(id -g)" \
+  --user "$CONTAINER_USER" \
   -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
   -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
   -v "$OUT:/results" "$IMAGE_ID" \
@@ -194,6 +197,8 @@ docker run --rm --platform linux/arm64 --network none --entrypoint python3 \
   --test-binary /src/peer-matrix.test --output /results/matrix-discovery
 python3 -B interop/multipath/run.py --profile linux-arm64-docker --validate-native --output "$OUT"
 ```
+
+Both bind-mounted `docker run` invocations pass `--user "$CONTAINER_USER"`, derived once from `$OUT/docker-info.json` `SecurityOptions`: `0:0` on an operator-owned rootless Docker daemon (where container UID/GID `0:0` maps to the invoking host user's UID/GID while positive container UIDs map to subordinate host UIDs without write access to `$OUT`), and `"$(id -u):$(id -g)"` on rootful Linux Docker and Docker Desktop so retained mode-`0700` peer directories remain owned and readable by the artifact owner. Podman, rootful `userns-remap`, and rootless daemons owned by a different host user are outside this heuristic.
 
 Ordinary-control execution and matrix discovery are example-level adapter evidence for the builder kernel and pinned toolchain; public Linux ARM64 multipath admission stays closed until Q2, and Q1 selects the qualification venue separately from a local Docker Desktop LinuxKit kernel. The [implementation plan](../../docs/adr/2026-11-19-linux-arm64-multipath-implementation-plan.md#p1--build-the-pinned-native-arm64-peer-and-ordinary-controls) owns this contract; the transport integration suite owns the fixture.
 
