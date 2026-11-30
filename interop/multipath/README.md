@@ -39,13 +39,20 @@ docker rm -f "$PKG_CTR" > /dev/null
 PKG_CTR=""
 CTRL_CTR=$(docker create --platform linux/amd64 --network none -e QGF_IMAGE_ID="$IMAGE_ID" \
   "$IMAGE_ID" --test-binary /src/peer-control.test --output /results)
-status=0
-docker start --attach "$CTRL_CTR" || status=$?
+control_exit=0
+docker start --attach "$CTRL_CTR" || control_exit=$?
 docker inspect "$CTRL_CTR" --format '{{.State.ExitCode}}' > "$OUT/exit-code.txt"
-docker cp "$CTRL_CTR:/results" "$OUT/ordinary-control" || true
+copy_exit=0
+docker cp "$CTRL_CTR:/results" "$OUT/ordinary-control" || copy_exit=$?
+if [ "$copy_exit" -ne 0 ]; then
+  echo "failed to copy /results from $CTRL_CTR (exit $copy_exit)" >&2
+fi
 docker rm -f "$CTRL_CTR" > /dev/null
 CTRL_CTR=""
-exit "$status"
+if [ "$control_exit" -ne 0 ]; then
+  exit "$control_exit"
+fi
+exit "$copy_exit"
 ```
 
 Both `TestPicoquicOrdinaryControl/client` and `TestPicoquicOrdinaryControl/server` must execute and pass exactly once. The runner fails for unavailable prerequisites, a nonzero test exit, missing/duplicate cases, or skips. It retains Go JSON and each peer's output. Each role has a 20-second context, Go has a 90-second test timeout, and the outer runner has a 120-second timeout. Processes are canceled and joined before test cleanup finishes. TLS authentication uses a fresh local CA; workload bytes are fixed and compared in full at the receiver. The picoquic process receives no `-M` option. Ordinary public constructors remain unchanged.
@@ -144,13 +151,14 @@ The ordinary control must pass `TestPicoquicOrdinaryControl/client` and `/server
 
 ## Native Linux ARM64 peer profile
 
-[MP-ARM-P1 (#1507)](https://github.com/GridCastIO/quicquic-go/issues/1507) extends the same dispatcher and Go tuple/launch helpers with an explicit `linux-arm64-docker` execution profile for the unchanged picoquic (`fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7`) and PicoTLS (`e446233b4100ebcdec60901c05bfb7f4cd369c5d`) pins and Debian `20261031T000000Z` snapshot. The pinned multi-arch base index (`golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9`) resolves to `sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390` on `linux/amd64` and `sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb` on `linux/arm64/v8`; the `Dockerfile` checks `dpkg --print-architecture`, `BUILDARCH` and `TARGETARCH` (when set), `uname -m`, the architecture-specific Go 1.27.4 archive SHA256 (`3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92` for `linux/arm64`), and `go version`.
+[MP-ARM-P1 (#1507)](https://github.com/GridCastIO/quicquic-go/issues/1507) extends the same dispatcher and Go tuple/launch helpers with an explicit `linux-arm64-docker` execution profile for the unchanged picoquic (`fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7`) and PicoTLS (`e446233b4100ebcdec60901c05bfb7f4cd369c5d`) pins and Debian `20261031T000000Z` snapshot. The pinned multi-arch base index (`golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9`) resolves to `sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390` on `linux/amd64` and `sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb` on `linux/arm64/v8`; the `Dockerfile` checks `dpkg --print-architecture`, `TARGETARCH` (when set), `BUILDARCH` for `arm64` (requiring a native ARM64 builder while keeping recorded emulated amd64 builds available), `uname -m`, the architecture-specific Go 1.27.4 archive SHA256 (`3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92` for `linux/arm64`), and `go version`.
 
-The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder (no binfmt/QEMU substitution). `run.py` checks host architecture, `go version`, 64-bit little-endian ELF machine headers (`EM_AARCH64` on `linux-arm64-docker`, `EM_X86_64` on `linux-docker`) for both the peer binary and compiled test binary, `go version -m` build settings (`GOOS`, `GOARCH`, `-tags=picoquic`, `go1.27.4`), image-owned mode artifacts (`/usr/local/bin/picoquicdemo` and `/src/peer-control.test` for ordinary control; `/src/peer-matrix.test` for matrix discovery; `/usr/local/bin/qgf-r17-peer` and `/src/peer-matrix.test` for matrix and negotiated-zero), and `/src/build-packages.txt`, recording candidate, tree, image ID, base index/manifest, Debian snapshot, Go archive digest, kernel, peer pins, package digest and binary hashes in `ordinary-control`, `matrix-discovery`, `matrix` and `negotiated-zero` receipts. `--smoke` is refused. `--validate-native` also checks the retained `docker-info.json`, `image-inspect.json`, and `build-packages.txt` from the selected immutable image against both receipts.
+The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder (no binfmt/QEMU substitution). `run.py` checks host architecture, `go version`, 64-bit little-endian ELF machine headers (`EM_AARCH64` on `linux-arm64-docker`, `EM_X86_64` on `linux-docker`) for both the peer binary and compiled test binary, `go version -m` build settings (`GOOS`, `GOARCH`, `-tags=picoquic`, `go1.27.4`), image-owned mode artifacts (`/usr/local/bin/picoquicdemo` and `/src/peer-control.test` for ordinary control; `/src/peer-matrix.test` for matrix discovery; `/usr/local/bin/qgf-r17-peer` and `/src/peer-matrix.test` for matrix and negotiated-zero), and `/src/build-packages.txt`, recording candidate, tree, image ID, base index/manifest, Debian snapshot, Go archive digest, kernel, peer pins, package digest and binary hashes in `ordinary-control`, `matrix-discovery`, `matrix` and `negotiated-zero` receipts. `--smoke` is refused. `--validate-native` and `--validate-matrix` also check the retained `docker-info.json`, `image-inspect.json` (including `Config.Env` `QGF_SOURCE_COMMIT`/`QGF_SOURCE_TREE`), and `build-packages.txt` from the selected immutable image against the receipts.
 
 ```sh
 set -euo pipefail
 mkdir "$OUT"
+OUT=$(cd "$OUT" && pwd -P)
 COMMIT=$(git rev-parse HEAD)
 TREE=$(git rev-parse "${COMMIT}^{tree}")
 CTX=$(mktemp -d)
@@ -171,12 +179,16 @@ docker cp "$PKG_CTR:/src/build-packages.txt" "$OUT/build-packages.txt"
 docker rm -f "$PKG_CTR" > /dev/null
 PKG_CTR=""
 docker run --rm --platform linux/arm64 --network none \
+  --user "$(id -u):$(id -g)" \
   -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
+  -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
   -v "$OUT:/results" "$IMAGE_ID" \
   --profile linux-arm64-docker --binary /usr/local/bin/picoquicdemo \
   --test-binary /src/peer-control.test --output /results/ordinary-control
 docker run --rm --platform linux/arm64 --network none --entrypoint python3 \
+  --user "$(id -u):$(id -g)" \
   -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
+  -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
   -v "$OUT:/results" "$IMAGE_ID" \
   -B interop/multipath/run.py --profile linux-arm64-docker --discover-matrix \
   --test-binary /src/peer-matrix.test --output /results/matrix-discovery

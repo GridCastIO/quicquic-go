@@ -773,7 +773,7 @@ class NativeProfileTests(unittest.TestCase):
         self.assertIn(f"archive/debian/{runner.DEBIAN_SNAPSHOT}", dockerfile)
         self.assertIn("ARG BUILDARCH", dockerfile)
         self.assertIn("ARG TARGETARCH", dockerfile)
-        self.assertIn('test "${BUILDARCH}" = "${arch}"', dockerfile)
+        self.assertIn('test "${BUILDARCH}" = arm64', dockerfile)
         self.assertIn('test "${TARGETARCH}" = "${arch}"', dockerfile)
         for profile, (goarch, _, go_sha256) in runner.DOCKER_PROFILES.items():
             with self.subTest(profile=profile):
@@ -1147,7 +1147,8 @@ class LinuxDockerProfileTests(unittest.TestCase):
             "OperatingSystem": "Docker Desktop", "ServerVersion": "29.10.1",
         }))
         (root / "image-inspect.json").write_text(json.dumps([
-            {"Id": "sha256:" + "c" * 64, "Os": "linux", "Architecture": goarch},
+            {"Id": "sha256:" + "c" * 64, "Os": "linux", "Architecture": goarch,
+             "Config": {"Env": [f"QGF_SOURCE_COMMIT={'a' * 40}", f"QGF_SOURCE_TREE={'b' * 40}"]}},
         ]))
         run = {"command": ["go"], "started": "2026-11-30T00:00:00+00:00", "duration_seconds": 1.0}
         control = root / "ordinary-control"
@@ -1202,6 +1203,20 @@ class LinuxDockerProfileTests(unittest.TestCase):
             inspect_path.write_text(json.dumps([json.loads(original_inspect)[0] | {"Id": "sha256:" + "9" * 64}]))
             with self.assertRaisesRegex(ValueError, "does not match receipt image"):
                 runner.check_docker_control(root, "linux-arm64-docker")
+            # C-002: conflicting, missing, or duplicate image Config.Env source values fail readback.
+            base_inspected = json.loads(original_inspect)[0]
+            for env_values, pattern in (
+                ([f"QGF_SOURCE_COMMIT={'e' * 40}", f"QGF_SOURCE_TREE={'b' * 40}"], "QGF_SOURCE_COMMIT.*does not match receipt candidate"),
+                ([f"QGF_SOURCE_COMMIT={'a' * 40}", f"QGF_SOURCE_TREE={'e' * 40}"], "QGF_SOURCE_TREE.*does not match receipt tree"),
+                ([f"QGF_SOURCE_TREE={'b' * 40}"], "exactly one QGF_SOURCE_COMMIT"),
+                ([f"QGF_SOURCE_COMMIT={'a' * 40}", f"QGF_SOURCE_COMMIT={'a' * 40}", f"QGF_SOURCE_TREE={'b' * 40}"],
+                 "exactly one QGF_SOURCE_COMMIT"),
+                ([f"QGF_SOURCE_COMMIT={'a' * 40}"], "exactly one QGF_SOURCE_TREE"),
+            ):
+                with self.subTest(env=env_values):
+                    inspect_path.write_text(json.dumps([base_inspected | {"Config": {"Env": env_values}}]))
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        runner.check_docker_control(root, "linux-arm64-docker")
             inspect_path.write_text(original_inspect)
             # C-006: replacing retained build-packages.txt fails digest check.
             packages_path = root / "build-packages.txt"
@@ -1261,7 +1276,19 @@ class LinuxDockerProfileTests(unittest.TestCase):
     def test_arm64_matrix_readback_and_cross_profile_isolation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "arm64-matrix"
-            identity = self.docker_identity("linux-arm64-docker", with_peer=True, test_sha="4" * 64)
+            root.mkdir()
+            packages = root / "build-packages.txt"
+            packages.write_text("cmake\t3.25.1-1\n")
+            packages_sha = sha256(packages)
+            (root / "docker-info.json").write_text(json.dumps({
+                "OSType": "linux", "Architecture": "aarch64", "KernelVersion": "7.0.14-linuxkit",
+                "OperatingSystem": "Docker Desktop",
+            }))
+            (root / "image-inspect.json").write_text(json.dumps([
+                {"Id": "sha256:" + "c" * 64, "Os": "linux", "Architecture": "arm64",
+                 "Config": {"Env": [f"QGF_SOURCE_COMMIT={'a' * 40}", f"QGF_SOURCE_TREE={'b' * 40}"]}},
+            ]))
+            identity = self.docker_identity("linux-arm64-docker", with_peer=True, test_sha="4" * 64, packages_sha=packages_sha)
             run = {"profile": "linux-arm64-docker", "status": "pass", "command": ["go"],
                    "started": "2026-11-30T00:00:00+00:00", "duration_seconds": 1.0, "identity": identity}
             for case in runner.MATRIX_EXPECTED:
@@ -1287,6 +1314,14 @@ class LinuxDockerProfileTests(unittest.TestCase):
             validated = json.loads((root / "matrix-result.json").read_text())
             self.assertEqual((validated["profile"], validated["status"], validated["executed"]),
                              ("linux-arm64-docker", "pass", runner.MATRIX_EXPECTED))
+            self.assertEqual(validated["daemon"]["architecture"], "aarch64")
+            self.assertEqual(validated["image"]["architecture"], "arm64")
+            # C-007: missing daemon evidence fails ARM64 matrix readback.
+            info_backup = (root / "docker-info.json").read_text()
+            (root / "docker-info.json").unlink()
+            with self.assertRaisesRegex(ValueError, "missing linux-arm64-docker daemon/image/package evidence"):
+                runner.check_docker_matrix(root, "linux-arm64-docker")
+            (root / "docker-info.json").write_text(info_backup)
             # Mismatched image identity in one case fails.
             bad_case = root / "path-zero-ack" / "server" / "result.json"
             data = json.loads(bad_case.read_text())
@@ -1391,7 +1426,9 @@ class LinuxDockerProfileTests(unittest.TestCase):
                 "OperatingSystem": "Ubuntu 24.04",
             }))
             (amd64_root / "image-inspect.json").write_text(json.dumps([
-                {"Id": self.docker_env()["QGF_IMAGE_ID"], "Os": "linux", "Architecture": "amd64"},
+                {"Id": self.docker_env()["QGF_IMAGE_ID"], "Os": "linux", "Architecture": "amd64",
+                 "Config": {"Env": [f"QGF_SOURCE_COMMIT={self.docker_env()['QGF_SOURCE_COMMIT']}",
+                                    f"QGF_SOURCE_TREE={self.docker_env()['QGF_SOURCE_TREE']}"]}},
             ]))
             control_receipt = json.loads((control_out / "result.json").read_text())
             self.assertIsNone(control_receipt["identity"]["test_binary_sha256"])

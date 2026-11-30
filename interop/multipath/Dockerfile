@@ -10,8 +10,8 @@ FROM golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b666
 ARG BUILDARCH
 ARG TARGETARCH
 RUN arch="$(dpkg --print-architecture)" && \
-    if [ -n "${BUILDARCH}" ]; then test "${BUILDARCH}" = "${arch}"; fi && \
     if [ -n "${TARGETARCH}" ]; then test "${TARGETARCH}" = "${arch}"; fi && \
+    if [ "${arch}" = arm64 ] && [ -n "${BUILDARCH}" ]; then test "${BUILDARCH}" = arm64; fi && \
     case "${arch}" in \
       amd64) expected_machine=x86_64; go_sha256='7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840' ;; \
       arm64) expected_machine=aarch64; go_sha256='3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92' ;; \

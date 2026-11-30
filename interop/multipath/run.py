@@ -683,6 +683,17 @@ def check_docker_evidence(root, profile, identity):
         raise ValueError(f"inspected image {image['os']}/{image['architecture']} does not match {profile}")
     if image["id"] != identity["image"]:
         raise ValueError(f"inspected image {image['id']!r} does not match receipt image {identity['image']!r}")
+    config = inspected[0].get("Config")
+    env_list = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(env_list, list) or not all(isinstance(item, str) for item in env_list):
+        raise ValueError("malformed image-inspect.json Config.Env")
+    for env_key, id_key in (("QGF_SOURCE_COMMIT", "candidate"), ("QGF_SOURCE_TREE", "tree")):
+        prefix = f"{env_key}="
+        matches = [item[len(prefix):] for item in env_list if item.startswith(prefix)]
+        if len(matches) != 1:
+            raise ValueError(f"inspected image Config.Env must contain exactly one {env_key} entry, found {len(matches)}")
+        if matches[0] != identity[id_key]:
+            raise ValueError(f"inspected image {env_key} {matches[0]!r} does not match receipt {id_key} {identity[id_key]!r}")
     return daemon, image, packages_sha
 
 
@@ -734,7 +745,9 @@ def check_docker_matrix(root, profile, controller="reno", policy="primary-backup
             identity = receipt["identity"]
         elif receipt["identity"] != identity:
             raise ValueError(f"{profile} matrix receipts do not share one candidate/image/toolchain/package identity: {case}")
+    daemon, image, packages_sha = check_docker_evidence(root, profile, identity)
     result = {"profile": profile, "status": "pass", "executed": expected, "identity": identity,
+              "daemon": daemon, "image": image, "build_packages_sha256": packages_sha,
               "controller": controller, "policy": policy,
               "guarantee": f"example-level {profile} public-profile matrix; fixed draft-21 QUIC v1 scenarios only"}
     if controller == "reno":
