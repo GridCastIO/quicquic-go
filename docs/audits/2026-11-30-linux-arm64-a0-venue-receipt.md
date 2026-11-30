@@ -52,9 +52,10 @@ This slice performed one read-only host/guest identity and prerequisite pass, in
 | OS release (`/etc/os-release`) | `Ubuntu 24.04.4 LTS` (`Noble Numbat`, `VERSION_ID="24.04"`, `VERSION_CODENAME=noble`) |
 | Installed kernel package | `linux-image-6.8.0-142-generic` `6.8.0-142.142` |
 | Kernel boot cmdline | `BOOT_IMAGE=/vmlinuz-6.8.0-142-generic root=UUID=1ba75f54-4264-4bb5-9c98-539478e78f9e ro console=tty1 console=ttyAMA0` |
-| Available CPU IDs | `nproc --all`: `12`; `/sys/devices/system/cpu/online`: `0-11`; `present`: `0-11`; `possible`: `0-11` |
+| Guest-wide CPU IDs | `nproc --all`: `12`; `/sys/devices/system/cpu/online`: `0-11`; `present`: `0-11`; `possible`: `0-11` |
+| Invoking-session effective CPU IDs | `/proc/self/status` `Cpus_allowed_list`: `0-11`; Python `os.sched_getaffinity(0)`: `[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]` (`0-11`) |
 
-**CPU placement note for C1 and Q1:** Available guest CPU IDs are `0-11` only. Historical amd64 masks in `interop/multipath/ordinary_cost.py` (`8-11` / `12-15` and scheduler counters `8-15` / `24-31`) exceed this 12-vCPU guest. C1 must bind validated role CPU sets strictly within `0-11` and match scheduler counter indices to those observed IDs. Guest vCPU IDs do not identify host Apple M4 Max performance (`12`) vs efficiency (`4`) core placement; host scheduling attribution remains separate and explicitly untraced here.
+**CPU placement note for C1 and Q1:** Both the guest-wide online topology and the unprivileged invoking session's effective affinity (`Cpus_allowed_list` / `os.sched_getaffinity(0)`) expose CPU IDs `0-11` only. Historical amd64 masks in `interop/multipath/ordinary_cost.py` (`8-11` / `12-15` and scheduler counters `8-15` / `24-31`) exceed this 12-vCPU guest. C1 owns validation of its chosen role CPU sets strictly within the session's eligible CPUs (`0-11`) and matching scheduler counter indices to those observed IDs. Guest vCPU IDs do not identify host Apple M4 Max performance (`12`) vs efficiency (`4`) core placement; host scheduling attribution remains separate and explicitly untraced here.
 
 ## Prepared isolated Go toolchains
 
@@ -105,10 +106,10 @@ Both qualification pins (`go1.26.11` and `go1.27.4`) were downloaded from offici
 | Check (read-only) | Observed value | Implication for Q1 / Q2 |
 | --- | --- | --- |
 | Process capabilities (`/proc/self/status`) | `CapInh`/`CapPrm`/`CapEff`/`CapAmb`: `0000000000000000`; `CapBnd`: `000001ffffffffff`; `NoNewPrivs`: `0`; `Seccomp`: `0` | Unprivileged guest shell holds zero effective capabilities. |
-| `kernel.yama.ptrace_scope` | `1` | Ptrace is restricted to direct child processes without `CAP_SYS_PTRACE`. Presence of `strace 6.8` does **not** prove `--seccomp-bpf` or `inject=sendmsg:error=EAGAIN` traversal on ARM64. |
-| `kernel.unprivileged_userns_clone` | `1` | Kernel allows user namespaces when not restricted by LSM. |
-| `kernel.apparmor_restrict_unprivileged_userns` | `1` | Ubuntu 24.04 AppArmor restricts unprivileged user namespaces; unprivileged `unshare -n` cannot be assumed without root/`sudo` or an AppArmor profile. |
-| `sudo -n -l` (read-only policy inspection) | `(ALL) NOPASSWD: ALL` for `josh` (`Defaults: env_reset, mail_badpass, secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin, use_pty`) | Sudoers currently permits passwordless elevation for `josh` (matching `lima.yaml` `passwordlessSudo: true`), **but A0 did not execute `strace` injection, `unshare -n`, or `nft` rules**. Operational authorization to use tracing/namespaces/nftables on this shared VM remains a Q1 owner decision; actual traversal evidence belongs to Q2. |
+| `kernel.yama.ptrace_scope` | `1` | Under Linux Yama mode `1` (restricted ptrace), a process may ptrace its eligible descendants or a process that explicitly declared it via `PR_SET_PTRACER` (or hold `CAP_SYS_PTRACE` in the target's user namespace), still subject to normal ptrace checks. `native_qualification.py` launches `strace -f` over its descendant test process, but `strace 6.8` presence does **not** prove `--seccomp-bpf` or `inject=sendmsg:error=EAGAIN` traversal on ARM64. |
+| `kernel.unprivileged_userns_clone` | `1` | Kernel allows unprivileged user-namespace creation unless restricted by an LSM. Plain `unshare -n` (creating a network namespace without a new user namespace) requires `CAP_SYS_ADMIN` in the caller's current user namespace regardless of this sysctl; `native_qualification.py` invokes `sudo -n unshare -n`. |
+| `kernel.apparmor_restrict_unprivileged_userns` | `1` | Ubuntu 24.04 AppArmor separately restricts unprivileged user-namespace creation (for example, `unshare -U -r -n` requires an AppArmor policy or privilege); this is distinct from the `CAP_SYS_ADMIN` requirement on plain `unshare -n`. |
+| `sudo -n -l` (read-only policy inspection) | `(ALL) NOPASSWD: ALL` for `josh` (`Defaults: env_reset, mail_badpass, secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin, use_pty`) | Live guest sudoers policy comes from Lima's effective resolved setting `.config.user.passwordlessSudo: true` (omitted from `lima.yaml` itself; rendered into generated `cloud-config.yaml` line 15 as `sudo: ALL=(ALL) NOPASSWD:ALL`), with `sudo -n -l` as the live-policy readback. **A0 did not execute `strace` injection, `unshare -n`, or `nft` rules.** Operational authorization to use tracing/namespaces/nftables on this shared VM remains a Q1 owner decision; actual traversal evidence belongs to Q2. |
 
 ### Read-only interface and offload status (carried to E1/Q1/Q2)
 
@@ -140,7 +141,7 @@ printf '%s  %s\n%s  %s\n' \
   0f9a1499399b1a362533944e66a8799492a4039736808ce2869d86feee8a6cf0 "${LIMA_HOME}/infra-garm-warm-linux-arm64/cloud-config.yaml" \
   | sha256sum -c -
 
-# Confirm native guest architecture, kernel, CPUs, and non-LinuxKit identity
+# Confirm native guest architecture, live image/OS/kernel identity, CPUs, and non-LinuxKit identity
 limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
 set -euo pipefail
 test "$(uname -s)" = "Linux"
@@ -148,12 +149,33 @@ test "$(uname -m)" = "aarch64"
 case "$(uname -r)" in
   *linuxkit*) echo "ERROR: LinuxKit kernel is Docker Desktop, not the Lima Ubuntu guest" >&2; exit 1 ;;
 esac
-test "$(uname -r)" = "6.8.0-142-generic"
 test "$(dpkg --print-architecture)" = "arm64"
 test "$(getconf LONG_BIT)" = "64"
 python3 -c "import sys; assert sys.byteorder == \"little\""
-test "$(cat /sys/devices/system/cpu/online)" = "0-11"
-echo "Guest verified: $(uname -r) ($(uname -m), CPUs $(cat /sys/devices/system/cpu/online))"
+
+check_live_identity() {
+  local label="$1" actual="$2" expected="$3"
+  if [ "$actual" != "$expected" ]; then
+    echo "ERROR: live guest drift in ${label}: got \"${actual}\", expected \"${expected}\" (re-assess venue applicability before reusing A0 evidence)" >&2
+    exit 1
+  fi
+}
+
+check_live_identity "uname -r" "$(uname -r)" "6.8.0-142-generic"
+os_pretty="$(. /etc/os-release && printf "%s" "$PRETTY_NAME")"
+check_live_identity "/etc/os-release PRETTY_NAME" "$os_pretty" "Ubuntu 24.04.4 LTS"
+cloud_serial="$(awk -F": *" '\''$1 == "serial" { print $2; exit }'\'' /etc/cloud/build.info)"
+check_live_identity "/etc/cloud/build.info serial" "$cloud_serial" "20260814"
+kernel_pkg_ver="$(dpkg-query -W -f='\''${Version}'\'' "linux-image-$(uname -r)")"
+check_live_identity "linux-image-$(uname -r) package version" "$kernel_pkg_ver" "6.8.0-142.142"
+
+online_cpus="$(cat /sys/devices/system/cpu/online)"
+allowed_cpus="$(awk -F":\t" '\''$1 == "Cpus_allowed_list" { print $2; exit }'\'' /proc/self/status)"
+affinity_cpus="$(python3 -c "import os; print(\",\".join(map(str, sorted(os.sched_getaffinity(0)))))")"
+check_live_identity "online CPUs" "$online_cpus" "0-11"
+check_live_identity "session Cpus_allowed_list" "$allowed_cpus" "0-11"
+check_live_identity "session sched_getaffinity" "$affinity_cpus" "0,1,2,3,4,5,6,7,8,9,10,11"
+echo "Guest verified: ${os_pretty}, kernel $(uname -r) (${kernel_pkg_ver}), cloud serial ${cloud_serial}, arch $(uname -m), online CPUs ${online_cpus}, session CPUs ${allowed_cpus}"
 '
 ```
 
@@ -194,12 +216,17 @@ install_pin go1.27.4  3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aa
 
 ### 3. Verify prepared toolchains, build identities, hygiene, and read-only prerequisites
 
-Rejects wrong architecture, wrong `GOVERSION`, wrong `GOROOT`, missing compiler, checksum mismatch, wrong ELF target, or global `PATH` / `/usr/local/go` drift, and prints the read-only privilege/capability and interface offload state for Q1 without executing any privileged operation:
+Confines all Go cache and config writes to an ephemeral scratch directory removed on exit, rejects wrong architecture, wrong `GOVERSION`, wrong `GOROOT`, missing compiler, checksum mismatch, wrong ELF target, or global `PATH` / `/usr/local/go` drift, and reports each optional read-only Q1 privilege/offload observation independently (recording unavailable entries without aborting the checklist):
 
 ```bash
 LIMA_HOME=/Volumes/infra-2TB/infra/lima limactl shell infra-garm-warm-linux-arm64 -- bash -lc '
 set -euo pipefail
 PREFIX="$HOME/.local/share/quicquic-go-mp-arm-a0/toolchains"
+SCRATCH="$(mktemp -d)"
+trap '\''rm -rf "$SCRATCH"'\'' EXIT
+export GOCACHE="${SCRATCH}/gocache"
+export XDG_CONFIG_HOME="${SCRATCH}/xdg-config"
+export GOTELEMETRY=off
 
 check_pin() {
   local ver="$1" bin_sha="$2" compile_sha="$3" poll_sha="$4"
@@ -216,17 +243,15 @@ check_pin() {
     "$compile_sha" "${goroot}/pkg/tool/linux_arm64/compile" \
     "$poll_sha"    "${goroot}/src/internal/poll/fd_unix.go" | sha256sum -c -
 
-  # Ephemeral native build-identity check (cleaned up on subshell exit)
-  local tmpdir
-  tmpdir="$(mktemp -d)"
-  (
-    trap "rm -rf \"${tmpdir}\"" EXIT
-    cat > "${tmpdir}/go.mod" <<EOF
+  # Ephemeral native build-identity check inside SCRATCH (cleaned up on EXIT)
+  local probe_dir="${SCRATCH}/probe-${ver}"
+  mkdir -p "$probe_dir"
+  cat > "${probe_dir}/go.mod" <<EOF
 module example.com/a0probe
 
 go 1.26
 EOF
-    cat > "${tmpdir}/main.go" <<EOF
+  cat > "${probe_dir}/main.go" <<EOF
 package main
 
 import "fmt"
@@ -235,16 +260,17 @@ func main() {
 	fmt.Println("a0-probe-ok")
 }
 EOF
-    cd "${tmpdir}"
-    GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-buildvcs=false "$gobin" build -o "${tmpdir}/a0probe" .
-    test "$("${tmpdir}/a0probe")" = "a0-probe-ok"
-    GOTOOLCHAIN=local "$gobin" version -m "${tmpdir}/a0probe" | grep -q ": ${ver}$"
-    python3 -c "
+  (
+    cd "$probe_dir"
+    GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-buildvcs=false "$gobin" build -o "${probe_dir}/a0probe" .
+  )
+  test "$("${probe_dir}/a0probe")" = "a0-probe-ok"
+  GOTOOLCHAIN=local "$gobin" version -m "${probe_dir}/a0probe" | grep -q ": ${ver}$"
+  python3 -c "
 import struct, sys
 magic, ei_class, ei_data, _, e_machine = struct.unpack_from(\"<4sBB10xHH\", open(sys.argv[1], \"rb\").read(64), 0)
 assert magic == b\"\\x7fELF\" and ei_class == 2 and ei_data == 1 and e_machine == 183, (magic, ei_class, ei_data, e_machine)
-" "${tmpdir}/a0probe"
-  )
+" "${probe_dir}/a0probe"
 }
 
 check_pin go1.26.11 \
@@ -257,7 +283,7 @@ check_pin go1.27.4 \
   4070e0e743ba23672219a3687a1f9bfb489fa5c95bfb6584b4f33932339f92ef \
   675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162
 
-# Verify global PATH and /usr/local/go remain untouched
+# Verify global PATH, /usr/local/go, and required tool presence (completion-gating)
 if command -v go >/dev/null 2>&1; then
   echo "ERROR: unexpected go on global PATH: $(command -v go)" >&2
   exit 1
@@ -267,12 +293,39 @@ for t in strace sudo unshare ip nft ethtool python3; do
   command -v "$t" >/dev/null
 done
 
-# Read-only privilege, capability, and offload observation (no privileged mutations)
-grep -E "^(Cap|NoNewPrivs|Seccomp)" /proc/self/status
-cat /proc/sys/kernel/yama/ptrace_scope /proc/sys/kernel/unprivileged_userns_clone /proc/sys/kernel/apparmor_restrict_unprivileged_userns
-sudo -n -l || echo "sudo -n -l unavailable (exit=$?)"
-ethtool -k eth0 | grep -E "udp-segmentation|generic-segmentation|generic-receive|tx-checksumming|rx-udp-gro-forwarding"
-ethtool -k lo   | grep -E "udp-segmentation|generic-segmentation|generic-receive|tx-checksumming|rx-udp-gro-forwarding"
+# Optional read-only Q1 privilege, capability, and offload observations (never fail A0 if unavailable)
+read_sysctl_opt() {
+  local path="$1" val
+  if val="$(cat "$path" 2>/dev/null)"; then
+    printf "%s=%s\n" "$path" "$val"
+  else
+    printf "%s=unavailable\n" "$path"
+  fi
+}
+
+read_ethtool_opt() {
+  local iface="$1" out
+  if out="$(ethtool -k "$iface" 2>&1)"; then
+    printf "ethtool[%s]:\n" "$iface"
+    printf "%s\n" "$out" | grep -E "udp-segmentation|generic-segmentation|generic-receive|tx-checksumming|rx-udp-gro-forwarding" || printf "  (no matching offload lines)\n"
+  else
+    printf "ethtool[%s]=unavailable (%s)\n" "$iface" "$out"
+  fi
+}
+
+if ! grep -E "^(Cap|NoNewPrivs|Seccomp)" /proc/self/status; then
+  echo "/proc/self/status capability fields=unavailable"
+fi
+read_sysctl_opt /proc/sys/kernel/yama/ptrace_scope
+read_sysctl_opt /proc/sys/kernel/unprivileged_userns_clone
+read_sysctl_opt /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+sudo_rc=0
+sudo -n -l || sudo_rc=$?
+if [ "$sudo_rc" -ne 0 ]; then
+  echo "sudo -n -l=unavailable (exit=${sudo_rc})"
+fi
+read_ethtool_opt eth0
+read_ethtool_opt lo
 echo "A0 verification checklist passed"
 '
 ```
@@ -285,7 +338,7 @@ echo "A0 verification checklist passed"
 | Image/config/kernel identity recorded without equating floating URL to reproducible digest | Completion-gating | **Pass** — `lima.yaml` and `cloud-config.yaml` SHA-256 recorded; unpinned URL, cached `20260814` base digest, and live `6.8.0-142.142` kernel recorded separately |
 | Isolated Go `1.26.11` (`linux/arm64`) verified by official SHA-256, `GOTOOLCHAIN=local` version/GOROOT, poller digest, and native ELF64 `EM_AARCH64` build check | Completion-gating | **Pass** — `/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains/go1.26.11` |
 | Isolated Go `1.27.4` (`linux/arm64`) verified by official SHA-256, `GOTOOLCHAIN=local` version/GOROOT, poller digest, and native ELF64 `EM_AARCH64` build check | Completion-gating | **Pass** — `/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains/go1.27.4` |
-| Available guest CPU IDs recorded for C1 role placement | Completion-gating | **Pass** — `0-11` (`12` vCPUs, NUMA node 0) |
+| Available guest and session CPU IDs recorded for C1 role placement | Completion-gating | **Pass** — guest-wide online `0-11` (`12` vCPUs, NUMA node 0) and invoking-session `Cpus_allowed_list` / `os.sched_getaffinity(0)` `0-11` |
 | Required tool presence (`strace`, `sudo`, `unshare`, `ip`, `nft`, `ethtool`, `python3`) recorded | Completion-gating | **Pass** — all present with package versions recorded |
 | Guest hygiene preserved (no global `PATH`, `/usr/local/go`, apt, Lima config, or runner mutation) | Completion-gating | **Pass** — `go` absent from `PATH`, `/usr/local/go/bin/go` still `go1.27.0`, `lima.yaml` unchanged |
 | Owner authorization for `strace` injection, `unshare -n`, and `nftables` execution | Q1 prerequisite (non-blocking for A0) | **Recorded for Q1** — tool presence and `sudo -n -l` policy observed read-only; no privileged operation executed |
