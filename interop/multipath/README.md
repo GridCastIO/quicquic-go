@@ -15,8 +15,13 @@ python3 -m unittest discover -s interop/multipath -p 'test_*.py'
 Before operational execution, reserve the exact candidate, two smoke cases, build/setup cost, timeout and remaining capacity in the [program ledger](../../docs/adr/2026-10-24-multipath-reno-plan.md#candidate-and-run-ledger). Every failed attempt counts. Stop at the first unresolved prerequisite or budget failure; do not repeat until passing. The following commands are a single explicit invocation, not an automatic per-push campaign:
 
 ```sh
-docker build --platform linux/amd64 -f interop/multipath/Dockerfile -t quic-go-fast-r1 .
-docker create --platform linux/amd64 --network none --name quic-go-fast-r1-control quic-go-fast-r1 --output /results
+docker build --platform linux/amd64 -f interop/multipath/Dockerfile \
+  --build-arg QGF_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg QGF_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
+  -t quic-go-fast-r1 .
+IMAGE_ID=$(docker image inspect quic-go-fast-r1 --format '{{.Id}}')
+docker create --platform linux/amd64 --network none -e QGF_IMAGE_ID="$IMAGE_ID" \
+  --name quic-go-fast-r1-control quic-go-fast-r1 --test-binary /src/peer-control.test --output /results
 docker start --attach quic-go-fast-r1-control
 docker inspect quic-go-fast-r1-control --format '{{.State.ExitCode}}'
 docker cp quic-go-fast-r1-control:/results ./r1-results
@@ -116,6 +121,36 @@ python3 -B interop/multipath/run.py --profile darwin-native --validate-matrix --
 Before it launches anything, the darwin-native profile binds the test binary to the candidate ([#1528](https://github.com/GridCastIO/quicquic-go/issues/1528), protocol D4 A) with `candidate_binding.py`. The source checkout (`--source`, by default the checkout holding the driver) must be clean, at the candidate commit and at the recorded tree; the binary's package must be in that checkout's main module; and every file its build reads must be in the recorded tree. For a `go test` binary those are the files E1's selector lists, including the package's test files. For a `go build` binary, such as X13's relay, they are its production sources only ([#1577](https://github.com/GridCastIO/quicquic-go/issues/1577)), so an ignored test-only file beside it does not refuse it. A fresh rebuild with the toolchain, flags and environment the binary records about its own build must then be byte-identical to it, and the checkout must be unchanged afterwards. A binary built from another commit with identical settings therefore fails on its digest. The rebuild passes only `-tags` and `-trimpath`, because the go command's output depends on which flags were given and not only on the settings it records: an explicitly given default such as `-buildmode=exe`, `-compiler=gc` or `-buildvcs=false` changes the bytes. So build with the protocol's commands as written, with no other flags in the command or in `GOFLAGS`, and keep `$BIN` and `$OUT` outside the checkout so it stays clean. The receipt records the snapshot as `source` and the binding as `test_binary_binding`. Validation refuses a Darwin receipt without them, naming the missing binding, and requires the binding to name the receipt's own binary digest, commit and tree. The binding record's schema and its validator, `check_binding`, belong to `candidate_binding.py`; this readback and the X11 and X13 verdict readers all use them ([#1576](https://github.com/GridCastIO/quicquic-go/issues/1576)). Linux profiles are unchanged.
 
 The ordinary control must pass `TestPicoquicOrdinaryControl/client` and `/server` exactly once from the compiled `integrationtests/self` binary. Discovery requires the tagged `darwin/arm64` binary to list exactly `TestPicoquicMultipathMatrix`. Validation reads both receipts back and requires one shared candidate, toolchain and build identity; neither receipt substitutes for the other. `--matrix` runs one scenario and role from the compiled root binary against `$PEER`, the `qgf-r17-peer` binary the build identity records, with the same arguments, controller, policy and timeouts as the Linux matrix (`--controller bbrv3` and `--policy aggregate` as in [Experimental BBR primary/backup](#experimental-bbr-primarybackup) and [Experimental BBR aggregate](#experimental-bbr-aggregate)). `--zero-vectors` takes the same `--binary`, `--test-binary` and `--build-identity`, so its receipt carries the matrix cases' identity, although its two tests launch no peer. Each receipt records its mode: `ordinary-control`, `matrix-discovery`, `matrix` or `negotiated-zero`. `--validate-matrix` on this profile reads every case receipt back with its native identity schema and #1528 binding, requires one identity across the cases and, for Reno, the negotiated-zero receipt, and writes `matrix-result.json` naming the profile. A receipt under another mode's label is refused. The profile still refuses `--smoke`. These receipts are example-level development evidence for one host and toolchain, not qualification; the qualification slices select toolchains, venues and executions.
+
+## Native Linux ARM64 peer profile
+
+[MP-ARM-P1 (#1507)](https://github.com/GridCastIO/quicquic-go/issues/1507) extends the same dispatcher and Go tuple/launch helpers with an explicit `linux-arm64-docker` execution profile for the unchanged picoquic (`fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7`) and PicoTLS (`e446233b4100ebcdec60901c05bfb7f4cd369c5d`) pins and Debian `20261031T000000Z` snapshot. The pinned multi-arch base index (`golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9`) resolves to `sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390` on `linux/amd64` and `sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb` on `linux/arm64/v8`; the `Dockerfile` checks `dpkg --print-architecture`, `TARGETARCH` (when set), `uname -m`, the architecture-specific Go 1.27.4 archive SHA256 (`3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92` for `linux/arm64`), and `go version`.
+
+The `linux-arm64-docker` profile requires a native `linux/arm64` Docker builder (no binfmt/QEMU substitution). `run.py` checks host architecture, `go version`, 64-bit little-endian ELF machine headers (`EM_AARCH64` on `linux-arm64-docker`, `EM_X86_64` on `linux-docker`) for both the peer binary and compiled test binary, `go version -m` build settings (`GOOS`, `GOARCH`, `-tags=picoquic`, `go1.27.4`), and `/src/build-packages.txt`, recording candidate, tree, image ID, base index/manifest, Debian snapshot, Go archive digest, kernel, peer pins, package digest and binary hashes in `ordinary-control`, `matrix-discovery`, `matrix` and `negotiated-zero` receipts. `--smoke` is refused.
+
+```sh
+test "$(docker info --format '{{.Architecture}}')" = aarch64
+docker build --platform linux/arm64 -f interop/multipath/Dockerfile \
+  --build-arg QGF_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  --build-arg QGF_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
+  -t qgf-arm64-peer .
+test "$(docker image inspect qgf-arm64-peer --format '{{.Architecture}}')" = arm64
+IMAGE_ID=$(docker image inspect qgf-arm64-peer --format '{{.Id}}')
+mkdir -p "$OUT"
+docker run --rm --platform linux/arm64 --network none \
+  -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$OUT:/results" "$IMAGE_ID" \
+  --profile linux-arm64-docker --binary /usr/local/bin/picoquicdemo \
+  --test-binary /src/peer-control.test --output /results/ordinary-control
+docker run --rm --platform linux/arm64 --network none --entrypoint python3 \
+  -e QGF_IMAGE_ID="$IMAGE_ID" -e PYTHONDONTWRITEBYTECODE=1 \
+  -v "$OUT:/results" "$IMAGE_ID" \
+  -B interop/multipath/run.py --profile linux-arm64-docker --discover-matrix \
+  --test-binary /src/peer-matrix.test --output /results/matrix-discovery
+python3 -B interop/multipath/run.py --profile linux-arm64-docker --validate-native --output "$OUT"
+```
+
+Ordinary-control execution and matrix discovery are example-level adapter evidence for the builder kernel and pinned toolchain; public Linux ARM64 multipath admission stays closed until Q2, and Q1 selects the qualification venue separately from a local Docker Desktop LinuxKit kernel. The [implementation plan](../../docs/adr/2026-11-19-linux-arm64-multipath-implementation-plan.md#p1--build-the-pinned-native-arm64-peer-and-ordinary-controls) owns this contract; the transport integration suite owns the fixture.
 
 ## Native deadline qualification
 

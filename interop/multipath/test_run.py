@@ -185,22 +185,35 @@ class NativeProfileTests(unittest.TestCase):
 
     def test_identity_dispatch_selects_exactly_one_profile(self):
         self.assertEqual(runner.execution_profile("Linux", "x86_64"), "linux-docker")
+        self.assertEqual(runner.execution_profile("Linux", "aarch64"), "linux-arm64-docker")
+        self.assertEqual(runner.execution_profile("Linux", "arm64"), "linux-arm64-docker")
         self.assertEqual(runner.execution_profile("Darwin", "arm64"), "darwin-native")
-        for system, machine in (("Darwin", "x86_64"), ("Linux", "arm64"), ("Windows", "AMD64")):
+        for system, machine in (("Darwin", "x86_64"), ("Linux", "armv7l"), ("Linux", "ppc64le"), ("Windows", "AMD64")):
             with self.subTest(system=system, machine=machine), self.assertRaisesRegex(ValueError, "no peer execution profile"):
                 runner.execution_profile(system, machine)
 
     def test_requested_profile_must_match_the_host(self):
         runner.check_prerequisites(sys.executable, "darwin", "arm64", "darwin-native")
+        runner.check_prerequisites(sys.executable, "linux", "aarch64", "linux-arm64-docker")
+        runner.check_prerequisites(sys.executable, "linux", "arm64", "linux-arm64-docker")
         with self.assertRaisesRegex(ValueError, "Darwin arm64"):
             runner.check_prerequisites(__file__, "linux", "x86_64", "darwin-native")
         with self.assertRaisesRegex(ValueError, "Linux amd64"):
             runner.check_prerequisites(__file__, "darwin", "arm64", "linux-docker")
+        with self.assertRaisesRegex(ValueError, "Linux amd64"):
+            runner.check_prerequisites(__file__, "linux", "aarch64", "linux-docker")
+        with self.assertRaisesRegex(ValueError, "Linux arm64"):
+            runner.check_prerequisites(__file__, "linux", "x86_64", "linux-arm64-docker")
+        with self.assertRaisesRegex(ValueError, "Linux arm64"):
+            runner.check_prerequisites(__file__, "darwin", "arm64", "linux-arm64-docker")
         with self.assertRaisesRegex(ValueError, "binary"):
             runner.check_prerequisites("/nonexistent/peer", "darwin", "arm64", "darwin-native")
+        with self.assertRaisesRegex(ValueError, "binary"):
+            runner.check_prerequisites("/nonexistent/peer", "linux", "aarch64", "linux-arm64-docker")
 
     def test_native_profile_launches_without_stdbuf(self):
         self.assertEqual(runner.required_executables("linux-docker"), ("go", "stdbuf"))
+        self.assertEqual(runner.required_executables("linux-arm64-docker"), ("go", "stdbuf"))
         self.assertEqual(runner.required_executables("darwin-native"), ("go",))
 
     def test_build_identity_must_match_pins_platform_driver_and_binary(self):
@@ -736,6 +749,34 @@ class NativeProfileTests(unittest.TestCase):
         dockerfile = Path(runner.__file__).with_name("Dockerfile").read_text()
         self.assertEqual(re.findall(r"fetch -q --depth 1 origin ([0-9a-f]{40})", dockerfile), [runner.PICOQUIC_PIN])
         self.assertEqual(re.findall(r"PICOQUIC_FETCH_PTLS_TAG=([0-9a-f]{40})", dockerfile), [runner.PICOTLS_PIN])
+        self.assertIn(f"FROM {runner.DOCKER_BASE_IMAGE}", dockerfile)
+        self.assertIn(f"archive/debian/{runner.DEBIAN_SNAPSHOT}", dockerfile)
+        for profile, (goarch, _, go_sha256) in runner.DOCKER_PROFILES.items():
+            with self.subTest(profile=profile):
+                self.assertIn(go_sha256, dockerfile)
+                self.assertIn(runner.DOCKER_BASE_MANIFESTS[profile], dockerfile)
+                self.assertIn(goarch, dockerfile)
+
+    def test_elf_machine_check_refuses_wrong_arch_or_format(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            amd64_elf = root / "amd64.elf"
+            arm64_elf = root / "arm64.elf"
+            bad_endian = root / "be.elf"
+            script = root / "wrapper.sh"
+            amd64_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (62).to_bytes(2, "little"))
+            arm64_elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (183).to_bytes(2, "little"))
+            bad_endian.write_bytes(b"\x7fELF\x02\x02\x01" + b"\x00" * 11 + (183).to_bytes(2, "big"))
+            script.write_text("#!/bin/sh\n")
+            runner.check_elf_machine(amd64_elf, 62, "peer binary")
+            runner.check_elf_machine(arm64_elf, 183, "peer binary")
+            with self.assertRaisesRegex(ValueError, "architecture is x86_64, not aarch64"):
+                runner.check_elf_machine(amd64_elf, 183, "peer binary")
+            with self.assertRaisesRegex(ValueError, "architecture is aarch64, not x86_64"):
+                runner.check_elf_machine(arm64_elf, 62, "peer binary")
+            for bad in (bad_endian, script):
+                with self.subTest(bad=bad.name), self.assertRaisesRegex(ValueError, "64-bit little-endian ELF"):
+                    runner.check_elf_machine(bad, 183, "peer binary")
 
 
 class NativeBindingTests(unittest.TestCase):
@@ -817,24 +858,33 @@ class NativeBindingTests(unittest.TestCase):
         self.assertFalse((self.root / "output").exists())
 
     def test_linux_docker_never_binds(self):
-        test_binary, launches = self.build("linux.test"), []
+        test_binary = LinuxDockerProfileTests.write_elf(self.root / "linux.test", 62)
+        packages = self.root / "build-packages.txt"
+        packages.write_text("cmake\t3.25.1-1\n")
+        launches = []
 
         def run_bounded(command, env, log_path, timeout):
             launches.append(command)
             return 1
 
+        def check_output(command, *args, **kwargs):
+            if command == ["go", "version"]:
+                return "go version go1.27.4 linux/amd64\n"
+            if command[:3] == ["go", "version", "-m"]:
+                return LinuxDockerProfileTests.go_build_info("amd64")
+            raise AssertionError(f"unexpected command: {command}")
+
         environment = {"QGF_SOURCE_COMMIT": self.repo.head(), "QGF_SOURCE_TREE": self.repo.tree(),
                        "QGF_IMAGE_ID": "sha256:" + "0" * 64}
         argv = ["run.py", "--profile", "linux-docker", "--zero-vectors", "--binary", str(test_binary), "--test-binary", str(test_binary),
-                "--output", str(self.root / "output")]
+                "--build-packages", str(packages), "--output", str(self.root / "output")]
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, environment))
             stack.enter_context(mock.patch.object(sys, "argv", argv))
             stack.enter_context(mock.patch.object(runner.platform, "system", return_value="Linux"))
             stack.enter_context(mock.patch.object(runner.platform, "machine", return_value="x86_64"))
             stack.enter_context(mock.patch.object(runner.shutil, "which", return_value="/usr/bin/stand-in"))
-            stack.enter_context(mock.patch.object(runner.subprocess, "check_output",
-                                                  return_value="go version go1.27.4 linux/amd64\n"))
+            stack.enter_context(mock.patch.object(runner.subprocess, "check_output", side_effect=check_output))
             stack.enter_context(mock.patch.object(runner, "run_bounded", side_effect=run_bounded))
             stack.enter_context(mock.patch.object(runner.candidate_binding, "bind",
                                                   side_effect=AssertionError("bound on linux-docker")))
@@ -844,6 +894,366 @@ class NativeBindingTests(unittest.TestCase):
         identity = json.loads((self.root / "output" / "attempt.json").read_text())["identity"]
         self.assertNotIn("source", identity)
         self.assertNotIn("test_binary_binding", identity)
+
+
+class LinuxDockerProfileTests(unittest.TestCase):
+    """Explicit linux-arm64-docker and linux-docker identity, discovery, ordinary-control and readback."""
+
+    @staticmethod
+    def write_elf(path, machine):
+        path.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little"))
+        path.chmod(0o755)
+        return path
+
+    @staticmethod
+    def go_build_info(goarch, goos="linux", toolchain="go1.27.4", tags="picoquic"):
+        return f"peer.test: {toolchain}\n\tpath\tgithub.com/GridCastIO/quicquic-go.test\n\tbuild\t-tags={tags}\n\tbuild\tGOARCH={goarch}\n\tbuild\tGOOS={goos}\n"
+
+    def make_docker_inputs(self, directory, profile="linux-arm64-docker"):
+        root = Path(directory)
+        _, elf_machine, _ = runner.DOCKER_PROFILES[profile]
+        peer = self.write_elf(root / "picoquicdemo", elf_machine)
+        test_binary = self.write_elf(root / "peer-control.test", elf_machine)
+        matrix_binary = self.write_elf(root / "peer-matrix.test", elf_machine)
+        packages = root / "build-packages.txt"
+        packages.write_text("cmake\t3.25.1-1\nlibssl-dev\t3.0.15-1~deb12u1\n")
+        return peer, test_binary, matrix_binary, packages
+
+    def docker_env(self):
+        return {
+            "QGF_SOURCE_COMMIT": "a" * 40,
+            "QGF_SOURCE_TREE": "b" * 40,
+            "QGF_IMAGE_ID": "sha256:" + "c" * 64,
+        }
+
+    def test_execution_identity_binds_arch_elf_toolchain_image_and_packages(self):
+        for profile, goarch, machine in (("linux-docker", "amd64", "x86_64"),
+                                         ("linux-arm64-docker", "arm64", "aarch64")):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temporary:
+                peer, test_binary, _, packages = self.make_docker_inputs(temporary, profile)
+                go_info = self.go_build_info(goarch)
+
+                def check_output(command, *args, **kwargs):
+                    if command == ["go", "version"]:
+                        return f"go version go1.27.4 linux/{goarch}\n"
+                    if command[:3] == ["go", "version", "-m"]:
+                        return go_info
+                    raise AssertionError(f"unexpected command: {command}")
+
+                with mock.patch.dict(os.environ, self.docker_env()), \
+                        mock.patch.object(runner.platform, "system", return_value="Linux"), \
+                        mock.patch.object(runner.platform, "machine", return_value=machine), \
+                        mock.patch.object(runner.subprocess, "check_output", side_effect=check_output):
+                    identity = runner.execution_identity(peer, test_binary, profile=profile, build_packages=packages)
+                self.assertEqual(identity["go"], f"go version go1.27.4 linux/{goarch}")
+                self.assertEqual(identity["base_image"], runner.DOCKER_BASE_IMAGE)
+                self.assertEqual(identity["base_manifest"], runner.DOCKER_BASE_MANIFESTS[profile])
+                self.assertEqual(identity["debian_snapshot"], runner.DEBIAN_SNAPSHOT)
+                self.assertEqual(identity["go_archive_sha256"], runner.DOCKER_PROFILES[profile][2])
+                self.assertEqual(identity["build_packages_sha256"], sha256(packages))
+                self.assertEqual(identity["peer_binary_sha256"], sha256(peer))
+                self.assertEqual(identity["test_binary_sha256"], sha256(test_binary))
+                self.assertEqual(identity["kernel"]["machine"], machine)
+
+    def test_execution_identity_refuses_mismatched_compiler_elf_image_or_packages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            peer, test_binary, _, packages = self.make_docker_inputs(temporary, "linux-arm64-docker")
+            wrong_elf = self.write_elf(root / "amd64-peer", 62)
+            empty_packages = root / "empty-packages.txt"
+            empty_packages.write_text("")
+            arm64_info = self.go_build_info("arm64")
+
+            def check_output(version_text, build_info):
+                def _call(command, *args, **kwargs):
+                    if command == ["go", "version"]:
+                        return version_text
+                    if command[:3] == ["go", "version", "-m"]:
+                        return build_info
+                    raise AssertionError(f"unexpected command: {command}")
+                return _call
+
+            cases = (
+                ("wrong go arch", self.docker_env(), peer, test_binary, packages,
+                 "go version go1.27.4 linux/amd64\n", arm64_info, "unqualified primary toolchain"),
+                ("wrong go version", self.docker_env(), peer, test_binary, packages,
+                 "go version go1.27.3 linux/arm64\n", arm64_info, "unqualified primary toolchain"),
+                ("wrong peer ELF", self.docker_env(), wrong_elf, test_binary, packages,
+                 "go version go1.27.4 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
+                ("wrong test ELF", self.docker_env(), peer, wrong_elf, packages,
+                 "go version go1.27.4 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
+                ("wrong test GOARCH", self.docker_env(), peer, test_binary, packages,
+                 "go version go1.27.4 linux/arm64\n", self.go_build_info("amd64"), "not a picoquic-tagged linux/arm64"),
+                ("wrong test toolchain", self.docker_env(), peer, test_binary, packages,
+                 "go version go1.27.4 linux/arm64\n", self.go_build_info("arm64", toolchain="go1.26.11"), "built by go1.26.11, not go1.27.4"),
+                ("missing image ID", self.docker_env() | {"QGF_IMAGE_ID": ""}, peer, test_binary, packages,
+                 "go version go1.27.4 linux/arm64\n", arm64_info, "QGF_IMAGE_ID"),
+                ("missing packages", self.docker_env(), peer, test_binary, root / "missing.txt",
+                 "go version go1.27.4 linux/arm64\n", arm64_info, "build-packages"),
+                ("empty packages", self.docker_env(), peer, test_binary, empty_packages,
+                 "go version go1.27.4 linux/arm64\n", arm64_info, "build-packages"),
+            )
+            for label, env, p_bin, t_bin, pkg, version_text, build_info, pattern in cases:
+                with self.subTest(case=label), \
+                        mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch.object(runner.platform, "system", return_value="Linux"), \
+                        mock.patch.object(runner.platform, "machine", return_value="aarch64"), \
+                        mock.patch.object(runner.subprocess, "check_output", side_effect=check_output(version_text, build_info)), \
+                        self.assertRaisesRegex(ValueError, pattern):
+                    runner.execution_identity(p_bin, t_bin, profile="linux-arm64-docker", build_packages=pkg)
+
+    def test_arm64_ordinary_control_and_discovery_record_identities(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            peer, control_bin, matrix_bin, packages = self.make_docker_inputs(temporary, "linux-arm64-docker")
+            arm64_info = self.go_build_info("arm64")
+
+            def check_output(command, *args, **kwargs):
+                if command == ["go", "version"]:
+                    return "go version go1.27.4 linux/arm64\n"
+                if command[:3] == ["go", "version", "-m"]:
+                    return arm64_info
+                raise AssertionError(f"unexpected command: {command}")
+
+            def run_bounded(command, env, log_path, timeout):
+                if "-test.list" in command:
+                    Path(log_path).write_text("TestPicoquicMultipathMatrix\n")
+                else:
+                    Path(log_path).write_text("\n".join(
+                        json.dumps({"Action": "pass", "Package": runner.PACKAGE, "Test": case})
+                        for case in runner.EXPECTED))
+                return 0
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, self.docker_env()))
+                stack.enter_context(mock.patch.object(runner.platform, "system", return_value="Linux"))
+                stack.enter_context(mock.patch.object(runner.platform, "machine", return_value="aarch64"))
+                stack.enter_context(mock.patch.object(runner.shutil, "which", return_value="/usr/bin/stand-in"))
+                stack.enter_context(mock.patch.object(runner.subprocess, "check_output", side_effect=check_output))
+                stack.enter_context(mock.patch.object(runner, "run_bounded", side_effect=run_bounded))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+                control_out = root / "out" / "ordinary-control"
+                with mock.patch.object(sys, "argv", [
+                    "run.py", "--profile", "linux-arm64-docker",
+                    "--binary", str(peer), "--test-binary", str(control_bin),
+                    "--build-packages", str(packages), "--output", str(control_out),
+                ]):
+                    runner.main()
+
+                discovery_out = root / "out" / "matrix-discovery"
+                with mock.patch.object(sys, "argv", [
+                    "run.py", "--profile", "linux-arm64-docker", "--discover-matrix",
+                    "--test-binary", str(matrix_bin),
+                    "--build-packages", str(packages), "--output", str(discovery_out),
+                ]):
+                    runner.main()
+
+            control_receipt = json.loads((control_out / "result.json").read_text())
+            self.assertEqual((control_receipt["profile"], control_receipt["mode"], control_receipt["status"]),
+                             ("linux-arm64-docker", "ordinary-control", "pass"))
+            self.assertEqual(control_receipt["executed"], runner.EXPECTED)
+            self.assertEqual(control_receipt["identity"]["build_packages_sha256"], sha256(packages))
+            self.assertEqual(control_receipt["identity"]["peer_binary_sha256"], sha256(peer))
+            self.assertEqual(control_receipt["identity"]["test_binary_sha256"], sha256(control_bin))
+
+            discovery_receipt = json.loads((discovery_out / "result.json").read_text())
+            self.assertEqual((discovery_receipt["profile"], discovery_receipt["mode"], discovery_receipt["status"]),
+                             ("linux-arm64-docker", "matrix-discovery", "pass"))
+            self.assertEqual(discovery_receipt["listed"], runner.DISCOVERY_EXPECTED)
+            self.assertEqual(discovery_receipt["executed"], [])
+            self.assertNotIn("peer_binary_sha256", discovery_receipt["identity"])
+            self.assertEqual(discovery_receipt["identity"]["test_binary_sha256"], sha256(matrix_bin))
+
+    def test_arm64_cli_refusals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "out"
+            for argv, message in (
+                (["--profile", "linux-arm64-docker", "--smoke", "--binary", sys.executable, "--test-binary", sys.executable],
+                 "R14 smoke"),
+                (["--profile", "linux-arm64-docker", "--binary", sys.executable],
+                 "--test-binary"),
+                (["--profile", "linux-arm64-docker", "--discover-matrix", "--binary", sys.executable, "--test-binary", sys.executable],
+                 "matrix discovery launches no peer"),
+                (["--profile", "linux-arm64-docker", "--build-identity", str(out), "--binary", sys.executable, "--test-binary", sys.executable],
+                 "darwin-native"),
+                (["--profile", "darwin-native", "--build-packages", str(out), "--binary", sys.executable, "--test-binary", sys.executable, "--build-identity", str(out)],
+                 "Linux Docker"),
+            ):
+                with self.subTest(argv=argv):
+                    stderr = io.StringIO()
+                    with mock.patch.object(sys, "argv", ["run.py", *argv, "--output", str(out)]), \
+                            contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        runner.main()
+                    self.assertIn(message, stderr.getvalue())
+                    self.assertFalse(out.exists())
+
+    def docker_identity(self, profile="linux-arm64-docker", with_peer=True, test_sha="3" * 64):
+        goarch, _, go_sha256 = runner.DOCKER_PROFILES[profile]
+        machine = "aarch64" if profile == "linux-arm64-docker" else "x86_64"
+        identity = {
+            "candidate": "a" * 40,
+            "tree": "b" * 40,
+            "image": "sha256:" + "c" * 64,
+            "base_image": runner.DOCKER_BASE_IMAGE,
+            "base_manifest": runner.DOCKER_BASE_MANIFESTS[profile],
+            "debian_snapshot": runner.DEBIAN_SNAPSHOT,
+            "go": f"go version go1.27.4 linux/{goarch}",
+            "go_archive_sha256": go_sha256,
+            "kernel": {"system": "Linux", "release": "7.0.14-linuxkit", "version": "#1 SMP", "machine": machine},
+            "picoquic": runner.PICOQUIC_PIN,
+            "picotls": runner.PICOTLS_PIN,
+            "build_packages_sha256": "5" * 64,
+            "runner_sha256": "1" * 64,
+            "peer_driver_sha256": "2" * 64,
+            "test_binary_sha256": test_sha,
+        }
+        if with_peer:
+            identity["peer_binary_sha256"] = "d" * 64
+        return identity
+
+    def docker_control_root(self, temporary, profile="linux-arm64-docker"):
+        root = Path(temporary)
+        run = {"command": ["go"], "started": "2026-11-30T00:00:00+00:00", "duration_seconds": 1.0}
+        control = root / "ordinary-control"
+        control.mkdir()
+        (control / "go-test.jsonl").write_text("\n".join(
+            json.dumps({"Action": "pass", "Package": runner.PACKAGE, "Test": case}) for case in runner.EXPECTED))
+        (control / "result.json").write_text(json.dumps(run | {
+            "profile": profile, "mode": "ordinary-control", "policy": "primary-backup", "controller": "reno",
+            "status": "pass", "executed": runner.EXPECTED,
+            "identity": self.docker_identity(profile, with_peer=True, test_sha="3" * 64)}))
+        discovery = root / "matrix-discovery"
+        discovery.mkdir()
+        (discovery / "list.txt").write_text("TestPicoquicMultipathMatrix\n")
+        (discovery / "result.json").write_text(json.dumps(run | {
+            "profile": profile, "mode": "matrix-discovery", "status": "pass",
+            "listed": runner.DISCOVERY_EXPECTED, "executed": [],
+            "identity": self.docker_identity(profile, with_peer=False, test_sha="4" * 64)}))
+        return root
+
+    def test_docker_control_readback_requires_both_roles_discovery_and_shared_identity(self):
+        for profile in ("linux-arm64-docker", "linux-docker"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temporary:
+                root = self.docker_control_root(temporary, profile)
+                result = runner.check_docker_control(root, profile)
+                self.assertEqual(result["profile"], profile)
+                self.assertEqual(result["ordinary_control"]["executed"], runner.EXPECTED)
+                self.assertEqual(result["matrix_discovery"]["listed"], runner.DISCOVERY_EXPECTED)
+                self.assertEqual(result["matrix_discovery"]["executed"], [])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.docker_control_root(temporary, "linux-arm64-docker")
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                runner.check_docker_control(root, "linux-docker")
+            discovery = json.loads((root / "matrix-discovery" / "result.json").read_text())
+            for key, value in (
+                ("image", "sha256:" + "9" * 64),
+                ("candidate", "e" * 40),
+                ("build_packages_sha256", "9" * 64),
+                ("runner_sha256", "9" * 64),
+                ("peer_driver_sha256", "9" * 64),
+            ):
+                with self.subTest(shared_key=key):
+                    (root / "matrix-discovery" / "result.json").write_text(
+                        json.dumps(discovery | {"identity": discovery["identity"] | {key: value}}))
+                    with self.assertRaisesRegex(ValueError, "do not share"):
+                        runner.check_docker_control(root, "linux-arm64-docker")
+            for malformed in (
+                discovery | {"unexpected": 1},
+                discovery | {"mode": "ordinary-control"},
+                discovery | {"executed": runner.MATRIX_EXPECTED},
+                discovery | {"identity": discovery["identity"] | {"go": "go version go1.27.4 linux/amd64"}},
+                discovery | {"identity": discovery["identity"] | {"base_manifest": runner.DOCKER_BASE_MANIFESTS["linux-docker"]}},
+                discovery | {"identity": discovery["identity"] | {"kernel": discovery["identity"]["kernel"] | {"machine": "x86_64"}}},
+                discovery | {"identity": discovery["identity"] | {"test_binary_sha256": None}},
+            ):
+                with self.subTest(malformed=malformed):
+                    (root / "matrix-discovery" / "result.json").write_text(json.dumps(malformed))
+                    with self.assertRaisesRegex(ValueError, "malformed"):
+                        runner.check_docker_control(root, "linux-arm64-docker")
+            (root / "matrix-discovery" / "result.json").write_text(json.dumps(discovery))
+            # Duplicate/skipped ordinary control case fails.
+            jsonl = root / "ordinary-control" / "go-test.jsonl"
+            original_jsonl = jsonl.read_text()
+            jsonl.write_text(original_jsonl + "\n" + json.dumps({"Action": "pass", "Package": runner.PACKAGE, "Test": runner.EXPECTED[0] + "#01"}))
+            with self.assertRaisesRegex(ValueError, "duplicate expected case"):
+                runner.check_docker_control(root, "linux-arm64-docker")
+            jsonl.write_text(json.dumps({"Action": "skip", "Package": runner.PACKAGE, "Test": runner.EXPECTED[0]}))
+            with self.assertRaisesRegex(ValueError, "skip"):
+                runner.check_docker_control(root, "linux-arm64-docker")
+            jsonl.write_text(original_jsonl)
+            (root / "matrix-discovery" / "list.txt").unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                runner.check_docker_control(root, "linux-arm64-docker")
+
+    def test_arm64_matrix_readback_and_cross_profile_isolation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "arm64-matrix"
+            identity = self.docker_identity("linux-arm64-docker", with_peer=True, test_sha="4" * 64)
+            run = {"profile": "linux-arm64-docker", "status": "pass", "command": ["go"],
+                   "started": "2026-11-30T00:00:00+00:00", "duration_seconds": 1.0, "identity": identity}
+            for case in runner.MATRIX_EXPECTED:
+                _, scenario, role = case.split("/")
+                directory = root / scenario / role
+                directory.mkdir(parents=True)
+                (directory / "go-test.jsonl").write_text(json.dumps({"Action": "pass", "Package": runner.SMOKE_PACKAGE, "Test": case}) + "\n")
+                (directory / "result.json").write_text(json.dumps(run | {
+                    "mode": "matrix", "policy": "primary-backup", "controller": "reno", "executed": [case]}))
+            zero = root / "negotiated-zero"
+            zero.mkdir()
+            (zero / "go-test.jsonl").write_text("\n".join(
+                json.dumps({"Action": "pass", "Package": runner.SMOKE_PACKAGE, "Test": case}) for case in runner.ZERO_EXPECTED))
+            (zero / "result.json").write_text(json.dumps(run | {
+                "mode": "negotiated-zero", "policy": "primary-backup", "controller": "reno", "executed": runner.ZERO_EXPECTED}))
+            # Default linux-docker validator refuses arm64 receipts.
+            with self.assertRaisesRegex(ValueError, "--profile linux-arm64-docker"):
+                runner.check_matrix(root)
+            # Explicit linux-arm64-docker validator succeeds via CLI --validate-matrix.
+            with mock.patch.object(sys, "argv", ["run.py", "--profile", "linux-arm64-docker", "--validate-matrix", "--output", str(root)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                runner.main()
+            validated = json.loads((root / "matrix-result.json").read_text())
+            self.assertEqual((validated["profile"], validated["status"], validated["executed"]),
+                             ("linux-arm64-docker", "pass", runner.MATRIX_EXPECTED))
+            # Mismatched image identity in one case fails.
+            bad_case = root / "path-zero-ack" / "server" / "result.json"
+            data = json.loads(bad_case.read_text())
+            data["identity"]["image"] = "sha256:" + "f" * 64
+            bad_case.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "do not share"):
+                runner.check_docker_matrix(root, "linux-arm64-docker")
+
+    def test_validate_native_cli_writes_docker_control_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.docker_control_root(temporary, "linux-arm64-docker")
+            (root / "matrix-discovery" / "list.txt").write_text("Kernel Version: 7.0\n\nTestPicoquicMultipathMatrix\n")
+            with mock.patch.object(sys, "argv", ["run.py", "--profile", "linux-arm64-docker", "--validate-native", "--output", str(root)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                runner.main()
+            result = json.loads((root / "native-result.json").read_text())
+            self.assertEqual((result["profile"], result["status"]), ("linux-arm64-docker", "pass"))
+
+    def test_docker_discovery_accepts_only_one_leading_linux_kernel_banner(self):
+        self.assertEqual(
+            runner.check_listing(["Kernel Version: 7.0", "", "TestPicoquicMultipathMatrix"], "linux-arm64-docker"),
+            runner.DISCOVERY_EXPECTED,
+        )
+        self.assertEqual(
+            runner.check_listing(["Kernel Version: 6.8", "TestPicoquicMultipathMatrix"], "linux-docker"),
+            runner.DISCOVERY_EXPECTED,
+        )
+        # Darwin never runs quic_linux_test.go, so a Linux banner is rejected there.
+        with self.assertRaisesRegex(ValueError, "discovery"):
+            runner.check_listing(["Kernel Version: 7.0", "TestPicoquicMultipathMatrix"], "darwin-native")
+        for bad in (
+            ["Kernel Version: 7.0", "Kernel Version: 7.0", "TestPicoquicMultipathMatrix"],
+            ["TestPicoquicMultipathMatrix", "Kernel Version: 7.0"],
+            ["Kernel Version: 7.0", "TestPicoquicMultipathMatrix", "TestOther"],
+            ["Kernel Version: 7.0"],
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "discovery"):
+                runner.check_listing(bad, "linux-arm64-docker")
 
 
 if __name__ == "__main__":

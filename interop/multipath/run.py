@@ -35,9 +35,25 @@ ZERO_EXPECTED = ["TestMultipathNegotiatedZeroVectors", "TestMultipathNegotiatedZ
 DISCOVERY_EXPECTED = ["TestPicoquicMultipathMatrix"]
 PICOQUIC_PIN = "fbd46d9a1f54ebf9397f2ee6355b5019ab379fb7"
 PICOTLS_PIN = "e446233b4100ebcdec60901c05bfb7f4cd369c5d"
-# Each profile is an explicit execution identity. The Linux Docker profile is the
+# Each profile is an explicit execution identity. The Linux amd64 Docker profile is the
 # default and keeps its image, toolchain and line-buffered launch assumptions.
-PROFILES = {"linux-docker": ("linux", ("x86_64", "amd64")), "darwin-native": ("darwin", ("arm64",))}
+PROFILES = {
+    "linux-docker": ("linux", ("x86_64", "amd64")),
+    "linux-arm64-docker": ("linux", ("aarch64", "arm64")),
+    "darwin-native": ("darwin", ("arm64",)),
+}
+DOCKER_PROFILES = {
+    "linux-docker": ("amd64", 62, "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"),
+    "linux-arm64-docker": ("arm64", 183, "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"),
+}
+DOCKER_BASE_IMAGE = "golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9"
+DOCKER_BASE_MANIFESTS = {
+    "linux-docker": "sha256:e482b31b5d30c31f9e495f4b8cbdf41429b2d74955dfbcd9c0a904483d738390",
+    "linux-arm64-docker": "sha256:ae675cdbf1bb782b6de4a56b157c8f91a5c89a594d8fa6475bb71efc4be3cfcb",
+}
+DEBIAN_SNAPSHOT = "20261031T000000Z"
+DEFAULT_BUILD_PACKAGES = Path("/src/build-packages.txt")
+ELF_MACHINES = {62: "x86_64", 183: "aarch64"}
 NATIVE_PROFILE = "darwin-native"
 PEER_BINARIES = ("picoquicdemo", "qgf-r17-peer")
 # The candidate checkout a native test binary is bound to (#1528): by default the one that
@@ -79,9 +95,11 @@ def check_case_logs(root, expected):
 
 
 def refuse_native_receipt(result, case):
-    """Linux receipts carry no profile or mode; a darwin-native one belongs to check_native_matrix."""
+    """Linux amd64 matrix receipts carry no profile or mode; profile-tagged ones belong to their own validator."""
     if "profile" in result or "mode" in result:
-        raise ValueError(f"{case}: a {result.get('profile', 'native')} receipt; validate it with --profile darwin-native")
+        receipt_profile = result.get("profile", "native")
+        target = receipt_profile if receipt_profile in PROFILES else NATIVE_PROFILE
+        raise ValueError(f"{case}: a {receipt_profile} receipt; validate it with --profile {target}")
 
 
 def check_matrix(root, controller="reno", policy="primary-backup"):
@@ -219,21 +237,75 @@ NATIVE_RECEIPT_SCHEMAS = {
 }
 
 
-def execution_identity(binary, test_binary):
+def docker_identity_schema(profile, with_peer=True, require_test_binary=True):
+    goarch, _, go_archive_sha256 = DOCKER_PROFILES[profile]
+    _, machines = PROFILES[profile]
+    schema = {
+        "candidate": hex_text(40),
+        "tree": hex_text(40),
+        "image": lambda value: isinstance(value, str) and len(value) == 71 and value.startswith("sha256:") and is_hex(value[7:], 64),
+        "base_image": exactly(DOCKER_BASE_IMAGE),
+        "base_manifest": exactly(DOCKER_BASE_MANIFESTS[profile]),
+        "debian_snapshot": exactly(DEBIAN_SNAPSHOT),
+        "go": exactly(f"go version go1.27.4 linux/{goarch}"),
+        "go_archive_sha256": exactly(go_archive_sha256),
+        "kernel": {"system": exactly("Linux"), "release": text, "version": text,
+                   "machine": lambda value: isinstance(value, str) and value in machines},
+        "picoquic": exactly(PICOQUIC_PIN),
+        "picotls": exactly(PICOTLS_PIN),
+        "build_packages_sha256": SHA256,
+        "runner_sha256": SHA256,
+        "peer_driver_sha256": SHA256,
+        "test_binary_sha256": SHA256 if require_test_binary else (lambda value: value is None or is_hex(value, 64)),
+    }
+    if with_peer:
+        schema["peer_binary_sha256"] = SHA256
+    return schema
+
+
+def execution_identity(binary, test_binary, profile="linux-docker", build_packages=DEFAULT_BUILD_PACKAGES):
+    if profile not in DOCKER_PROFILES:
+        raise ValueError(f"unsupported Linux Docker profile: {profile}")
+    goarch, elf_machine, go_archive_sha256 = DOCKER_PROFILES[profile]
     candidate = os.environ.get("QGF_SOURCE_COMMIT", "")
     tree = os.environ.get("QGF_SOURCE_TREE", "")
     image = os.environ.get("QGF_IMAGE_ID", "")
-    if (any(len(value) != 40 or any(c not in "0123456789abcdef" for c in value) for value in (candidate, tree))
-            or len(image) != 71 or not image.startswith("sha256:") or any(c not in "0123456789abcdef" for c in image[7:])):
-        raise ValueError("matrix execution requires exact QGF_SOURCE_COMMIT, QGF_SOURCE_TREE and QGF_IMAGE_ID")
+    if (not is_hex(candidate, 40) or not is_hex(tree, 40)
+            or len(image) != 71 or not image.startswith("sha256:") or not is_hex(image[7:], 64)):
+        raise ValueError("Docker execution requires exact QGF_SOURCE_COMMIT, QGF_SOURCE_TREE and QGF_IMAGE_ID")
+    packages_path = Path(build_packages)
+    if not packages_path.is_file() or packages_path.stat().st_size == 0:
+        raise ValueError(f"missing or empty build-packages record: {packages_path}")
     version = subprocess.check_output(["go", "version"], text=True, timeout=10).strip()
-    if version != "go version go1.27.4 linux/amd64":
+    if version != f"go version go1.27.4 linux/{goarch}":
         raise ValueError(f"unqualified primary toolchain: {version}")
-    return {"candidate": candidate, "tree": tree, "image": image, "go": version,
-            "kernel": {"system": platform.system(), "release": platform.release(), "version": platform.version(), "machine": platform.machine()},
-            "picoquic": PICOQUIC_PIN, "picotls": PICOTLS_PIN,
-            "peer_binary_sha256": digest(binary), "test_binary_sha256": digest(test_binary) if test_binary else None,
-            "runner_sha256": digest(__file__), "peer_driver_sha256": digest(Path(__file__).with_name("peer.c"))}
+    if binary is not None:
+        check_elf_machine(binary, elf_machine, "peer binary")
+    if test_binary is not None:
+        check_elf_machine(test_binary, elf_machine, "test binary")
+        info = subprocess.check_output(["go", "version", "-m", str(test_binary)], text=True, timeout=10)
+        check_test_binary_settings(info, "linux", goarch, "go1.27.4")
+    identity = {
+        "candidate": candidate,
+        "tree": tree,
+        "image": image,
+        "base_image": DOCKER_BASE_IMAGE,
+        "base_manifest": DOCKER_BASE_MANIFESTS[profile],
+        "debian_snapshot": DEBIAN_SNAPSHOT,
+        "go": version,
+        "go_archive_sha256": go_archive_sha256,
+        "kernel": {"system": platform.system(), "release": platform.release(), "version": platform.version(), "machine": platform.machine()},
+        "picoquic": PICOQUIC_PIN,
+        "picotls": PICOTLS_PIN,
+        "build_packages_sha256": digest(packages_path),
+        "runner_sha256": digest(__file__),
+        "peer_driver_sha256": digest(Path(__file__).with_name("peer.c")),
+        "test_binary_sha256": digest(test_binary) if test_binary else None,
+    }
+    if binary is not None:
+        identity["peer_binary_sha256"] = digest(binary)
+    return check_record(identity, docker_identity_schema(profile, with_peer=binary is not None, require_test_binary=test_binary is not None),
+                        f"{profile} identity")
 
 
 def check_cases(lines, package=PACKAGE, expected=EXPECTED):
@@ -266,8 +338,12 @@ def execution_profile(system, machine):
 def check_prerequisites(binary, system, machine, profile="linux-docker"):
     expected_system, machines = PROFILES[profile]
     if system.lower() != expected_system or machine not in machines:
-        raise ValueError("the peer scenarios require Linux amd64" if profile == "linux-docker"
-                         else "the darwin-native profile requires Darwin arm64")
+        messages = {
+            "linux-docker": "the peer scenarios require Linux amd64",
+            "linux-arm64-docker": "the linux-arm64-docker profile requires Linux arm64",
+            "darwin-native": "the darwin-native profile requires Darwin arm64",
+        }
+        raise ValueError(messages[profile])
     if binary is not None and (not Path(binary).is_file() or not os.access(binary, os.X_OK)):
         raise ValueError(f"missing executable peer binary: {binary}")
 
@@ -275,7 +351,22 @@ def check_prerequisites(binary, system, machine, profile="linux-docker"):
 def required_executables(profile):
     # The native C adapter writes unbuffered output and the ordinary demo is ready
     # when a bounded Dial succeeds, so Darwin does not need GNU stdbuf.
-    return ("go", "stdbuf") if profile == "linux-docker" else ("go",)
+    return ("go", "stdbuf") if profile in DOCKER_PROFILES else ("go",)
+
+
+def check_elf_machine(path, expected_machine, label="binary"):
+    """Require a 64-bit little-endian Linux ELF binary matching the profile's architecture."""
+    try:
+        header = Path(path).read_bytes()[:20]
+    except OSError as error:
+        raise ValueError(f"unreadable {label}: {error}") from error
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
+        raise ValueError(f"{label} is not a 64-bit little-endian ELF binary: {path}")
+    machine = int.from_bytes(header[18:20], "little")
+    if machine != expected_machine:
+        actual = ELF_MACHINES.get(machine, f"e_machine={machine}")
+        wanted = ELF_MACHINES.get(expected_machine, f"e_machine={expected_machine}")
+        raise ValueError(f"{label} architecture is {actual}, not {wanted}: {path}")
 
 
 def load_build_identity(path, system, machine, binary=None, peer=None):
@@ -355,8 +446,14 @@ def discovery_command(test_binary):
     return [str(Path(test_binary).resolve()), "-test.list", "^TestPicoquicMultipathMatrix$"]
 
 
-def check_listing(lines):
+LINUX_KERNEL_BANNER = re.compile(r"Kernel Version: \d+\.\d+")
+
+
+def check_listing(lines, profile=None):
     listed = [line.strip() for line in lines if line.strip()]
+    # quic_linux_test.go init() emits one leading "Kernel Version: X.Y" line on Linux.
+    if profile in DOCKER_PROFILES and listed and LINUX_KERNEL_BANNER.fullmatch(listed[0]):
+        listed = listed[1:]
     if listed != DISCOVERY_EXPECTED:
         raise ValueError(f"matrix discovery listed {listed}; required {DISCOVERY_EXPECTED}")
     return listed
@@ -438,7 +535,7 @@ def check_native(root):
         raise ValueError(f"missing native receipt: {[str(path) for path in paths if not path.is_file()]}")
     check_cases((control / "go-test.jsonl").read_text().splitlines(), PACKAGE, EXPECTED)
     ordinary = read_native_receipt(control / "result.json", "ordinary-control", "native ordinary-control receipt")
-    listed = check_listing((discovery / "list.txt").read_text().splitlines())
+    listed = check_listing((discovery / "list.txt").read_text().splitlines(), NATIVE_PROFILE)
     found = read_native_receipt(discovery / "result.json", "matrix-discovery", "native matrix-discovery receipt")
     identities = [ordinary["identity"], found["identity"]]
     if any(identities[0][key] != identities[1][key] for key in NATIVE_SHARED_IDENTITY):
@@ -486,6 +583,97 @@ def check_native_matrix(root, controller="reno", policy="primary-backup"):
     return result
 
 
+def docker_receipt_schema(profile, mode):
+    run_schema = {"profile": exactly(profile), "status": exactly("pass"), "command": command_line,
+                  "started": text, "duration_seconds": nonnegative_number}
+    schemas = {
+        "ordinary-control": run_schema | {
+            "mode": exactly("ordinary-control"), "policy": exactly("primary-backup"), "controller": exactly("reno"),
+            "executed": exactly(EXPECTED),
+            "identity": docker_identity_schema(profile, with_peer=True, require_test_binary=True)},
+        "matrix-discovery": run_schema | {
+            "mode": exactly("matrix-discovery"), "listed": exactly(DISCOVERY_EXPECTED), "executed": exactly([]),
+            "identity": docker_identity_schema(profile, with_peer=False, require_test_binary=True)},
+        "matrix": run_schema | {
+            "mode": exactly("matrix"), "policy": lambda value: value in ("primary-backup", "aggregate"),
+            "controller": lambda value: value in ("reno", "bbrv3"),
+            "executed": lambda value: isinstance(value, list) and len(value) == 1 and text(value[0]),
+            "identity": docker_identity_schema(profile, with_peer=True, require_test_binary=True)},
+        "negotiated-zero": run_schema | {
+            "mode": exactly("negotiated-zero"), "policy": exactly("primary-backup"), "controller": exactly("reno"),
+            "executed": exactly(ZERO_EXPECTED),
+            "identity": docker_identity_schema(profile, with_peer=True, require_test_binary=True)},
+    }
+    return schemas[mode]
+
+
+DOCKER_SHARED_IDENTITY = tuple(
+    key for key in docker_identity_schema("linux-arm64-docker", with_peer=False) if key != "test_binary_sha256"
+)
+
+
+def check_docker_control(root, profile):
+    """Read back Linux Docker ordinary-control and matrix-discovery receipts; neither substitutes for the other."""
+    if profile not in DOCKER_PROFILES:
+        raise ValueError(f"unsupported Linux Docker profile: {profile}")
+    control, discovery = root / "ordinary-control", root / "matrix-discovery"
+    paths = (control / "go-test.jsonl", control / "result.json", discovery / "list.txt", discovery / "result.json")
+    if not all(path.is_file() for path in paths):
+        raise ValueError(f"missing {profile} receipt: {[str(path) for path in paths if not path.is_file()]}")
+    check_cases((control / "go-test.jsonl").read_text().splitlines(), PACKAGE, EXPECTED)
+    ordinary = read_record(control / "result.json", docker_receipt_schema(profile, "ordinary-control"),
+                           f"{profile} ordinary-control receipt")
+    listed = check_listing((discovery / "list.txt").read_text().splitlines(), profile)
+    found = read_record(discovery / "result.json", docker_receipt_schema(profile, "matrix-discovery"),
+                        f"{profile} matrix-discovery receipt")
+    identities = [ordinary["identity"], found["identity"]]
+    if any(identities[0][key] != identities[1][key] for key in DOCKER_SHARED_IDENTITY):
+        raise ValueError(f"{profile} receipts do not share one candidate/image/toolchain/package identity")
+    return {"profile": profile, "status": "pass",
+            "ordinary_control": {"executed": EXPECTED, "identity": identities[0]},
+            "matrix_discovery": {"listed": listed, "executed": [], "identity": identities[1]},
+            "guarantee": f"example-level {profile} build, ordinary control and matrix discovery; no multipath executed"}
+
+
+def check_docker_matrix(root, profile, controller="reno", policy="primary-backup"):
+    """Read back a profile-tagged Linux Docker matrix and, for Reno, negotiated-zero receipts."""
+    if profile not in DOCKER_PROFILES:
+        raise ValueError(f"unsupported Linux Docker profile: {profile}")
+    expected = matrix_expected(controller)
+    check_case_logs(root, expected)
+    identity = None
+    for case in expected:
+        _, scenario, role = case.split("/")
+        directory = root / scenario / role
+        check_cases((directory / "go-test.jsonl").read_text().splitlines(), SMOKE_PACKAGE, [case])
+        receipt = read_record(directory / "result.json", docker_receipt_schema(profile, "matrix"),
+                              f"{profile} matrix receipt {case}")
+        if receipt["executed"] != [case]:
+            raise ValueError(f"invalid case receipt: {case}")
+        if receipt["controller"] != controller:
+            raise ValueError(f"matrix controller mismatch: {case}")
+        if receipt["policy"] != policy:
+            raise ValueError(f"matrix policy mismatch: {case}")
+        if identity is None:
+            identity = receipt["identity"]
+        elif receipt["identity"] != identity:
+            raise ValueError(f"{profile} matrix receipts do not share one candidate/image/toolchain/package identity: {case}")
+    result = {"profile": profile, "status": "pass", "executed": expected, "identity": identity,
+              "controller": controller, "policy": policy,
+              "guarantee": f"example-level {profile} public-profile matrix; fixed draft-21 QUIC v1 scenarios only"}
+    if controller == "reno":
+        zero = root / "negotiated-zero"
+        if not (zero / "go-test.jsonl").is_file() or not (zero / "result.json").is_file():
+            raise ValueError("missing negotiated-zero normative/controlled evidence")
+        check_cases((zero / "go-test.jsonl").read_text().splitlines(), SMOKE_PACKAGE, ZERO_EXPECTED)
+        zero_receipt = read_record(zero / "result.json", docker_receipt_schema(profile, "negotiated-zero"),
+                                   f"{profile} negotiated-zero receipt")
+        if zero_receipt["identity"] != identity:
+            raise ValueError("negotiated-zero receipt identity does not match the matrix cases")
+        result["negotiated_zero"] = {"executed": ZERO_EXPECTED, "independent_peer": False}
+    return result
+
+
 # The peer each native mode's receipt names: the matrix and negotiated-zero share the R17
 # adapter's identity (negotiated-zero launches none), the ordinary control runs the demo.
 NATIVE_PEERS = {"ordinary-control": "picoquicdemo", "matrix-discovery": None,
@@ -508,16 +696,18 @@ def main():
     parser.add_argument("--binary")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--profile", choices=tuple(PROFILES), default="linux-docker",
-                        help="explicit execution identity; darwin-native runs the ordinary control, matrix discovery, "
-                             "matrix cases and negotiated-zero evidence, never the R14 smoke")
+                        help="explicit execution identity; linux-arm64-docker and darwin-native run the ordinary control, "
+                             "matrix discovery, matrix cases and negotiated-zero evidence, never the R14 smoke")
     parser.add_argument("--build-identity", type=Path, help="darwin-native build record from native_build.py")
+    parser.add_argument("--build-packages", type=Path,
+                        help="Linux Docker build-packages.txt pin record; default: /src/build-packages.txt")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true", help="run R14's two-path smoke instead of the ordinary control")
     modes.add_argument("--matrix", action="store_true", help="run exactly one R17 scenario/role")
     modes.add_argument("--zero-vectors", action="store_true", help="run the separate negotiated-zero normative/controlled evidence")
     modes.add_argument("--validate-matrix", action="store_true", help="validate the retained independent case receipts")
-    modes.add_argument("--discover-matrix", action="store_true", help="list the compiled native matrix without executing it")
-    modes.add_argument("--validate-native", action="store_true", help="validate the native ordinary-control and discovery receipts")
+    modes.add_argument("--discover-matrix", action="store_true", help="list the compiled matrix without executing it")
+    modes.add_argument("--validate-native", action="store_true", help="validate the ordinary-control and discovery receipts")
     parser.add_argument("--policy", choices=("primary-backup", "aggregate"), default="primary-backup")
     parser.add_argument("--controller", choices=("reno", "bbrv3"), default="reno")
     parser.add_argument("--scenario", choices=MATRIX_SCENARIOS)
@@ -528,19 +718,24 @@ def main():
                              "default: the checkout holding this runner")
     args = parser.parse_args()
     native = args.profile == NATIVE_PROFILE
+    arm64_docker = args.profile == "linux-arm64-docker"
     if args.source is not None and not native:
         parser.error("--source belongs to the darwin-native profile")
-    if native and args.smoke:
-        parser.error("darwin-native runs no R14 smoke; the matrix cases are its multipath evidence")
-    if not native and (args.discover_matrix or args.validate_native or args.build_identity):
-        parser.error("matrix discovery, native validation and build identities require --profile darwin-native")
+    if args.build_identity is not None and not native:
+        parser.error("--build-identity requires --profile darwin-native")
+    if args.build_packages is not None and native:
+        parser.error("--build-packages belongs to Linux Docker profiles")
+    if (native or arm64_docker) and args.smoke:
+        parser.error(f"{args.profile} runs no R14 smoke; the matrix cases are its multipath evidence")
     if args.policy == "aggregate" and (args.controller != "bbrv3" or not (args.matrix or args.validate_matrix)):
         parser.error("aggregate requires the fixed BBR matrix")
     if args.validate_matrix or args.validate_native:
         if args.validate_native:
-            result = check_native(args.output)
+            result = check_native(args.output) if native else check_docker_control(args.output, args.profile)
         elif native:
             result = check_native_matrix(args.output, args.controller, args.policy)
+        elif arm64_docker:
+            result = check_docker_matrix(args.output, args.profile, args.controller, args.policy)
         else:
             result = check_matrix(args.output, args.controller, args.policy)
         with (args.output / ("native-result.json" if args.validate_native else "matrix-result.json")).open("x") as output:
@@ -556,16 +751,21 @@ def main():
         parser.error("matrix discovery launches no peer")
     if not args.matrix and (args.scenario or args.role):
         parser.error("case selection requires --matrix")
-    if args.test_binary and not (args.matrix or args.zero_vectors or native):
-        parser.error("--test-binary requires --matrix or --zero-vectors")
+    if args.test_binary and args.smoke:
+        parser.error("--test-binary is not supported with --smoke")
+    if args.discover_matrix and not args.test_binary:
+        parser.error("--discover-matrix requires --test-binary")
     if args.matrix and (not args.scenario or not args.role):
         parser.error("--matrix requires --scenario and --role")
     if native and (not args.test_binary or not args.build_identity):
         parser.error("darwin-native requires --test-binary and --build-identity")
-    if native:
-        # Resolve once, so the inspected, hashed, recorded and launched files are the same.
-        args.test_binary, args.build_identity = args.test_binary.resolve(), args.build_identity.resolve()
-        args.binary = str(Path(args.binary).resolve()) if args.binary else None
+    if arm64_docker and not args.test_binary:
+        parser.error("linux-arm64-docker requires --test-binary")
+    # Resolve once, so the inspected, hashed, recorded and launched files are the same.
+    args.test_binary = args.test_binary.resolve() if args.test_binary else None
+    args.build_identity = args.build_identity.resolve() if args.build_identity else None
+    args.binary = str(Path(args.binary).resolve()) if args.binary else None
+    build_packages = (args.build_packages or DEFAULT_BUILD_PACKAGES).resolve() if not native else None
     check_prerequisites(args.binary, platform.system(), platform.machine(), args.profile)
     for executable in required_executables(args.profile):
         if shutil.which(executable) is None:
@@ -575,8 +775,10 @@ def main():
     if native:
         identity = native_identity(args.build_identity, args.binary, args.test_binary, args.source or SOURCE,
                                    peer=NATIVE_PEERS[native_mode(args)])
+    elif args.smoke:
+        identity = None
     else:
-        identity = execution_identity(args.binary, args.test_binary) if args.matrix or args.zero_vectors else None
+        identity = execution_identity(args.binary, args.test_binary, profile=args.profile, build_packages=build_packages)
     args.output.mkdir(parents=True, exist_ok=False)
     started = datetime.now(timezone.utc).isoformat()
     before = time.monotonic()
@@ -588,7 +790,7 @@ def main():
         status = run_bounded(command, os.environ, args.output / "list.txt", 30)
         if status != 0:
             raise ValueError(f"matrix discovery exited {status}; see {args.output / 'list.txt'}")
-        listed = check_listing((args.output / "list.txt").read_text().splitlines())
+        listed = check_listing((args.output / "list.txt").read_text().splitlines(), args.profile)
         result = {"profile": args.profile, "mode": "matrix-discovery", "status": "pass", "listed": listed, "executed": [],
                   "identity": identity, "command": command, "started": started, "duration_seconds": time.monotonic() - before}
         (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -596,7 +798,7 @@ def main():
         return
     env = os.environ | {"PICOQUIC_BINARY": str(Path(args.binary).resolve()), "PICOQUIC_LOG_DIR": str(args.output.resolve()),
                         "PICOQUIC_CONTROLLER": args.controller, "PICOQUIC_POLICY": args.policy}
-    command, package, expected = ordinary_invocation(args.test_binary if native else None)
+    command, package, expected = ordinary_invocation(args.test_binary)
     if args.smoke:
         command = ["go", "test", "-json", "-tags=picoquic", "-run=^TestPicoquicMultipathSmoke$", "-count=1", "-timeout=90s", "."]
         package, expected = SMOKE_PACKAGE, SMOKE_EXPECTED
@@ -610,9 +812,11 @@ def main():
             command = ["go", "tool", "test2json", "-t", "-p", SMOKE_PACKAGE, str(args.test_binary),
                        "-test.v=test2json", f"-test.run={expression}", "-test.count=1", "-test.timeout=90s"]
         package, expected = SMOKE_PACKAGE, ZERO_EXPECTED
+    mode = native_mode(args)
+    tagged_receipt = native or arm64_docker or mode == "ordinary-control"
     attempt = {"policy": args.policy, "controller": args.controller, "expected": expected, "identity": identity, "command": command, "started": started}
-    if native:
-        attempt = {"profile": args.profile, "mode": native_mode(args)} | attempt
+    if tagged_receipt:
+        attempt = {"profile": args.profile, "mode": mode} | attempt
     (args.output / "attempt.json").write_text(json.dumps(attempt, indent=2) + "\n")
     status = run_bounded(command, env, args.output / "go-test.jsonl", 120)
     if status != 0:
@@ -620,8 +824,8 @@ def main():
     check_cases((args.output / "go-test.jsonl").read_text().splitlines(), package, expected)
     result = {"policy": args.policy, "controller": args.controller, "executed": expected, "status": "pass", "identity": identity,
               "command": command, "started": started, "duration_seconds": time.monotonic() - before}
-    if native:
-        result = {"profile": args.profile, "mode": native_mode(args)} | result
+    if tagged_receipt:
+        result = {"profile": args.profile, "mode": mode} | result
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
 
