@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"bytes"
 	"fmt"
 	mrand "math/rand/v2"
 	"os"
@@ -34,19 +35,125 @@ func TestCryptoStreamDataAssembly(t *testing.T) {
 	require.Equal(t, []byte("foobar"), data)
 }
 
-func TestCryptoStreamMaxOffset(t *testing.T) {
-	str := newCryptoStream()
-	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: protocol.MaxCryptoStreamOffset - 5,
-		Data:   []byte("foo"),
+func TestCryptoStreamReceiveWindow(t *testing.T) {
+	const window = 16 * 1024
+	stream := newCryptoStream()
+	bufferExceeded := &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded}
+
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
+	atInitialEdge := &wire.CryptoFrame{Offset: window - 1, Data: []byte("x")}
+	require.NoError(t, stream.HandleCryptoFrame(atInitialEdge))
+	atAdvancedEdge := &wire.CryptoFrame{Offset: window + 5, Data: []byte("y")}
+	require.ErrorIs(t, stream.HandleCryptoFrame(atAdvancedEdge), bufferExceeded)
+
+	require.Equal(t, []byte("foobar"), stream.GetCryptoData())
+	require.Nil(t, stream.GetCryptoData())
+	require.NoError(t, stream.HandleCryptoFrame(atAdvancedEdge))
+	require.Nil(t, stream.GetCryptoData())
+	require.ErrorIs(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: window + 6,
+		Data:   []byte("z"),
+	}), bufferExceeded)
+}
+
+func TestCryptoStreamOverlapAfterReceiveWindowAdvances(t *testing.T) {
+	const oldOffsetLimit = 16 * 1024
+	stream := newCryptoStream()
+
+	prefix := make([]byte, oldOffsetLimit)
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: prefix}))
+	require.Len(t, stream.GetCryptoData(), oldOffsetLimit)
+
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit + 3,
+		Data:   []byte("def"),
 	}))
-	require.ErrorIs(t,
-		str.HandleCryptoFrame(&wire.CryptoFrame{
-			Offset: protocol.MaxCryptoStreamOffset - 2,
-			Data:   []byte("bar"),
-		}),
-		&qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded},
-	)
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit,
+		Data:   []byte("abcdef"),
+	}))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit,
+		Data:   []byte("abcdef"),
+	}))
+
+	require.Equal(t, []byte("abcdef"), stream.GetCryptoData())
+	require.Nil(t, stream.GetCryptoData())
+}
+
+func TestCryptoStreamAtMaximumOffset(t *testing.T) {
+	stream := newCryptoStream()
+	stream.queue.readPos = protocol.MaxByteCount - 3
+	stream.queue.gaps[0][0].Start = protocol.MaxByteCount - 3
+	frame := &wire.CryptoFrame{
+		Offset: protocol.MaxByteCount - 3,
+		Data:   []byte("end"),
+	}
+
+	require.NoError(t, stream.HandleCryptoFrame(frame))
+	require.Equal(t, []byte("end"), stream.GetCryptoData())
+	require.NoError(t, stream.HandleCryptoFrame(frame))
+	require.Nil(t, stream.GetCryptoData())
+}
+
+func TestCryptoStreamAtMaximumOffsetWithMultipleGapChunks(t *testing.T) {
+	const fragmentedWindow = 256
+	start := protocol.MaxByteCount - fragmentedWindow
+	stream := newCryptoStream()
+	stream.queue.readPos = start
+	stream.queue.gaps[0][0].Start = start
+
+	for offset := start + 1; offset < protocol.MaxByteCount; offset += 2 {
+		require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+			Offset: offset,
+			Data:   []byte("x"),
+		}))
+	}
+	require.Greater(t, len(stream.queue.gaps), 1)
+
+	lastChunk := stream.queue.gaps[len(stream.queue.gaps)-1]
+	suffixStart := lastChunk[0].Start
+	suffix := bytes.Repeat([]byte("s"), int(protocol.MaxByteCount-suffixStart))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: suffixStart,
+		Data:   suffix,
+	}))
+	require.NotEmpty(t, stream.queue.gaps)
+
+	prefix := bytes.Repeat([]byte("p"), int(suffixStart-start))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: start,
+		Data:   prefix,
+	}))
+	var received []byte
+	for data := stream.GetCryptoData(); data != nil; data = stream.GetCryptoData() {
+		received = append(received, data...)
+	}
+	require.Len(t, received, fragmentedWindow)
+	require.Equal(t, protocol.MaxByteCount, stream.queue.ReadPos())
+}
+
+func TestCryptoStreamPartialRetransmissionAfterLastGap(t *testing.T) {
+	start := protocol.MaxByteCount - 6
+	stream := newCryptoStream()
+	stream.queue.readPos = start
+	stream.queue.gaps[0][0].Start = start
+
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: start + 3,
+		Data:   []byte("def"),
+	}))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: start + 4,
+		Data:   []byte("ef"),
+	}))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: start,
+		Data:   []byte("abc"),
+	}))
+	require.Equal(t, []byte("abc"), stream.GetCryptoData())
+	require.Equal(t, []byte("def"), stream.GetCryptoData())
+	require.Nil(t, stream.GetCryptoData())
 }
 
 func TestCryptoStreamFinishWithQueuedData(t *testing.T) {
@@ -69,12 +176,15 @@ func TestCryptoStreamReceiveDataAfterFinish(t *testing.T) {
 	str := newCryptoStream()
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
 	require.Equal(t, []byte("foobar"), str.GetCryptoData())
+	emptyFrame := &wire.CryptoFrame{Offset: 16*1024 + 1}
+	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
 	require.NoError(t, str.Finish())
+	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
 	// receiving a retransmission is ok
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("bar"), Offset: 3}))
 	// but receiving new data is not
 	require.ErrorIs(t,
-		str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("baz"), Offset: 4}),
+		str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("new"), Offset: 100}),
 		&qerr.TransportError{ErrorCode: qerr.ProtocolViolation},
 	)
 }
