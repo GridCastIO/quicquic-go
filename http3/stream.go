@@ -539,9 +539,6 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 			s.str.finishReceive(io.ErrUnexpectedEOF)
 			return nil, fmt.Errorf("http3: parsing frame failed: %w", err)
 		}
-		if err == io.EOF {
-			s.str.finishReceive(io.EOF)
-		}
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
 		return nil, fmt.Errorf("http3: parsing frame failed: %w", maybeReplaceError(err))

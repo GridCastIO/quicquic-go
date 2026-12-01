@@ -174,7 +174,11 @@ func (s *stateTrackingStream) endFramedRead(readErr error) {
 		if s.rawEOFArrived {
 			switch {
 			case readErr != nil && !errors.Is(readErr, os.ErrDeadlineExceeded):
-				commitErr = readErr
+				if errors.Is(readErr, io.EOF) {
+					commitErr = io.EOF
+				} else {
+					commitErr = readErr
+				}
 			case cancelErr != nil:
 				commitErr = io.EOF
 			}

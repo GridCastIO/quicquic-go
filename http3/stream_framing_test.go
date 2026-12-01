@@ -1069,25 +1069,54 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 }
 
 func TestRequestStreamReadResponseCleanEOFPreservesReceiveDatagramEOF(t *testing.T) {
-	client, server := newConnPair(t)
-	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
-	defer cancel()
+	t.Run("genuine initial FIN preserves io.EOF", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
 
-	cc := (&Transport{}).NewClientConn(client)
-	reqStr, err := cc.OpenRequestStream(ctx)
-	require.NoError(t, err)
-	require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		cc := (&Transport{}).NewClientConn(client)
+		reqStr, err := cc.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
 
-	srvStr, err := server.AcceptStream(ctx)
-	require.NoError(t, err)
-	// Peer finishes the stream cleanly before sending any response frames.
-	require.NoError(t, srvStr.Close())
+		srvStr, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		// Peer finishes the stream cleanly before sending any response frames.
+		require.NoError(t, srvStr.Close())
 
-	_, err = reqStr.ReadResponse()
-	require.ErrorIs(t, err, io.EOF)
+		_, err = reqStr.ReadResponse()
+		require.ErrorIs(t, err, io.EOF)
 
-	_, err = reqStr.ReceiveDatagram(ctx)
-	require.ErrorIs(t, err, io.EOF)
+		_, err = reqStr.ReceiveDatagram(ctx)
+		require.Equal(t, io.EOF, err)
+	})
+
+	t.Run("in-buffer parser io.EOF without FIN preserves local H3_FRAME_ERROR", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		cc := (&Transport{}).NewClientConn(client)
+		reqStr, err := cc.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+
+		srvStr, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		// SETTINGS frame (type 0x04, len 1) with a setting ID and no value returns io.EOF
+		// from the in-memory frame buffer while the QUIC stream stays open (no FIN).
+		_, err = srvStr.Write([]byte{0x04, 0x01, 0x01})
+		require.NoError(t, err)
+
+		_, err = reqStr.ReadResponse()
+		require.ErrorIs(t, err, io.EOF)
+
+		_, err = reqStr.ReceiveDatagram(ctx)
+		require.ErrorIs(t, err, &Error{
+			Remote:    false,
+			ErrorCode: ErrCodeFrameError,
+		})
+	})
 }
 
 func TestClientBodyCloseUnblocksPendingReadAndRetiresStream(t *testing.T) {
