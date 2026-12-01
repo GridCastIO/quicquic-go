@@ -34,19 +34,25 @@ func TestCryptoStreamDataAssembly(t *testing.T) {
 	require.Equal(t, []byte("foobar"), data)
 }
 
-func TestCryptoStreamMaxOffset(t *testing.T) {
-	str := newCryptoStream()
-	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: protocol.MaxCryptoStreamOffset - 5,
-		Data:   []byte("foo"),
-	}))
-	require.ErrorIs(t,
-		str.HandleCryptoFrame(&wire.CryptoFrame{
-			Offset: protocol.MaxCryptoStreamOffset - 2,
-			Data:   []byte("bar"),
-		}),
-		&qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded},
-	)
+func TestCryptoStreamReceiveWindow(t *testing.T) {
+	const window = 16 * 1024
+	stream := newCryptoStream()
+	bufferExceeded := &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded}
+
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
+	atInitialEdge := &wire.CryptoFrame{Offset: window - 1, Data: []byte("x")}
+	require.NoError(t, stream.HandleCryptoFrame(atInitialEdge))
+	atAdvancedEdge := &wire.CryptoFrame{Offset: window + 5, Data: []byte("y")}
+	require.ErrorIs(t, stream.HandleCryptoFrame(atAdvancedEdge), bufferExceeded)
+
+	require.Equal(t, []byte("foobar"), stream.GetCryptoData())
+	require.Nil(t, stream.GetCryptoData())
+	require.NoError(t, stream.HandleCryptoFrame(atAdvancedEdge))
+	require.Nil(t, stream.GetCryptoData())
+	require.ErrorIs(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: window + 6,
+		Data:   []byte("z"),
+	}), bufferExceeded)
 }
 
 func TestCryptoStreamFinishWithQueuedData(t *testing.T) {
