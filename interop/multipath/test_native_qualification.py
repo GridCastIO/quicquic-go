@@ -858,10 +858,12 @@ class CleanupAndReadbackTests(unittest.TestCase):
             fake_proc.communicate.side_effect = KeyboardInterrupt()
             fake_proc.wait.return_value = -9
 
+            ps_snapshots = ["515151 1 515151 515151 Ts\n", "515151 1 515151 515151 Z\n"]
+
             def record_capture(*cmd, **kwargs):
-                events.append(("capture", cmd[:4], kwargs.get("timeout")))
+                events.append(("capture", cmd[:4], kwargs.get("timeout"), kwargs.get("start_new_session")))
                 if cmd[:3] == ("sudo", "-n", "ps"):
-                    return "515151 1 515151 515151 Z\n"
+                    return ps_snapshots.pop(0)
                 if cmd[:3] == ("sudo", "-n", "chown"):
                     raise subprocess.CalledProcessError(1, list(cmd))
                 return ""
@@ -2368,6 +2370,260 @@ with (
             self.assertEqual(res.returncode, -signal.SIGTERM)
             self.assertIn("process-group cleanup error", res.stderr)
             self.assertIn("withheld chown", res.stderr)
+
+    def test_group_specific_kill_failure_still_attempts_remaining_descendant_groups_before_root(self):
+        # Round-2 C-001: failing KILL on workload group -4102 must still attempt monitor group -4101
+        # before root recovery -4100, preserve the first error, and withhold chown.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4100
+            fake_proc.returncode = -9
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                ("", ""),
+            ]
+            ps_alive = (
+                "4100 1 4100 4100 Ts\n"
+                "4101 4100 4101 4101 Ss\n"
+                "4102 4101 4102 4101 S+\n"
+            )
+            cmds = []
+
+            def fake_capture(*cmd, **kwargs):
+                cmds.append(cmd)
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return ps_alive
+                if cmd == ("sudo", "-n", "kill", "-KILL", "--", "-4102"):
+                    raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=10)
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+                mock.patch.object(driver.time, "sleep"),
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+            idx_4102 = cmds.index(("sudo", "-n", "kill", "-KILL", "--", "-4102"))
+            idx_4101 = cmds.index(("sudo", "-n", "kill", "-KILL", "--", "-4101"))
+            idx_4100 = cmds.index(("sudo", "-n", "kill", "-KILL", "--", "-4100"))
+            self.assertLess(idx_4102, idx_4101)
+            self.assertLess(idx_4101, idx_4100)
+            self.assertEqual([c for c in cmds if c[:3] == ("sudo", "-n", "chown")], [])
+            self.assertIn("cleanup_error", record)
+            self.assertIn("-4102", record["cleanup_error"])
+            self.assertIn("cleanup", failure)
+
+        # Also check later pass (after root_killed=True): failing first remaining group still attempts second.
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 4100
+        pass2_ps = [
+            "4100 1 4100 4100 Ts\n4101 4100 4101 4101 Ss\n4102 4101 4102 4101 S+\n",
+            "4100 1 4100 4100 Z\n4101 1 4101 4101 Ss\n4102 4101 4102 4101 S+\n",
+        ]
+        pass2_cmds = []
+        kill_4102_count = [0]
+
+        def pass2_capture(*cmd, **kwargs):
+            pass2_cmds.append(cmd)
+            if cmd[:3] == ("sudo", "-n", "ps"):
+                return pass2_ps.pop(0)
+            if cmd == ("sudo", "-n", "kill", "-KILL", "--", "-4102"):
+                kill_4102_count[0] += 1
+                if kill_4102_count[0] == 2:
+                    raise subprocess.CalledProcessError(1, list(cmd), stderr="sudo: transient\n")
+            return ""
+
+        with (
+            mock.patch.object(driver, "capture", side_effect=pass2_capture),
+            mock.patch.object(driver.time, "sleep"),
+        ):
+            err = driver.terminate_process_group(fake_proc, privileged=True)
+        self.assertIsNotNone(err)
+        self.assertIn("-4102", err)
+        self.assertEqual(pass2_cmds.count(("sudo", "-n", "kill", "-KILL", "--", "-4101")), 2)
+
+    def test_cleanup_helpers_isolated_from_foreground_group_sigint(self):
+        # Round-2 C-002 (a): privileged ps, kill, and chown all pass start_new_session=True to capture().
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4000
+            fake_proc.returncode = -9
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                ("", ""),
+            ]
+            ps_snapshots = [self.USE_PTY_PS_ALIVE, self.USE_PTY_PS_GONE]
+            seen_sessions = []
+
+            def fake_capture(*cmd, **kwargs):
+                seen_sessions.append((cmd[:3], kwargs.get("start_new_session")))
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return ps_snapshots.pop(0)
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+                mock.patch.object(driver.time, "sleep"),
+            ):
+                driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+            self.assertTrue(all(isolated is True for _, isolated in seen_sessions), seen_sessions)
+            self.assertEqual({prefix for prefix, _ in seen_sessions}, {("sudo", "-n", "kill"), ("sudo", "-n", "ps"), ("sudo", "-n", "chown")})
+
+        # Round-2 C-002 (b): real isolated supervisor delivers SIGINT to its foreground process group
+        # while a start_new_session=True cleanup helper runs; helper must complete and SIGINT must propagate.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            helper_ready = root / "helper.ready"
+            helper_done = root / "helper.done"
+            driver_path = Path(__file__).with_name("native_qualification.py").resolve()
+            supervisor_script = f"""
+import importlib.util, os, pathlib, signal, sys, time
+
+spec = importlib.util.spec_from_file_location("native_qualification", {str(driver_path)!r})
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+
+helper_code = '''
+import pathlib, sys, time
+pathlib.Path(sys.argv[1]).write_text("ready")
+time.sleep(0.2)
+pathlib.Path(sys.argv[2]).write_text("done")
+'''
+
+with driver.DeferredInterrupts():
+    out = driver.capture(
+        sys.executable, "-c", helper_code, {str(helper_ready)!r}, {str(helper_done)!r},
+        timeout=5, start_new_session=True,
+    )
+"""
+            sup = subprocess.Popen(
+                [sys.executable, "-c", supervisor_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not helper_ready.exists():
+                    if sup.poll() is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(helper_ready.exists(), "cleanup helper did not start")
+                # Deliver SIGINT to the supervisor's entire foreground process group.
+                os.killpg(sup.pid, signal.SIGINT)
+                _, stderr = sup.communicate(timeout=10)
+                self.assertNotEqual(sup.returncode, 0)
+                self.assertIn("KeyboardInterrupt", stderr)
+                self.assertTrue(helper_done.exists(), "isolated cleanup helper was aborted by foreground group SIGINT")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.communicate(timeout=5)
+
+    def test_first_snapshot_zombie_sudo_with_reparented_monitor_withholds_chown(self):
+        # Round-2 C-003: if the very first ps snapshot already shows sudo as zombie alongside
+        # a reparented monitor/workload, neither timeout nor interrupt may signal unverified
+        # PIDs or run chown; both must report unconfirmed termination.
+        zombie_ps = (
+            "4100 1 4100 4100 Z\n"
+            "4101 1 4101 4101 Ss\n"
+            "4102 4101 4102 4101 S+\n"
+        )
+        for mode in ("timeout", "interrupt"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                fake_bin = out / "go1.26.11.test"
+                fake_bin.write_text("")
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4100
+                fake_proc.returncode = None
+                if mode == "timeout":
+                    fake_proc.communicate.side_effect = [
+                        subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                        ("", ""),
+                    ]
+                else:
+                    fake_proc.communicate.side_effect = KeyboardInterrupt("SIGTERM")
+                    fake_proc.wait.return_value = -9
+
+                cmds = []
+
+                def fake_capture(*cmd, **kwargs):
+                    cmds.append(cmd)
+                    if cmd[:3] == ("sudo", "-n", "ps"):
+                        return zombie_ps
+                    return ""
+
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                    mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                    mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(driver, "capture", side_effect=fake_capture),
+                    mock.patch.object(driver.time, "sleep"),
+                    mock.patch.object(driver.sys, "stderr", stderr_buf),
+                ):
+                    if mode == "timeout":
+                        record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+                        self.assertIn("cleanup_error", record)
+                        self.assertIn("exited before privileged descendants could be verified", record["cleanup_error"])
+                        self.assertIn("cleanup", failure)
+                    else:
+                        with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                            driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=30)
+                        self.assertIn("exited before privileged descendants could be verified", stderr_buf.getvalue())
+                        self.assertIn("withheld chown", stderr_buf.getvalue())
+
+                self.assertEqual([c for c in cmds if c[:3] == ("sudo", "-n", "chown")], [])
+                for unverified in ("4101", "-4101", "4102", "-4102"):
+                    self.assertNotIn(("sudo", "-n", "kill", "-KILL", "--", unverified), cmds)
+
+    def test_privileged_kill_uses_c_locale_env_under_non_english_caller_locale(self):
+        # Round-2 C-004: _sudo_kill must pass a C locale env regardless of caller LC_*/LANG/LANGUAGE
+        # while keeping ESRCH benign and authorization errors fatal.
+        seen_envs = []
+
+        def fake_capture(*cmd, **kwargs):
+            seen_envs.append(kwargs.get("env"))
+            if cmd[-1] == "-4002":
+                raise subprocess.CalledProcessError(1, list(cmd), stderr="kill: (-4002) - No such process\n")
+            if cmd[-1] == "-4003":
+                raise subprocess.CalledProcessError(1, list(cmd), stderr="sudo: a password is required\n")
+            return ""
+
+        with (
+            mock.patch.dict(os.environ, {"LC_ALL": "fr_FR.UTF-8", "LC_MESSAGES": "fr_FR.UTF-8", "LANG": "fr_FR.UTF-8", "LANGUAGE": "fr"}),
+            mock.patch.object(driver, "capture", side_effect=fake_capture),
+        ):
+            self.assertIsNone(driver._sudo_kill("KILL", "-4002"))
+            auth_err = driver._sudo_kill("KILL", "-4003")
+
+        self.assertIsNotNone(auth_err)
+        self.assertIn("process-group cleanup error", auth_err)
+        self.assertEqual(len(seen_envs), 2)
+        for env in seen_envs:
+            self.assertIsInstance(env, dict)
+            self.assertEqual(env.get("LC_ALL"), "C")
+            self.assertEqual(env.get("LANG"), "C")
+            self.assertEqual(env.get("LANGUAGE"), "C")
+            self.assertNotIn("LC_MESSAGES", env)
 
     def test_restore_masks_signals_so_sigint_cannot_leave_sigterm_unrestored(self):
         # C-005: SIGINT arriving between restoring SIGINT and SIGTERM must not interrupt

@@ -356,8 +356,17 @@ def check_prerequisites(system, machine, which, *, arch=None, toolchain_prefix=N
     return host_arch
 
 
-def capture(*command, env=None, cwd=None, timeout=None):
-    return subprocess.run(command, env=env, cwd=cwd, timeout=timeout, check=True, capture_output=True, text=True).stdout.strip()
+def capture(*command, env=None, cwd=None, timeout=None, start_new_session=False):
+    return subprocess.run(
+        command,
+        env=env,
+        cwd=cwd,
+        timeout=timeout,
+        start_new_session=start_new_session,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
 
 def sha256_file(path):
@@ -665,9 +674,24 @@ def collect_owned_processes(
     return live_descendants, live_descendant_pgids, unscoped_live_descendants, root_alive, owned_pgids, owned_sids
 
 
+def _c_locale_env():
+    env = {key: value for key, value in os.environ.items() if not key.startswith("LC_")}
+    env.update({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
+    return env
+
+
 def _chown_directory(directory):
     try:
-        capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory), timeout=CLEANUP_CMD_TIMEOUT_S)
+        capture(
+            "sudo",
+            "-n",
+            "chown",
+            "-R",
+            f"{os.getuid()}:{os.getgid()}",
+            str(directory),
+            timeout=CLEANUP_CMD_TIMEOUT_S,
+            start_new_session=True,
+        )
         return None
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
         return f"cleanup error: {error}"
@@ -685,7 +709,17 @@ def _is_esrch_error(error):
 
 def _sudo_kill(sig_name, target):
     try:
-        capture("sudo", "-n", "kill", f"-{sig_name}", "--", target, timeout=CLEANUP_CMD_TIMEOUT_S)
+        capture(
+            "sudo",
+            "-n",
+            "kill",
+            f"-{sig_name}",
+            "--",
+            target,
+            env=_c_locale_env(),
+            timeout=CLEANUP_CMD_TIMEOUT_S,
+            start_new_session=True,
+        )
         return None
     except subprocess.CalledProcessError as error:
         if _is_esrch_error(error):
@@ -736,12 +770,21 @@ def _terminate_privileged_tree(proc):
     tracked_pgids = {root_pid} - exclude_pgids
     tracked_sids = {root_pid} - exclude_sids
     observed_descendant_pids = set()
+    ownership_anchored = False
     root_killed = False
     deadline = time.monotonic() + PRIVILEGED_TEARDOWN_TIMEOUT_S
 
     while True:
         try:
-            ps_output = capture("sudo", "-n", "ps", "-eo", "pid=,ppid=,pgid=,sid=,stat=", timeout=CLEANUP_CMD_TIMEOUT_S)
+            ps_output = capture(
+                "sudo",
+                "-n",
+                "ps",
+                "-eo",
+                "pid=,ppid=,pgid=,sid=,stat=",
+                timeout=CLEANUP_CMD_TIMEOUT_S,
+                start_new_session=True,
+            )
             rows = parse_process_table(ps_output)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as error:
             base_error = f"process-group cleanup error: failed to inspect privileged descendants: {error}"
@@ -781,10 +824,22 @@ def _terminate_privileged_tree(proc):
                 return _best_effort_kill_recovery(base_error, root_target)
             return base_error
 
-        if root_killed and not live_descendants and not root_alive:
+        if root_killed and ownership_anchored and not live_descendants and not root_alive:
             return None
 
+        descendant_targets = [f"-{pgid}" for pgid in live_descendant_pgids] + [
+            str(pid) for pid in unscoped_live_descendants
+        ]
+
         if not root_killed:
+            if not root_alive and not ownership_anchored:
+                # First inspection already saw sudo dead/zombie, so any Defaults use_pty
+                # child session would have been reparented before we could observe it.
+                # Clean verified targets best-effort, but fail closed and withhold chown.
+                base_error = (
+                    "process-group cleanup error: sudo root process exited before privileged descendants could be verified"
+                )
+                return _best_effort_kill_recovery(base_error, root_target, extra_targets=descendant_targets)
             # Confirm live members of sudo's own process group entered stopped
             # state (T/t) before relying on membership and sending SIGKILL to
             # -root_pid (closes early Defaults use_pty setsid() startup race).
@@ -794,33 +849,33 @@ def _terminate_privileged_tree(proc):
                 if pid in rows and rows[pid][1] == root_pid and rows[pid][3][:1] not in ("T", "t")
             ]
             if unstopped_root_group:
-                extra_targets = [f"-{pgid}" for pgid in live_descendant_pgids] + [
-                    str(pid) for pid in unscoped_live_descendants
-                ]
                 if time.monotonic() >= deadline:
                     base_error = (
                         f"process-group cleanup error: root process group did not stop before kill: {sorted(unstopped_root_group)}"
                     )
-                    return _best_effort_kill_recovery(base_error, root_target, extra_targets=extra_targets)
+                    return _best_effort_kill_recovery(base_error, root_target, extra_targets=descendant_targets)
                 retry_stop_error = _sudo_kill("STOP", root_target)
                 if retry_stop_error is not None:
-                    return _best_effort_kill_recovery(retry_stop_error, root_target, extra_targets=extra_targets)
+                    return _best_effort_kill_recovery(retry_stop_error, root_target, extra_targets=descendant_targets)
                 time.sleep(min(PRIVILEGED_TEARDOWN_POLL_S, max(0.0, deadline - time.monotonic())))
                 continue
+            ownership_anchored = True
 
         if root_killed and time.monotonic() >= deadline:
             remaining = list(live_descendants) + ([root_pid] if root_alive else [])
             return f"process-group cleanup error: privileged descendants still alive after kill: {sorted(remaining)}"
 
-        descendant_targets = [f"-{pgid}" for pgid in live_descendant_pgids] + [
-            str(pid) for pid in unscoped_live_descendants
-        ]
+        target_errors = []
         for target in descendant_targets:
             kill_error = _sudo_kill("KILL", target)
             if kill_error is not None:
-                if not root_killed:
-                    return _best_effort_kill_recovery(kill_error, root_target)
-                return kill_error
+                target_errors.append(kill_error)
+        if target_errors:
+            first_and_rest = "; ".join(target_errors)
+            if not root_killed:
+                return _best_effort_kill_recovery(first_and_rest, root_target)
+            return first_and_rest
+
         kill_error = _sudo_kill("KILL", root_target)
         if kill_error is not None:
             return _best_effort_kill_recovery(kill_error, root_target)
