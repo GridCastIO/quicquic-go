@@ -57,13 +57,13 @@ The shared contracts are already published at default-branch plan commit `24cd8a
 | ARM slice | State/disposition | End-to-end outcome | Blocked by | Temporary seam removed |
 | --- | --- | --- | --- | --- |
 | A0 | Complete ([PR #1616](https://github.com/GridCastIO/quicquic-go/pull/1616), [receipt](../audits/2026-11-30-linux-arm64-a0-venue-receipt.md)) | Prepared native venue/toolchain identities and prerequisite receipt | None | None |
-| E1 | New; frontier | Native ARM64 endpoint fixture and exact build/case accounting | A0 | None |
+| E1 | Complete ([PR #1617](https://github.com/GridCastIO/quicquic-go/pull/1617)) | Native ARM64 endpoint fixture and exact build/case accounting | A0 | None |
 | P1 | Complete ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)) | Native Linux ARM64 peer image/profile and ordinary controls | Shared P1 #1488 | None |
 | C1 | Complete ([PR #1618](https://github.com/GridCastIO/quicquic-go/pull/1618)) | Linux ARM64 profile/identity/placement through shared measurement consumers | A0, shared C2 #1491, C4 #1493 | None |
-| Q1 | New; blocked | Concrete approved ARM64 execution protocol | E1, P1, C1, shared P2 #1489 | None |
+| Q1 | New; frontier | Concrete approved ARM64 execution protocol | E1, P1, C1, shared P2 #1489 | None |
 | Q2 | New; blocked | Native qualification and complete support decision | Q1 | None |
 
-A0 ([PR #1616](https://github.com/GridCastIO/quicquic-go/pull/1616), [receipt](../audits/2026-11-30-linux-arm64-a0-venue-receipt.md)), ARM P1 ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)), and ARM C1 ([PR #1618](https://github.com/GridCastIO/quicquic-go/pull/1618)) are complete. E1 remains on the ARM frontier. Q1 remains blocked on E1 (P1, C1, and shared ingress P2 #1489 are complete); Q2 remains blocked on Q1. These are consumed interfaces/authority, not file-order dependencies. None waits for macOS public activation. No integration branch is needed.
+A0 ([PR #1616](https://github.com/GridCastIO/quicquic-go/pull/1616), [receipt](../audits/2026-11-30-linux-arm64-a0-venue-receipt.md)), E1 ([PR #1617](https://github.com/GridCastIO/quicquic-go/pull/1617)), ARM P1 ([PR #1613](https://github.com/GridCastIO/quicquic-go/pull/1613)), and ARM C1 ([PR #1618](https://github.com/GridCastIO/quicquic-go/pull/1618)) are complete. Q1 is now on the ARM frontier (E1, P1, C1, and shared ingress P2 #1489 are complete); Q2 remains blocked on Q1. These are consumed interfaces/authority, not file-order dependencies. None waits for macOS public activation. No integration branch is needed.
 
 For shared ingress, the independent peer receive callback must bind each fresh offer nonce/sequence to its actual ingress path in both roles, with both paths live/active during the bounded phase. A Go receive trace is supporting counter evidence only: echoes returning over two paths cannot turn one-path offer ingress into a pass. The existing one-path negative covers that distinction. Five shared fixture cases and role wiring remain readiness evidence; the first planned live ARM aggregate observation belongs to Q2, an explicit untraced live-integration effect until then.
 
