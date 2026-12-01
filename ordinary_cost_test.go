@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/testdata"
 
 	"github.com/stretchr/testify/require"
@@ -566,7 +567,6 @@ type ordinaryCostServer struct {
 	writeErrors uint64
 	conns       []*ordinaryCostServerConn
 	workers     sync.WaitGroup
-	gso         atomic.Bool
 }
 
 type ordinaryCostServerConn struct {
@@ -721,13 +721,15 @@ func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostSer
 	return ordinaryCostRunServerWithGrant(t, spec, ordinaryCostGrant, ordinaryCostHost.grantSeam)
 }
 
-func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, controller string) []ordinaryCostServerConnResult {
+func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, controller string) ([]ordinaryCostServerConnResult, bool) {
 	t.Helper()
 	// Copy entries under the lock and release it before any fatal assertions so
 	// deferred s.workers.Wait() cannot deadlock against a finishing worker calling s.record.
 	s.mutex.Lock()
 	entries := append([]*ordinaryCostServerConn(nil), s.conns...)
 	s.mutex.Unlock()
+	require.NotEmpty(t, entries, "no connection reached the server")
+	gsoCapable := len(entries) > 0
 	results := make([]ordinaryCostServerConnResult, 0, len(entries))
 	for _, entry := range entries {
 		require.Equal(t, controller, entry.conn.CongestionControlV1())
@@ -736,6 +738,9 @@ func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, control
 		label, _ := entry.label.Load().(string)
 		negotiated, err := entry.conn.MultipathNegotiatedV1()
 		require.NoError(t, err)
+		if !entry.conn.ConnectionState().GSO {
+			gsoCapable = false
+		}
 		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
 		results = append(results, ordinaryCostServerConnResult{
 			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
@@ -743,8 +748,7 @@ func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, control
 			CloseCause: cause, TimeoutClose: timedOut,
 		})
 	}
-	require.NotEmpty(t, entries, "no connection reached the server")
-	return results
+	return results, gsoCapable
 }
 
 func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant func(*Transport) error, grantSeam string) *ordinaryCostServerResult {
@@ -784,7 +788,6 @@ func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant f
 				return
 			}
 			entry := &ordinaryCostServerConn{conn: conn}
-			s.gso.Store(conn.ConnectionState().GSO)
 			s.mutex.Lock()
 			s.conns = append(s.conns, entry)
 			s.mutex.Unlock()
@@ -820,8 +823,7 @@ func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant f
 	result.HeapInuseEnd = ordinaryCostHeapInuse()
 
 	// The client holds its connections past the end, so any close seen here is the run's.
-	result.Connections = ordinaryCostCollectServerConns(t, s, spec.controller())
-	result.GSOCapable = s.gso.Load()
+	result.Connections, result.GSOCapable = ordinaryCostCollectServerConns(t, s, spec.controller())
 
 	time.Sleep(ordinaryCostDrain)
 	require.NoError(t, closeListener())
@@ -996,6 +998,45 @@ func ordinaryCostFlood(t testing.TB, line ordinaryCostTimeline, address *net.UDP
 	}
 }
 
+func ordinaryCostCollectClientFlows(
+	t testing.TB,
+	flows []*ordinaryCostFlow,
+	samples [][]uint64,
+	multipathConn *Conn,
+	paths []*Path,
+) ([]*ordinaryCostFlowResult, uint64) {
+	t.Helper()
+	require.Len(t, samples, len(flows))
+	results := make([]*ordinaryCostFlowResult, 0, len(flows))
+	var delivered uint64
+	for i, flow := range flows {
+		series := ordinaryCostSeries(samples[i])
+		var useful uint64
+		for _, bytes := range series {
+			useful += bytes
+		}
+		cause, timedOut := ordinaryCostCloseCause(flow.conn)
+		negotiated, err := flow.conn.MultipathNegotiatedV1()
+		require.NoError(t, err)
+		flow.result = &ordinaryCostFlowResult{
+			Label: flow.label, Series: series, UsefulBytes: useful,
+			Drops: flow.conn.DatagramReceiveDropsV1(), Unprocessed: flow.conn.UnprocessedPacketDropsV1(),
+			CloseCause: cause, TimeoutClose: timedOut,
+			Negotiated: negotiated,
+		}
+		if multipathConn != nil && flow.conn == multipathConn {
+			for _, path := range paths {
+				state, err := path.StateV1()
+				require.NoError(t, err)
+				flow.result.Paths = append(flow.result.Paths, state.Lifecycle)
+			}
+		}
+		results = append(results, flow.result)
+		delivered += useful
+	}
+	return results, delivered
+}
+
 func ordinaryCostRunClient(t testing.TB, spec ordinaryCostSpec) *ordinaryCostClientResult {
 	t.Helper()
 	require.NoError(t, spec.validateFor(ordinaryCostHost))
@@ -1107,33 +1148,9 @@ func ordinaryCostRunClient(t testing.TB, spec ordinaryCostSpec) *ordinaryCostCli
 		WindowRusage: ordinaryCostWindowRusage{Start: usageStart, End: usageEnd, Delta: usageEnd.since(usageStart)},
 	}
 	result.SelfCPU = ordinaryCostCPUMetric(result.WindowRusage)
-	var delivered uint64
-
 	// Stay connected through the server's end-of-run reading, then close.
-	for i, flow := range flows {
-		series := ordinaryCostSeries(samples[i])
-		var useful uint64
-		for _, bytes := range series {
-			useful += bytes
-		}
-		cause, timedOut := ordinaryCostCloseCause(flow.conn)
-		flow.result = &ordinaryCostFlowResult{
-			Label: flow.label, Series: series, UsefulBytes: useful,
-			Drops: flow.conn.DatagramReceiveDropsV1(), Unprocessed: flow.conn.UnprocessedPacketDropsV1(),
-			CloseCause: cause, TimeoutClose: timedOut,
-		}
-		result.Flows = append(result.Flows, flow.result)
-		delivered += useful
-		if flow.conn == multipathConn {
-			flow.result.Negotiated, err = flow.conn.MultipathNegotiatedV1()
-			require.NoError(t, err)
-			for _, path := range paths {
-				state, err := path.StateV1()
-				require.NoError(t, err)
-				flow.result.Paths = append(flow.result.Paths, state.Lifecycle)
-			}
-		}
-	}
+	var delivered uint64
+	result.Flows, delivered = ordinaryCostCollectClientFlows(t, flows, samples, multipathConn, paths)
 	result.UsefulBytes = ordinaryCostObserved(delivered, "bytes", ordinaryCostUsefulSource)
 	time.Sleep(ordinaryCostDrain)
 	for _, flow := range flows {
@@ -1455,6 +1472,8 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		require.Empty(t, flow.CloseCause)
 		delivered += flow.UsefulBytes
 		if flow.Label == ordinaryCostOrdinary {
+			require.False(t, flow.Negotiated)
+			require.Empty(t, flow.Paths)
 			require.NotZero(t, flow.Control.Count)
 			continue
 		}
@@ -1462,6 +1481,9 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		if granted {
 			require.True(t, flow.Negotiated)
 			require.Equal(t, []string{"live", "live"}, flow.Paths)
+		} else {
+			require.False(t, flow.Negotiated)
+			require.Empty(t, flow.Paths)
 		}
 	}
 	require.Equal(t, delivered, *client.UsefulBytes.Value)
@@ -1616,7 +1638,7 @@ func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
 	go func() {
 		defer close(done)
 		defer s.workers.Wait()
-		ordinaryCostCollectServerConns(capTB, s, "bbrv3")
+		_, _ = ordinaryCostCollectServerConns(capTB, s, "bbrv3")
 	}()
 
 	select {
@@ -1629,5 +1651,411 @@ func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("server teardown deadlocked waiting for worker to record after fatal assertion")
+	}
+}
+
+type ordinaryCostGSORawConn struct {
+	*basicConn
+	gso bool
+}
+
+func (c *ordinaryCostGSORawConn) capabilities() connCapabilities {
+	return connCapabilities{DF: true, GSO: c.gso}
+}
+
+func (c *ordinaryCostGSORawConn) WritePacket(b []byte, addr net.Addr, oob []byte, gso uint16, ecn protocol.ECN) (int, error) {
+	if gso != 0 {
+		total := 0
+		for len(b) > 0 {
+			n := min(len(b), int(gso))
+			if _, err := c.basicConn.WritePacket(b[:n], addr, oob, 0, protocol.ECNUnsupported); err != nil {
+				return total, err
+			}
+			total += n
+			b = b[n:]
+		}
+		return total, nil
+	}
+	return c.basicConn.WritePacket(b, addr, oob, 0, ecn)
+}
+
+func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) ([]*Conn, func()) {
+	t.Helper()
+	serverUDP := newUDPConnLocalhost(t)
+	raw := &ordinaryCostGSORawConn{
+		basicConn: &basicConn{PacketConn: serverUDP, supportsDF: true},
+		gso:       gso,
+	}
+	serverTr := &Transport{Conn: raw, ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = serverTr.Close() })
+	ln, err := serverTr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, false, "reno"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	clientUDP := newUDPConnLocalhost(t)
+	clientTr := &Transport{Conn: clientUDP, ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = clientTr.Close() })
+
+	var aborted atomic.Bool
+	abortIO := func() {
+		aborted.Store(true)
+		_ = ln.Close()
+		_ = clientUDP.Close()
+		_ = serverUDP.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	var acceptWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		acceptWG.Wait()
+	})
+
+	type acceptResult struct {
+		conn *Conn
+		err  error
+	}
+	serverConns := make([]*Conn, 0, count)
+	for range count {
+		accepted := make(chan acceptResult, 1)
+		acceptWG.Add(1)
+		go func() {
+			defer acceptWG.Done()
+			conn, acceptErr := ln.Accept(ctx)
+			accepted <- acceptResult{conn: conn, err: acceptErr}
+		}()
+		clientConn, err := clientTr.Dial(ctx, ln.Addr(), ordinaryCostClientTLS(), ordinaryCostConfig(t, false, "reno"))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if !aborted.Load() {
+				_ = clientConn.CloseWithError(0, "done")
+			}
+		})
+		res := <-accepted
+		require.NoError(t, res.err)
+		serverConn := res.conn
+		t.Cleanup(func() {
+			if !aborted.Load() {
+				_ = serverConn.CloseWithError(0, "done")
+			}
+		})
+		serverConns = append(serverConns, serverConn)
+	}
+	return serverConns, abortIO
+}
+
+func ordinaryCostLatchGSOFallback(t *testing.T, conn *Conn) {
+	t.Helper()
+	sc, ok := conn.emission.activeConn().(*sconn)
+	require.True(t, ok, "expected *sconn emission path")
+	sc.gotGSOError.Store(true)
+}
+
+func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
+	t.Run("both_true", func(t *testing.T) {
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
+		require.True(t, conns[0].ConnectionState().GSO)
+		require.True(t, conns[1].ConnectionState().GSO)
+		s := &ordinaryCostServer{
+			histograms: map[string]*ordinaryCostHistogram{},
+			conns: []*ordinaryCostServerConn{
+				{conn: conns[0]},
+				{conn: conns[1]},
+			},
+		}
+		gotConns, gsoCapable := ordinaryCostCollectServerConns(t, s, "reno")
+		require.Len(t, gotConns, 2)
+		require.True(t, gsoCapable)
+	})
+
+	t.Run("earlier_falls_back_later_true", func(t *testing.T) {
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
+		require.True(t, conns[0].ConnectionState().GSO)
+		require.True(t, conns[1].ConnectionState().GSO)
+		ordinaryCostLatchGSOFallback(t, conns[0])
+		require.False(t, conns[0].ConnectionState().GSO)
+		require.True(t, conns[1].ConnectionState().GSO)
+		s := &ordinaryCostServer{
+			histograms: map[string]*ordinaryCostHistogram{},
+			conns: []*ordinaryCostServerConn{
+				{conn: conns[0]},
+				{conn: conns[1]},
+			},
+		}
+		gotConns, gsoCapable := ordinaryCostCollectServerConns(t, s, "reno")
+		require.Len(t, gotConns, 2)
+		require.False(t, gsoCapable)
+	})
+
+	t.Run("later_falls_back_earlier_true", func(t *testing.T) {
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
+		ordinaryCostLatchGSOFallback(t, conns[1])
+		require.True(t, conns[0].ConnectionState().GSO)
+		require.False(t, conns[1].ConnectionState().GSO)
+		s := &ordinaryCostServer{
+			histograms: map[string]*ordinaryCostHistogram{},
+			conns: []*ordinaryCostServerConn{
+				{conn: conns[0]},
+				{conn: conns[1]},
+			},
+		}
+		gotConns, gsoCapable := ordinaryCostCollectServerConns(t, s, "reno")
+		require.Len(t, gotConns, 2)
+		require.False(t, gsoCapable)
+	})
+
+	t.Run("both_false", func(t *testing.T) {
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, false)
+		require.False(t, conns[0].ConnectionState().GSO)
+		require.False(t, conns[1].ConnectionState().GSO)
+		s := &ordinaryCostServer{
+			histograms: map[string]*ordinaryCostHistogram{},
+			conns: []*ordinaryCostServerConn{
+				{conn: conns[0]},
+				{conn: conns[1]},
+			},
+		}
+		gotConns, gsoCapable := ordinaryCostCollectServerConns(t, s, "reno")
+		require.Len(t, gotConns, 2)
+		require.False(t, gsoCapable)
+	})
+
+	t.Run("earlier_falls_back_and_closes_early", func(t *testing.T) {
+		closeErr := make(chan error, 1)
+		closePending := false
+		// Register before ordinaryCostAcceptServerConns so LIFO cleanup releases
+		// underlying sockets/transports first before joining any in-flight close goroutine.
+		t.Cleanup(func() {
+			if closePending {
+				<-closeErr
+			}
+		})
+		conns, abortIO := ordinaryCostAcceptServerConns(t, 2, true)
+		ordinaryCostLatchGSOFallback(t, conns[0])
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		closePending = true
+		go func() {
+			closeErr <- conns[0].CloseWithError(0, "early")
+		}()
+		select {
+		case err := <-closeErr:
+			closePending = false
+			require.NoError(t, err)
+		case <-timer.C:
+			abortIO()
+			t.Fatal("earlier connection did not close promptly")
+		}
+		require.False(t, conns[0].ConnectionState().GSO)
+		require.True(t, conns[1].ConnectionState().GSO)
+		s := &ordinaryCostServer{
+			histograms: map[string]*ordinaryCostHistogram{},
+			conns: []*ordinaryCostServerConn{
+				{conn: conns[0]},
+				{conn: conns[1]},
+			},
+		}
+		gotConns, gsoCapable := ordinaryCostCollectServerConns(t, s, "reno")
+		require.Len(t, gotConns, 2)
+		require.NotEmpty(t, gotConns[0].CloseCause)
+		require.Empty(t, gotConns[1].CloseCause)
+		require.False(t, gsoCapable)
+	})
+
+	t.Run("empty_conns_fails_and_false", func(t *testing.T) {
+		s := &ordinaryCostServer{histograms: map[string]*ordinaryCostHistogram{}}
+		capTB := &ordinaryCostCaptureTB{TB: t, failedCh: make(chan struct{})}
+		returned := false
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = ordinaryCostCollectServerConns(capTB, s, "reno")
+			returned = true
+		}()
+		select {
+		case <-capTB.failedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("empty connection list assertion did not fail promptly")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("empty connection list check did not finish promptly")
+		}
+		require.False(t, returned, "empty connection collection must halt before returning a GSO result")
+		capTB.mu.Lock()
+		require.NotEmpty(t, capTB.errors)
+		require.Contains(t, capTB.errors[0], "no connection reached the server")
+		capTB.mu.Unlock()
+	})
+}
+
+func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
+	t.Run("ordinary_flow_false_no_paths", func(t *testing.T) {
+		serverTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+		t.Cleanup(func() { _ = serverTr.Close() })
+		ln, err := serverTr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, false, "reno"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var acceptWG sync.WaitGroup
+		t.Cleanup(func() {
+			cancel()
+			_ = ln.Close()
+			acceptWG.Wait()
+		})
+		type acceptResult struct {
+			conn *Conn
+			err  error
+		}
+		accepted := make(chan acceptResult, 1)
+		acceptWG.Add(1)
+		go func() {
+			defer acceptWG.Done()
+			conn, acceptErr := ln.Accept(ctx)
+			accepted <- acceptResult{conn: conn, err: acceptErr}
+		}()
+
+		clientTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+		t.Cleanup(func() { _ = clientTr.Close() })
+		clientAddr, ok := ln.Addr().(*net.UDPAddr)
+		require.True(t, ok)
+		clientConn := ordinaryCostDial(t, clientTr, clientAddr, false, "reno")
+		t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
+		res := <-accepted
+		require.NoError(t, res.err)
+		t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
+
+		flow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: clientConn}
+		results, delivered := ordinaryCostCollectClientFlows(t, []*ordinaryCostFlow{flow}, [][]uint64{{10, 25}}, nil, nil)
+		require.Len(t, results, 1)
+		require.Same(t, flow.result, results[0])
+		require.Equal(t, uint64(15), delivered)
+		require.Equal(t, uint64(15), results[0].UsefulBytes)
+		require.False(t, results[0].Negotiated)
+		require.Nil(t, results[0].Paths)
+	})
+
+	t.Run("non_multipath_conn_explicitly_queried_true", func(t *testing.T) {
+		surface := newMultipathSurface()
+		surface.mode.Store(multipathNegotiated)
+		conn := &Conn{
+			ctx:           context.Background(),
+			datagramQueue: &datagramQueue{},
+			pathSurface:   surface,
+		}
+		flow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: conn}
+		// Pass a distinct non-nil multipathConn and non-empty paths so any leakage of
+		// Paths enumeration onto non-multipathConn flows would invoke Path.StateV1 and fail.
+		otherMPConn := &Conn{}
+		results, delivered := ordinaryCostCollectClientFlows(t, []*ordinaryCostFlow{flow}, [][]uint64{{0, 42}}, otherMPConn, []*Path{{}})
+		require.Len(t, results, 1)
+		require.Equal(t, uint64(42), delivered)
+		require.True(t, results[0].Negotiated, "non-multipathConn flow must populate Negotiated from MultipathNegotiatedV1()")
+		require.Nil(t, results[0].Paths, "Paths enumeration must remain scoped to multipathConn")
+	})
+
+	t.Run("non_multipath_conn_error_propagated", func(t *testing.T) {
+		conn := &Conn{
+			ctx:           context.Background(),
+			datagramQueue: &datagramQueue{},
+			pathSurface:   newMultipathSurface(),
+		}
+		flow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: conn}
+		capTB := &ordinaryCostCaptureTB{TB: t, failedCh: make(chan struct{})}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = ordinaryCostCollectClientFlows(capTB, []*ordinaryCostFlow{flow}, [][]uint64{{0, 10}}, nil, nil)
+		}()
+		select {
+		case <-capTB.failedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("MultipathNegotiatedV1 query error on non-multipathConn flow did not fail promptly")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("client flow collection goroutine did not exit after failure")
+		}
+		capTB.mu.Lock()
+		require.NotEmpty(t, capTB.errors)
+		require.Contains(t, capTB.errors[0], ErrMultipathHandshakeIncompleteV1.Error())
+		capTB.mu.Unlock()
+	})
+
+	if ordinaryCostHost.negotiatedMultipath {
+		t.Run("mixed_ordinary_and_negotiated_multipath_flows", func(t *testing.T) {
+			serverTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
+			ln, err := serverTr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, true, "reno"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var acceptWG sync.WaitGroup
+			t.Cleanup(func() {
+				cancel()
+				_ = ln.Close()
+				acceptWG.Wait()
+			})
+			type acceptResult struct {
+				conn *Conn
+				err  error
+			}
+			accepted := make(chan acceptResult, 2)
+			acceptWG.Add(1)
+			go func() {
+				defer acceptWG.Done()
+				for range 2 {
+					conn, acceptErr := ln.Accept(ctx)
+					accepted <- acceptResult{conn: conn, err: acceptErr}
+					if acceptErr != nil {
+						return
+					}
+				}
+			}()
+
+			serverAddr, ok := ln.Addr().(*net.UDPAddr)
+			require.True(t, ok)
+
+			ordinaryTr := ordinaryCostTransport(t, "127.0.0.1:0", false)
+			ordinaryConn := ordinaryCostDial(t, ordinaryTr, serverAddr, false, "reno")
+			t.Cleanup(func() { _ = ordinaryConn.CloseWithError(0, "done") })
+			ordinaryAccepted := <-accepted
+			require.NoError(t, ordinaryAccepted.err)
+			ordinaryServerConn := ordinaryAccepted.conn
+			t.Cleanup(func() { _ = ordinaryServerConn.CloseWithError(0, "done") })
+
+			mpTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
+			mpConn := ordinaryCostDial(t, mpTr, serverAddr, true, "reno")
+			t.Cleanup(func() { _ = mpConn.CloseWithError(0, "done") })
+			multipathAccepted := <-accepted
+			require.NoError(t, multipathAccepted.err)
+			mpServerConn := multipathAccepted.conn
+			t.Cleanup(func() { _ = mpServerConn.CloseWithError(0, "done") })
+
+			secondTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
+			_, err = mpConn.OpenPathV1(ctx, secondTr, serverAddr)
+			require.NoError(t, err)
+			paths := mpConn.PathsV1()
+
+			ordinaryFlow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: ordinaryConn}
+			mpFlow := &ordinaryCostFlow{label: ordinaryCostBackground, conn: mpConn}
+			results, delivered := ordinaryCostCollectClientFlows(
+				t,
+				[]*ordinaryCostFlow{ordinaryFlow, mpFlow},
+				[][]uint64{{5, 20}, {10, 40}},
+				mpConn,
+				paths,
+			)
+			require.Len(t, results, 2)
+			require.Equal(t, uint64(45), delivered)
+			require.False(t, results[0].Negotiated)
+			require.Nil(t, results[0].Paths)
+			require.True(t, results[1].Negotiated)
+			require.Equal(t, []string{"live", "live"}, results[1].Paths)
+		})
 	}
 }
