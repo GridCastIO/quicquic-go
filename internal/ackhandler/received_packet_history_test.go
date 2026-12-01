@@ -125,6 +125,8 @@ func TestReceivedPacketHistoryDuplicateDetectionAfterEviction(t *testing.T) {
 	require.Equal(t, protocol.InvalidPacketNumber, hist.HighestMissingUpTo(1))
 	require.Equal(t, protocol.PacketNumber(2), hist.HighestMissingUpTo(2))
 	require.False(t, hist.IsPotentiallyDuplicate(2))
+	require.True(t, hist.ReceivedPacket(2))
+	require.False(t, hist.ReceivedPacket(2))
 	require.False(t, hist.IsPotentiallyDuplicate(3))
 	require.True(t, hist.ReceivedPacket(3))
 	require.False(t, hist.ReceivedPacket(3))
