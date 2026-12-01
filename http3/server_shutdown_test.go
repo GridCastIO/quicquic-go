@@ -2060,8 +2060,16 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 }
 
 func TestServerOptInShutdownCloseInitiation(t *testing.T) {
-	for _, ordering := range []string{"escalation_first", "drained_close_first"} {
-		t.Run(ordering, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		drainedFirst bool
+		cancelParent bool
+	}{
+		{name: "escalation_first"},
+		{name: "drained_close_first", drainedFirst: true},
+		{name: "escalation_first_with_canceled_connection_parent", cancelParent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			awaitSignal := func(signal <-chan struct{}, event string) {
 				t.Helper()
 				select {
@@ -2070,7 +2078,17 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 					t.Fatalf("timed out waiting for %s", event)
 				}
 			}
-			client, server := newConnPair(t)
+			var opts []connPairOpt
+			var cancelParent context.CancelFunc
+			if tc.cancelParent {
+				var parent context.Context
+				parent, cancelParent = context.WithCancel(t.Context())
+				defer cancelParent()
+				opts = append(opts, withServerConnContext(func(context.Context, *quic.ClientInfo) (context.Context, error) {
+					return parent, nil
+				}))
+			}
+			client, server := newConnPair(t, opts...)
 			acceptPaused, allowAccept := make(chan struct{}), make(chan struct{})
 			authorized, allowClose := make(chan struct{}), make(chan struct{})
 			workerDone := make(chan struct{})
@@ -2106,22 +2124,29 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 			awaitSignal(acceptPaused, "accept loop after GOAWAY")
 			awaitSignal(authorized, "drain authorization")
 
-			req, err := client.OpenStream()
-			require.NoError(t, err)
-			acked := make(chan error, 1)
-			streamack.NotifyTerminalAck(req, func(err error) { acked <- err })
-			_, err = req.Write([]byte("queued"))
-			require.NoError(t, err)
-			require.NoError(t, req.Close())
-			require.NoError(t, waitServerResult(t, acked))
-			if ordering == "escalation_first" {
+			if tc.cancelParent {
+				cancelParent()
+				awaitSignal(server.Context().Done(), "connection context cancellation")
+			} else {
+				req, err := client.OpenStream()
+				require.NoError(t, err)
+				acked := make(chan error, 1)
+				streamack.NotifyTerminalAck(req, func(err error) { acked <- err })
+				_, err = req.Write([]byte("queued"))
+				require.NoError(t, err)
+				require.NoError(t, req.Close())
+				require.NoError(t, waitServerResult(t, acked))
+			}
+			if !tc.drainedFirst {
 				cancel()
 				awaitSignal(s.closeCtx.Done(), "server escalation")
-				require.NoError(t, server.Context().Err(), "connection must still be open at escalation")
+				if !tc.cancelParent {
+					require.NoError(t, server.Context().Err(), "connection must still be open at escalation")
+				}
 			}
 			releaseClose()
 			awaitSignal(workerDone, "drain worker completion")
-			if ordering == "drained_close_first" {
+			if tc.drainedFirst {
 				requireRemoteH3NoError(t, client)
 				cancel()
 				awaitSignal(s.closeCtx.Done(), "server escalation")
@@ -2130,7 +2155,7 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 			shutdownErr, serveErr := waitServerResult(t, shutdown), waitServerResult(t, served)
 			requireRemoteH3NoError(t, client)
 			require.ErrorIs(t, shutdownErr, context.Canceled)
-			if ordering == "escalation_first" {
+			if !tc.drainedFirst {
 				require.ErrorIs(t, serveErr, http.ErrServerClosed)
 			} else {
 				require.NoError(t, serveErr)

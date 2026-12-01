@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
@@ -810,10 +809,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	}
 
 	var wg sync.WaitGroup
+	var uniAcceptErr error
 	wg.Go(func() {
 		for {
 			str, err := conn.AcceptUniStream(context.Background())
 			if err != nil {
+				uniAcceptErr = err
 				return
 			}
 			go hconn.HandleUnidirectionalStream(str)
@@ -823,12 +824,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	// Server.seal cancels closeCtx under the same mutex. The worker enters
 	// this operation only after drain authorization. Leave timer cleanup and
 	// the blocking QUIC close outside the server lock.
-	var drainedCloseStarted atomic.Bool
+	var drainedCloseStarted bool
 	startShutdownClose := func(drained bool) bool {
 		s.mutex.Lock()
-		start := !drainedCloseStarted.Load() && (!drained || s.closeCtx.Err() == nil)
+		start := !drainedCloseStarted && (!drained || s.closeCtx.Err() == nil)
 		if start && drained {
-			drainedCloseStarted.Store(true)
+			drainedCloseStarted = true
 		}
 		s.mutex.Unlock()
 		if start {
@@ -843,22 +844,22 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		}
 		return fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
 	}
-	closeForEscalation := func() error {
+	var handleErr error
+	var useTerminalAcceptError bool
+	closeForEscalation := func() {
 		if !closeDrained {
 			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-			return http.ErrServerClosed
+		} else if !startShutdownClose(false) {
+			// The drain worker initiated the close. The background accept
+			// loop gets QUIC's terminal error even if a caller supplied a
+			// connection context that canceled before QUIC closed.
+			useTerminalAcceptError = true
+			return
 		}
-		if startShutdownClose(false) {
-			return http.ErrServerClosed
-		}
-		// The worker has already started closing this connection. Wait for
-		// QUIC's terminal reason before classifying the serving result.
-		<-conn.Context().Done()
-		return acceptFailure(context.Cause(conn.Context()))
+		handleErr = http.ErrServerClosed
 	}
 
 	var nextStreamID quic.StreamID
-	var handleErr error
 	var inGracefulShutdown bool
 	// Process all requests immediately.
 	// It's the client's responsibility to decide which requests are eligible for 0-RTT.
@@ -874,18 +875,19 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		} else {
 			str, err = conn.AcceptStream(ctx)
 		}
+		if closeDrained && (err == nil || err == context.Canceled) && s.closeCtx.Err() != nil {
+			closeForEscalation()
+			break
+		}
 		if err != nil {
 			// the underlying connection was closed (by either side)
 			if conn.Context().Err() != nil {
-				if closeDrained && err == context.Canceled && drainedCloseStarted.Load() {
-					err = context.Cause(conn.Context())
-				}
 				handleErr = acceptFailure(err)
 				break
 			}
 			// server (not gracefully) closed, close the connection immediately
 			if s.closeCtx.Err() != nil {
-				handleErr = closeForEscalation()
+				closeForEscalation()
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
@@ -947,10 +949,6 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			ctx = s.closeCtx
 			continue
 		}
-		if closeDrained && s.closeCtx.Err() != nil {
-			handleErr = closeForEscalation()
-			break
-		}
 		if inGracefulShutdown {
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
@@ -994,6 +992,9 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		})
 	}
 	wg.Wait()
+	if useTerminalAcceptError {
+		return acceptFailure(uniAcceptErr)
+	}
 	return handleErr
 }
 
