@@ -404,13 +404,23 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 		wire              []byte
 		initialTruncated  bool
 		separateRead      bool
+		closeBodyOnEOF    bool
 		wantBody          string
 		wantErr           error
+		wantErrContains   string
 		wantPeerCloseCode ErrCode
 	}{
 		{
 			name:              "truncated DATA payload same-read EOF closes with H3_FRAME_ERROR",
 			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "truncated DATA payload with Body.Close on EOF still closes with H3_FRAME_ERROR",
+			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			closeBodyOnEOF:    true,
 			wantBody:          "abc",
 			wantErr:           io.ErrUnexpectedEOF,
 			wantPeerCloseCode: ErrCodeFrameError,
@@ -462,6 +472,18 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 			wire:              getDataFrame([]byte("abc")),
 			separateRead:      true,
 			wantBody:          "abc",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+		{
+			name:              "inconsistent-length GOAWAY with FIN retires final stream before Body.Close",
+			wire:              []byte{0x07, 0x02, 0x00},
+			wantErrContains:   "GOAWAY frame: inconsistent length",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+		{
+			name:              "oversized trailer header with FIN retires final stream before Body.Close",
+			wire:              (&headersFrame{Length: defaultMaxResponseHeaderBytes + 1}).Append(nil),
+			wantErrContains:   "HEADERS frame too large",
 			wantPeerCloseCode: ErrCodeNoError,
 		},
 	} {
@@ -536,11 +558,25 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 				_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
 				require.ErrorIs(t, peekErr, io.EOF)
 
+				if tc.closeBodyOnEOF {
+					sts := reqStr.str.datagramStream.(*stateTrackingStream)
+					reqStr.str.datagramStream = &cancelOnEOFStream{
+						stateTrackingStream: sts,
+						onEOF: func() {
+							_ = rsp.Body.Close()
+						},
+					}
+				}
+
 				got, err := io.ReadAll(rsp.Body)
 				require.Equal(t, tc.wantBody, string(got))
-				if tc.wantErr != nil {
+				switch {
+				case tc.wantErr != nil:
 					require.ErrorIs(t, err, tc.wantErr)
-				} else {
+				case tc.wantErrContains != "":
+					require.ErrorContains(t, err, tc.wantErrContains)
+					require.False(t, cc.rawConn.hasActiveStreams(), "consumed FIN on terminal parser error must retire stream before Body.Close")
+				default:
 					require.NoError(t, err)
 				}
 			}
@@ -642,15 +678,20 @@ func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
 
 type cancelOnEOFStream struct {
 	*stateTrackingStream
-	once sync.Once
+	once  sync.Once
+	onEOF func()
 }
 
 func (s *cancelOnEOFStream) readDeferringEOF(b []byte) (int, error) {
 	n, err := s.stateTrackingStream.readDeferringEOF(b)
 	if err == io.EOF {
-		// Interleave a wrapper CancelRead immediately after QUIC delivers FIN
+		// Interleave cancellation immediately after QUIC delivers FIN
 		// and before Stream.Read classifies the frame or requests H3_FRAME_ERROR.
 		s.once.Do(func() {
+			if s.onEOF != nil {
+				s.onEOF()
+				return
+			}
 			s.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		})
 	}
@@ -1000,10 +1041,12 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			case "replayAfterFinishReceive":
 				// Simulate observeRawReceiveDone setting rawReceiveObserved before
-				// finishReceive runs, then NotifyReceiveDone replaying the already-consumed
-				// FIN synchronously before endFramedRead runs (no subsequent read or CancelRead).
+				// readDeferringEOF acquires s.mx and before finishReceive runs, then
+				// NotifyReceiveDone replaying the already-consumed FIN synchronously
+				// before endFramedRead runs (no subsequent read or CancelRead).
 				sts.mx.Lock()
 				sts.rawReceiveObserved = true
+				sts.rawEOFArrived = false
 				sts.mx.Unlock()
 				sts.finishReceive(io.EOF)
 				require.Nil(t, clearer.cleared)
@@ -1022,5 +1065,172 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 			sts.mx.Unlock()
 			require.ErrorIs(t, recvErr, tc.wantRecvErr)
 		})
+	}
+}
+
+func TestRequestStreamReadResponseCleanEOFPreservesReceiveDatagramEOF(t *testing.T) {
+	client, server := newConnPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	cc := (&Transport{}).NewClientConn(client)
+	reqStr, err := cc.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+
+	srvStr, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	// Peer finishes the stream cleanly before sending any response frames.
+	require.NoError(t, srvStr.Close())
+
+	_, err = reqStr.ReadResponse()
+	require.ErrorIs(t, err, io.EOF)
+
+	_, err = reqStr.ReceiveDatagram(ctx)
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestClientBodyCloseUnblocksPendingReadAndRetiresStream(t *testing.T) {
+	client, server := newConnPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	cc := (&Transport{}).NewClientConn(client)
+	reqStr, err := cc.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+	require.NoError(t, reqStr.Close())
+
+	srvStr, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	_, err = srvStr.Write(encodeResponse(t, http.StatusOK))
+	require.NoError(t, err)
+
+	rsp, err := reqStr.ReadResponse()
+	require.NoError(t, err)
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := rsp.Body.Read(make([]byte, 8))
+		readErr <- err
+	}()
+	// Give the reader a moment to block inside Stream.Read, then cancel via Body.Close.
+	time.Sleep(scaleDuration(20 * time.Millisecond))
+	require.NoError(t, rsp.Body.Close())
+
+	select {
+	case err := <-readErr:
+		require.Error(t, err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Body.Close to unblock Read")
+	}
+	require.False(t, cc.rawConn.hasActiveStreams())
+}
+
+func TestParserErrorWithoutFINDoesNotRetireClientStream(t *testing.T) {
+	client, server := newConnPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	cc := (&Transport{}).NewClientConn(client)
+	reqStr, err := cc.OpenRequestStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+	require.NoError(t, reqStr.Close())
+
+	srvStr, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	oversizedTrailer := (&headersFrame{Length: defaultMaxResponseHeaderBytes + 1}).Append(nil)
+	_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), oversizedTrailer...))
+	require.NoError(t, err)
+	// Deliberately do NOT close srvStr (no FIN).
+
+	rsp, err := reqStr.ReadResponse()
+	require.NoError(t, err)
+
+	_, err = io.ReadAll(rsp.Body)
+	require.ErrorContains(t, err, "HEADERS frame too large")
+	require.True(t, cc.rawConn.hasActiveStreams(), "parser error alone without FIN must not retire receive tracking")
+	require.NoError(t, rsp.Body.Close())
+	require.False(t, cc.rawConn.hasActiveStreams())
+}
+
+func TestDefaultModeServerTakeoverOversizedTrailerWithFINRetiresTracking(t *testing.T) {
+	hijackedCh := make(chan *Stream, 1)
+	rawConnCh := make(chan *RawServerConn, 1)
+	workerDone := make(chan struct{})
+
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			hijackedCh <- w.(HTTPStreamer).HTTPStream()
+		}),
+		testOnRawServerConn: func(c *RawServerConn) {
+			rawConnCh <- c
+		},
+		testAfterWorkerDone: func() {
+			close(workerDone)
+		},
+	}
+
+	clientConn, serverConn := newConnPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	served := make(chan error, 1)
+	go func() { served <- s.ServeQUICConn(serverConn) }()
+
+	_ = acceptServerControlStreamAndSettings(t, clientConn)
+
+	reqStr, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com", nil)))
+	require.NoError(t, err)
+
+	var hijacked *Stream
+	select {
+	case hijacked = <-hijackedCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for hijacked stream")
+	}
+	var hconn *RawServerConn
+	select {
+	case hconn = <-rawConnCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for RawServerConn")
+	}
+	select {
+	case <-workerDone:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for handler worker return")
+	}
+
+	oversizedTrailer := (&headersFrame{Length: http.DefaultMaxHeaderBytes + 1}).Append(nil)
+	_, err = reqStr.Write(oversizedTrailer)
+	require.NoError(t, err)
+	require.NoError(t, reqStr.Close())
+	_, peekErr := hijacked.QUICStream().Peek(make([]byte, len(oversizedTrailer)+16))
+	require.ErrorIs(t, peekErr, io.EOF)
+
+	_, err = io.ReadAll(hijacked)
+	require.ErrorContains(t, err, "HEADERS frame too large")
+
+	// Closing the send half must clear both rawConn.streams and activeRequests
+	// without another read or CancelRead.
+	require.NoError(t, hijacked.Close())
+
+	id := hijacked.StreamID()
+	hconn.rawConn.streamMx.Lock()
+	_, inRawStreams := hconn.rawConn.streams[id]
+	_, inActiveRequests := hconn.activeRequests[id]
+	hconn.rawConn.streamMx.Unlock()
+	require.False(t, inRawStreams, "stream must be removed from rawConn.streams")
+	require.False(t, inActiveRequests, "stream must be removed from activeRequests")
+
+	require.NoError(t, clientConn.CloseWithError(0, ""))
+	select {
+	case <-served:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for ServeQUICConn")
 	}
 }
