@@ -56,6 +56,14 @@ Use keyed `Config` literals; positional literals no longer compile. Applications
 
 ## Support and development
 
+To work on the current source, clone the `main` branch and its history:
+
+```sh
+git clone --single-branch --branch main https://github.com/GridCastIO/quicquic-go.git
+```
+
+Installing through the Go module proxy with `go get` already uses a module archive that excludes `docs/audits/`.
+
 Unit and integration CI run on Linux, macOS and Windows, with additional Linux race coverage. Other cross-compiled targets are build-only; native offload support depends on the host and packet-I/O path. Review the [v0.63.0 release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.63.0) and the [fast.10 changes and support boundaries](https://github.com/the-sarge/quic-go-fast/releases/tag/v0.62.1-fast.10) alongside the [historical fast.8 limitations](https://github.com/the-sarge/quic-go-fast/releases/tag/v0.62.1-fast.8), with current fast.10 guidance authoritative where it supersedes earlier statements, and evaluate the release you select against your workloads. Consumer certification and adoption remain separate decisions.
 
 - [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/GridCastIO/quicquic-go/issues) · [Security policy](SECURITY.md) · [Upstream quic-go usage documentation](https://quic-go.net/docs/)
