@@ -455,7 +455,12 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not complete")
 	}
-	require.NoError(t, <-writeErrCh)
+	select {
+	case err := <-writeErrCh:
+		require.NoError(t, err)
+	default:
+		t.Fatal("handler did not report response write result")
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2059,7 +2064,13 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 		var acceptCalls atomic.Int32
 		var handlerCalls atomic.Int32
 		var trackCalls atomic.Int32
-		streamReady := make(chan struct{})
+		acceptPaused := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockAccept := func() { releaseOnce.Do(func() { close(releaseAccept) }) }
+		defer unblockAccept()
+		acceptedCh := make(chan *quic.Stream, 1)
+		acceptErrCh := make(chan error, 1)
 
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -2073,13 +2084,17 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 			testAcceptStream: func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
 				call := acceptCalls.Add(1)
 				if call == 1 {
-					str, err := conn.AcceptStream(context.Background())
-					if err != nil {
-						return nil, err
-					}
-					close(streamReady)
+					close(acceptPaused)
+					<-releaseAccept
 					<-ctx.Done()
-					return str, nil
+					// Exercise the real incomingStreamsMap.AcceptStream with an already-canceled
+					// context while the client's request stream is queued.
+					str, err := conn.AcceptStream(ctx)
+					acceptErrCh <- err
+					if err == nil {
+						acceptedCh <- str
+					}
+					return str, err
 				}
 				return conn.AcceptStream(ctx)
 			},
@@ -2091,33 +2106,74 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 
 		acceptServerControlStreamAndSettings(t, clientConn)
 
+		select {
+		case <-acceptPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server accept loop did not pause before first AcceptStream")
+		}
+
 		reqStr, err := clientConn.OpenStream()
 		require.NoError(t, err)
+		reqAcked := make(chan error, 1)
+		streamack.NotifyTerminalAck(reqStr, func(err error) { reqAcked <- err })
 		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
 		require.NoError(t, err)
 		require.NoError(t, reqStr.Close())
 
+		// Wait for the server to transport-ACK the client's request FIN so the
+		// stream is genuinely queued in serverConn's incomingStreamsMap before Close.
 		select {
-		case <-streamReady:
+		case err := <-reqAcked:
+			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
-			t.Fatal("queued stream did not arrive at server")
+			t.Fatal("client request FIN was not transport-acknowledged before Close")
 		}
 
 		closeErr := make(chan error, 1)
 		go func() { closeErr <- s.Close() }()
+		unblockAccept()
 
 		require.NoError(t, waitServerResult(t, closeErr))
 		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
 		requireRemoteH3NoError(t, clientConn)
+
+		select {
+		case err := <-acceptErrCh:
+			require.NoError(t, err, "real queued AcceptStream must succeed after closeCtx cancellation")
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued AcceptStream did not return")
+		}
+		var acceptedStr *quic.Stream
+		select {
+		case acceptedStr = <-acceptedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued AcceptStream did not capture accepted stream")
+		}
+		require.Equal(t, reqStr.StreamID(), acceptedStr.StreamID())
 		require.Zero(t, handlerCalls.Load(), "queued stream must not dispatch handler after closeCtx cancellation")
 		require.Zero(t, trackCalls.Load(), "queued stream must not launch request worker after closeCtx cancellation")
 		require.Equal(t, int32(1), acceptCalls.Load(), "accept loop must exit immediately after observing canceled closeCtx")
+
+		var streamErr *quic.StreamError
+		require.False(t, errors.As(context.Cause(acceptedStr.Context()), &streamErr),
+			"queued stream send side must not be rejected with a stream error; got %v",
+			context.Cause(acceptedStr.Context()))
+		_, readErr := acceptedStr.Read(make([]byte, 1))
+		require.Error(t, readErr)
+		require.False(t, errors.As(readErr, &streamErr),
+			"queued stream receive side must not be canceled with a stream error; got %v", readErr)
 	})
 
 	t.Run("graceful escalation exits without rejecting queued stream", func(t *testing.T) {
 		var acceptCalls atomic.Int32
 		handlerStarted := make(chan struct{})
-		queuedStreamReady := make(chan *quic.Stream, 1)
+		acceptPaused := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockAccept := func() { releaseOnce.Do(func() { close(releaseAccept) }) }
+		defer unblockAccept()
+		queuedStreamCh := make(chan *quic.Stream, 1)
+		acceptErrCh := make(chan error, 1)
 
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -2131,15 +2187,18 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 					return conn.AcceptStream(ctx)
 				}
 				if call == 3 {
-					// In graceful shutdown (ctx == s.closeCtx): obtain a real queued
-					// post-GOAWAY stream, then return it after escalation cancels closeCtx.
-					str, err := conn.AcceptStream(context.Background())
-					if err != nil {
-						return nil, err
-					}
-					queuedStreamReady <- str
+					// In graceful shutdown (ctx == s.closeCtx): pause before calling the
+					// real AcceptStream so the post-GOAWAY stream is queued when escalation
+					// cancels closeCtx, then call AcceptStream with that canceled context.
+					close(acceptPaused)
+					<-releaseAccept
 					<-ctx.Done()
-					return str, nil
+					str, err := conn.AcceptStream(ctx)
+					acceptErrCh <- err
+					if err == nil {
+						queuedStreamCh <- str
+					}
+					return str, err
 				}
 				return conn.AcceptStream(ctx)
 			},
@@ -2157,38 +2216,72 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 		_, err = reqStr1.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com/hold", nil)))
 		require.NoError(t, err)
 		require.NoError(t, reqStr1.Close())
-		<-handlerStarted
+		select {
+		case <-handlerStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial request handler did not start")
+		}
 
 		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		defer cancelShutdown()
 		shutdownErr := make(chan error, 1)
 		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
 
 		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		select {
+		case <-acceptPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server accept loop did not pause before post-GOAWAY AcceptStream")
+		}
 
-		// Open a post-GOAWAY stream that will be queued when escalation cancels closeCtx.
+		// Open a post-GOAWAY stream and wait for its FIN to be transport-ACKed so it
+		// is queued in serverConn's incomingStreamsMap before escalation cancels closeCtx.
 		reqStr2, err := clientConn.OpenStream()
 		require.NoError(t, err)
+		req2Acked := make(chan error, 1)
+		streamack.NotifyTerminalAck(reqStr2, func(err error) { req2Acked <- err })
 		_, err = reqStr2.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com/queued", nil)))
 		require.NoError(t, err)
 		require.NoError(t, reqStr2.Close())
 
-		var queuedServerStr *quic.Stream
 		select {
-		case queuedServerStr = <-queuedStreamReady:
+		case err := <-req2Acked:
+			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
-			t.Fatal("post-GOAWAY stream did not arrive at server")
+			t.Fatal("post-GOAWAY request FIN was not transport-acknowledged before escalation")
 		}
 
 		cancelShutdown()
+		unblockAccept()
+
 		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
 		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
 		requireRemoteH3NoError(t, clientConn)
 		require.Equal(t, int32(3), acceptCalls.Load(), "accept loop must exit immediately on canceled closeCtx")
 
+		select {
+		case err := <-acceptErrCh:
+			require.NoError(t, err, "real queued post-GOAWAY AcceptStream must succeed after closeCtx cancellation")
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued post-GOAWAY AcceptStream did not return")
+		}
+		var queuedServerStr *quic.Stream
+		select {
+		case queuedServerStr = <-queuedStreamCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued post-GOAWAY AcceptStream did not capture accepted stream")
+		}
+		require.Equal(t, reqStr2.StreamID(), queuedServerStr.StreamID())
+
 		var streamErr *quic.StreamError
 		require.False(t, errors.As(context.Cause(queuedServerStr.Context()), &streamErr),
 			"queued stream must not be rejected with CancelWrite(H3_REQUEST_REJECTED) after closeCtx cancellation; got %v",
 			context.Cause(queuedServerStr.Context()))
+		_, readErr := queuedServerStr.Read(make([]byte, 1))
+		require.Error(t, readErr)
+		require.False(t, errors.As(readErr, &streamErr),
+			"queued stream must not be rejected with CancelRead(H3_REQUEST_REJECTED) after closeCtx cancellation; got %v",
+			readErr)
 	})
 }
 
@@ -2295,10 +2388,28 @@ func TestServerOptInAbruptTakeoverSkipsIdleTimerResetAndLog(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, reqStr.Close())
 
-	hijacked := <-hijackedCh
-	<-workerDone
-	require.NoError(t, hijacked.QUICStream().Close())
-	require.NoError(t, <-respAcked)
+	var hijacked *Stream
+	select {
+	case hijacked = <-hijackedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not hijack request stream")
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request worker did not return after stream takeover")
+	}
+	// Close through the HTTP/3 stream wrapper so stateTrackingStream.sendErr is
+	// settled synchronously while the receive side remains unread; abrupt peer
+	// teardown then invokes clearStream directly from ReceiveStream.closeForShutdown
+	// before handleConn exits and runs defer hconn.stopIdleTimer().
+	require.NoError(t, hijacked.Close())
+	select {
+	case err := <-respAcked:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("hijacked response FIN was not transport-acknowledged")
+	}
 
 	// Trigger abrupt peer teardown while the hijacked stream's receive side is still unread.
 	require.NoError(t, clientConn.CloseWithError(0x42, "abrupt peer close"))
