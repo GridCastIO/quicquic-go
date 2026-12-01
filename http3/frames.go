@@ -48,9 +48,10 @@ func (r *countingByteReader) Reset() {
 }
 
 type frameParser struct {
-	r         io.Reader
-	streamID  quic.StreamID
-	closeConn func(quic.ApplicationErrorCode, string) error
+	r              io.Reader
+	streamID       quic.StreamID
+	closeConn      func(quic.ApplicationErrorCode, string) error
+	truncatedFrame bool
 }
 
 func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
@@ -58,10 +59,16 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 	for {
 		t, err := quicvarint.Read(r)
 		if err != nil {
+			if err == io.EOF && r.NumRead > 0 {
+				p.truncatedFrame = true
+			}
 			return nil, err
 		}
 		l, err := quicvarint.Read(r)
 		if err != nil {
+			if err == io.EOF {
+				p.truncatedFrame = true
+			}
 			return nil, err
 		}
 
@@ -138,6 +145,9 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 
 		// skip over the payload
 		if _, err := io.CopyN(io.Discard, r, int64(l)); err != nil {
+			if err == io.EOF {
+				p.truncatedFrame = true
+			}
 			return nil, err
 		}
 		r.Reset()

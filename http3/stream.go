@@ -97,6 +97,9 @@ func (s *Stream) Read(b []byte) (int, error) {
 				if errors.Is(err, errPriorityUpdateForPush) {
 					s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 				}
+				if err == io.EOF && s.frameParser.truncatedFrame && s.isConnClosed() {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return 0, maybeReplaceError(err)
 			}
 			switch f := frame.(type) {
@@ -143,7 +146,14 @@ func (s *Stream) Read(b []byte) (int, error) {
 		n, err = s.datagramStream.Read(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
+	if err == io.EOF && s.bytesRemainingInFrame > 0 && s.isConnClosed() {
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, maybeReplaceError(err)
+}
+
+func (s *Stream) isConnClosed() bool {
+	return s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() != nil
 }
 
 func (s *Stream) hasMoreData() bool {

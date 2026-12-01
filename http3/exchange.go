@@ -58,9 +58,9 @@ func (l *requestLifetime) observe(ctx, connCtx context.Context, str *RequestStre
 	go func() {
 		select {
 		case <-ctx.Done():
-			l.abort()
+			l.abort(true)
 		case <-connCtx.Done():
-			l.abort()
+			l.abort(ctx.Err() != nil)
 		case <-l.done:
 		}
 		<-l.done
@@ -115,9 +115,16 @@ func (l *requestLifetime) responseFinished() {
 	}
 }
 
-func (l *requestLifetime) abort() {
+// abort stops request upload and releases pooled connection usage.
+// When cancelRead is false (connection close without request cancellation),
+// ClientConn's connection-close hook retires receive tracking without canceling
+// the underlying QUIC receive half so a complete buffered response can still
+// drain to io.EOF (#1607).
+func (l *requestLifetime) abort(cancelRead bool) {
 	if l.stream != nil {
-		l.stream.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		if cancelRead {
+			l.stream.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		}
 		l.stream.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 	}
 	l.closeInput()

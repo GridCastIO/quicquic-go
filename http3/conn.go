@@ -172,6 +172,25 @@ func (c *rawConn) hasActiveStreams() bool {
 	return len(c.streams) > 0
 }
 
+// closeStreamsReceive retires receive-side stream tracking (including qlog
+// obligations) for all currently tracked streams without canceling their
+// underlying QUIC receive halves, so complete buffered streams remain readable.
+func (c *rawConn) closeStreamsReceive(err error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	c.streamMx.Lock()
+	streams := make([]*stateTrackingStream, 0, len(c.streams))
+	for _, s := range c.streams {
+		streams = append(streams, s)
+	}
+	c.streamMx.Unlock()
+
+	for _, s := range streams {
+		s.closeReceive(err)
+	}
+}
+
 func (c *rawConn) CloseWithError(code quic.ApplicationErrorCode, msg string) error {
 	return c.conn.CloseWithError(code, msg)
 }

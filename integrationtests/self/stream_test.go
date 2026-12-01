@@ -373,3 +373,152 @@ func TestUnidirectionalStreams(t *testing.T) {
 		client.CloseWithError(0, "")
 	})
 }
+
+func TestReceiveStreamDrainOnRemoteClose(t *testing.T) {
+	t.Run("remote application close drains complete stream and aborts incomplete stream", func(t *testing.T) {
+		ln, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer ln.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+		client, err := quic.Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), getTLSClientConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer client.CloseWithError(0, "")
+
+		server, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		defer server.CloseWithError(0, "")
+
+		completeData := GeneratePRData(16 << 10)
+		partialData := GeneratePRData(4 << 10)
+
+		serverDone := make(chan struct{})
+		var serverErr error
+		readyToClose := make(chan struct{})
+		closeReady := func() {
+			select {
+			case <-readyToClose:
+			default:
+				close(readyToClose)
+			}
+		}
+		t.Cleanup(func() {
+			cancel()
+			closeReady()
+			<-serverDone
+		})
+		go func() {
+			defer close(serverDone)
+			sComplete, err := server.OpenUniStreamSync(ctx)
+			if err != nil {
+				serverErr = err
+				return
+			}
+			if _, err := sComplete.Write(completeData); err != nil {
+				serverErr = err
+				return
+			}
+			if err := sComplete.Close(); err != nil {
+				serverErr = err
+				return
+			}
+
+			sPartial, err := server.OpenUniStreamSync(ctx)
+			if err != nil {
+				serverErr = err
+				return
+			}
+			if _, err := sPartial.Write(partialData); err != nil {
+				serverErr = err
+				return
+			}
+
+			select {
+			case <-readyToClose:
+				serverErr = server.CloseWithError(0x100, "graceful")
+			case <-ctx.Done():
+			}
+		}()
+
+		rComplete, err := client.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		rPartial, err := client.AcceptUniStream(ctx)
+		require.NoError(t, err)
+
+		// Peek past EOF on rComplete and all bytes on rPartial so both buffers
+		// (and rComplete's FIN) are deterministically present without consuming bytes.
+		peekComplete := make([]byte, len(completeData)+1)
+		n, err := rComplete.Peek(peekComplete)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, len(completeData), n)
+
+		peekPartial := make([]byte, len(partialData))
+		n, err = rPartial.Peek(peekPartial)
+		require.NoError(t, err)
+		require.Equal(t, len(partialData), n)
+
+		closeReady()
+		<-serverDone
+		require.NoError(t, serverErr)
+
+		select {
+		case <-client.Context().Done():
+			require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{Remote: true, ErrorCode: 0x100})
+		case <-ctx.Done():
+			t.Fatal("client did not observe remote close")
+		}
+
+		// Complete stream drains cleanly to EOF.
+		got, err := io.ReadAll(rComplete)
+		require.NoError(t, err)
+		require.Equal(t, completeData, got)
+
+		// Incomplete stream surfaces the remote close error immediately.
+		_, err = rPartial.Read(make([]byte, 1))
+		require.ErrorIs(t, err, &quic.ApplicationError{Remote: true, ErrorCode: 0x100})
+	})
+
+	t.Run("local close aborts even a complete buffered stream", func(t *testing.T) {
+		ln, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer ln.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+		client, err := quic.Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), getTLSClientConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer client.CloseWithError(0, "")
+
+		server, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		defer server.CloseWithError(0, "")
+
+		completeData := GeneratePRData(8 << 10)
+		serverDone := make(chan struct{})
+		t.Cleanup(func() {
+			cancel()
+			<-serverDone
+		})
+		go func() {
+			defer close(serverDone)
+			s, err := server.OpenUniStreamSync(ctx)
+			if err != nil {
+				return
+			}
+			_, _ = s.Write(completeData)
+			_ = s.Close()
+		}()
+
+		rComplete, err := client.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		peekBuf := make([]byte, len(completeData)+1)
+		n, err := rComplete.Peek(peekBuf)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, len(completeData), n)
+
+		require.NoError(t, client.CloseWithError(0, "local"))
+		_, err = rComplete.Read(make([]byte, 1))
+		require.ErrorIs(t, err, &quic.ApplicationError{Remote: false, ErrorCode: 0})
+	})
+}

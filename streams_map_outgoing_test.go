@@ -289,6 +289,11 @@ func TestStreamsMapOutgoingClosing(t *testing.T) {
 		assert.True(t, str2.closed)
 		assert.Equal(t, assert.AnError, str2.closeErr)
 
+		// map entries are cleared and post-close DeleteStream is a safe no-op
+		require.Empty(t, m.streams)
+		require.NoError(t, m.DeleteStream(str1.id))
+		require.NoError(t, m.DeleteStream(str2.id))
+
 		select {
 		case err := <-errChan:
 			require.Error(t, err)

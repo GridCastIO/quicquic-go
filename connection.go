@@ -668,12 +668,12 @@ func (c *Conn) run() (err error) {
 	}()
 
 	defer func() {
-		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
+		if h, ok := c.sentPacketHandler.(interface{ Close() }); ok {
+			h.Close()
+		} else if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.CloseDelivery()
 		}
-		c.framer.mutex.Lock()
-		c.framer.deliveryStreams = nil
-		c.framer.mutex.Unlock()
+		c.framer.Close()
 		c.closePacketAdmission()
 		releaseUndecryptablePackets(c.undecryptablePackets)
 		c.undecryptablePackets = nil

@@ -117,6 +117,9 @@ func newClientConn(
 		qlogger,
 		c.logger,
 	)
+	context.AfterFunc(conn.Context(), func() {
+		c.rawConn.closeStreamsReceive(context.Cause(conn.Context()))
+	})
 	// send the SETTINGs frame, using 0-RTT data, if possible
 	go func() {
 		_, err := c.rawConn.openControlStream(&settingsFrame{
@@ -289,7 +292,7 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 				// Transport decides whether untouched input is retried or closed.
 				lifetime.end(false)
 			} else {
-				lifetime.abort()
+				lifetime.abort(true)
 			}
 		}
 		if !requestStarted {

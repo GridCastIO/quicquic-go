@@ -7,6 +7,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -1447,4 +1448,524 @@ func TestReceiveStreamRetiredStorageResumesWaiter(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReceiveStreamLayoutSize(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		require.Equal(t, uintptr(192), unsafe.Sizeof(ReceiveStream{}))
+	}
+}
+
+func TestReceiveStreamDrainsCompleteDataOnQualifyingRemoteClose(t *testing.T) {
+	qualifyingCloses := []struct {
+		name string
+		err  error
+	}{
+		{"remote app error 0", &qerr.ApplicationError{ErrorCode: 0, Remote: true}},
+		{"remote app error H3_NO_ERROR", &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}},
+		{"remote app error non-zero", &qerr.ApplicationError{ErrorCode: 42, Remote: true}},
+		{"remote transport NO_ERROR", &qerr.TransportError{ErrorCode: qerr.NoError, Remote: true}},
+	}
+
+	for _, tc := range qualifyingCloses {
+		t.Run(tc.name+"/multi-frame partial read and peek", func(t *testing.T) {
+			// MockStreamSender expects zero calls once closed for shutdown.
+			sender := NewMockStreamSender(gomock.NewController(t))
+			// Small receive window would trigger window updates if AddBytesRead ran post-shutdown.
+			fc := newTestStreamFlowControllerWithWindows(42, 0, 16, 16)
+			str := newReceiveStream(42, sender, fc)
+
+			var released1, released2 int
+			require.NoError(t, str.frameQueue.Push([]byte("hello"), 0, func() { released1++ }))
+			require.NoError(t, str.frameQueue.Push([]byte("world"), 5, func() { released2++ }))
+			require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 10, Fin: true}, monotime.Now()))
+
+			var receiveDoneCalls int
+			var receiveDoneErr error
+			var receiveDoneAbrupt bool
+			str.notifyReceiveDone(func(err error, abrupt bool) {
+				receiveDoneCalls++
+				receiveDoneErr = err
+				receiveDoneAbrupt = abrupt
+			})
+
+			// Read 2 bytes before remote close.
+			first := make([]byte, 2)
+			n, err := str.Read(first)
+			require.NoError(t, err)
+			require.Equal(t, 2, n)
+			require.Equal(t, "he", string(first))
+			require.Zero(t, released1)
+			require.Zero(t, released2)
+
+			str.closeForShutdown(tc.err)
+			// Repeat closeForShutdown must remain idempotent.
+			str.closeForShutdown(tc.err)
+
+			// Takeover callback fires immediately on shutdown.
+			require.Equal(t, 1, receiveDoneCalls)
+			require.ErrorIs(t, receiveDoneErr, tc.err)
+			require.True(t, receiveDoneAbrupt)
+
+			// Storage is retained until consumed.
+			require.Zero(t, released1)
+			require.Zero(t, released2)
+
+			// SetReceiveFinalSizeCallback still returns known final size synchronously.
+			var finalSize int64 = -1
+			str.SetReceiveFinalSizeCallback(func(sz int64) { finalSize = sz })
+			require.EqualValues(t, 10, finalSize)
+
+			// Expired deadline is still respected during drain.
+			require.NoError(t, str.SetReadDeadline(time.Now().Add(-time.Second)))
+			n, err = str.Read(make([]byte, 1))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			n, err = str.Peek(make([]byte, 1))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.NoError(t, str.SetReadDeadline(time.Time{}))
+
+			// Peek across remaining frames (including past EOF).
+			peekBuf := make([]byte, 16)
+			n, err = str.Peek(peekBuf)
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, 8, n)
+			require.Equal(t, "lloworld", string(peekBuf[:n]))
+
+			// Drain remaining bytes across both frames.
+			rest := make([]byte, 3)
+			n, err = str.Read(rest)
+			require.NoError(t, err)
+			require.Equal(t, 3, n)
+			require.Equal(t, "llo", string(rest))
+			require.Equal(t, 1, released1)
+			require.Zero(t, released2)
+
+			tail := make([]byte, 10)
+			n, err = str.Read(tail)
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, 5, n)
+			require.Equal(t, "world", string(tail[:n]))
+			require.Equal(t, 1, released2)
+
+			// Sticky EOF afterwards; callback was not invoked again.
+			n, err = str.Read(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, io.EOF)
+			n, err = str.Peek(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, 1, receiveDoneCalls)
+		})
+	}
+
+	t.Run("separate empty FIN after current frame popped", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released int
+		require.NoError(t, str.frameQueue.Push([]byte("abc"), 0, func() { released++ }))
+
+		// Pop "abc" before FIN arrives so currentFrameIsLast is false.
+		buf := make([]byte, 1)
+		n, err := str.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		require.Equal(t, "a", string(buf))
+
+		// Separate empty FIN frame completes the stream.
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Fin: true}, monotime.Now()))
+		str.closeForShutdown(&qerr.ApplicationError{ErrorCode: 0x100, Remote: true})
+
+		// Read with buffer larger than remaining 2 bytes must NOT surface closeForShutdownErr.
+		all, err := io.ReadAll(str)
+		require.NoError(t, err)
+		require.Equal(t, "bc", string(all))
+		require.Equal(t, 1, released)
+
+		n, err = str.Read(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("empty FIN at offset 0", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 0, Fin: true}, monotime.Now()))
+		str.closeForShutdown(&qerr.ApplicationError{ErrorCode: 0x100, Remote: true})
+
+		n, err := str.Peek(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+
+		n, err = str.Read(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("ReadReceivePhaseV1 preserves phase boundaries", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		phase := newReceivePhase()
+		str.gateReceivePhase(phase)
+
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 0, Data: []byte("pre")}, monotime.Now()))
+		req, err := phase.request(t.Context())
+		require.NoError(t, err)
+		phase.apply(func() {})
+		<-req.done
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Data: []byte("post"), Fin: true}, monotime.Now()))
+		str.closeForShutdown(&qerr.ApplicationError{ErrorCode: 0x100, Remote: true})
+
+		buf := make([]byte, 16)
+		n, p, err := str.ReadReceivePhaseV1(buf)
+		require.NoError(t, err)
+		require.Equal(t, closedReceivePhaseNumber, p)
+		require.Equal(t, "pre", string(buf[:n]))
+
+		n, p, err = str.ReadReceivePhaseV1(buf)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, openReceivePhaseNumber, p)
+		require.Equal(t, "post", string(buf[:n]))
+	})
+}
+
+func TestReceiveStreamMaxByteCountFINOnQualifyingRemoteClose(t *testing.T) {
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+	const tailLen = 3
+	const tailStart = protocol.MaxByteCount - tailLen
+
+	for _, withFIN := range []bool{true, false} {
+		name := "with FIN"
+		if !withFIN {
+			name = "without FIN"
+		}
+		t.Run(name, func(t *testing.T) {
+			sender := NewMockStreamSender(gomock.NewController(t))
+			fc := newTestStreamFlowControllerWithWindows(42, protocol.MaxByteCount, protocol.MaxByteCount, protocol.MaxByteCount)
+			str := newReceiveStream(42, sender, fc)
+
+			// Model a consumed prefix up to MaxByteCount-3 without allocating 4 EiB.
+			require.NoError(t, fc.UpdateHighestReceived(tailStart, false, monotime.Now()))
+			str.readPos = tailStart
+			str.frameQueue.readPos = tailStart
+			str.frameQueue.gaps[0][0].Start = tailStart
+
+			var released int
+			require.NoError(t, str.frameQueue.Push([]byte("end"), tailStart, func() { released++ }))
+			if withFIN {
+				require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: protocol.MaxByteCount, Fin: true}, monotime.Now()))
+			} else {
+				require.NoError(t, fc.UpdateHighestReceived(protocol.MaxByteCount, false, monotime.Now()))
+			}
+
+			str.closeForShutdown(remoteClose)
+
+			if withFIN {
+				require.Zero(t, released)
+				got, err := io.ReadAll(str)
+				require.NoError(t, err)
+				require.Equal(t, "end", string(got))
+				require.Equal(t, 1, released)
+
+				n, err := str.Read(make([]byte, 4))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+			} else {
+				require.Equal(t, 1, released)
+				n, err := str.Read(make([]byte, 4))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, remoteClose)
+			}
+		})
+	}
+
+	t.Run("rejected FIN or reset does not publish sentinel final size", func(t *testing.T) {
+		for _, kind := range []string{"FIN", "RESET_STREAM"} {
+			t.Run(kind, func(t *testing.T) {
+				sender := NewMockStreamSender(gomock.NewController(t))
+				fc := newTestStreamFlowControllerWithWindows(42, 0, 10, 10)
+				str := newReceiveStream(42, sender, fc)
+
+				var pendingCalled, laterCalled bool
+				str.SetReceiveFinalSizeCallback(func(int64) { pendingCalled = true })
+
+				var err error
+				if kind == "FIN" {
+					err = str.handleStreamFrame(&wire.StreamFrame{Offset: 20, Fin: true}, monotime.Now())
+				} else {
+					err = str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 7, FinalSize: 20}, monotime.Now())
+				}
+				require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.FlowControlError})
+				require.False(t, pendingCalled)
+
+				str.SetReceiveFinalSizeCallback(func(int64) { laterCalled = true })
+				require.False(t, laterCalled)
+			})
+		}
+	})
+}
+
+func TestReceiveStreamDrainsBlockedWaiterOnQualifyingRemoteClose(t *testing.T) {
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+
+	for _, peek := range []bool{false, true} {
+		name := "Read"
+		if peek {
+			name = "Peek"
+		}
+		t.Run(name+"/drain to EOF", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Zero sender callbacks are permitted because shutdown is installed before resume.
+				sender := NewMockStreamSender(gomock.NewController(t))
+				str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+
+				type result struct {
+					data string
+					err  error
+				}
+				resChan := make(chan result, 1)
+				go func() {
+					buf := make([]byte, 16)
+					var n int
+					var err error
+					if peek {
+						n, err = str.Peek(buf)
+					} else {
+						n, err = str.Read(buf)
+					}
+					resChan <- result{data: string(buf[:n]), err: err}
+				}()
+				synctest.Wait()
+
+				// Install both FIN and qualifying remote close atomically under str.mutex
+				// so the blocked waiter cannot resume between them.
+				str.mutex.Lock()
+				require.NoError(t, str.handleStreamFrameImpl(&wire.StreamFrame{Offset: 0, Data: []byte("done"), Fin: true}, monotime.Now()))
+				_, changed := str.closeForShutdownLocked(remoteClose, true)
+				require.True(t, changed)
+				str.mutex.Unlock()
+				str.signalRead()
+				synctest.Wait()
+
+				select {
+				case res := <-resChan:
+					require.Equal(t, "done", res.data)
+					require.ErrorIs(t, res.err, io.EOF)
+				default:
+					t.Fatal("blocked waiter did not resume after FIN and qualifying close")
+				}
+			})
+		})
+
+		t.Run(name+"/CancelRead before resume returns local StreamError", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sender := NewMockStreamSender(gomock.NewController(t))
+				str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+
+				type result struct {
+					n   int
+					err error
+				}
+				resChan := make(chan result, 1)
+				go func() {
+					buf := make([]byte, 16)
+					var n int
+					var err error
+					if peek {
+						n, err = str.Peek(buf)
+					} else {
+						n, err = str.Read(buf)
+					}
+					resChan <- result{n: n, err: err}
+				}()
+				synctest.Wait()
+
+				var released int
+				str.mutex.Lock()
+				require.NoError(t, str.frameQueue.Push([]byte("done"), 0, func() { released++ }))
+				require.NoError(t, str.handleStreamFrameImpl(&wire.StreamFrame{Offset: 4, Fin: true}, monotime.Now()))
+				_, changed := str.closeForShutdownLocked(remoteClose, true)
+				require.True(t, changed)
+				require.False(t, str.cancelReadImpl(9))
+				str.mutex.Unlock()
+				str.signalRead()
+				synctest.Wait()
+
+				wantErr := &StreamError{StreamID: 42, ErrorCode: 9, Remote: false}
+				select {
+				case res := <-resChan:
+					require.Zero(t, res.n)
+					require.ErrorIs(t, res.err, wantErr)
+				default:
+					t.Fatal("blocked waiter did not resume after post-shutdown CancelRead")
+				}
+				require.Equal(t, 1, released)
+
+				// Subsequent read/peek returns the same local cancellation error.
+				var n int
+				var err error
+				if peek {
+					n, err = str.Peek(make([]byte, 4))
+				} else {
+					n, err = str.Read(make([]byte, 4))
+				}
+				require.Zero(t, n)
+				require.ErrorIs(t, err, wantErr)
+				require.Equal(t, 1, released)
+			})
+		})
+	}
+}
+
+func TestReceiveStreamDoesNotDrainOnNonQualifyingCloseOrIncompleteStream(t *testing.T) {
+	nonQualifyingCloses := []struct {
+		name string
+		err  error
+	}{
+		{"local app error", &qerr.ApplicationError{ErrorCode: 0, Remote: false}},
+		{"local transport NO_ERROR", &qerr.TransportError{ErrorCode: qerr.NoError, Remote: false}},
+		{"remote transport error", &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, Remote: true}},
+		{"idle timeout", qerr.ErrIdleTimeout},
+		{"handshake timeout", qerr.ErrHandshakeTimeout},
+		{"stateless reset", &qerr.StatelessResetError{}},
+		{"0-RTT rejected", Err0RTTRejected},
+		{"generic error", assert.AnError},
+	}
+
+	for _, tc := range nonQualifyingCloses {
+		t.Run("non-qualifying close/"+tc.name, func(t *testing.T) {
+			sender := NewMockStreamSender(gomock.NewController(t))
+			str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+			str.gateReceivePhase(newReceivePhase())
+			var released int
+			require.NoError(t, str.frameQueue.Push([]byte("abc"), 0, func() { released++ }))
+			require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Fin: true}, monotime.Now()))
+
+			str.closeForShutdown(tc.err)
+			require.Equal(t, 1, released)
+			require.False(t, str.frameQueue.HasMoreData())
+
+			n, err := str.Read(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, tc.err)
+			n, err = str.Peek(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, tc.err)
+			n, _, err = str.ReadReceivePhaseV1(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, tc.err)
+		})
+	}
+
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+
+	t.Run("incomplete/missing FIN", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released int
+		require.NoError(t, str.frameQueue.Push([]byte("abc"), 0, func() { released++ }))
+		str.closeForShutdown(remoteClose)
+		require.Equal(t, 1, released)
+		require.False(t, str.frameQueue.HasMoreData())
+		_, err := str.Read(make([]byte, 4))
+		require.ErrorIs(t, err, remoteClose)
+		_, err = str.Peek(make([]byte, 4))
+		require.ErrorIs(t, err, remoteClose)
+	})
+
+	t.Run("incomplete/gapped queue with FIN", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released int
+		require.NoError(t, str.frameQueue.Push([]byte("def"), 3, func() { released++ }))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 6, Fin: true}, monotime.Now()))
+		str.closeForShutdown(remoteClose)
+		require.Equal(t, 1, released)
+		require.False(t, str.frameQueue.HasMoreData())
+		_, err := str.Read(make([]byte, 4))
+		require.ErrorIs(t, err, remoteClose)
+	})
+
+	t.Run("remotely reset with complete reliable prefix", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released int
+		require.NoError(t, str.frameQueue.Push([]byte("prefix"), 0, func() { released++ }))
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 7, FinalSize: 10, ReliableSize: 6}, monotime.Now()))
+		str.closeForShutdown(remoteClose)
+		require.Equal(t, 1, released)
+		require.False(t, str.frameQueue.HasMoreData())
+		_, err := str.Read(make([]byte, 4))
+		require.ErrorIs(t, err, remoteClose)
+	})
+
+	t.Run("unaccepted complete stream", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released int
+		require.NoError(t, str.frameQueue.Push([]byte("abc"), 0, func() { released++ }))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Fin: true}, monotime.Now()))
+		str.closeUnacceptedForShutdown(remoteClose)
+		require.Equal(t, 1, released)
+		require.False(t, str.frameQueue.HasMoreData())
+		_, err := str.Read(make([]byte, 4))
+		require.ErrorIs(t, err, remoteClose)
+	})
+}
+
+func TestReceiveStreamCancelReadDuringPostShutdownDrain(t *testing.T) {
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+
+	t.Run("before EOF retires storage without STOP_SENDING", func(t *testing.T) {
+		// MockStreamSender expects zero calls (no STOP_SENDING, no onStreamCompleted).
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		var released1, released2 int
+		require.NoError(t, str.frameQueue.Push([]byte("foo"), 0, func() { released1++ }))
+		require.NoError(t, str.frameQueue.Push([]byte("bar"), 3, func() { released2++ }))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 6, Fin: true}, monotime.Now()))
+
+		// Pop first frame partially so both currentFrame and frameQueue hold storage.
+		n, err := str.Read(make([]byte, 1))
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+
+		str.closeForShutdown(remoteClose)
+		require.Zero(t, released1)
+		require.Zero(t, released2)
+
+		str.CancelRead(9)
+		str.CancelRead(10) // duplicate is a no-op
+		require.Equal(t, 1, released1)
+		require.Equal(t, 1, released2)
+		require.False(t, str.frameQueue.HasMoreData())
+
+		expectedErr := &StreamError{StreamID: 42, ErrorCode: 9, Remote: false}
+		n, err = str.Read(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, expectedErr)
+		n, err = str.Peek(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, expectedErr)
+	})
+
+	t.Run("after EOF is a no-op", func(t *testing.T) {
+		sender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 0, Data: []byte("ok"), Fin: true}, monotime.Now()))
+		str.closeForShutdown(remoteClose)
+
+		all, err := io.ReadAll(str)
+		require.NoError(t, err)
+		require.Equal(t, "ok", string(all))
+
+		str.CancelRead(9)
+		n, err := str.Read(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+		n, err = str.Peek(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
 }
