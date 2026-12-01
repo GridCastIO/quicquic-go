@@ -1,6 +1,13 @@
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location("native_qualification", Path(__file__).with_name("native_qualification.py"))
@@ -60,14 +67,42 @@ class TraceTests(unittest.TestCase):
 class EvidenceTests(unittest.TestCase):
     def evidence(self, name, **facts):
         witness = dict.fromkeys(driver.CLASSES[name].get("witness", ()), 2)
-        return {"class": name, "go": "go1.27.4", "traversal": True, "timing_ms": dict.fromkeys(driver.CLASSES[name]["timing"], 1.5), "facts": witness} | facts
+        return {
+            "class": name,
+            "go": "go1.27.4",
+            "goos": "linux",
+            "goarch": "amd64",
+            "traversal": True,
+            "timing_ms": dict.fromkeys(driver.CLASSES[name]["timing"], 1.5),
+            "facts": witness,
+        } | facts
 
-    def test_toolchain_and_class_must_match(self):
-        driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("eagain-to-deadline"))
+    def test_toolchain_class_and_arch_identity_must_match(self):
+        driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("eagain-to-deadline"), arch="amd64")
+        driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("eagain-to-deadline", goarch="arm64"), arch="arm64")
         with self.assertRaisesRegex(ValueError, "toolchain"):
             driver.check_evidence("eagain-to-deadline", "go1.26.11", self.evidence("eagain-to-deadline"))
         with self.assertRaisesRegex(ValueError, "class"):
             driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("queued-expiry"))
+        with self.assertRaisesRegex(ValueError, "goos"):
+            driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("eagain-to-deadline", goos="darwin"))
+        with self.assertRaisesRegex(ValueError, "goarch"):
+            driver.check_evidence("eagain-to-deadline", "go1.27.4", self.evidence("eagain-to-deadline", goarch="amd64"), arch="arm64")
+        missing_arch = self.evidence("eagain-to-deadline")
+        del missing_arch["goarch"]
+        with self.assertRaisesRegex(ValueError, "goarch"):
+            driver.check_evidence("eagain-to-deadline", "go1.27.4", missing_arch, arch="amd64")
+
+    def test_non_finite_witness_or_timing_fails(self):
+        bad_witness = self.evidence("shutdown-join")
+        bad_witness["facts"]["marked_witnessed"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "marked_witnessed"):
+            driver.check_evidence("shutdown-join", "go1.27.4", bad_witness)
+        for bad_val in (float("nan"), float("inf"), True, "1.0"):
+            bad_timing = self.evidence("expired-before-dispatch")
+            bad_timing["timing_ms"]["expiry"] = bad_val
+            with self.subTest(bad_val=bad_val), self.assertRaisesRegex(ValueError, "timing"):
+                driver.check_evidence("expired-before-dispatch", "go1.27.4", bad_timing)
 
     def test_injected_class_needs_traversal(self):
         with self.assertRaisesRegex(ValueError, "traversal"):
@@ -154,8 +189,16 @@ class AccountingTests(unittest.TestCase):
     def test_partial_profile_cannot_claim_full_qualification(self):
         with self.assertRaisesRegex(ValueError, "instances"):
             driver.check_accounting(self.instances("writer-yield"))
-        self.assertEqual(driver.status_for("full"), {"profile": "full", "instances": 12, "status": "pass", "full_qualification": True})
-        self.assertEqual(driver.status_for("writer-yield"), {"profile": "writer-yield", "instances": 4, "status": "pass", "full_qualification": False})
+        self.assertEqual(
+            driver.status_for("full", arch="amd64"),
+            {"profile": "full", "arch": "amd64", "instances": 12, "status": "pass", "full_qualification": True},
+        )
+        self.assertEqual(
+            driver.status_for("writer-yield", arch="arm64"),
+            {"profile": "writer-yield", "arch": "arm64", "instances": 4, "status": "pass", "full_qualification": False},
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported arch"):
+            driver.status_for("full", arch="riscv64")
 
     def test_unknown_profile_fails(self):
         with self.assertRaises(KeyError):
@@ -189,10 +232,331 @@ class CommandTests(unittest.TestCase):
         self.assertIn("-test.run=^TestNativeQualification$/^queued-expiry$", driver.command_for("queued-expiry", "bin", "trace"))
 
     def test_missing_prerequisite_fails_before_execution(self):
-        with self.assertRaisesRegex(ValueError, "Linux amd64"):
+        with self.assertRaisesRegex(ValueError, "Linux amd64 or arm64"):
             driver.check_prerequisites("darwin", "arm64", lambda _: "/bin/x")
+        with self.assertRaisesRegex(ValueError, "Linux amd64 or arm64"):
+            driver.check_prerequisites("linux", "riscv64", lambda _: "/bin/x")
+        with self.assertRaisesRegex(ValueError, "Linux amd64 or arm64"):
+            driver.check_prerequisites("linux", "*", lambda _: "/bin/x")
         with self.assertRaisesRegex(ValueError, "strace"):
             driver.check_prerequisites("linux", "x86_64", lambda tool: None if tool == "strace" else "/bin/x")
+
+    def test_explicit_arch_enum_and_host_target_identity(self):
+        self.assertEqual(driver.check_prerequisites("linux", "x86_64", lambda _: "/bin/x"), "amd64")
+        self.assertEqual(driver.check_prerequisites("linux", "aarch64", lambda _: "/bin/x"), "arm64")
+        self.assertEqual(driver.check_prerequisites("linux", "arm64", lambda _: "/bin/x", arch="arm64"), "arm64")
+        with self.assertRaisesRegex(ValueError, "host arch"):
+            driver.check_prerequisites("linux", "x86_64", lambda _: "/bin/x", arch="arm64")
+        with self.assertRaisesRegex(ValueError, "host arch"):
+            driver.check_prerequisites("linux", "aarch64", lambda _: "/bin/x", arch="amd64")
+        with self.assertRaisesRegex(ValueError, "unsupported arch"):
+            driver.check_prerequisites("linux", "aarch64", lambda _: "/bin/x", arch="riscv64")
+
+    def test_prepared_toolchain_prefix_does_not_require_go_on_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            for ver in driver.GO_VERSIONS:
+                go_bin = prefix / ver / "bin" / "go"
+                go_bin.parent.mkdir(parents=True)
+                go_bin.write_text("#!/bin/sh\n")
+                go_bin.chmod(0o755)
+            no_go = lambda tool: None if tool == "go" else f"/usr/bin/{tool}"
+            self.assertEqual(
+                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix),
+                "arm64",
+            )
+            # build-only mode needs only the prepared toolchains, not runtime tracing/netns tools.
+            self.assertEqual(
+                driver.check_prerequisites(
+                    "linux", "aarch64", lambda _: None, arch="arm64", toolchain_prefix=prefix, require_runtime_tools=False
+                ),
+                "arm64",
+            )
+            # Removing one prepared pin must fail.
+            (prefix / driver.GO_VERSIONS[1] / "bin" / "go").unlink()
+            with self.assertRaisesRegex(ValueError, driver.GO_VERSIONS[1]):
+                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix)
+
+
+def make_elf(e_machine, ei_class=2, ei_data=1, magic=b"\x7fELF"):
+    return struct.pack("<4sBB10xHH", magic, ei_class, ei_data, 2, e_machine) + b"\x00" * 44
+
+
+class BuildAttributionTests(unittest.TestCase):
+    def make_toolchain(self, root, go, arch):
+        goroot = root / go
+        go_bin = goroot / "bin" / "go"
+        compile_bin = goroot / "pkg" / "tool" / f"linux_{arch}" / "compile"
+        poll_src = goroot / "src" / "internal" / "poll" / "fd_unix.go"
+        for path, body in (
+            (go_bin, f"#!/bin/sh\n# {go}\n".encode()),
+            (compile_bin, f"compile-{go}-{arch}".encode()),
+            (poll_src, f"package poll // {go}\n".encode()),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        go_bin.chmod(0o755)
+        return goroot, go_bin, compile_bin, poll_src
+
+    def make_runner(self, env_report, binary_bytes, version_m):
+        calls = []
+
+        def runner(*command, env=None):
+            calls.append((command, env))
+            if command[1:3] == ("env", "-json"):
+                return json.dumps(env_report)
+            if command[1:3] == ("test", "-c"):
+                out_path = Path(command[command.index("-o") + 1])
+                out_path.write_bytes(binary_bytes)
+                return ""
+            if command[1:3] == ("version", "-m"):
+                return version_m
+            raise AssertionError(f"unexpected command: {command}")
+
+        return calls, runner
+
+    def test_prepared_arm64_build_binds_goroot_poller_compiler_and_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "toolchains"
+            output = root / "out"
+            output.mkdir()
+            goroot, go_bin, compile_bin, poll_src = self.make_toolchain(prefix, "go1.26.11", "arm64")
+            binary_bytes = make_elf(183)
+            version_m = (
+                f"{output / 'go1.26.11.test'}: go1.26.11\n"
+                "\tbuild\t-tags=nativequal\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+                "\tbuild\tGOARM64=v8.0\n"
+            )
+            calls, runner = self.make_runner(
+                {
+                    "GOVERSION": "go1.26.11",
+                    "GOROOT": str(goroot.resolve()),
+                    "GOOS": "linux",
+                    "GOARCH": "arm64",
+                    "GOTOOLCHAIN": "local",
+                },
+                binary_bytes,
+                version_m,
+            )
+            binary, meta = driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+            self.assertEqual(binary, output / "go1.26.11.test")
+            self.assertEqual(calls[0][0][0], str(go_bin.resolve()))
+            self.assertEqual(calls[0][1]["GOTOOLCHAIN"], "local")
+            self.assertEqual(meta["go"], "go1.26.11")
+            self.assertEqual(meta["goos"], "linux")
+            self.assertEqual(meta["goarch"], "arm64")
+            self.assertEqual(meta["gotoolchain"], "local")
+            self.assertEqual(meta["goroot"], str(goroot.resolve()))
+            self.assertEqual(meta["elf_machine"], 183)
+            self.assertEqual(meta["internal/poll/fd_unix.go"], hashlib.sha256(poll_src.read_bytes()).hexdigest())
+            self.assertEqual(meta["go_bin_sha256"], hashlib.sha256(go_bin.read_bytes()).hexdigest())
+            self.assertEqual(meta["compile_sha256"], hashlib.sha256(compile_bin.read_bytes()).hexdigest())
+            self.assertEqual(meta["test_binary_sha256"], hashlib.sha256(binary_bytes).hexdigest())
+
+    def test_mismatched_goroot_goversion_goarch_or_gotoolchain_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "toolchains"
+            output = root / "out"
+            output.mkdir()
+            goroot, _, _, _ = self.make_toolchain(prefix, "go1.26.11", "arm64")
+            base_env = {
+                "GOVERSION": "go1.26.11",
+                "GOROOT": str(goroot.resolve()),
+                "GOOS": "linux",
+                "GOARCH": "arm64",
+                "GOTOOLCHAIN": "local",
+            }
+            valid_version_m = "bin: go1.26.11\n\tbuild\t-tags=nativequal\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n"
+            for field, bad_value, pattern in (
+                ("GOROOT", "/usr/local/go", "GOROOT"),
+                ("GOVERSION", "go1.27.0", "requested go1.26.11"),
+                ("GOARCH", "amd64", "GOARCH"),
+                ("GOOS", "darwin", "GOOS"),
+                ("GOTOOLCHAIN", "auto", "GOTOOLCHAIN"),
+            ):
+                with self.subTest(field=field):
+                    _, runner = self.make_runner(base_env | {field: bad_value}, make_elf(183), valid_version_m)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+
+    def test_wrong_elf_or_version_m_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = root / "toolchains"
+            output = root / "out"
+            output.mkdir()
+            goroot, _, _, _ = self.make_toolchain(prefix, "go1.27.4", "arm64")
+            base_env = {
+                "GOVERSION": "go1.27.4",
+                "GOROOT": str(goroot.resolve()),
+                "GOOS": "linux",
+                "GOARCH": "arm64",
+                "GOTOOLCHAIN": "local",
+            }
+            valid_version_m = "bin: go1.27.4\n\tbuild\t-tags=nativequal\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n"
+            # Wrong ELF machine (amd64=62 on arm64 build)
+            _, runner = self.make_runner(base_env, make_elf(62), valid_version_m)
+            with self.assertRaisesRegex(ValueError, "ELF"):
+                driver.build("go1.27.4", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+            # Big-endian ELF rejected
+            _, runner = self.make_runner(base_env, make_elf(183, ei_data=2), valid_version_m)
+            with self.assertRaisesRegex(ValueError, "ELF"):
+                driver.build("go1.27.4", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+            # Wrong go version -m metadata
+            for bad_vm, pattern in (
+                ("bin: go1.27.0\n\tbuild\t-tags=nativequal\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n", "go version -m"),
+                ("bin: go1.27.4\n\tbuild\t-tags=nativequal\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=amd64\n", "GOARCH"),
+                ("bin: go1.27.4\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n", "nativequal"),
+            ):
+                with self.subTest(bad_vm=bad_vm):
+                    _, runner = self.make_runner(base_env, make_elf(183), bad_vm)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        driver.build("go1.27.4", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+
+
+class CleanupAndReadbackTests(unittest.TestCase):
+    def sample_toolchain(self, go, arch="arm64"):
+        return {
+            "go": go,
+            "goos": "linux",
+            "goarch": arch,
+            "gotoolchain": "local",
+            "goroot": f"/opt/toolchains/{go}",
+            "go_bin": f"/opt/toolchains/{go}/bin/go",
+            "go_bin_sha256": "a" * 64,
+            "compile_sha256": "b" * 64,
+            "internal/poll/fd_unix.go": "c" * 64,
+            "test_binary": f"/tmp/out/{go}.test",
+            "test_binary_sha256": "d" * 64,
+            "elf_machine": driver.SUPPORTED_ARCHES[arch]["elf_machine"],
+        }
+
+    def sample_results(self, profile="full", arch="arm64", mode="run"):
+        toolchains = {go: self.sample_toolchain(go, arch) for go in driver.GO_VERSIONS}
+        if mode == "build-only":
+            return {
+                "candidate": "deadbeef",
+                "mode": "build-only",
+                "profile": profile,
+                "goos": "linux",
+                "arch": arch,
+                "toolchains": toolchains,
+                "instances": [],
+                "status": driver.build_only_status(profile, arch=arch),
+            }
+        instances = [
+            {"go": go, "class": name, "exit": 0, "failure": None}
+            for go in driver.GO_VERSIONS
+            for name in driver.PROFILES[profile]
+        ]
+        return {
+            "candidate": "deadbeef",
+            "mode": "run",
+            "profile": profile,
+            "goos": "linux",
+            "arch": arch,
+            "toolchains": toolchains,
+            "instances": instances,
+            "status": driver.status_for(profile, arch=arch),
+        }
+
+    def test_timeout_kills_process_group_and_records_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with (
+                mock.patch.object(driver, "command_for", return_value=sleep_cmd),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+            ):
+                record, failure = driver.run_instance(
+                    "go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=0.1
+                )
+            self.assertIsNotNone(failure)
+            self.assertIn("timeout", failure)
+            self.assertEqual(record["go"], "go1.26.11")
+            self.assertEqual(record["class"], "expired-before-dispatch")
+            self.assertTrue((out / "go1.26.11" / "expired-before-dispatch" / "test.log").exists())
+
+    def test_drop_udp_cleanup_error_fails_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            pass_script = (
+                "import json, os, pathlib, sys; "
+                "pathlib.Path(os.environ['NATIVE_QUAL_EVIDENCE']).write_text(json.dumps({"
+                "'class': 'retry-fallback', 'go': 'go1.26.11', 'goos': 'linux', 'goarch': 'arm64', "
+                "'traversal': True, 'timing_ms': {'injected_retry_return': 1.0, 'injected_fallback_return': 1.0}, 'facts': {}})); "
+                "pathlib.Path(sys.argv[1]).write_text("
+                "'100 sendmsg(7, {}, 0) = -1 EPERM (Operation not permitted)\\n"
+                "100 sendmsg(7, {}, 0) = -1 EAGAIN (Resource temporarily unavailable) (INJECTED)\\n"
+                "100 sendmsg(7, {}, 0) = -1 EAGAIN (Resource temporarily unavailable) (INJECTED)\\n'); "
+                "print('--- PASS: TestNativeQualification/retry-fallback (0.01s)')"
+            )
+            trace_file = out / "go1.26.11" / "retry-fallback" / "strace.log"
+            cmd = [sys.executable, "-c", pass_script, str(trace_file)]
+            with (
+                mock.patch.object(driver, "command_for", return_value=cmd),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver, "capture", side_effect=subprocess.CalledProcessError(1, ["sudo", "-n", "chown"])),
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64")
+            self.assertIsNotNone(failure)
+            self.assertIn("cleanup", failure)
+            self.assertIn("cleanup_error", record)
+
+    def test_malformed_evidence_json_returns_instance_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            bad_json_script = (
+                "import os, pathlib; "
+                "pathlib.Path(os.environ['NATIVE_QUAL_EVIDENCE']).write_text('{not-json'); "
+                "print('--- PASS: TestNativeQualification/expired-before-dispatch (0.01s)')"
+            )
+            with (
+                mock.patch.object(driver, "command_for", return_value=[sys.executable, "-c", bad_json_script]),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+            ):
+                _, failure = driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64")
+            self.assertIsNotNone(failure)
+
+    def test_check_results_validates_run_and_build_only_readback(self):
+        driver.check_results(self.sample_results("full", "arm64", "run"))
+        driver.check_results(self.sample_results("writer-yield", "amd64", "run"))
+        driver.check_results(self.sample_results("full", "arm64", "build-only"))
+
+        # build-only cannot claim full qualification or executed qualification
+        bad_bo = self.sample_results("full", "arm64", "build-only")
+        bad_bo["status"]["full_qualification"] = True
+        with self.assertRaisesRegex(ValueError, "build-only"):
+            driver.check_results(bad_bo)
+
+        # mismatched toolchain arch fails readback
+        bad_tc = self.sample_results("full", "arm64", "build-only")
+        bad_tc["toolchains"]["go1.26.11"]["goarch"] = "amd64"
+        with self.assertRaisesRegex(ValueError, "goarch"):
+            driver.check_results(bad_tc)
+
+        # failed instance in run fails readback
+        bad_run = self.sample_results("writer-yield", "arm64", "run")
+        bad_run["instances"][0]["failure"] = "exit 1"
+        with self.assertRaisesRegex(ValueError, "failed instance"):
+            driver.check_results(bad_run)
+
+        # missing toolchain pin fails readback
+        missing_tc = self.sample_results("full", "arm64", "build-only")
+        del missing_tc["toolchains"]["go1.27.4"]
+        with self.assertRaisesRegex(ValueError, "toolchains"):
+            driver.check_results(missing_tc)
 
 
 if __name__ == "__main__":

@@ -4,15 +4,23 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import time
 
 GO_VERSIONS = ["go1.26.11", "go1.27.4"]
+SUPPORTED_ARCHES = {
+    "amd64": {"machines": ("x86_64", "amd64"), "elf_machine": 62},
+    "arm64": {"machines": ("aarch64", "arm64"), "elf_machine": 183},
+}
+RUNTIME_TOOLS = ("strace", "sudo", "unshare", "ip", "nft")
 TOLERANCE_MS = 20.0
 EAGAIN_RULE = "inject=sendmsg:error=EAGAIN"
 # Injected classes run under strace, so their timing is attributed, never qualified.
@@ -88,21 +96,40 @@ def check_trace(name, trace):
         raise ValueError(f"{name}: no injected sendmsg in the trace")
 
 
-def check_evidence(name, go, evidence):
+def check_evidence(name, go, evidence, arch="amd64"):
+    if not isinstance(evidence, dict):
+        raise ValueError(f"{name}: evidence must be a JSON object")
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
     if evidence.get("class") != name:
         raise ValueError(f"evidence class {evidence.get('class')} is not {name}")
     if evidence.get("go") != go:
         raise ValueError(f"evidence toolchain {evidence.get('go')} is not {go}")
-    facts = evidence.get("facts") or {}
+    if evidence.get("goos") != "linux":
+        raise ValueError(f"evidence goos {evidence.get('goos')!r} is not 'linux'")
+    if evidence.get("goarch") != arch:
+        raise ValueError(f"evidence goarch {evidence.get('goarch')!r} is not {arch!r}")
+    facts = evidence.get("facts")
+    if facts is None:
+        facts = {}
+    elif not isinstance(facts, dict):
+        raise ValueError(f"{name}: facts must be a JSON object")
     for key in CLASSES[name].get("witness", ()):
         value = facts.get(key)
         floor = 1 if key.endswith("marked_group_datagrams") else 0
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= floor:
-            raise ValueError(f"{name}: witness fact {key} must be greater than {floor}, got {value!r}")
-    timing = evidence.get("timing_ms") or {}
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= floor:
+            raise ValueError(f"{name}: witness fact {key} must be a finite number greater than {floor}, got {value!r}")
+    timing = evidence.get("timing_ms")
+    if timing is None:
+        timing = {}
+    elif not isinstance(timing, dict):
+        raise ValueError(f"{name}: timing_ms must be a JSON object")
     missing = CLASSES[name]["timing"] - timing.keys()
     if missing:
         raise ValueError(f"{name}: timing not recorded: {sorted(missing)}")
+    for key, value in timing.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{name}: timing {key} must be a finite number, got {value!r}")
     if CLASSES[name]["rule"] is not None:
         if evidence.get("traversal") is not True:
             raise ValueError(f"{name}: native poll traversal was not observed")
@@ -118,54 +145,293 @@ def check_accounting(instances, profile="full"):
         raise ValueError(f"expected the {len(expected)} fixed {profile} instances exactly once, got {len(instances)}")
 
 
-def status_for(profile):
-    return {"profile": profile, "instances": len(GO_VERSIONS) * len(PROFILES[profile]), "status": "pass", "full_qualification": profile == "full"}
+def status_for(profile, arch="amd64"):
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
+    return {
+        "profile": profile,
+        "arch": arch,
+        "instances": len(GO_VERSIONS) * len(PROFILES[profile]),
+        "status": "pass",
+        "full_qualification": profile == "full",
+    }
 
 
-def check_prerequisites(system, machine, which):
-    if system.lower() != "linux" or machine not in ("x86_64", "amd64"):
-        raise ValueError("native qualification requires Linux amd64")
-    for tool in ("go", "strace", "sudo", "unshare", "ip", "nft"):
-        if which(tool) is None:
-            raise ValueError(f"missing prerequisite: {tool}")
+def build_only_status(profile, arch="amd64"):
+    if profile not in PROFILES:
+        raise ValueError(f"unsupported profile: {profile}")
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
+    return {
+        "mode": "build-only",
+        "profile": profile,
+        "arch": arch,
+        "toolchains": len(GO_VERSIONS),
+        "instances": 0,
+        "status": "built",
+        "full_qualification": False,
+        "qualification_executed": False,
+    }
+
+
+def is_sha256(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+
+
+def check_results(results):
+    if not isinstance(results, dict):
+        raise ValueError("results must be a JSON object")
+    if results.get("goos") != "linux":
+        raise ValueError(f"results goos {results.get('goos')!r} is not 'linux'")
+    arch = results.get("arch")
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported results arch: {arch!r}")
+    profile = results.get("profile")
+    if profile not in PROFILES:
+        raise ValueError(f"unsupported results profile: {profile!r}")
+    mode = results.get("mode", "run")
+    if mode not in ("run", "build-only"):
+        raise ValueError(f"unsupported results mode: {mode!r}")
+    toolchains = results.get("toolchains")
+    if not isinstance(toolchains, dict) or set(toolchains.keys()) != set(GO_VERSIONS):
+        raise ValueError(f"results toolchains must match {GO_VERSIONS}, got {sorted(toolchains) if isinstance(toolchains, dict) else type(toolchains).__name__}")
+    expected_machine = SUPPORTED_ARCHES[arch]["elf_machine"]
+    for go in GO_VERSIONS:
+        meta = toolchains[go]
+        if not isinstance(meta, dict):
+            raise ValueError(f"toolchain {go} metadata must be a JSON object")
+        if meta.get("go") != go:
+            raise ValueError(f"toolchain {go}: go mismatch {meta.get('go')!r}")
+        if meta.get("goos") != "linux":
+            raise ValueError(f"toolchain {go}: goos mismatch {meta.get('goos')!r}")
+        if meta.get("goarch") != arch:
+            raise ValueError(f"toolchain {go}: goarch mismatch {meta.get('goarch')!r}")
+        if meta.get("elf_machine") != expected_machine:
+            raise ValueError(f"toolchain {go}: elf_machine mismatch {meta.get('elf_machine')!r}")
+        for digest_key in ("go_bin_sha256", "compile_sha256", "internal/poll/fd_unix.go", "test_binary_sha256"):
+            if not is_sha256(meta.get(digest_key)):
+                raise ValueError(f"toolchain {go}: invalid SHA-256 for {digest_key}")
+    instances = results.get("instances")
+    if not isinstance(instances, list):
+        raise ValueError("results instances must be a list")
+    status = results.get("status")
+    if mode == "build-only":
+        if instances:
+            raise ValueError("build-only results must not contain executed instances")
+        if status != build_only_status(profile, arch=arch):
+            raise ValueError(f"invalid build-only status: {status!r}")
+        return
+    for record in instances:
+        if not isinstance(record, dict) or record.get("failure") is not None or record.get("exit") != 0:
+            raise ValueError(f"results contain failed instance: {record!r}")
+    check_accounting([(record["go"], record["class"]) for record in instances], profile)
+    if status != status_for(profile, arch=arch):
+        raise ValueError(f"invalid run status: {status!r}")
+
+
+def normalize_arch(system, machine):
+    if system.lower() != "linux":
+        raise ValueError(f"native qualification requires Linux amd64 or arm64, got {system}/{machine}")
+    for arch, spec in SUPPORTED_ARCHES.items():
+        if machine in spec["machines"]:
+            return arch
+    raise ValueError(f"native qualification requires Linux amd64 or arm64, got {system}/{machine}")
+
+
+def resolve_toolchain(go, toolchain_prefix=None):
+    if toolchain_prefix is None:
+        return Path("go"), None, go
+    expected_goroot = (Path(toolchain_prefix) / go).resolve()
+    go_bin = expected_goroot / "bin" / "go"
+    if not go_bin.is_file() or not os.access(go_bin, os.X_OK):
+        raise ValueError(f"missing prepared toolchain executable for {go}: {go_bin}")
+    return go_bin, expected_goroot, "local"
+
+
+def check_prerequisites(system, machine, which, *, arch=None, toolchain_prefix=None, require_runtime_tools=True):
+    host_arch = normalize_arch(system, machine)
+    if arch is not None:
+        if arch not in SUPPORTED_ARCHES:
+            raise ValueError(f"unsupported arch: {arch}")
+        if arch != host_arch:
+            raise ValueError(f"requested arch {arch} does not match native host arch {host_arch}")
+    if toolchain_prefix is not None:
+        for go in GO_VERSIONS:
+            resolve_toolchain(go, toolchain_prefix)
+    elif which("go") is None:
+        raise ValueError("missing prerequisite: go")
+    if require_runtime_tools:
+        for tool in RUNTIME_TOOLS:
+            if which(tool) is None:
+                raise ValueError(f"missing prerequisite: {tool}")
+    return host_arch
 
 
 def capture(*command, env=None):
     return subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def build(go, output):
-    env = os.environ | {"GOTOOLCHAIN": go, "CGO_ENABLED": "0", "GOFLAGS": "-buildvcs=false"}
-    reported = capture("go", "env", "GOVERSION", env=env)
-    if reported != go:
-        raise ValueError(f"requested {go}, got {reported}")
+def sha256_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_elf_binary(binary, arch):
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
+    expected_machine = SUPPORTED_ARCHES[arch]["elf_machine"]
+    header = Path(binary).read_bytes()[:64]
+    if len(header) < 20:
+        raise ValueError(f"ELF binary too short: {binary}")
+    magic, ei_class, ei_data, _, e_machine = struct.unpack_from("<4sBB10xHH", header, 0)
+    if magic != b"\x7fELF" or ei_class != 2 or ei_data != 1 or e_machine != expected_machine:
+        raise ValueError(
+            f"ELF mismatch for {arch}: magic={magic!r} class={ei_class} data={ei_data} "
+            f"e_machine={e_machine} (expected {expected_machine})"
+        )
+    return e_machine
+
+
+def check_go_version_m(output, go, arch):
+    lines = output.splitlines()
+    if not lines or not lines[0].endswith(f": {go}"):
+        raise ValueError(f"go version -m did not report {go}: {lines[0] if lines else '<empty>'}")
+    settings = {}
+    for line in lines[1:]:
+        parts = line.strip().split("\t")
+        if len(parts) == 2 and parts[0] == "build" and "=" in parts[1]:
+            key, value = parts[1].split("=", 1)
+            settings[key] = value
+    if settings.get("GOOS") != "linux":
+        raise ValueError(f"go version -m reported GOOS={settings.get('GOOS')!r}, expected 'linux'")
+    if settings.get("GOARCH") != arch:
+        raise ValueError(f"go version -m reported GOARCH={settings.get('GOARCH')!r}, expected {arch!r}")
+    tags = settings.get("-tags", "")
+    if "nativequal" not in tags.split(","):
+        raise ValueError(f"go version -m missing -tags=nativequal: {tags!r}")
+
+
+def build(go, output, *, arch="amd64", toolchain_prefix=None, runner=capture):
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
+    go_bin, expected_goroot, gotoolchain = resolve_toolchain(go, toolchain_prefix)
+    env = os.environ | {"GOTOOLCHAIN": gotoolchain, "CGO_ENABLED": "0", "GOFLAGS": "-buildvcs=false"}
+    reported = json.loads(runner(str(go_bin), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH", "GOTOOLCHAIN", env=env))
+    if reported.get("GOVERSION") != go:
+        raise ValueError(f"requested {go}, got {reported.get('GOVERSION')}")
+    if reported.get("GOOS") != "linux":
+        raise ValueError(f"expected GOOS=linux, got {reported.get('GOOS')!r}")
+    if reported.get("GOARCH") != arch:
+        raise ValueError(f"expected GOARCH={arch}, got {reported.get('GOARCH')!r}")
+    if reported.get("GOTOOLCHAIN") != gotoolchain:
+        raise ValueError(f"expected GOTOOLCHAIN={gotoolchain}, got {reported.get('GOTOOLCHAIN')!r}")
+    raw_goroot = reported.get("GOROOT")
+    if not raw_goroot:
+        raise ValueError(f"empty GOROOT for {go}")
+    goroot = Path(raw_goroot).resolve()
+    if expected_goroot is not None and goroot != expected_goroot:
+        raise ValueError(f"mismatched GOROOT for {go}: expected {expected_goroot}, got {goroot}")
     binary = output / f"{go}.test"
-    capture("go", "test", "-c", "-tags=nativequal", "-o", str(binary), ".", env=env)
-    source = Path(capture("go", "env", "GOROOT", env=env)) / "src/internal/poll/fd_unix.go"
-    return binary, hashlib.sha256(source.read_bytes()).hexdigest()
+    runner(str(go_bin), "test", "-c", "-tags=nativequal", "-o", str(binary), ".", env=env)
+    elf_machine = check_elf_binary(binary, arch)
+    check_go_version_m(runner(str(go_bin), "version", "-m", str(binary), env=env), go, arch)
+    resolved_go_bin = goroot / "bin" / "go"
+    compile_bin = goroot / "pkg" / "tool" / f"linux_{arch}" / "compile"
+    poll_source = goroot / "src" / "internal" / "poll" / "fd_unix.go"
+    return binary, {
+        "go": go,
+        "goos": "linux",
+        "goarch": arch,
+        "gotoolchain": gotoolchain,
+        "goroot": str(goroot),
+        "go_bin": str(resolved_go_bin),
+        "go_bin_sha256": sha256_file(resolved_go_bin),
+        "compile_sha256": sha256_file(compile_bin),
+        "internal/poll/fd_unix.go": sha256_file(poll_source),
+        "test_binary": str(binary),
+        "test_binary_sha256": sha256_file(binary),
+        "elf_machine": elf_machine,
+    }
 
 
-def run_instance(go, name, binary, output):
+def read_loadavg():
+    return Path("/proc/loadavg").read_text().strip()
+
+
+def terminate_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+
+
+def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
     directory = output / go / name
     directory.mkdir(parents=True)
     evidence_path = directory / "evidence.json"
     trace_path = directory / "strace.log"
     env = os.environ | {"NATIVE_QUAL_EVIDENCE": str(evidence_path)}
     command = with_evidence(command_for(name, str(binary.resolve()), str(trace_path)), evidence_path)
-    load_before = Path("/proc/loadavg").read_text().strip()
+    load_before = read_loadavg()
     started = time.monotonic()
-    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
-    elapsed = time.monotonic() - started
-    if CLASSES[name].get("drop_udp"):
-        capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
-    (directory / "test.log").write_text(done.stdout + done.stderr)
-    record = {"go": go, "class": name, "command": command, "exit": done.returncode, "seconds": round(elapsed, 3), "load_before": load_before, "load_after": Path("/proc/loadavg").read_text().strip()}
-    if done.returncode != 0:
-        return record, f"exit {done.returncode}"
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    returncode = None
+    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        check_output(name, done.stdout)
+        stdout, stderr = proc.communicate(timeout=timeout)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        terminate_process_group(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        returncode = proc.returncode
+    elapsed = time.monotonic() - started
+    cleanup_error = None
+    if CLASSES[name].get("drop_udp"):
+        try:
+            capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
+        except (subprocess.CalledProcessError, OSError) as error:
+            cleanup_error = f"cleanup error: {error}"
+    try:
+        (directory / "test.log").write_text((stdout or "") + (stderr or ""))
+    except OSError as error:
+        if cleanup_error is None:
+            cleanup_error = f"log write error: {error}"
+    record = {
+        "go": go,
+        "class": name,
+        "arch": arch,
+        "command": command,
+        "exit": returncode,
+        "seconds": round(elapsed, 3),
+        "load_before": load_before,
+        "load_after": read_loadavg(),
+    }
+    if cleanup_error is not None:
+        record["cleanup_error"] = cleanup_error
+    if timed_out:
+        failure = f"timeout after {timeout}s"
+        if cleanup_error is not None:
+            failure = f"{failure}; {cleanup_error}"
+        return record, failure
+    if cleanup_error is not None:
+        return record, cleanup_error
+    if returncode != 0:
+        return record, f"exit {returncode}"
+    try:
+        check_output(name, stdout or "")
         check_trace(name, trace_path.read_text() if trace_path.exists() else "")
-        check_evidence(name, go, json.loads(evidence_path.read_text()))
+        check_evidence(name, go, json.loads(evidence_path.read_text()), arch=arch)
     except (ValueError, OSError) as error:
         return record, str(error)
     return record, None
@@ -176,15 +442,31 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--profile", choices=sorted(PROFILES), default="full")
+    parser.add_argument("--arch", choices=sorted(SUPPORTED_ARCHES), default=None)
+    parser.add_argument("--toolchain-prefix", type=Path, default=None)
+    parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
-    check_prerequisites(platform.system(), platform.machine(), shutil.which)
+    arch = check_prerequisites(
+        platform.system(),
+        platform.machine(),
+        shutil.which,
+        arch=args.arch,
+        toolchain_prefix=args.toolchain_prefix,
+        require_runtime_tools=not args.build_only,
+    )
     args.output.mkdir(parents=True, exist_ok=False)
+    strace_version = capture("strace", "-V").splitlines()[0] if shutil.which("strace") else None
     results = {
         "candidate": args.candidate,
+        "mode": "build-only" if args.build_only else "run",
         "profile": args.profile,
+        "goos": "linux",
+        "arch": arch,
+        "host_machine": platform.machine(),
+        "toolchain_prefix": str(args.toolchain_prefix.resolve()) if args.toolchain_prefix is not None else None,
         "kernel": capture("uname", "-a"),
         "os_release": Path("/etc/os-release").read_text(),
-        "strace": capture("strace", "-V").splitlines()[0],
+        "strace": strace_version,
         "toolchains": {},
         "instances": [],
     }
@@ -192,21 +474,30 @@ def main():
     # Stop at the first unresolved failure. There is no repeat-until-pass.
     failure = None
     for go in GO_VERSIONS:
-        binaries[go], poll_hash = build(go, args.output)
-        results["toolchains"][go] = {"internal/poll/fd_unix.go": poll_hash}
+        binaries[go], meta = build(go, args.output, arch=arch, toolchain_prefix=args.toolchain_prefix)
+        results["toolchains"][go] = meta
+    if args.build_only:
+        results["status"] = build_only_status(args.profile, arch=arch)
+        results_path = args.output / "results.json"
+        results_path.write_text(json.dumps(results, indent=2) + "\n")
+        check_results(json.loads(results_path.read_text()))
+        print(json.dumps(results["status"]))
+        return
     for go in GO_VERSIONS:
         for name in PROFILES[args.profile]:
             if failure is None:
-                record, failure = run_instance(go, name, binaries[go], args.output)
+                record, failure = run_instance(go, name, binaries[go], args.output, arch=arch)
                 record["failure"] = failure
                 results["instances"].append(record)
-    (args.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    results_path = args.output / "results.json"
+    results_path.write_text(json.dumps(results, indent=2) + "\n")
     if failure is not None:
         raise SystemExit(f"stopped: {failure}")
     check_accounting([(record["go"], record["class"]) for record in results["instances"]], args.profile)
     # Only a complete passing run records a status, so a stopped run claims nothing.
-    results["status"] = status_for(args.profile)
-    (args.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    results["status"] = status_for(args.profile, arch=arch)
+    results_path.write_text(json.dumps(results, indent=2) + "\n")
+    check_results(json.loads(results_path.read_text()))
     print(json.dumps(results["status"]))
 
 

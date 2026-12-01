@@ -204,13 +204,15 @@ Ordinary-control execution and matrix discovery are example-level adapter eviden
 
 ## Native deadline qualification
 
-[E6 (#1020)](https://github.com/the-sarge/quic-go-fast/issues/1020) runs six native classes on real UDP sockets, once each on Go 1.26.11 and 1.27.4: 12 instances. `native_qualification_test.go` in the root package is the fixture, under `//go:build nativequal && linux && amd64`, and `native_qualification.py` is its driver. The transport test suite owns both, and retirement requires equivalent replacement or feature removal.
+[E6 (#1020)](https://github.com/the-sarge/quic-go-fast/issues/1020) runs six native classes on real UDP sockets, once each on Go 1.26.11 and 1.27.4: 12 instances. [MP-ARM-E1 (#1506)](https://github.com/GridCastIO/quicquic-go/issues/1506) extends `native_qualification_test.go` (`//go:build nativequal && linux && (amd64 || arm64)`) and `native_qualification.py` to explicit Linux `amd64` and `arm64` identities, binding each selected compiler, `GOROOT`, `src/internal/poll/fd_unix.go` digest, and compiled ELF64 test binary to A0's prepared toolchains (`--toolchain-prefix`, `GOTOOLCHAIN=local`) while preserving existing `amd64` `PATH`/`GOTOOLCHAIN` behavior. The transport test suite owns both, and retirement requires equivalent replacement or support removal.
 
-Run accounting regressions with the discovery command above. Execution needs Linux amd64 with `strace`, `nft`, `ip`, `unshare` and passwordless `sudo`, and it charges the [program ledger](../../docs/adr/2026-10-24-multipath-reno-plan.md#program-qualification-ledger-and-sequencing). This command is one explicit invocation, not a per-push campaign, and it stops at the first failure:
+Run accounting regressions with the discovery command above. Full execution needs native Linux `amd64` or `arm64` with `strace`, `nft`, `ip`, `unshare` and passwordless `sudo`, and it charges the applicable qualification protocol. This command is one explicit invocation, not a per-push campaign, and it stops at the first failure:
 
 ```sh
 python3 interop/multipath/native_qualification.py --candidate "$(git rev-parse HEAD)" --output /path/to/new/results
 ```
+
+On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata smoke (`TestReadECNFlags*`, `TestSendPacketsWithECNOn*`, `TestSysConnPacketInfo*`, `TestSysConnSendGSO`, `TestSysConnSendShortSegmentLimit`, `TestGRO*`, `TestNativeEndpointUDP`, `TestNativeRouteLoopback`, `TestMultipathPlatform*`, `TestMultipathPublicRefusal`) and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run directly with `GOTOOLCHAIN=local <prefix>/<pin>/bin/go test`. Public Linux ARM64 multipath admission stays closed until Q2.
 
 `EAGAIN-to-deadline`, `retry-fallback` and `queued-expiry` run under strace. Their timing is attributed separately and never compared to the 20 ms tolerance. The other three classes are uninstrumented and are compared to it. The GSO `EIO` in `retry-fallback` is simulated by a test wrapper, because this kernel gave no real trigger. Everything after it is native. See the [re-audit](../../docs/audits/2026-11-03-e6-native-qualification-reaudit.md) for the method and the receipt for the executed identities.
 

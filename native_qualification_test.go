@@ -1,4 +1,4 @@
-//go:build nativequal && linux && amd64
+//go:build nativequal && linux && (amd64 || arm64)
 
 package quic
 
@@ -33,6 +33,8 @@ const nativeQualBudget = 100 * time.Millisecond
 type nativeQualEvidence struct {
 	Class     string             `json:"class"`
 	Go        string             `json:"go"`
+	GOOS      string             `json:"goos"`
+	GOARCH    string             `json:"goarch"`
 	Traversal bool               `json:"traversal"`
 	TimingMS  map[string]float64 `json:"timing_ms"`
 	Facts     map[string]any     `json:"facts"`
@@ -45,7 +47,14 @@ func nativeQualRun(t *testing.T, class string, f func(*testing.T, *nativeQualEvi
 	t.Run(class, func(t *testing.T) {
 		path := os.Getenv("NATIVE_QUAL_EVIDENCE")
 		require.NotEmpty(t, path, "NATIVE_QUAL_EVIDENCE must name the evidence file")
-		evidence := &nativeQualEvidence{Class: class, Go: runtime.Version(), TimingMS: map[string]float64{}, Facts: map[string]any{}}
+		evidence := &nativeQualEvidence{
+			Class:    class,
+			Go:       runtime.Version(),
+			GOOS:     runtime.GOOS,
+			GOARCH:   runtime.GOARCH,
+			TimingMS: map[string]float64{},
+			Facts:    map[string]any{},
+		}
 		f(t, evidence)
 		if t.Failed() {
 			return
