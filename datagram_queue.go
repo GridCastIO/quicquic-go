@@ -45,7 +45,7 @@ type datagramQueue struct {
 	closeOnce sync.Once
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent      chan struct{} // used to notify Add that a datagram was dequeued
+	sent      chan struct{} // signals blocked Add callers that send capacity is available
 	sendDrops atomic.Uint64 // queued frames no eligible path could carry
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
@@ -92,6 +92,9 @@ func (h *datagramQueue) AddContext(ctx context.Context, f *wire.DatagramFrame) e
 	return h.addContext(ctx, f, protocol.Version1, false)
 }
 
+// signalSendCapacityLocked relays a wakeup token on the 1-buffered sent channel
+// whenever slots remain under sendMx, so multi-slot releases (bulk pruning or
+// coalesced dequeues) chain across parked addContext waiters.
 func (h *datagramQueue) signalSendCapacityLocked() {
 	if h.sendQueue.Len() < maxDatagramSendQueueLen {
 		select {
