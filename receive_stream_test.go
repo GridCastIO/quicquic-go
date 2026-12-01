@@ -1679,6 +1679,31 @@ func TestReceiveStreamMaxByteCountFINOnQualifyingRemoteClose(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejected FIN or reset does not publish sentinel final size", func(t *testing.T) {
+		for _, kind := range []string{"FIN", "RESET_STREAM"} {
+			t.Run(kind, func(t *testing.T) {
+				sender := NewMockStreamSender(gomock.NewController(t))
+				fc := newTestStreamFlowControllerWithWindows(42, 0, 10, 10)
+				str := newReceiveStream(42, sender, fc)
+
+				var pendingCalled, laterCalled bool
+				str.SetReceiveFinalSizeCallback(func(int64) { pendingCalled = true })
+
+				var err error
+				if kind == "FIN" {
+					err = str.handleStreamFrame(&wire.StreamFrame{Offset: 20, Fin: true}, monotime.Now())
+				} else {
+					err = str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 7, FinalSize: 20}, monotime.Now())
+				}
+				require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.FlowControlError})
+				require.False(t, pendingCalled)
+
+				str.SetReceiveFinalSizeCallback(func(int64) { laterCalled = true })
+				require.False(t, laterCalled)
+			})
+		}
+	})
 }
 
 func TestReceiveStreamDrainsBlockedWaiterOnQualifyingRemoteClose(t *testing.T) {

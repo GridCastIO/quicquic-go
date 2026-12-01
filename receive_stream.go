@@ -81,7 +81,7 @@ func newReceiveStream(
 		frameQueue:     newFrameSorter(),
 		readChan:       make(chan struct{}, 1),
 		readOnce:       make(chan struct{}, 1),
-		finalOffset:    protocol.MaxByteCount,
+		finalOffset:    protocol.InvalidByteCount,
 	}
 }
 
@@ -97,7 +97,7 @@ func (s *ReceiveStream) StreamID() StreamID {
 }
 
 func (s *ReceiveStream) hasFinalOffset() bool {
-	return s.finalOffset != protocol.MaxByteCount || (s.flowController != nil && s.flowController.hasReceivedFinalOffset())
+	return s.finalOffset != protocol.InvalidByteCount
 }
 
 // SetReceiveFinalSizeCallback sets a callback that is called when the receive stream's final size is known.

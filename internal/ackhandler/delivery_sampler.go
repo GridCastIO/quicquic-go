@@ -414,6 +414,11 @@ func (h *sentPacketHandler) Close() {
 	h.appDataPackets = newPacketNumberSpace(0, true)
 	h.lostPackets.Reset()
 	h.ackCarriers.reset()
+	clear(h.ackedPackets)
+	h.ackedPackets = nil
+	h.alarm = alarmTimer{}
+	h.numProbesToSend = 0
+	h.ptoCount = 0
 	h.bytesInFlight = 0
 }
 

@@ -592,7 +592,7 @@ func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
 		first := make([]byte, 1)
 		_, err := io.ReadFull(rsp.Body, first)
 		require.NoError(t, err)
-		qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.datagramStream.QUICStream()
+		qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.QUICStream()
 		peekBuf := make([]byte, len(payload))
 		n, err := qstr.Peek(peekBuf)
 		require.ErrorIs(t, err, io.EOF)

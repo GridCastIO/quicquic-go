@@ -481,7 +481,7 @@ func TestConnectionCloseReleasesOrdinaryRecoveryAndDrainsHeldStream(t *testing.T
 		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 
 		// Use the real ordinary sentPacketHandler so teardown must release its records.
-		sph := ackhandler.NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, false, false, nil, protocol.PerspectiveServer, nil, utils.DefaultLogger)
+		sph := ackhandler.NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveServer, nil, utils.DefaultLogger)
 		tc.conn.sentPacketHandler = sph
 
 		// Create two opened outgoing bidirectional streams: one whose send half has an
@@ -506,6 +506,8 @@ func TestConnectionCloseReleasesOrdinaryRecoveryAndDrainsHeldStream(t *testing.T
 		require.NoError(t, heldStr.receiveStr.handleStreamFrame(&wire.StreamFrame{Offset: 11, Fin: true}, monotime.Now()))
 
 		now := monotime.Now()
+		sph.DropPackets(protocol.EncryptionInitial, now)
+		sph.DropPackets(protocol.EncryptionHandshake, now)
 		_, err = heldStr.Write([]byte("req"))
 		require.NoError(t, err)
 		sf, _, _ := heldStr.sendStr.popStreamFrame(1200, protocol.Version1)
@@ -529,7 +531,9 @@ func TestConnectionCloseReleasesOrdinaryRecoveryAndDrainsHeldStream(t *testing.T
 			false,
 			false,
 		)
-		require.True(t, sph.QueueProbePacket(protocol.Encryption1RTT))
+		// Read-only check that the registered packet is outstanding before Conn.run exits
+		// (calling QueueProbePacket before run would consume the packet).
+		require.False(t, sph.GetLossDetectionTimeout().IsZero())
 
 		errChan := make(chan error, 1)
 		go func() { errChan <- tc.conn.run() }()
@@ -545,6 +549,7 @@ func TestConnectionCloseReleasesOrdinaryRecoveryAndDrainsHeldStream(t *testing.T
 		}
 
 		// Recovery no longer retains outstanding packets/handlers while tc.conn stays live.
+		require.True(t, sph.GetLossDetectionTimeout().IsZero())
 		require.False(t, sph.QueueProbePacket(protocol.Encryption1RTT))
 		require.Zero(t, released1)
 		require.Zero(t, released2)

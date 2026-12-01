@@ -48,11 +48,6 @@ func newStreamFlowController(
 	}
 }
 
-// hasReceivedFinalOffset reports whether a FIN or RESET_STREAM final offset has been recorded.
-func (c *streamFlowController) hasReceivedFinalOffset() bool {
-	return c.receivedFinalOffset
-}
-
 // UpdateHighestReceived updates the highestReceived value, if the offset is higher.
 func (c *streamFlowController) UpdateHighestReceived(offset protocol.ByteCount, final bool, now monotime.Time) error {
 	// If the final offset for this stream is already known, check for consistency.
