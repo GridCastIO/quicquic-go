@@ -703,10 +703,23 @@ def rerun_due(pair, attempt, reruns_used):
     return attempt == 0 and reruns_used < MAX_RERUN_PAIRS and any(record["contaminated"] for record in pair)
 
 
-def parse_cpu_list(spec):
-    """Parse a standard Linux CPU list (e.g. '0-3', '0,2,4-5') into sorted unique CPU IDs."""
+MAX_CPU_ID = 8191
+
+
+def parse_cpu_list(spec, *, max_cpu=MAX_CPU_ID, available=None):
+    """Parse a standard Linux CPU list (e.g. '0-3', '0,2,4-5') into sorted unique CPU IDs.
+
+    When available is supplied, ranges are checked against available's bounds and size
+    before integer-range expansion; otherwise max_cpu bounds standalone parsing."""
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError(f"empty or non-string CPU list {spec!r}")
+    available_set = None
+    min_avail = max_avail = None
+    if available is not None:
+        available_set = set(available)
+        if not available_set:
+            raise ValueError("no available CPUs supplied for CPU list validation")
+        min_avail, max_avail = min(available_set), max(available_set)
     cpus = []
     seen = set()
     for token in spec.split(","):
@@ -715,16 +728,33 @@ def parse_cpu_list(spec):
             raise ValueError(f"malformed CPU list {spec!r}")
         if "-" in part:
             pieces = part.split("-")
-            if len(pieces) != 2 or not pieces[0].isdigit() or not pieces[1].isdigit():
+            if (len(pieces) != 2
+                    or not (pieces[0].isascii() and pieces[0].isdigit())
+                    or not (pieces[1].isascii() and pieces[1].isdigit())):
                 raise ValueError(f"malformed CPU range {part!r} in {spec!r}")
             start, end = int(pieces[0]), int(pieces[1])
             if start > end:
                 raise ValueError(f"reversed CPU range {part!r} in {spec!r}")
+            if available_set is not None:
+                if start < min_avail or end > max_avail or (end - start + 1) > len(available_set):
+                    raise ValueError(
+                        f"CPU range {part!r} in {_summarize_cpu_spec(spec)} is outside available CPUs "
+                        f"{_summarize_cpu_set(available_set)}"
+                    )
+            elif max_cpu is not None and end > max_cpu:
+                raise ValueError(
+                    f"CPU range {part!r} in {_summarize_cpu_spec(spec)} exceeds maximum supported CPU ID {max_cpu}"
+                )
             ids = range(start, end + 1)
         else:
-            if not part.isdigit():
-                raise ValueError(f"malformed CPU ID {part!r} in {spec!r}")
-            ids = (int(part),)
+            if not (part.isascii() and part.isdigit()):
+                raise ValueError(f"malformed CPU ID {part!r} in {_summarize_cpu_spec(spec)}")
+            cpu_id = int(part)
+            if available_set is None and max_cpu is not None and cpu_id > max_cpu:
+                raise ValueError(
+                    f"CPU ID {cpu_id} in {_summarize_cpu_spec(spec)} exceeds maximum supported CPU ID {max_cpu}"
+                )
+            ids = (cpu_id,)
         for cpu in ids:
             if cpu in seen:
                 raise ValueError(f"duplicate CPU ID {cpu} in {spec!r}")
@@ -750,6 +780,21 @@ def format_cpu_list(cpus):
     return ",".join(ranges)
 
 
+def _summarize_cpu_set(cpus, *, max_chars=80):
+    """Format a CPU set concisely for diagnostics while preserving exact small sets."""
+    ordered = sorted(set(cpus))
+    formatted = format_cpu_list(ordered)
+    if len(formatted) <= max_chars:
+        return formatted
+    return f"{len(ordered)} CPUs ({ordered[0]}..{ordered[-1]})"
+
+
+def _summarize_cpu_spec(spec, *, max_chars=80):
+    if len(spec) <= max_chars:
+        return repr(spec)
+    return repr(spec[:max_chars - 3] + "...")
+
+
 def available_linux_cpus():
     """Observe the invoking session's eligible online Linux CPU IDs."""
     if not hasattr(os, "sched_getaffinity"):
@@ -769,9 +814,12 @@ def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, 
     available_set = set(available)
     if not available_set:
         raise ValueError("no available CPUs supplied for placement validation")
-    roles = [("server", parse_cpu_list(server_cpus)), ("client", parse_cpu_list(client_cpus))]
+    roles = [
+        ("server", parse_cpu_list(server_cpus, available=available_set)),
+        ("client", parse_cpu_list(client_cpus, available=available_set)),
+    ]
     if relay_cpus is not None:
-        roles.append(("relay", parse_cpu_list(relay_cpus)))
+        roles.append(("relay", parse_cpu_list(relay_cpus, available=available_set)))
     role_union = set()
     for name, ids in roles:
         id_set = set(ids)
@@ -782,7 +830,16 @@ def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, 
     if counter_cpus is None:
         counter_ids = tuple(sorted(role_union))
     elif isinstance(counter_cpus, str):
-        counter_ids = parse_cpu_list(counter_cpus)
+        counter_ids = parse_cpu_list(counter_cpus, available=available_set)
+    elif isinstance(counter_cpus, range):
+        if not counter_cpus:
+            raise ValueError("empty counter CPU set")
+        lo, hi = min(counter_cpus[0], counter_cpus[-1]), max(counter_cpus[0], counter_cpus[-1])
+        if lo < min(available_set) or hi > max(available_set) or len(counter_cpus) > len(available_set):
+            raise ValueError(
+                f"counter CPU range {lo}-{hi} is outside available CPUs {_summarize_cpu_set(available_set)}"
+            )
+        counter_ids = tuple(sorted(set(counter_cpus)))
     else:
         counter_ids = tuple(sorted(set(int(c) for c in counter_cpus)))
         if not counter_ids:
@@ -790,7 +847,9 @@ def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, 
     counter_set = set(counter_ids)
     unavailable = sorted((role_union | counter_set) - available_set)
     if unavailable:
-        raise ValueError(f"CPU(s) {unavailable} are not in available CPUs {sorted(available_set)}")
+        raise ValueError(
+            f"CPU(s) {_summarize_cpu_set(unavailable)} are not in available CPUs {_summarize_cpu_set(available_set)}"
+        )
     uncovered = sorted(role_union - counter_set)
     if uncovered:
         raise ValueError(f"scheduler counter CPUs {list(counter_ids)} must cover all role CPUs; missing {uncovered}")
@@ -855,23 +914,25 @@ def softirqd_ns(counter_cpus=FIXTURE_CPUS, require_all=False):
     seen = set()
     ticks = 0
     for entry in PROC_ROOT.iterdir():
-        if not entry.name.isdigit():
+        if not (entry.name.isascii() and entry.name.isdigit()):
             continue
         try:
-            stat = (entry / "stat").read_text()
+            stat = (entry / "stat").read_bytes()
         except OSError:
             continue
-        if "(" not in stat or ")" not in stat:
+        open_paren = stat.find(b"(")
+        close_paren = stat.rfind(b")")
+        if open_paren == -1 or close_paren <= open_paren:
             continue
-        name = stat[stat.index("(") + 1:stat.rindex(")")]
-        if name.startswith("ksoftirqd/"):
-            suffix = name.split("/", 1)[1]
-            if not suffix.isdigit():
+        name = stat[open_paren + 1:close_paren]
+        if name.startswith(b"ksoftirqd/"):
+            suffix = name[len(b"ksoftirqd/"):]
+            if not suffix or not suffix.isdigit():
                 continue
             cpu = int(suffix)
             if cpu in counter_set:
-                fields = stat[stat.rindex(")") + 2:].split()
-                if len(fields) < 13:
+                fields = stat[close_paren + 1:].split()
+                if len(fields) < 13 or not fields[11].isdigit() or not fields[12].isdigit():
                     continue
                 ticks += int(fields[11]) + int(fields[12])
                 seen.add(cpu)
@@ -1553,7 +1614,7 @@ def run_campaign(binary, output, candidate, log, ledger, cells=None):
 SOURCE = Path(__file__).resolve().parents[2]
 
 
-_GO_STRIPPED_ENV = ("GOROOT", "GOOS", "GOARCH", "GOARM64", "GOFLAGS", "GOEXPERIMENT", "GOTOOLCHAIN")
+_GO_STRIPPED_ENV = ("GOROOT", "GOOS", "GOARCH", "GOARM64", "GOFLAGS", "GOEXPERIMENT", "GOTOOLCHAIN", "GOCACHEPROG")
 
 
 def default_go_bin(platform_profile, go_version=GO_VERSION):
@@ -1742,25 +1803,28 @@ def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identit
     if info["toolchain"] != toolchain["goversion"]:
         raise ValueError(f"{binary_path}: built with {info['toolchain']}, want {toolchain['goversion']}")
 
-    listed = subprocess.run(
-        [go_bin, "list", "-m", "-f", "{{.Path}}\t{{.Dir}}"],
-        cwd=source_path, env=_isolated_go_env(), capture_output=True, text=True, check=True,
-    ).stdout.strip().split("\t")
-    if len(listed) != 2 or Path(listed[1]).resolve() != source_path:
-        raise ValueError(f"source checkout {source_path} is not the root of its main module")
-    module = listed[0]
-    package, form, flags, environment = candidate_binding.rebuild_plan(binary_path, info, module)
-    if environment.get("GOOS") != "linux" or environment.get("GOARCH") != "arm64":
-        raise ValueError(f"{binary_path}: recorded target {environment.get('GOOS')}/{environment.get('GOARCH')} is not linux/arm64")
-
-    package_dir = source_path / package[len(module) + 1:] if package != module else source_path
-    selected = _selected_arm64_build_sources(go_bin, package_dir, form, flags, environment)
-    recorded = candidate_binding.tree_paths(source_path, before["tree"])
-    regular = candidate_binding.regular_files(source_path, before["tree"])
-    candidate_binding.check_build_sources(selected, recorded)
-    candidate_binding.check_regular_sources(binary_path, selected, regular)
-
     with contextlib.ExitStack() as temp_stack:
+        gocache_dir = temp_stack.enter_context(tempfile.TemporaryDirectory(prefix="arm64-candidate-gocache-"))
+        gocache_env = {"GOCACHE": gocache_dir}
+        listed = subprocess.run(
+            [go_bin, "list", "-m", "-f", "{{.Path}}\t{{.Dir}}"],
+            cwd=source_path, env=_isolated_go_env(gocache_env), capture_output=True, text=True, check=True,
+        ).stdout.strip().split("\t")
+        if len(listed) != 2 or Path(listed[1]).resolve() != source_path:
+            raise ValueError(f"source checkout {source_path} is not the root of its main module")
+        module = listed[0]
+        package, form, flags, environment = candidate_binding.rebuild_plan(binary_path, info, module)
+        if environment.get("GOOS") != "linux" or environment.get("GOARCH") != "arm64":
+            raise ValueError(f"{binary_path}: recorded target {environment.get('GOOS')}/{environment.get('GOARCH')} is not linux/arm64")
+
+        build_env = environment | gocache_env
+        package_dir = source_path / package[len(module) + 1:] if package != module else source_path
+        selected = _selected_arm64_build_sources(go_bin, package_dir, form, flags, build_env)
+        recorded = candidate_binding.tree_paths(source_path, before["tree"])
+        regular = candidate_binding.regular_files(source_path, before["tree"])
+        candidate_binding.check_build_sources(selected, recorded)
+        candidate_binding.check_regular_sources(binary_path, selected, regular)
+
         if stage_dir is not None:
             stage_root = Path(stage_dir).resolve()
             stage_root.mkdir(parents=True, exist_ok=True)
@@ -1770,7 +1834,7 @@ def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identit
         command = ([go_bin, "test", "-c", *flags, "-o", str(rebuilt_path), package] if form == "test"
                    else [go_bin, "build", *flags, "-o", str(rebuilt_path), package])
         try:
-            subprocess.run(command, cwd=source_path, env=_isolated_go_env(environment), capture_output=True, text=True, check=True)
+            subprocess.run(command, cwd=source_path, env=_isolated_go_env(build_env), capture_output=True, text=True, check=True)
         except (OSError, subprocess.CalledProcessError) as error:
             rebuilt_path.unlink(missing_ok=True)
             detail = getattr(error, "stderr", "") or ""

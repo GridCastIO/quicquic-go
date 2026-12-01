@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location("native_darwin", Path(__file__).with_name("native_darwin.py"))
@@ -473,6 +474,143 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(clean["head_tree"], dirty["head_tree"])
         self.assertNotEqual(dirty["head_tree"], dirty["tree"], "the untracked file is part of the built tree")
         self.assertEqual("?? b.go", runner.capture("git", "status", "--porcelain", cwd=source), "the real index is untouched")
+
+    def test_read_only_source_identity_leaves_object_store_untouched(self):
+        def object_files(repo_path):
+            raw = runner.capture("git", "rev-parse", "--git-path", "objects", cwd=repo_path)
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        source = root / "repo:with:colon"
+        source.mkdir()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        runner.capture(*git, "init", "-q", cwd=source)
+        (source / "a.go").write_text("package a\n")
+        runner.capture(*git, "add", "a.go", cwd=source)
+        runner.capture(*git, "commit", "-q", "-m", "a", cwd=source)
+        baseline_objects = object_files(source)
+
+        clean = runner.read_only_source_identity(source)
+        self.assertTrue(clean["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+
+        # Modified tracked file, untracked file, and assume-unchanged edit all report dirty with zero object growth.
+        (source / "a.go").write_text("package a // modified\n")
+        (source / "u.go").write_text("package a // untracked\n")
+        dirty = runner.read_only_source_identity(source)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+        (source / "u.go").unlink()
+
+        runner.capture("git", "update-index", "--assume-unchanged", "a.go", cwd=source)
+        self.assertEqual("", runner.capture("git", "status", "--porcelain", cwd=source))
+        hidden_dirty = runner.read_only_source_identity(source)
+        self.assertFalse(hidden_dirty["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+        runner.capture("git", "update-index", "--no-assume-unchanged", "a.go", cwd=source)
+        (source / "a.go").write_text("package a\n")
+
+        # Linked worktree: dirty inspection leaves the shared object store untouched.
+        worktree = root / "linked-wt"
+        runner.capture(*git, "worktree", "add", "-q", "--detach", str(worktree), "HEAD", cwd=source)
+        wt_baseline = object_files(worktree)
+        (worktree / "a.go").write_text("package a // wt dirty\n")
+        (worktree / "wt_untracked.go").write_text("package a\n")
+        wt_dirty = runner.read_only_source_identity(worktree)
+        self.assertFalse(wt_dirty["clean"])
+        self.assertEqual(object_files(worktree), wt_baseline)
+        self.assertEqual(object_files(source), wt_baseline)
+
+        # Existing GIT_ALTERNATE_OBJECT_DIRECTORIES is preserved when objects live only in that alternate.
+        alt_store = root / "alt-objects"
+        real_objects = source / ".git" / "objects"
+        real_objects.rename(alt_store)
+        real_objects.mkdir()
+        alt_baseline = sorted(str(p.relative_to(alt_store)) for p in alt_store.rglob("*") if p.is_file())
+        with mock.patch.dict(os.environ, {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alt_store)}):
+            alt_clean = runner.read_only_source_identity(source)
+            self.assertTrue(alt_clean["clean"])
+            (source / "a.go").write_text("package a // alt dirty\n")
+            alt_dirty = runner.read_only_source_identity(source)
+            self.assertFalse(alt_dirty["clean"])
+        self.assertEqual(object_files(source), [])
+        self.assertEqual(sorted(str(p.relative_to(alt_store)) for p in alt_store.rglob("*") if p.is_file()), alt_baseline)
+
+    def test_read_only_source_identity_preserves_special_object_paths(self):
+        def list_files(obj_dir):
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid")
+
+        # Relative GIT_DIR with a leading space + explicit GIT_WORK_TREE.
+        wt = root / "wt-leading-space"
+        wt.mkdir()
+        git_dir_rel = " metadata"
+        git_dir = wt / git_dir_rel
+        env_rel = os.environ | {"GIT_DIR": git_dir_rel, "GIT_WORK_TREE": str(wt)}
+        runner.capture(*git, "init", "-q", env=env_rel, cwd=wt)
+        (wt / ".gitignore").write_text(" metadata/\n")
+        (wt / "a.go").write_text("package a\n")
+        runner.capture(*git, "add", ".gitignore", "a.go", env=env_rel, cwd=wt)
+        runner.capture(*git, "commit", "-q", "-m", "init", env=env_rel, cwd=wt)
+        expected_tree = runner.capture("git", "rev-parse", "HEAD^{tree}", env=env_rel, cwd=wt)
+        rel_obj_dir = git_dir / "objects"
+        rel_baseline = list_files(rel_obj_dir)
+        with mock.patch.dict(os.environ, {"GIT_DIR": git_dir_rel, "GIT_WORK_TREE": str(wt)}):
+            clean = runner.read_only_source_identity(wt)
+            self.assertTrue(clean["clean"])
+            self.assertEqual(clean["tree"], expected_tree)
+            (wt / "a.go").write_text("package a // dirty\n")
+            dirty = runner.read_only_source_identity(wt)
+            self.assertFalse(dirty["clean"])
+        self.assertEqual(list_files(rel_obj_dir), rel_baseline)
+
+        # Linked worktree whose primary repo path contains a carriage return, plus trailing-space GIT_OBJECT_DIRECTORY.
+        cr_repo = root / "primary\rrepo"
+        cr_repo.mkdir()
+        runner.capture(*git, "init", "-q", cwd=cr_repo)
+        (cr_repo / "a.go").write_text("package a\n")
+        runner.capture(*git, "add", "a.go", cwd=cr_repo)
+        runner.capture(*git, "commit", "-q", "-m", "init", cwd=cr_repo)
+        cr_head_tree = runner.capture("git", "rev-parse", "HEAD^{tree}", cwd=cr_repo)
+        cr_wt = root / "cr-linked-wt"
+        runner.capture(*git, "worktree", "add", "-q", "--detach", str(cr_wt), "HEAD", cwd=cr_repo)
+        cr_obj_dir = cr_repo / ".git" / "objects"
+        cr_baseline = list_files(cr_obj_dir)
+        cr_clean = runner.read_only_source_identity(cr_wt)
+        self.assertTrue(cr_clean["clean"])
+        self.assertEqual(cr_clean["tree"], cr_head_tree)
+        (cr_wt / "a.go").write_text("package a // cr dirty\n")
+        cr_dirty = runner.read_only_source_identity(cr_wt)
+        self.assertFalse(cr_dirty["clean"])
+        self.assertEqual(list_files(cr_obj_dir), cr_baseline)
+
+        # Trailing-space GIT_OBJECT_DIRECTORY is preserved byte for byte.
+        space_repo = root / "trailing-space-repo"
+        space_repo.mkdir()
+        space_obj = root / "objects-trailing "
+        space_obj.mkdir()
+        env_space = os.environ | {"GIT_OBJECT_DIRECTORY": str(space_obj)}
+        runner.capture(*git, "init", "-q", env=env_space, cwd=space_repo)
+        (space_repo / "a.go").write_text("package a\n")
+        runner.capture(*git, "add", "a.go", env=env_space, cwd=space_repo)
+        runner.capture(*git, "commit", "-q", "-m", "init", env=env_space, cwd=space_repo)
+        space_tree = runner.capture("git", "rev-parse", "HEAD^{tree}", env=env_space, cwd=space_repo)
+        space_baseline = list_files(space_obj)
+        with mock.patch.dict(os.environ, {"GIT_OBJECT_DIRECTORY": str(space_obj)}):
+            self.assertEqual(runner.read_only_source_identity(space_repo)["tree"], space_tree)
+            (space_repo / "a.go").write_text("package a // dirty\n")
+            self.assertFalse(runner.read_only_source_identity(space_repo)["clean"])
+        self.assertEqual(list_files(space_obj), space_baseline)
 
 
 class BuildSourceTests(unittest.TestCase):

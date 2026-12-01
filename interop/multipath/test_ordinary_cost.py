@@ -3011,6 +3011,258 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                                      platform_profile=driver.LINUX, placement=placement)
             self.assertEqual([cmd[:3] for cmd in commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
 
+    def test_arm64_binding_isolates_gocache_and_strips_gocacheprog(self):
+        with mock.patch.dict(os.environ, {"GOCACHEPROG": "/ambient/cacheprog", "GOCACHE": "/ambient/gocache"}):
+            isolated = driver._isolated_go_env()
+        self.assertNotIn("GOCACHEPROG", isolated)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
+            (repo / "go.mod").write_text("module github.com/GridCastIO/quicquic-go\n\ngo 1.27\n")
+            (repo / "fixture.go").write_text("package quic\n")
+            (repo / "fixture_test.go").write_text("package quic\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+            arm_bin = root / "ordinary.test"
+            arm_bin.write_bytes(fake_elf(183))
+            build_out = (
+                f"{arm_bin}: go1.27.4\n"
+                "\tpath\tgithub.com/GridCastIO/quicquic-go.test\n"
+                "\tmod\tgithub.com/GridCastIO/quicquic-go\t(devel)\n"
+                "\tbuild\t-tags=ordinarycost\n"
+                "\tbuild\tCGO_ENABLED=0\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+            )
+            bin_record = {
+                "path": str(arm_bin.resolve()),
+                "sha256": hashlib.sha256(arm_bin.read_bytes()).hexdigest(),
+                "build_info": build_out,
+                "elf_machine": 183,
+            }
+            toolchain = {"go_bin": "/opt/go1.27.4/bin/go", "goversion": "go1.27.4"}
+            real_run = subprocess.run
+            ambient_gocache = str(root / "ambient-gocache")
+
+            def make_fake_run(recorded_calls, *, rebuild_bytes=None, fail_rebuild=False):
+                def fake_run(cmd, **kwargs):
+                    if cmd[0] == "git":
+                        return real_run(cmd, **kwargs)
+                    env = kwargs.get("env") or {}
+                    gocache = env.get("GOCACHE")
+                    recorded_calls.append((tuple(cmd[:3]), gocache, "GOCACHEPROG" in env, bool(gocache and Path(gocache).is_dir())))
+                    if cmd[1] == "list" and "-m" in cmd:
+                        return mock.Mock(stdout=f"github.com/GridCastIO/quicquic-go\t{repo.resolve()}\n")
+                    if cmd[1] == "list" and "-json" in cmd:
+                        pkg_obj = {
+                            "Dir": str(repo.resolve()),
+                            "Module": {"Main": True, "GoMod": str((repo / "go.mod").resolve())},
+                            "GoFiles": ["fixture.go"],
+                            "TestGoFiles": ["fixture_test.go"],
+                        }
+                        return mock.Mock(stdout=json.dumps(pkg_obj) + "\n")
+                    if cmd[1] == "test":
+                        if fail_rebuild:
+                            raise subprocess.CalledProcessError(1, cmd, stderr="build failed")
+                        Path(cmd[cmd.index("-o") + 1]).write_bytes(rebuild_bytes)
+                        return mock.Mock(stdout="")
+                    raise AssertionError(f"unexpected command {cmd}")
+                return fake_run
+
+            ambient = {"GOCACHE": ambient_gocache, "GOCACHEPROG": "/ambient/cacheprog"}
+            # Success path: all 3 Go commands share one fresh temp GOCACHE, drop GOCACHEPROG, and remove temp GOCACHE.
+            success_calls = []
+            with mock.patch.dict(os.environ, ambient), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=make_fake_run(success_calls, rebuild_bytes=arm_bin.read_bytes())):
+                driver.bind_linux_arm64_binary(repo, head, bin_record, toolchain)
+            self.assertEqual(len(success_calls), 3)
+            caches = {cache for _, cache, _, _ in success_calls}
+            self.assertEqual(len(caches), 1, "go list -m, selected sources, and rebuild must share one GOCACHE")
+            shared_cache = next(iter(caches))
+            self.assertIsNotNone(shared_cache)
+            self.assertNotEqual(shared_cache, ambient_gocache)
+            self.assertTrue(all(not has_prog for _, _, has_prog, _ in success_calls))
+            self.assertTrue(all(existed for _, _, _, existed in success_calls))
+            self.assertFalse(Path(shared_cache).exists(), "temporary GOCACHE must be cleaned up after binding succeeds")
+
+            # Failure paths (rebuild error and SHA mismatch): temp GOCACHE is still cleaned up.
+            for label, kwargs, pattern in (
+                ("rebuild-error", {"fail_rebuild": True}, "candidate rebuild .* failed"),
+                ("sha-mismatch", {"rebuild_bytes": fake_elf(183) + b"mismatch"}, "does not match a clean candidate rebuild"),
+            ):
+                fail_calls = []
+                with self.subTest(failure=label), mock.patch.dict(os.environ, ambient), \
+                        mock.patch.object(driver.subprocess, "run", side_effect=make_fake_run(fail_calls, **kwargs)), \
+                        self.assertRaisesRegex(ValueError, pattern):
+                    driver.bind_linux_arm64_binary(repo, head, bin_record, toolchain)
+                self.assertEqual(len(fail_calls), 3)
+                fail_caches = {cache for _, cache, _, _ in fail_calls}
+                self.assertEqual(len(fail_caches), 1)
+                fail_cache = next(iter(fail_caches))
+                self.assertNotEqual(fail_cache, ambient_gocache)
+                self.assertFalse(Path(fail_cache).exists(), f"temporary GOCACHE must be cleaned up after {label}")
+
+    def test_cpu_list_and_placement_bound_oversized_ranges_before_expansion(self):
+        # Standalone parse_cpu_list rejects huge ranges and IDs promptly with concise diagnostics.
+        for bad in ("0-150000", "0-100000000", "150000", "0-\u00b2"):
+            with self.subTest(parse_bad=bad):
+                started = time.monotonic()
+                with self.assertRaises(ValueError) as raised:
+                    driver.parse_cpu_list(bad)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertLess(len(str(raised.exception)), 256)
+
+        # validate_linux_placement rejects out-of-bounds/oversized ranges across roles and counters promptly.
+        available = tuple(range(12))
+        for server, client, counters, relay in (
+            ("0-150000", "4-7", None, None),
+            ("0-100000000", "4-7", None, None),
+            ("0-3", "0-100000000", None, None),
+            ("0-3", "4-7", "0-100000000", None),
+            ("0-3", "4-7", None, "0-100000000"),
+            ("0-3", "4-7", range(0, 100000000), None),
+        ):
+            with self.subTest(server=server, client=client, counters=counters, relay=relay):
+                started = time.monotonic()
+                with self.assertRaisesRegex(ValueError, "available") as raised:
+                    driver.validate_linux_placement(server, client, counters, available, relay_cpus=relay)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertLess(len(str(raised.exception)), 256)
+
+        # Sparse wide-span available set allows valid sparse selections while refusing gap-spanning ranges in O(1).
+        sparse_wide = (0, 1000000)
+        placement = driver.validate_linux_placement("0", "1000000", None, sparse_wide)
+        self.assertEqual(placement["server_cpu_ids"], [0])
+        self.assertEqual(placement["client_cpu_ids"], [1000000])
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "available") as raised:
+            driver.validate_linux_placement("0-1000000", "1000000", None, sparse_wide)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertLess(len(str(raised.exception)), 256)
+
+        # Sparse available set still rejects an in-bounds range containing a missing CPU.
+        sparse = (0, 2, 4, 6, 8)
+        valid_sparse = driver.validate_linux_placement("0,2", "4,6", None, sparse)
+        self.assertEqual(valid_sparse["counter_cpus"], [0, 2, 4, 6])
+        with self.assertRaisesRegex(ValueError, "available"):
+            driver.validate_linux_placement("0-2", "4,6", None, sparse)
+
+        # C-005: large sparse available sets (4,096 even CPUs) still emit concise <256-char errors
+        # across parse_cpu_list, role validation, counter range, and unavailable singleton checks.
+        large_sparse = tuple(range(0, 8192, 2))
+        with self.assertRaisesRegex(ValueError, "available") as raised:
+            driver.parse_cpu_list("0-150000", available=large_sparse)
+        self.assertLess(len(str(raised.exception)), 256)
+        self.assertIn("0-150000", str(raised.exception))
+        for label, server, client, counters in (
+            ("role-range", "0-150000", "4,6", None),
+            ("counter-range", "0,2", "4,6", range(0, 150000)),
+            ("unavailable-singleton", "0,2", "4,6", "0,2,4,6,1"),
+        ):
+            with self.subTest(large_sparse_case=label):
+                with self.assertRaisesRegex(ValueError, "available") as raised:
+                    driver.validate_linux_placement(server, client, counters, large_sparse)
+                self.assertLess(len(str(raised.exception)), 256)
+
+    def test_softirqd_ns_tolerates_non_utf8_proc_stat_entries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            for pid, cpu, utime, stime in ((10, 0, 7, 3), (11, 1, 0, 5), (12, 2, 0, 0), (13, 3, 0, 0)):
+                (proc / str(pid)).mkdir()
+                fields = ["S"] + ["0"] * 10 + [str(utime), str(stime)]
+                (proc / str(pid) / "stat").write_bytes(f"{pid} (ksoftirqd/{cpu}) {' '.join(fields)}\n".encode("ascii"))
+
+            # Unrelated entries containing truncated multi-byte UTF-8, raw 0xff/0xfe with parens,
+            # reversed parens, and non-ASCII ksoftirqd suffix must be skipped without error.
+            for pid, raw in (
+                (200, b"200 (app\xe2\x82) S 0 0 0 0 0 0 0 0 0 0 99 99\n"),
+                (201, b"201 (bad (\xff\xfe) name) S 0 0 0 0 0 0 0 0 0 0 99 99\n"),
+                (202, b"202 ) ( S 0\n"),
+                (203, b"203 (ksoftirqd/0\xff) S 0 0 0 0 0 0 0 0 0 0 99 99\n"),
+            ):
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "stat").write_bytes(raw)
+
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                self.assertAlmostEqual(driver.softirqd_ns([0, 1, 2, 3], require_all=True), 15 * 1e9 / 100)
+
+            # Removing a required ksoftirqd entry still raises ValueError naming missing CPU (never UnicodeDecodeError).
+            (proc / "13" / "stat").unlink()
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                with self.assertRaisesRegex(ValueError, r"missing or unreadable.*\[3\]"):
+                    driver.softirqd_ns([0, 1, 2, 3], require_all=True)
+
+    def test_linux_source_identity_refuses_dirty_checkouts_without_mutating_git_objects(self):
+        def object_files(repo_path):
+            raw = subprocess.run(["git", "rev-parse", "--git-path", "objects"], cwd=repo_path, check=True,
+                                 capture_output=True, text=True).stdout.strip()
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
+            (repo / "fixture.go").write_text("package quic\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            baseline = object_files(repo)
+
+            # Modified tracked file, untracked file, and assume-unchanged edit are refused with zero object growth.
+            (repo / "fixture.go").write_text("package quic // dirty\n")
+            (repo / "untracked.go").write_text("package quic\n")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
+            self.assertEqual(object_files(repo), baseline)
+            (repo / "untracked.go").unlink()
+
+            subprocess.run(["git", "update-index", "--assume-unchanged", "fixture.go"], cwd=repo, check=True)
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
+            self.assertEqual(object_files(repo), baseline)
+            subprocess.run(["git", "update-index", "--no-assume-unchanged", "fixture.go"], cwd=repo, check=True)
+            (repo / "fixture.go").write_text("package quic\n")
+
+            # Linked worktree: clean succeeds, dirty refusal leaves shared object store untouched.
+            worktree = root / "wt"
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(worktree), "HEAD"], cwd=repo, check=True)
+            wt_baseline = object_files(worktree)
+            self.assertTrue(driver.linux_source_identity(worktree, head)["clean"])
+            self.assertEqual(object_files(worktree), wt_baseline)
+            (worktree / "fixture.go").write_text("package quic // wt dirty\n")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(worktree, head)
+            self.assertEqual(object_files(worktree), wt_baseline)
+            self.assertEqual(object_files(repo), wt_baseline)
+
+            # C-001: treeless partial clone refusal must not trigger promisor fetches into real .git/objects.
+            bare = root / "upstream.git"
+            subprocess.run(["git", "clone", "--bare", "-q", str(repo), str(bare)], check=True)
+            subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True)
+            treeless = root / "treeless-clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=tree:0", "--no-checkout", f"file://{bare}", str(treeless)],
+                check=True,
+            )
+            treeless_baseline = object_files(treeless)
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(treeless, head)
+            self.assertEqual(object_files(treeless), treeless_baseline)
+
 
 if __name__ == "__main__":
     unittest.main()

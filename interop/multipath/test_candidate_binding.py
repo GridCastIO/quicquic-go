@@ -286,6 +286,68 @@ class BindTests(unittest.TestCase):
             self.refused("changed while", {"test": test_binary})
         self.assertEqual(len(calls), 2)
 
+    def test_dirty_snapshot_leaves_object_store_untouched(self):
+        def object_files(repo_path):
+            raw = subprocess.run(["git", "rev-parse", "--git-path", "objects"], cwd=repo_path, check=True,
+                                 capture_output=True, text=True).stdout.strip()
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        baseline = object_files(self.repo.root)
+        # Modified tracked file + untracked file leave .git/objects untouched.
+        self.repo.write("fixture.go", 'package bindingfixture\n\nconst Version = "dirty"\n')
+        self.repo.write("extra_untracked.go", "package bindingfixture\n\nconst Untracked = 1\n")
+        dirty = binding.snapshot(self.repo.root)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(object_files(self.repo.root), baseline)
+        (self.repo.root / "extra_untracked.go").unlink()
+
+        # assume-unchanged edit is still detected without writing loose objects.
+        self.repo.git("update-index", "--assume-unchanged", "fixture.go")
+        self.assertEqual(self.repo.git("status", "--porcelain"), "")
+        hidden = binding.snapshot(self.repo.root)
+        self.assertFalse(hidden["clean"])
+        self.assertEqual(object_files(self.repo.root), baseline)
+        self.repo.git("update-index", "--no-assume-unchanged", "fixture.go")
+        self.repo.write("fixture.go", 'package bindingfixture\n\nconst Version = "one"\n')
+
+        # Linked git worktree: dirty snapshot leaves shared object store untouched.
+        worktree = self.repo.root.parent / "linked-worktree"
+        self.repo.git("worktree", "add", "-q", "--detach", str(worktree), "HEAD")
+        wt_baseline = object_files(worktree)
+        (worktree / "fixture.go").write_text('package bindingfixture\n\nconst Version = "wt-dirty"\n')
+        wt_dirty = binding.snapshot(worktree)
+        self.assertFalse(wt_dirty["clean"])
+        self.assertEqual(object_files(worktree), wt_baseline)
+        self.assertEqual(object_files(self.repo.root), wt_baseline)
+
+    def test_partial_clone_snapshot_triggers_no_object_store_writes(self):
+        def object_files(repo_path):
+            raw = subprocess.run(["git", "rev-parse", "--git-path", "objects"], cwd=repo_path, check=True,
+                                 capture_output=True, text=True).stdout.strip()
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        # Create a bare upstream with uploadpack.allowFilter so --filter=tree:0 produces a real partial clone.
+        bare = self.repo.root.parent / "upstream.git"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo.root), str(bare)], check=True)
+        subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True)
+        clone = self.repo.root.parent / "treeless-clone"
+        subprocess.run(
+            ["git", "clone", "-q", "--filter=tree:0", "--no-checkout", f"file://{bare}", str(clone)],
+            check=True,
+        )
+        baseline = object_files(clone)
+        snap = binding.snapshot(clone)
+        self.assertFalse(snap["clean"])
+        self.assertEqual(object_files(clone), baseline)
+
 
 class CheckBindingTests(unittest.TestCase):
     """MP-MAC #1576: one validator of the binding record, shared by every reader."""
