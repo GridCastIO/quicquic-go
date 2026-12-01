@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
@@ -443,4 +444,265 @@ func TestDatagramQueueReceiveLenMirrorsQueue(t *testing.T) {
 
 	queue.invalidateReceived()
 	require.Zero(t, queue.receiveQueueLen())
+}
+
+func TestDatagramQueueBulkPruneWakesMultipleWaiters(t *testing.T) {
+	t.Run("discardOversized_wakes_all_fitting_waiters_within_freed_capacity", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			// Queue 125 fitting frames and 3 oversized frames (total 128).
+			const droppedCount = 3
+			const survivingCount = maxDatagramSendQueueLen - droppedCount
+			for i := range survivingCount {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           []byte{'s', byte(i)},
+				}))
+			}
+			for range droppedCount {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'x'}, 200),
+				}))
+			}
+
+			// Park 3 fitting waiters (m == k == 3).
+			waiterErrs := make([]chan error, droppedCount)
+			for i := range waiterErrs {
+				ch := make(chan error, 1)
+				waiterErrs[i] = ch
+				payload := []byte{'w', byte(i)}
+				go func() {
+					ch <- queue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: payload})
+				}()
+			}
+			synctest.Wait()
+			for i, ch := range waiterErrs {
+				select {
+				case err := <-ch:
+					t.Fatalf("waiter %d completed before prune with %v", i, err)
+				default:
+				}
+			}
+
+			// Bulk prune drops all 3 oversized frames, freeing 3 slots.
+			queue.discardOversized(100, protocol.Version1)
+			synctest.Wait()
+
+			for i, ch := range waiterErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+				default:
+					t.Fatalf("waiter %d remained parked despite freed capacity", i)
+				}
+			}
+			require.EqualValues(t, droppedCount, queue.sendDrops.Load())
+
+			// Surviving queued frames keep FIFO order ahead of admitted waiters.
+			for i := range survivingCount {
+				f := queue.Peek()
+				require.NotNil(t, f)
+				require.Equal(t, []byte{'s', byte(i)}, f.Data)
+				queue.Pop()
+			}
+			admitted := make(map[byte]bool, droppedCount)
+			for range droppedCount {
+				f := queue.Peek()
+				require.NotNil(t, f)
+				require.Len(t, f.Data, 2)
+				require.Equal(t, byte('w'), f.Data[0])
+				admitted[f.Data[1]] = true
+				queue.Pop()
+			}
+			require.Len(t, admitted, droppedCount)
+			require.Nil(t, queue.Peek())
+		})
+	})
+
+	t.Run("discardOversized_bounded_capacity_leaves_excess_waiters_blocked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			const freedSlots = 2
+			const totalWaiters = 4
+			for range maxDatagramSendQueueLen - freedSlots {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'s'}, 50),
+				}))
+			}
+			for range freedSlots {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'x'}, 200),
+				}))
+			}
+
+			type waiter struct {
+				cancel context.CancelFunc
+				errCh  chan error
+			}
+			waiters := make([]waiter, totalWaiters)
+			for i := range waiters {
+				ctx, cancel := context.WithCancel(context.Background())
+				ch := make(chan error, 1)
+				waiters[i] = waiter{cancel: cancel, errCh: ch}
+				payload := []byte{'w', byte(i)}
+				go func() {
+					ch <- queue.AddContext(ctx, &wire.DatagramFrame{DataLenPresent: true, Data: payload})
+				}()
+				synctest.Wait()
+			}
+
+			queue.discardOversized(100, protocol.Version1)
+			synctest.Wait()
+
+			completed := make([]bool, totalWaiters)
+			completedCount := 0
+			for i, w := range waiters {
+				select {
+				case err := <-w.errCh:
+					require.NoError(t, err)
+					completed[i] = true
+					completedCount++
+				default:
+				}
+			}
+			require.Equal(t, freedSlots, completedCount, "only waiters within freed capacity may admit")
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+
+			// Free one more slot: exactly one remaining waiter should admit.
+			queue.Pop()
+			synctest.Wait()
+			for i, w := range waiters {
+				if completed[i] {
+					continue
+				}
+				select {
+				case err := <-w.errCh:
+					require.NoError(t, err)
+					completed[i] = true
+					completedCount++
+				default:
+				}
+			}
+			require.Equal(t, freedSlots+1, completedCount)
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+
+			// Cancel the final blocked waiter and confirm it exits with context.Canceled.
+			var lastIdx int
+			for i, done := range completed {
+				if !done {
+					lastIdx = i
+					break
+				}
+			}
+			waiters[lastIdx].cancel()
+			synctest.Wait()
+			select {
+			case err := <-waiters[lastIdx].errCh:
+				require.ErrorIs(t, err, context.Canceled)
+			default:
+				t.Fatal("canceled excess waiter did not unblock")
+			}
+			for _, w := range waiters {
+				w.cancel()
+			}
+		})
+	})
+
+	t.Run("setPeerFrameLimit_bulk_prune_wakes_multiple_fitting_waiters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			const freedSlots = 3
+			for range maxDatagramSendQueueLen - freedSlots {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'s'}, 50),
+				}))
+			}
+			for range freedSlots {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'x'}, 400),
+				}))
+			}
+
+			fittingErrs := make([]chan error, freedSlots)
+			for i := range fittingErrs {
+				ch := make(chan error, 1)
+				fittingErrs[i] = ch
+				payload := bytes.Repeat([]byte{byte('a' + i)}, 80)
+				go func() {
+					ch <- queue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: payload})
+				}()
+				synctest.Wait()
+			}
+
+			published := false
+			queue.setPeerFrameLimit(200, protocol.Version1, func() {
+				published = true
+			})
+			require.True(t, published)
+			synctest.Wait()
+
+			for i, ch := range fittingErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+				default:
+					t.Fatalf("fitting waiter %d remained parked after setPeerFrameLimit bulk prune", i)
+				}
+			}
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+			require.EqualValues(t, freedSlots, queue.sendDrops.Load())
+		})
+	})
+
+	t.Run("single_token_with_multiple_free_slots_wakes_all_matching_waiters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{Data: []byte("queued")}))
+			}
+
+			waiterErrs := make([]chan error, 2)
+			for i := range waiterErrs {
+				ch := make(chan error, 1)
+				waiterErrs[i] = ch
+				payload := []byte{'c', byte(i)}
+				go func() {
+					ch <- queue.Add(&wire.DatagramFrame{Data: payload})
+				}()
+				synctest.Wait()
+			}
+
+			// Simulate two Pop calls coalescing into a single buffered-1 h.sent wakeup
+			// token before parked waiters acquire sendMx.
+			queue.sendMx.Lock()
+			_ = queue.sendQueue.PopFront()
+			_ = queue.sendQueue.PopFront()
+			queue.signalSendCapacityLocked()
+			queue.sendMx.Unlock()
+			synctest.Wait()
+
+			for i, ch := range waiterErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+				default:
+					t.Fatalf("waiter %d remained parked after coalesced multi-slot release", i)
+				}
+			}
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+		})
+	})
 }
