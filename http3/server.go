@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
@@ -272,6 +273,7 @@ type Server struct {
 	testAfterGoAwayAcked        func()
 	testOnDrainBlocked          func(pending int)
 	testOnDrainDecision         func(authorized bool)
+	testAfterDrainWorkerDone    func()
 	testOnDrainTracker          func(*connDrainTracker)
 	testWrapTerminalAckCallback func(*quic.Stream, func(error)) func(error)
 	testAcceptStream            func(context.Context, *quic.Conn) (*quic.Stream, error)
@@ -818,6 +820,43 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		}
 	})
 
+	// Server.seal cancels closeCtx under the same mutex. The worker enters
+	// this operation only after drain authorization. Leave timer cleanup and
+	// the blocking QUIC close outside the server lock.
+	var drainedCloseStarted atomic.Bool
+	startShutdownClose := func(drained bool) bool {
+		s.mutex.Lock()
+		start := !drainedCloseStarted.Load() && (!drained || s.closeCtx.Err() == nil)
+		if start && drained {
+			drainedCloseStarted.Store(true)
+		}
+		s.mutex.Unlock()
+		if start {
+			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+		}
+		return start
+	}
+	acceptFailure := func(err error) error {
+		appErr, ok := errors.AsType[*quic.ApplicationError](err)
+		if ok && appErr.ErrorCode == quic.ApplicationErrorCode(ErrCodeNoError) {
+			return nil
+		}
+		return fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
+	}
+	closeForEscalation := func() error {
+		if !closeDrained {
+			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			return http.ErrServerClosed
+		}
+		if startShutdownClose(false) {
+			return http.ErrServerClosed
+		}
+		// The worker has already started closing this connection. Wait for
+		// QUIC's terminal reason before classifying the serving result.
+		<-conn.Context().Done()
+		return acceptFailure(context.Cause(conn.Context()))
+	}
+
 	var nextStreamID quic.StreamID
 	var handleErr error
 	var inGracefulShutdown bool
@@ -838,16 +877,15 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		if err != nil {
 			// the underlying connection was closed (by either side)
 			if conn.Context().Err() != nil {
-				appErr, ok := errors.AsType[*quic.ApplicationError](err)
-				if !ok || appErr.ErrorCode != quic.ApplicationErrorCode(ErrCodeNoError) {
-					handleErr = fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
+				if closeDrained && err == context.Canceled && drainedCloseStarted.Load() {
+					err = context.Cause(conn.Context())
 				}
+				handleErr = acceptFailure(err)
 				break
 			}
 			// server (not gracefully) closed, close the connection immediately
 			if s.closeCtx.Err() != nil {
-				hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-				handleErr = http.ErrServerClosed
+				handleErr = closeForEscalation()
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
@@ -855,10 +893,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// any non-closeCtx error is a terminal transport/stream-map error even
 			// if conn.Context() has not yet been canceled.
 			if inGracefulShutdown || s.graceCtx.Err() == nil {
-				appErr, ok := errors.AsType[*quic.ApplicationError](err)
-				if !ok || appErr.ErrorCode != quic.ApplicationErrorCode(ErrCodeNoError) {
-					handleErr = fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
-				}
+				handleErr = acceptFailure(err)
 				break
 			}
 			inGracefulShutdown = true
@@ -874,6 +909,9 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// Sending might block if the peer didn't grant enough flow control credit.
 			// Write is guaranteed to return once the connection is closed.
 			wg.Go(func() {
+				if drain != nil && s.testAfterDrainWorkerDone != nil {
+					defer s.testAfterDrainWorkerDone()
+				}
 				if _, err := ctrlStr.Write((&goAwayFrame{StreamID: goAwayStreamID}).Append(nil)); err != nil {
 					if drain != nil && s.testOnDrainDecision != nil {
 						s.testOnDrainDecision(false)
@@ -902,17 +940,15 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				if s.testOnDrainDecision != nil {
 					s.testOnDrainDecision(authorized)
 				}
-				if !authorized {
-					return
+				if authorized {
+					startShutdownClose(true)
 				}
-				hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
 			})
 			ctx = s.closeCtx
 			continue
 		}
 		if closeDrained && s.closeCtx.Err() != nil {
-			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-			handleErr = http.ErrServerClosed
+			handleErr = closeForEscalation()
 			break
 		}
 		if inGracefulShutdown {
