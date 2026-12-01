@@ -1,4 +1,4 @@
-//go:build ordinarycost && ((linux && amd64) || (darwin && arm64))
+//go:build ordinarycost && ((linux && (amd64 || arm64)) || (darwin && arm64))
 
 package quic
 
@@ -112,6 +112,12 @@ var (
 		negotiatedMultipath: true, gso: true, legacyRSSKB: true,
 		grantSeam: "public Transport.ConfigureMultipathIOV1",
 	}
+	ordinaryCostLinuxARM64 = ordinaryCostPlatformProfile{
+		name: "linux-arm64", goos: "linux", goarch: "arm64",
+		cells:               []string{"stream-gso-on", "stream-gso-off", "datagram-batch-on", "datagram-batch-off", "mixed-bulk", "stateless-pressure"},
+		negotiatedMultipath: false, gso: true, legacyRSSKB: true,
+		grantSeam: "public Transport.ConfigureMultipathIOV1",
+	}
 	ordinaryCostDarwinARM64 = ordinaryCostPlatformProfile{
 		name: "darwin-arm64", goos: "darwin", goarch: "arm64",
 		cells:               []string{"stream", "datagram", "mixed-bulk", "stateless-pressure"},
@@ -142,11 +148,19 @@ func (s ordinaryCostSpec) validateFor(platform ordinaryCostPlatformProfile) erro
 	default:
 		return errors.New("unknown ordinary-cost controller")
 	}
+	switch s.Profile {
+	case "", "unregistered", "opted-in":
+	default:
+		return fmt.Errorf("unknown ordinary-cost profile %q", s.Profile)
+	}
 	if !slices.Contains(platform.cells, s.Cell) {
 		return fmt.Errorf("cell %q is not in the %s inventory", s.Cell, platform.name)
 	}
-	if s.Cell == "mixed-bulk" && s.granted() && !platform.negotiatedMultipath {
-		return fmt.Errorf("opted-in mixed-bulk needs negotiated multipath, which %s does not admit publicly", platform.name)
+	if s.granted() && !platform.negotiatedMultipath {
+		if s.Cell == "mixed-bulk" {
+			return fmt.Errorf("opted-in mixed-bulk needs negotiated multipath, which %s does not admit publicly", platform.name)
+		}
+		return fmt.Errorf("opted-in %s needs public multipath admission (Transport.ConfigureMultipathIOV1), which %s does not admit publicly", s.Cell, platform.name)
 	}
 	return nil
 }
@@ -422,7 +436,7 @@ func ordinaryCostClientTLS() *tls.Config {
 	return &tls.Config{RootCAs: testdata.GetRootCA(), ServerName: "localhost", NextProtos: []string{ordinaryCostALPN}}
 }
 
-func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
+func ordinaryCostTransportWithGrant(t testing.TB, address string, granted bool, grant func(*Transport) error) *Transport {
 	t.Helper()
 	addr, err := net.ResolveUDPAddr("udp", address)
 	require.NoError(t, err)
@@ -431,9 +445,14 @@ func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transpor
 	t.Cleanup(func() { socket.Close() })
 	tr := &Transport{Conn: socket, ConnectionIDLength: 4}
 	if granted {
-		require.NoError(t, ordinaryCostGrant(tr))
+		require.NoError(t, grant(tr))
 	}
 	return tr
+}
+
+func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
+	t.Helper()
+	return ordinaryCostTransportWithGrant(t, address, granted, ordinaryCostGrant)
 }
 
 // ordinaryCostRequest is what a client asks of a server stream.
@@ -641,10 +660,15 @@ type ordinaryCostServerResult struct {
 func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostServerResult {
 	t.Helper()
 	require.NoError(t, spec.validateFor(ordinaryCostHost))
+	return ordinaryCostRunServerWithGrant(t, spec, ordinaryCostGrant, ordinaryCostHost.grantSeam)
+}
+
+func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant func(*Transport) error, grantSeam string) *ordinaryCostServerResult {
+	t.Helper()
 	line := spec.timeline()
 	var key StatelessResetKey
 	binary.BigEndian.PutUint64(key[:], spec.Seed)
-	tr := ordinaryCostTransport(t, spec.Address, spec.granted())
+	tr := ordinaryCostTransportWithGrant(t, spec.Address, spec.granted(), grant)
 	tr.StatelessResetKey = &key
 	// Both controllers advertise where public admission exists, so their workloads match.
 	advertised := spec.granted() && ordinaryCostHost.negotiatedMultipath
@@ -675,7 +699,7 @@ func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostSer
 		ApplicationSendCallBoundary: "elapsed Stream.Write / SendDatagram call time; neither native return nor peer delivery",
 	}
 	if result.Granted {
-		result.GrantSeam = ordinaryCostHost.grantSeam
+		result.GrantSeam = grantSeam
 	}
 	time.Sleep(time.Until(line.window))
 	usageStart := ordinaryCostRusage()
@@ -1064,20 +1088,22 @@ func TestOrdinaryCostRole(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec.Output, data, 0o644))
 }
 
-// TestOrdinaryCostAdmission checks both platform inventories on any host: Reno and BBR
-// run the same workloads, and both platforms admit multipath publicly, so both negotiate
-// mixed bulk. A profile without public admission would refuse it rather than replace it.
+// TestOrdinaryCostAdmission checks all platform inventories on any host: Reno and BBR
+// run the same workloads, Linux amd64 and Darwin arm64 admit multipath publicly, and
+// Linux arm64 keeps public grants and negotiated mixed bulk refused until Q2.
 func TestOrdinaryCostAdmission(t *testing.T) {
-	unadmitted := ordinaryCostDarwinARM64
-	unadmitted.name, unadmitted.negotiatedMultipath = "unadmitted", false
-	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostDarwinARM64, unadmitted} {
+	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostLinuxARM64, ordinaryCostDarwinARM64} {
 		for _, controller := range []string{"", "reno", "bbrv3"} {
 			for _, cell := range platform.cells {
 				for _, profile := range []string{"unregistered", "opted-in"} {
 					spec := ordinaryCostSpec{Controller: controller, Cell: cell, Profile: profile}
 					err := spec.validateFor(platform)
-					if cell == "mixed-bulk" && profile == "opted-in" && !platform.negotiatedMultipath {
-						require.ErrorContains(t, err, "negotiated multipath", "%s %s", platform.name, cell)
+					if profile == "opted-in" && !platform.negotiatedMultipath {
+						if cell == "mixed-bulk" {
+							require.ErrorContains(t, err, "negotiated multipath", "%s %s", platform.name, cell)
+						} else {
+							require.ErrorContains(t, err, "public multipath admission", "%s %s", platform.name, cell)
+						}
 						continue
 					}
 					require.NoError(t, err, "%s %s %s %s", platform.name, controller, cell, profile)
@@ -1086,12 +1112,19 @@ func TestOrdinaryCostAdmission(t *testing.T) {
 		}
 		require.ErrorContains(t, (ordinaryCostSpec{Controller: "unknown", Cell: "stateless-pressure"}).validateFor(platform), "controller")
 		require.ErrorContains(t, (ordinaryCostSpec{Cell: "no-such-cell"}).validateFor(platform), "inventory")
+		require.ErrorContains(t, (ordinaryCostSpec{Profile: "unknown", Cell: "stateless-pressure"}).validateFor(platform), "profile")
 	}
 	// Each inventory names its own wirings; neither borrows the other's acceleration arms.
 	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream-gso-on"}).validateFor(ordinaryCostDarwinARM64), "inventory")
 	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream"}).validateFor(ordinaryCostLinuxAMD64), "inventory")
+	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream"}).validateFor(ordinaryCostLinuxARM64), "inventory")
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxAMD64))
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostDarwinARM64))
+	require.ErrorContains(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxARM64), "negotiated multipath")
+	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "unregistered"}).validateFor(ordinaryCostLinuxARM64))
+	require.True(t, ordinaryCostLinuxARM64.gso, "Linux arm64 requires GSO capability on non-disabled cells")
+	require.True(t, ordinaryCostLinuxARM64.legacyRSSKB, "Linux arm64 reads /proc/self/status VmHWM in kB")
+	require.False(t, ordinaryCostLinuxARM64.negotiatedMultipath, "Linux arm64 public admission stays closed until Q2")
 	for cell, workload := range map[string]string{
 		"stream-gso-on": "stream", "stream-gso-off": "stream", "stream": "stream",
 		"datagram-batch-on": "datagram", "datagram-batch-off": "datagram", "datagram": "datagram",
@@ -1247,8 +1280,12 @@ func TestOrdinaryCostCells(t *testing.T) {
 				off := cell == "stream-gso-off" || cell == "datagram-batch-off"
 				name := controller + "/" + profile + "/" + cell
 				spec := ordinaryCostSpec{Controller: controller, Cell: cell, Profile: profile, Seed: 1}
-				// Both host profiles admit multipath publicly, so no workload is absent.
-				require.NoError(t, spec.validateFor(ordinaryCostHost), name)
+				if err := spec.validateFor(ordinaryCostHost); err != nil {
+					// Pre-activation profiles (such as Linux arm64 before Q2) refuse opted-in
+					// cells rather than bypassing public ConfigureMultipathIOV1.
+					require.True(t, profile == "opted-in" && !ordinaryCostHost.negotiatedMultipath, name)
+					continue
+				}
 				if controller == "bbrv3" && off {
 					continue
 				}

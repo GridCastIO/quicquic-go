@@ -11,6 +11,7 @@ import os
 import platform
 import resource
 import select
+import shutil
 import signal
 import socket
 import statistics
@@ -51,8 +52,10 @@ RELAY_CPU_SOURCE = ("udprelay process user+system time, RUSAGE_CHILDREN across i
 # runs are example-level native observations that protocol X13 reads.
 EVIDENCE_CLASS = {
     c1.LINUX: "linux public-profile functional control: every arm through public interfaces",
+    c1.LINUX_ARM64: "linux-arm64 ordinary-arm readiness smoke: multipath arms refused until public Linux ARM64 admission (Q2)",
     c1.DARWIN: "darwin public-profile native observation: every arm through public interfaces; example-level",
 }
+ARM64_RELAY_CPUS = "8-9"
 NOT_JUDGED = ("topology comparison observations are apparatus records; no throughput, fairness or "
               "statistical criterion applies, and Q1 selects any comparison protocol")
 METRIC_BOUNDARIES = {
@@ -207,7 +210,7 @@ def check_relay_cpu(metric):
 
 
 def run_observation(test_binary, relay_binary, directory, topology, arm, controller, seed,
-                    platform_profile, warmup_s, window_s, timeout_s, record=None):
+                    platform_profile, warmup_s, window_s, timeout_s, record=None, placement=None):
     """One observation. Every launched child (relay, server, client) is terminated and reaped,
     even after a partial launch, a failure or an interrupt; the relay's CPU is its own."""
     record = record if record is not None else {}
@@ -220,7 +223,7 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
     deadline = begun + timeout_s
     try:
         observation = observe(test_binary, relay_binary, directory, env, base, platform_profile,
-                              warmup_s, window_s, timeout_s, deadline, record, launched)
+                              warmup_s, window_s, timeout_s, deadline, record, launched, placement=placement)
         if time.monotonic() > deadline:
             raise ValueError("the observation was accepted only after its deadline")
     finally:
@@ -231,7 +234,7 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
 
 
 def observe(test_binary, relay_binary, directory, env, base, platform_profile, warmup_s, window_s,
-            timeout_s, deadline, record, launched):
+            timeout_s, deadline, record, launched, placement=None):
     topology, arm = base["topology"], base["arm"]
     processes, usage = {}, {}
     relay_cpu = {"value": None, "unit": "ns", "source": RELAY_CPU_SOURCE, "available": False,
@@ -239,6 +242,17 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     config = directory / "relay-config.json"
     run_role(test_binary, env, dict(base, role="relay-config", output=str(config)), directory / "relay-config.log",
              max(1, deadline - time.monotonic()), launched)
+    counter_cpus = placement["counter_cpus"] if placement is not None else None
+    sched_before = c1.schedstat_running_ns() if counter_cpus is not None else None
+    if counter_cpus is not None:
+        c1.schedstat_sum_ns(sched_before, counter_cpus)
+    softirq_before = c1.softirqd_ns(counter_cpus) if counter_cpus is not None else None
+
+    def pin(command, role):
+        if placement is None:
+            return command
+        cpus = placement.get(f"{role}_cpus")
+        return ["taskset", "-c", cpus, *command] if cpus is not None else command
 
     def reap(role, process, timeout=None):
         # Only this function reaps children, so each RUSAGE_CHILDREN delta is one child's.
@@ -253,8 +267,10 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     with deferred_interrupts() as interrupts:
         try:
             with (directory / "relay.log").open("w") as log:
-                relay = subprocess.Popen([str(relay_binary), "-config", str(config), "-record", str(directory / "relay.json")],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
+                relay = subprocess.Popen(
+                    pin([str(relay_binary), "-config", str(config), "-record", str(directory / "relay.json")], "relay"),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env,
+                )
             processes["relay"] = relay
             launched["relay"] = str(relay_binary)
             with interrupts.interruptible():
@@ -264,7 +280,7 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
             for role in ("server", "client"):
                 role_spec = dict(spec, role=role, output=str(directory / f"{role}.json"))
                 with (directory / f"{role}.log").open("w") as log:
-                    processes[role] = subprocess.Popen(role_command(test_binary, timeout_s),
+                    processes[role] = subprocess.Popen(pin(role_command(test_binary, timeout_s), role),
                                                        env=dict(env, **{SPEC_ENV: json.dumps(role_spec)}),
                                                        stdout=log, stderr=subprocess.STDOUT)
             for role in ("server", "client"):
@@ -295,6 +311,16 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
                 record.update(topology=topology, arm=arm, controller=base["controller"], seed=base["seed"],
                               platform_profile=platform_profile, process_cpu_s=usage, relay_cpu=relay_cpu,
                               exit={role: process.returncode for role, process in processes.items()})
+                if placement is not None:
+                    record["cpu_placement"] = placement
+    if counter_cpus is not None:
+        sched_after = c1.schedstat_running_ns()
+        running_delta = c1.schedstat_sum_ns(sched_after, counter_cpus) - c1.schedstat_sum_ns(sched_before, counter_cpus)
+        record["scheduler_counters"] = {
+            "counter_cpus": list(counter_cpus),
+            "running_ns": running_delta,
+            "softirqd_ns": c1.softirqd_ns(counter_cpus) - softirq_before,
+        }
     for role in ("server", "client"):
         check_role_log(role, (directory / f"{role}.log").read_text())
     check_relay_cpu(relay_cpu)
@@ -355,9 +381,15 @@ def summarize(record):
     return summary
 
 
-def check_host(system, machine, platform_profile):
+def check_host(system, machine, platform_profile, which=shutil.which, release=None):
     if (system, machine) != c1.PROFILES[platform_profile]["host"]:
         raise RuntimeError(f"the {platform_profile} profile needs {' '.join(c1.PROFILES[platform_profile]['host'])}, not {system} {machine}")
+    if platform_profile == c1.LINUX_ARM64:
+        kernel_release = platform.release() if release is None else release
+        if "linuxkit" in kernel_release.lower():
+            raise RuntimeError(f"LinuxKit kernel {kernel_release!r} is Docker Desktop, not the native Linux ARM64 guest")
+        if not which("taskset"):
+            raise RuntimeError("taskset is required")
 
 
 # MP-MAC #1569 (protocol D12 A): the Darwin X13 verdict, computed read-only from the
@@ -583,9 +615,17 @@ def main(argv=None):
     parser.add_argument("--candidate", required=True, help="the exact 40-character product commit under observation")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source", type=Path,
-                        help="darwin-arm64 only: the clean candidate checkout both binaries must rebuild from byte for byte; "
+                        help="darwin-arm64 / linux-arm64: clean candidate checkout for source attribution; "
                              "default: the checkout holding this driver")
     parser.add_argument("--platform-profile", choices=sorted(c1.PROFILES), default=c1.LINUX)
+    parser.add_argument("--go-bin",
+                        help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
+    parser.add_argument("--go-version", choices=c1.PREPARED_GO_VERSIONS, default=c1.GO_VERSION,
+                        help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
+    parser.add_argument("--server-cpus", help="Linux only: explicit CPU list for the server role (e.g. 0-3)")
+    parser.add_argument("--client-cpus", help="Linux only: explicit CPU list for the client role (e.g. 4-7)")
+    parser.add_argument("--relay-cpus", help="Linux only: explicit CPU list for the udprelay process (e.g. 8-9)")
+    parser.add_argument("--counter-cpus", help="Linux only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
     parser.add_argument("--topology", required=True, choices=sorted(TOPOLOGIES))
     parser.add_argument("--arm", required=True, action="append", choices=list(ARMS),
                         help="repeatable; the arms run once each, in the order given")
@@ -597,8 +637,16 @@ def main(argv=None):
                         help="maximum duration of one observation, including setup, drain and cleanup")
     args = parser.parse_args(argv)
     native = args.platform_profile == c1.DARWIN
-    if args.source is not None and not native:
+    arm64 = args.platform_profile == c1.LINUX_ARM64
+    if args.source is not None and not (native or arm64):
         parser.error("--source belongs to the darwin-arm64 profile")
+    if args.go_bin is not None and not arm64:
+        parser.error("--go-bin belongs to the linux-arm64 profile")
+    if args.go_version != c1.GO_VERSION and not arm64:
+        parser.error("--go-version belongs to the linux-arm64 profile")
+    cpu_args = (args.server_cpus, args.client_cpus, args.relay_cpus, args.counter_cpus)
+    if any(value is not None for value in cpu_args) and not c1.is_linux(args.platform_profile):
+        parser.error("--server-cpus, --client-cpus, --relay-cpus and --counter-cpus belong to Linux profiles")
     if len(set(args.arm)) != len(args.arm):
         parser.error("each arm runs once")
     for arm in args.arm:
@@ -610,8 +658,38 @@ def main(argv=None):
     warmup, window = MODES[args.mode]
     if args.timeout_seconds < SETUP_S + warmup + window + DRAIN_S + 10:
         parser.error("--timeout-seconds does not cover setup, warmup, window, drain and cleanup")
-    check_host(platform.system(), platform.machine(), args.platform_profile)
-    binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
+    check_host(platform.system(), platform.machine(), args.platform_profile, which=shutil.which)
+    placement = None
+    if arm64:
+        placement = c1.resolve_linux_placement(
+            c1.LINUX_ARM64,
+            server_cpus=args.server_cpus,
+            client_cpus=args.client_cpus,
+            counter_cpus=args.counter_cpus,
+            relay_cpus=args.relay_cpus if args.relay_cpus is not None else ARM64_RELAY_CPUS,
+        )
+    elif any(value is not None for value in cpu_args):
+        if not shutil.which("taskset"):
+            raise RuntimeError("taskset is required when explicit CPU sets are supplied")
+        placement = c1.validate_linux_placement(
+            args.server_cpus if args.server_cpus is not None else c1.SERVER_CPUS,
+            args.client_cpus if args.client_cpus is not None else c1.CLIENT_CPUS,
+            args.counter_cpus,
+            c1.available_linux_cpus(),
+            relay_cpus=args.relay_cpus,
+        )
+    toolchain = venue = arm64_source = None
+    if arm64:
+        go_bin = args.go_bin or c1.default_go_bin(c1.LINUX_ARM64, args.go_version)
+        toolchain = c1.prepared_toolchain_identity(go_bin, c1.LINUX_ARM64, expected_version=args.go_version)
+        venue = c1.linux_venue_identity(placement["available_cpus"])
+        arm64_source = c1.linux_source_identity(args.source or c1.SOURCE, args.candidate)
+        binaries = {
+            "test": c1.binary_identity(args.test_binary, go_bin=go_bin, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+            "relay": c1.binary_identity(args.relay_binary, go_bin=go_bin, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+        }
+    else:
+        binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
     if native:
         # One snapshot binds both binaries, before any output or launch (#1528).
         bound = candidate_binding.bind(args.source or c1.SOURCE, args.candidate,
@@ -623,12 +701,17 @@ def main(argv=None):
         "version": VERSION, "candidate": args.candidate, "binaries": binaries, "platform_profile": args.platform_profile,
         "topology": args.topology, "arms": args.arm, "controller": args.controller, "mode": args.mode, "seed": args.seed,
         "warmup_s": warmup, "window_s": window, "per_observation_timeout_s": args.timeout_seconds,
-        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": c1.GO_VERSION,
-        "pinning": "none: Q1 selects any CPU placement", "metric_boundaries": METRIC_BOUNDARIES,
+        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": args.go_version,
+        "pinning": "none: Q1 selects any CPU placement" if placement is None else placement,
+        "metric_boundaries": METRIC_BOUNDARIES,
         "evidence_class": EVIDENCE_CLASS[args.platform_profile],
     }
     if native:
         identity.update(macos=platform.mac_ver()[0], source=bound["source"])
+    elif arm64:
+        identity.update(cpu_placement=placement, toolchain=toolchain, venue=venue, source=arm64_source)
+    elif placement is not None:
+        identity["cpu_placement"] = placement
     (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
     def interrupt_on_sigterm(signum, frame):
@@ -656,9 +739,14 @@ def main(argv=None):
                 outcome = None
                 try:
                     with interrupts.interruptible():
-                        run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
-                                        args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
-                                        args.timeout_seconds, record)
+                        if placement is not None:
+                            run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
+                                            args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                            args.timeout_seconds, record, placement=placement)
+                        else:
+                            run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
+                                            args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                            args.timeout_seconds, record)
                 except BaseException as error:
                     outcome = error
                 if outcome is None:

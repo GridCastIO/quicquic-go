@@ -756,5 +756,122 @@ class DarwinVerdictTests(unittest.TestCase):
         self.refused("darwin-arm64", attempts, profile=c1.LINUX)
 
 
+class LinuxArm64ComparisonTests(unittest.TestCase):
+    """MP-ARM-C1 (#1508): explicit linux-arm64 profile, pre-activation refusal of multipath arms,
+    prepared toolchain attribution, and validated CPU/scheduler-counter propagation."""
+
+    def test_refusals_host_checks_and_evidence_class_on_linux_arm64(self):
+        self.assertIn("refused", driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
+        for controller in driver.CONTROLLERS:
+            for arm in ("single-a", "single-b", "pair"):
+                self.assertIsNone(driver.refusal(c1.LINUX_ARM64, arm, controller))
+            for arm in ("primary-backup", "aggregate"):
+                self.assertIn("negotiated multipath", driver.refusal(c1.LINUX_ARM64, arm, controller))
+        driver.check_host("Linux", "aarch64", c1.LINUX_ARM64, which=lambda _: "/usr/bin/taskset", release="6.8.0-142-generic")
+        for system, machine, which, release, pattern in (
+            ("Linux", "x86_64", lambda _: "/usr/bin/taskset", "6.8.0-142-generic", "Linux aarch64"),
+            ("Linux", "aarch64", lambda _: None, "6.8.0-142-generic", "taskset"),
+            ("Linux", "aarch64", lambda _: "/usr/bin/taskset", "7.0.14-linuxkit", "LinuxKit"),
+        ):
+            with self.subTest(system=system, machine=machine, release=release), self.assertRaisesRegex(RuntimeError, pattern):
+                driver.check_host(system, machine, c1.LINUX_ARM64, which=which, release=release)
+
+    def test_linux_arm64_launch_seam_propagates_cpus_counters_and_refuses_bad_placement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = Fixture(root, c1.LINUX_ARM64)
+            seen_commands, seen_softirq = [], []
+            real_popen = driver.subprocess.Popen
+
+            def recording_popen(command, *args, **kwargs):
+                if command[:2] == ["taskset", "-c"]:
+                    seen_commands.append(command[:3])
+                    # Strip taskset wrapper so the stand-in Python script executes on any host.
+                    return real_popen(command[3:], *args, **kwargs)
+                return real_popen(command, *args, **kwargs)
+
+            def softirq_spy(counter_cpus=c1.FIXTURE_CPUS):
+                seen_softirq.append(list(counter_cpus))
+                return 0.0
+
+            def invoke(output, *extra):
+                environment = {"FAKE_PIDS": str(fixture.pids), "FAKE_PROFILE": c1.LINUX_ARM64, "FAKE_RSS_UNIT": "kB"}
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, environment))
+                    stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
+                    stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
+                    stack.enter_context(mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"))
+                    stack.enter_context(mock.patch.object(driver.shutil, "which", return_value="/usr/bin/taskset"))
+                    stack.enter_context(mock.patch.object(c1, "available_linux_cpus", return_value=tuple(range(12))))
+                    stack.enter_context(mock.patch.object(c1, "schedstat_running_ns", return_value=dict.fromkeys(range(12), 100)))
+                    stack.enter_context(mock.patch.object(c1, "softirqd_ns", side_effect=softirq_spy))
+                    stack.enter_context(mock.patch.object(c1, "prepared_toolchain_identity", return_value={
+                        "go_bin": "/prepared/go1.27.4/bin/go", "goroot": "/prepared/go1.27.4",
+                        "goversion": "go1.27.4", "goos": "linux", "goarch": "arm64", "gotoolchain": "local",
+                        "go_bin_sha256": "1" * 64, "compile_sha256": "2" * 64, "poll_fd_unix_sha256": "3" * 64,
+                    }))
+                    stack.enter_context(mock.patch.object(c1, "linux_venue_identity", return_value={
+                        "uname": "Linux lima-infra-garm-warm-linux-arm64 6.8.0-142-generic aarch64",
+                        "kernel_release": "6.8.0-142-generic", "available_cpus": list(range(12)),
+                    }))
+                    stack.enter_context(mock.patch.object(c1, "linux_source_identity", return_value={
+                        "commit": CANDIDATE, "tree": "b" * 40, "clean": True,
+                    }))
+                    stack.enter_context(mock.patch.object(c1, "binary_identity", side_effect=lambda path, **kw: {
+                        "path": str(Path(path).resolve()), "sha256": "d" * 64, "elf_machine": 183,
+                    }))
+                    stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
+                    stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=recording_popen))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    return driver.main([
+                        "--test-binary", str(fixture.test), "--relay-binary", str(fixture.relay),
+                        "--candidate", CANDIDATE, "--output", str(output),
+                        "--platform-profile", c1.LINUX_ARM64, "--timeout-seconds", "30", *extra,
+                    ])
+
+            out1 = root / "out1"
+            code = invoke(out1, "--topology", "shared", "--arm", "single-a")
+            self.assertEqual(code, 0)
+            summary = json.loads((out1 / "summary.json").read_text())
+            self.assertTrue(summary["passed"])
+            self.assertEqual(summary["evidence_class"], driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
+            # Relay, server, client pinned to disjoint A0 vCPU sets within 0-11.
+            self.assertEqual(seen_commands, [["taskset", "-c", "8-9"], ["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            self.assertEqual(seen_softirq, [list(range(10)), list(range(10))])
+            ident = json.loads((out1 / "identity.json").read_text())
+            self.assertEqual(ident["cpu_placement"]["server_cpus"], "0-3")
+            self.assertEqual(ident["cpu_placement"]["client_cpus"], "4-7")
+            self.assertEqual(ident["cpu_placement"]["relay_cpus"], "8-9")
+            self.assertEqual(ident["cpu_placement"]["counter_cpus"], list(range(10)))
+            self.assertIn("toolchain", ident)
+            self.assertIn("venue", ident)
+            self.assertIn("source", ident)
+            rec = json.loads((out1 / "observations.jsonl").read_text().splitlines()[0])
+            self.assertEqual(rec["scheduler_counters"]["counter_cpus"], list(range(10)))
+
+            # Custom valid CPU sets propagate cleanly.
+            seen_commands.clear()
+            seen_softirq.clear()
+            out2 = root / "out2"
+            code = invoke(out2, "--topology", "disjoint", "--arm", "pair",
+                          "--server-cpus", "0-1", "--client-cpus", "2-3", "--relay-cpus", "4-5")
+            self.assertEqual(code, 0)
+            self.assertEqual(seen_commands, [["taskset", "-c", "4-5"], ["taskset", "-c", "0-1"], ["taskset", "-c", "2-3"]])
+            self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5]])
+
+            # Multipath arms, out-of-range CPUs, and overlapping role CPUs fail before output/launch.
+            for extra in (
+                ("--topology", "disjoint", "--arm", "primary-backup"),
+                ("--topology", "disjoint", "--arm", "aggregate"),
+                ("--topology", "disjoint", "--arm", "single-a", "--server-cpus", "8-11", "--client-cpus", "12-15"),
+                ("--topology", "disjoint", "--arm", "single-a", "--server-cpus", "0-3", "--client-cpus", "4-7", "--relay-cpus", "6-9"),
+            ):
+                bad_out = root / f"bad-{abs(hash(extra))}"
+                stderr = io.StringIO()
+                with self.subTest(extra=extra), contextlib.redirect_stderr(stderr), self.assertRaises((SystemExit, ValueError)):
+                    invoke(bad_out, *extra)
+                self.assertFalse(bad_out.exists(), "refused before creating output or launching children")
+
+
 if __name__ == "__main__":
     unittest.main()

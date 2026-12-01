@@ -16,6 +16,7 @@ import plistlib
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import time
 
@@ -44,20 +45,29 @@ NATIVE_CELLS = {
     "mixed-bulk": {"env": {}},
     "stateless-pressure": {"env": {}},
 }
-LINUX, DARWIN = "linux-amd64", "darwin-arm64"
+LINUX, LINUX_ARM64, DARWIN = "linux-amd64", "linux-arm64", "darwin-arm64"
+PREPARED_GO_VERSIONS = ("go1.26.11", "go1.27.4")
+ARM64_TOOLCHAIN_PREFIX = Path("/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains")
+ARM64_SERVER_CPUS, ARM64_CLIENT_CPUS = "0-3", "4-7"
+PROC_ROOT = Path("/proc")
+ELF_MACHINES = {LINUX: 62, LINUX_ARM64: 183}
 # The collectors of the C1 metrics, as the Go producers name them. Readback admits no other
 # source for these fields; consumers that add metrics pin their own producers' sources.
 CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
 LOST_SOURCE = "ConnectionStats().PacketsLost"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
 # A platform profile owns its inventory, host tuple, RSS unit and collectors, and what it can claim.
-# Both profiles admit multipath publicly (Darwin on Darwin 27 arm64, protocol D14), so an
-# opted-in arm grants through Transport.ConfigureMultipathIOV1 and advertises multipath.
+# linux-amd64 and darwin-arm64 admit multipath publicly; linux-arm64 keeps public admission
+# closed until Q2, so public opted-in grants and negotiated multipath stay refused there.
 PROFILES = {
     LINUX: {"host": ("Linux", "x86_64"), "identity": ("linux", "amd64"), "cells": CELLS, "rss_unit": "kB",
             "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "/proc/self/status VmHWM",
                         "packets_lost_metric": LOST_SOURCE, "useful_bytes": USEFUL_SOURCE},
             "gso": True, "negotiated_multipath": True},
+    LINUX_ARM64: {"host": ("Linux", "aarch64"), "identity": ("linux", "arm64"), "cells": CELLS, "rss_unit": "kB",
+                  "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "/proc/self/status VmHWM",
+                              "packets_lost_metric": LOST_SOURCE, "useful_bytes": USEFUL_SOURCE},
+                  "gso": True, "negotiated_multipath": False},
     DARWIN: {"host": ("Darwin", "arm64"), "identity": ("darwin", "arm64"), "cells": NATIVE_CELLS, "rss_unit": "bytes",
              "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "getrusage(RUSAGE_SELF).ru_maxrss",
                          "packets_lost_metric": LOST_SOURCE, "useful_bytes": USEFUL_SOURCE},
@@ -66,6 +76,16 @@ PROFILES = {
 RSS_SCALE = {"kB": 1024, "bytes": 1}
 NATIVE_NOT_JUDGED = ("native observations are semantic smoke records; Linux thresholds and foreign-CPU "
                      "arithmetic do not transfer, and Q1 selects any comparative protocol")
+ARM64_NOT_JUDGED = ("linux-arm64 observations are readiness smoke records; amd64 Reno thresholds and "
+                    "historical quiet-host rules do not transfer, and Q1 selects any comparative protocol")
+LINUX_ARM64_OPTED_IN_REFUSED = ("opted-in cells require public Transport.ConfigureMultipathIOV1 admission, "
+                                "which linux-arm64 does not admit until Q2; no private bypass is used")
+HOST_CORE_ATTRIBUTION_UNTRACED = ("untraced: guest vCPU IDs do not identify host performance/efficiency cores; "
+                                  "the host owns P/E-core placement")
+
+
+def is_linux(platform_profile):
+    return platform_profile in (LINUX, LINUX_ARM64)
 # The Reno thresholds judge Reno pairs and the historical BBR stateless-pressure diagnostic.
 # A newly matched BBR workload reports its ratios as observations, not as a verdict.
 BBR_NOT_JUDGED = ("BBR smoke/diagnostic ratios are observations; the accepted thresholds are Reno's, "
@@ -220,7 +240,7 @@ def check_metrics(record, platform_profile, controller):
             raise ValueError("self_cpu metric does not match window_cpu_s")
     for field in ("peak_rss_at_sample", "peak_rss_end"):
         check_rss(field, server.get(field), platform_profile)
-    if platform_profile == LINUX:
+    if is_linux(platform_profile):
         for legacy, field in (("rss_kb_at_20s", "peak_rss_at_sample"), ("rss_kb_end", "peak_rss_end")):
             if server.get(legacy) != server[field]["value"]:
                 raise ValueError(f"{legacy}: RSS alias does not match its {field} reading")
@@ -240,7 +260,7 @@ def check_metrics(record, platform_profile, controller):
         raise ValueError("useful bytes metric does not match the flows")
 
 
-def check_observation(record):
+def check_observation(record, expected_go=GO_VERSION):
     cell, profile = record["cell"], record["profile"]
     server, client = record["server"], record["client"]
     controller = record.get("controller", "reno")
@@ -257,9 +277,9 @@ def check_observation(record):
     check_metrics(record, platform_profile, controller)
     if server["application_send_call_boundary"] != METRIC_BOUNDARIES["application_send_call"]:
         raise ValueError(f"{cell}: application send-call metric boundary mismatch")
-    if client["go"] != GO_VERSION:
+    if client["go"] != expected_go:
         raise ValueError(f"{cell}: client toolchain {client['go']}")
-    if server["go"] != GO_VERSION:
+    if server["go"] != expected_go:
         raise ValueError(f"{cell}: toolchain {server['go']}")
     if server["granted"] != (profile == OPTED_IN):
         raise ValueError(f"{cell}/{profile}: grant does not match the profile")
@@ -270,6 +290,8 @@ def check_observation(record):
     if profile not in (CONTROL, OPTED_IN):
         raise ValueError(f"unknown profile {profile}")
     negotiated = PROFILES[platform_profile]["negotiated_multipath"]
+    if profile == OPTED_IN and not negotiated:
+        raise ValueError(f"{cell}/{profile}: {platform_profile} does not admit public multipath grants or negotiation")
     if server.get("multipath_advertised") != (negotiated and profile == OPTED_IN):
         raise ValueError(f"{cell}/{profile}: multipath advertisement does not match the platform profile")
     closes = client["flows"] + server["connections"]
@@ -277,7 +299,7 @@ def check_observation(record):
             item["timeout_close"] or item["close_cause"] for item in closes)):
         raise ValueError(f"{cell}: failed control observation is invalid comparator evidence")
     legacy = ("rss_kb_at_20s", "rss_kb_end")
-    if platform_profile == LINUX:
+    if is_linux(platform_profile):
         fields = ("window_cpu_s", *legacy)
     else:
         if any(field in server for field in legacy):
@@ -372,11 +394,13 @@ def lifecycle_phase_admits(phase, path_id, state, retired):
         raise ValueError(f"unknown lifecycle phase {phase}")
 
 
-def check_lifecycle(record):
+def check_lifecycle(record, expected_go=GO_VERSION):
     """One negotiated lifecycle-memory record from the two public-admission roles."""
     platform_profile = record.get("platform_profile")
     if platform_profile not in PROFILES:
         raise ValueError(f"unknown platform profile {platform_profile}")
+    if not PROFILES[platform_profile]["negotiated_multipath"]:
+        raise ValueError(f"negotiated lifecycle memory needs public multipath admission, which {platform_profile} does not have")
     if record.get("workload") != LIFECYCLE:
         raise ValueError("not a lifecycle-memory record")
     controller, retired = record.get("controller"), record.get("retired_lifecycle")
@@ -391,7 +415,7 @@ def check_lifecycle(record):
     for role, result in (("server", server), ("client", client)):
         if result.get("format") != LIFECYCLE_FORMAT:
             raise ValueError(f"{role}: unsupported lifecycle record format {result.get('format')}")
-        if result.get("role") != role or result.get("controller") != controller or result.get("go") != GO_VERSION:
+        if result.get("role") != role or result.get("controller") != controller or result.get("go") != expected_go:
             raise ValueError(f"{role}: role, controller or toolchain does not match the run")
         if result.get("multipath_negotiated") is not True:
             raise ValueError(f"{role}: an unnegotiated connection is no lifecycle or backup control")
@@ -509,7 +533,7 @@ def memory_readings(record, platform_profile=LINUX):
     """The server's peak RSS at the sample point and at the end, in the unit the memory rule
     compares: Linux keeps R18's VmHWM kB aliases; Darwin reads normalized bytes."""
     server = record["server"]
-    if platform_profile == LINUX:
+    if is_linux(platform_profile):
         return server["rss_kb_at_20s"], server["rss_kb_end"]
     return server["peak_rss_at_sample"]["bytes"], server["peak_rss_end"]["bytes"]
 
@@ -598,7 +622,7 @@ def judge_cell(cell, rounds, platform_profile=LINUX, round_numbers=None):
         "stateless_reset_share": resets,
         "stateless_offered_packets": offered,
         "stateless_resets_received": returned,
-        ("peak_rss_kb" if platform_profile == LINUX else "peak_rss_bytes"): peak,
+        ("peak_rss_kb" if is_linux(platform_profile) else "peak_rss_bytes"): peak,
         "packets_lost": lost,
         "datagram_drops": drops,
         "write_errors": write_errors,
@@ -631,18 +655,157 @@ def rerun_due(pair, attempt, reruns_used):
     return attempt == 0 and reruns_used < MAX_RERUN_PAIRS and any(record["contaminated"] for record in pair)
 
 
+def parse_cpu_list(spec):
+    """Parse a standard Linux CPU list (e.g. '0-3', '0,2,4-5') into sorted unique CPU IDs."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"empty or non-string CPU list {spec!r}")
+    cpus = []
+    seen = set()
+    for token in spec.split(","):
+        part = token.strip()
+        if not part:
+            raise ValueError(f"malformed CPU list {spec!r}")
+        if "-" in part:
+            pieces = part.split("-")
+            if len(pieces) != 2 or not pieces[0].isdigit() or not pieces[1].isdigit():
+                raise ValueError(f"malformed CPU range {part!r} in {spec!r}")
+            start, end = int(pieces[0]), int(pieces[1])
+            if start > end:
+                raise ValueError(f"reversed CPU range {part!r} in {spec!r}")
+            ids = range(start, end + 1)
+        else:
+            if not part.isdigit():
+                raise ValueError(f"malformed CPU ID {part!r} in {spec!r}")
+            ids = (int(part),)
+        for cpu in ids:
+            if cpu in seen:
+                raise ValueError(f"duplicate CPU ID {cpu} in {spec!r}")
+            seen.add(cpu)
+            cpus.append(cpu)
+    return tuple(sorted(cpus))
+
+
+def format_cpu_list(cpus):
+    """Format sorted unique CPU IDs into a compact Linux taskset -c CPU list."""
+    ordered = sorted(set(cpus))
+    if not ordered:
+        raise ValueError("cannot format empty CPU set")
+    ranges = []
+    start = prev = ordered[0]
+    for cpu in ordered[1:]:
+        if cpu == prev + 1:
+            prev = cpu
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = cpu
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def available_linux_cpus():
+    """Observe the invoking session's eligible online Linux CPU IDs."""
+    if not hasattr(os, "sched_getaffinity"):
+        raise RuntimeError("cannot observe Linux CPU affinity on this host")
+    affinity = set(os.sched_getaffinity(0))
+    online_path = Path("/sys/devices/system/cpu/online")
+    if online_path.exists():
+        online = set(parse_cpu_list(online_path.read_text().strip()))
+        affinity &= online
+    if not affinity:
+        raise RuntimeError("no online eligible Linux CPUs observed")
+    return tuple(sorted(affinity))
+
+
+def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, relay_cpus=None):
+    """Validate disjoint role CPU sets and covering scheduler-counter CPUs against observed available CPUs."""
+    available_set = set(available)
+    if not available_set:
+        raise ValueError("no available CPUs supplied for placement validation")
+    roles = [("server", parse_cpu_list(server_cpus)), ("client", parse_cpu_list(client_cpus))]
+    if relay_cpus is not None:
+        roles.append(("relay", parse_cpu_list(relay_cpus)))
+    role_union = set()
+    for name, ids in roles:
+        id_set = set(ids)
+        overlap = sorted(role_union & id_set)
+        if overlap:
+            raise ValueError(f"{name} CPUs overlap another role on CPU(s) {overlap}")
+        role_union |= id_set
+    if counter_cpus is None:
+        counter_ids = tuple(sorted(role_union))
+    elif isinstance(counter_cpus, str):
+        counter_ids = parse_cpu_list(counter_cpus)
+    else:
+        counter_ids = tuple(sorted(set(int(c) for c in counter_cpus)))
+        if not counter_ids:
+            raise ValueError("empty counter CPU set")
+    counter_set = set(counter_ids)
+    unavailable = sorted((role_union | counter_set) - available_set)
+    if unavailable:
+        raise ValueError(f"CPU(s) {unavailable} are not in available CPUs {sorted(available_set)}")
+    uncovered = sorted(role_union - counter_set)
+    if uncovered:
+        raise ValueError(f"scheduler counter CPUs {list(counter_ids)} must cover all role CPUs; missing {uncovered}")
+    placement = {
+        "server_cpus": format_cpu_list(roles[0][1]),
+        "client_cpus": format_cpu_list(roles[1][1]),
+        "server_cpu_ids": list(roles[0][1]),
+        "client_cpu_ids": list(roles[1][1]),
+        "counter_cpus": list(counter_ids),
+        "available_cpus": sorted(available_set),
+        "host_core_attribution": HOST_CORE_ATTRIBUTION_UNTRACED,
+    }
+    if relay_cpus is not None:
+        placement["relay_cpus"] = format_cpu_list(roles[2][1])
+        placement["relay_cpu_ids"] = list(roles[2][1])
+    return placement
+
+
+def resolve_linux_placement(platform_profile, server_cpus=None, client_cpus=None, counter_cpus=None, relay_cpus=None):
+    """Resolve Linux role and counter CPU sets. linux-arm64 and explicit overrides always validate
+    against observed available CPUs; default linux-amd64 preserves R18's historical masks."""
+    if not is_linux(platform_profile):
+        return None
+    if platform_profile == LINUX and server_cpus is None and client_cpus is None and counter_cpus is None and relay_cpus is None:
+        return {
+            "server_cpus": SERVER_CPUS,
+            "client_cpus": CLIENT_CPUS,
+            "server_cpu_ids": list(parse_cpu_list(SERVER_CPUS)),
+            "client_cpu_ids": list(parse_cpu_list(CLIENT_CPUS)),
+            "counter_cpus": list(FIXTURE_CPUS),
+        }
+    default_server = ARM64_SERVER_CPUS if platform_profile == LINUX_ARM64 else SERVER_CPUS
+    default_client = ARM64_CLIENT_CPUS if platform_profile == LINUX_ARM64 else CLIENT_CPUS
+    default_counters = None if platform_profile == LINUX_ARM64 else (None if (server_cpus or client_cpus) else FIXTURE_CPUS)
+    return validate_linux_placement(
+        server_cpus if server_cpus is not None else default_server,
+        client_cpus if client_cpus is not None else default_client,
+        counter_cpus if counter_cpus is not None else default_counters,
+        available_linux_cpus(),
+        relay_cpus=relay_cpus,
+    )
+
+
 def schedstat_running_ns():
     running = {}
-    for line in Path("/proc/schedstat").read_text().splitlines():
+    for line in (PROC_ROOT / "schedstat").read_text().splitlines():
         if line.startswith("cpu"):
             parts = line.split()
             running[int(parts[0][3:])] = int(parts[7])
     return running
 
 
-def softirqd_ns():
+def schedstat_sum_ns(running, counter_cpus):
+    missing = [cpu for cpu in counter_cpus if cpu not in running]
+    if missing:
+        raise ValueError(f"CPU(s) {missing} missing from /proc/schedstat")
+    return sum(running[cpu] for cpu in counter_cpus)
+
+
+def softirqd_ns(counter_cpus=FIXTURE_CPUS):
+    counter_set = set(counter_cpus)
     ticks = 0
-    for entry in Path("/proc").iterdir():
+    for entry in PROC_ROOT.iterdir():
         if not entry.name.isdigit():
             continue
         try:
@@ -650,24 +813,26 @@ def softirqd_ns():
         except OSError:
             continue
         name = stat[stat.index("(") + 1:stat.rindex(")")]
-        if name.startswith("ksoftirqd/") and int(name.split("/")[1]) in FIXTURE_CPUS:
+        if name.startswith("ksoftirqd/") and int(name.split("/")[1]) in counter_set:
             fields = stat[stat.rindex(")") + 2:].split()
             ticks += int(fields[11]) + int(fields[12])
     return ticks * 1e9 / os.sysconf("SC_CLK_TCK")
 
 
-def fixture_busy_share(sample_s=2.0):
+def fixture_busy_share(sample_s=2.0, counter_cpus=FIXTURE_CPUS):
     before = schedstat_running_ns()
     time.sleep(sample_s)
     after = schedstat_running_ns()
-    return max((after[cpu] - before[cpu]) / (sample_s * 1e9) for cpu in FIXTURE_CPUS)
+    schedstat_sum_ns(before, counter_cpus)
+    schedstat_sum_ns(after, counter_cpus)
+    return max((after[cpu] - before[cpu]) / (sample_s * 1e9) for cpu in counter_cpus)
 
 
-def wait_quiet(log):
+def wait_quiet(log, counter_cpus=FIXTURE_CPUS):
     waited = 0.0
     while True:
         busy = subprocess.run(["pgrep", "-f", HOST_BUSY_PATTERN], capture_output=True, check=False).returncode == 0
-        share = fixture_busy_share()
+        share = fixture_busy_share(counter_cpus=counter_cpus)
         # Background processes on other cores do not contaminate the fixture.
         if share < QUIET_BUSY_SHARE:
             return {"waited_s": waited, "fixture_busy_share": share, "named_process_present": busy}
@@ -986,13 +1151,24 @@ def check_role_log(role, output, test="TestOrdinaryCostRole"):
 
 def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WARMUP_S,
                     window_s=WINDOW_S, timeout_s=135, record=None, controller="reno", cpu_profile=False,
-                    platform_profile=LINUX, host_sampler=False):
+                    platform_profile=LINUX, host_sampler=False, placement=None, expected_go=GO_VERSION):
     """One instance; every launched role is reaped, even after a partial launch, and a host
     sampler is reaped or, if its bounded stop is not confirmed, left running unsignaled and
-    recorded unavailable. Linux pins the roles and attributes foreign CPU; the native profile
-    reports optional host activity instead, and never judges the host quiet."""
+    recorded unavailable. Linux pins the roles and attributes foreign CPU over validated
+    scheduler counters; Darwin reports optional host activity instead."""
     record = record if record is not None else {}
-    linux = platform_profile == LINUX
+    linux = is_linux(platform_profile)
+    if linux:
+        if placement is None:
+            placement = resolve_linux_placement(platform_profile)
+        counter_cpus = placement["counter_cpus"]
+        server_cpus, client_cpus = placement["server_cpus"], placement["client_cpus"]
+        server_procs = str(len(placement["server_cpu_ids"])) if "server_cpu_ids" in placement else "4"
+        client_procs = str(len(placement["client_cpu_ids"])) if "client_cpu_ids" in placement else "4"
+    else:
+        counter_cpus = None
+        server_cpus = client_cpus = None
+        server_procs = client_procs = "4"
     directory.mkdir(parents=True, exist_ok=False)
     spec = {
         "cell": cell, "profile": profile, "seed": seed, "address": SERVER_ADDRESS, "controller": controller,
@@ -1000,10 +1176,11 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
         "warmup_ns": warmup_s * 10**9, "window_ns": window_s * 10**9,
     }
     env = {key: value for key, value in os.environ.items() if not key.startswith("QUIC_GO_")}
-    env["GOMAXPROCS"] = "4"
     processes, usage = {}, {}
     before = schedstat_running_ns() if linux else None
-    softirq_before = softirqd_ns() if linux else None
+    if linux:
+        schedstat_sum_ns(before, counter_cpus)
+    softirq_before = (softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)) if linux else None
     begun = time.monotonic()
     deadline = begun + timeout_s
     # The window in this process's monotonic clock, for the sampler's coverage.
@@ -1025,14 +1202,16 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
         try:
             if sampler:
                 sampler.start()
-            for role, cpus, process_env in (("server", SERVER_CPUS, dict(env, **PROFILES[platform_profile]["cells"][cell]["env"])),
-                                            ("client", CLIENT_CPUS, env)):
+            for role, cpus, procs, process_env in (
+                ("server", server_cpus, server_procs, dict(env, **PROFILES[platform_profile]["cells"][cell]["env"])),
+                ("client", client_cpus, client_procs, env),
+            ):
                 role_spec = dict(spec, role=role, output=str(directory / f"{role}.json"))
                 command = role_command(binary, directory / f"{role}.cpu.pprof" if cpu_profile else None)
                 with (directory / f"{role}.log").open("w") as log:
                     processes[role] = subprocess.Popen(
                         ["taskset", "-c", cpus, *command] if linux else command,
-                        env=dict(process_env, ORDINARY_COST_SPEC=json.dumps(role_spec)),
+                        env=dict(process_env, GOMAXPROCS=procs, ORDINARY_COST_SPEC=json.dumps(role_spec)),
                         stdout=log, stderr=subprocess.STDOUT,
                     )
             for role, process in processes.items():
@@ -1056,6 +1235,8 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
                               platform_profile=platform_profile, cpu_profile=cpu_profile,
                               timing_eligible=not cpu_profile, process_cpu_s=usage,
                               exit={role: process.returncode for role, process in processes.items()})
+                if platform_profile == LINUX_ARM64:
+                    record["cpu_placement"] = placement
                 try:
                     if sampler:
                         sampler.halt()
@@ -1068,8 +1249,9 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
         host = sampler.finish(*window)
     if linux:
         running = schedstat_running_ns()
-        foreign = (sum(running[cpu] - before[cpu] for cpu in FIXTURE_CPUS)
-                   - (softirqd_ns() - softirq_before)) / 1e9 - sum(usage.values())
+        running_delta = schedstat_sum_ns(running, counter_cpus) - schedstat_sum_ns(before, counter_cpus)
+        softirq_after = softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)
+        foreign = (running_delta - (softirq_after - softirq_before)) / 1e9 - sum(usage.values())
         record.update(foreign_cpu_s=foreign, contaminated=foreign > foreign_limit_s(occupied))
     else:
         record["host_activity"] = host
@@ -1078,7 +1260,7 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
         def reject_nonfinite(value):
             raise ValueError(f"{role}: nonfinite JSON number {value}")
         record[role] = json.loads((directory / f"{role}.json").read_text(), parse_constant=reject_nonfinite)
-    check_observation(record)
+    check_observation(record, expected_go=expected_go)
     if cpu_profile:
         paths = {role: directory / f"{role}.cpu.pprof" for role in processes}
         if any(not path.is_file() or path.stat().st_size == 0 for path in paths.values()):
@@ -1087,17 +1269,31 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
     return record
 
 
-def run_lifecycle(binary, directory, controller, retired, timeout_s, record, platform_profile=LINUX):
+def run_lifecycle(binary, directory, controller, retired, timeout_s, record, platform_profile=LINUX,
+                  placement=None, expected_go=GO_VERSION):
     """One negotiated lifecycle-memory observation: an unsampled server role and the
     sampled client role, each its own process. Every launched role is reaped, even after a
     partial launch, before either record is read."""
+    if platform_profile not in PROFILES:
+        raise ValueError(f"unknown platform profile {platform_profile}")
+    if not PROFILES[platform_profile]["negotiated_multipath"]:
+        raise ValueError(f"negotiated lifecycle memory needs public multipath admission, which {platform_profile} does not have")
+    linux = is_linux(platform_profile)
+    if linux:
+        if placement is None:
+            placement = resolve_linux_placement(platform_profile)
+        server_cpus, client_cpus = placement["server_cpus"], placement["client_cpus"]
+        server_procs = str(len(placement["server_cpu_ids"])) if "server_cpu_ids" in placement else "4"
+        client_procs = str(len(placement["client_cpu_ids"])) if "client_cpu_ids" in placement else "4"
+    else:
+        server_cpus = client_cpus = None
+        server_procs = client_procs = "4"
     directory.mkdir(parents=True, exist_ok=False)
     test = "TestOrdinaryCostLifecycleRole"
     # The roles stop on their own before the driver's deadline would kill them.
     spec = {"controller": controller, "address": SERVER_ADDRESS, "retired_lifecycle": retired,
             "timeout_ns": int(max(1, timeout_s - 10) * 10**9)}
     env = {key: value for key, value in os.environ.items() if not key.startswith("QUIC_GO_")}
-    env["GOMAXPROCS"] = "4"
     processes = {}
     begun = time.monotonic()
     deadline = begun + timeout_s
@@ -1105,13 +1301,13 @@ def run_lifecycle(binary, directory, controller, retired, timeout_s, record, pla
         try:
             # The client's handshake retransmits until the server listens, so no readiness
             # message is needed; the server goes first all the same.
-            for role, cpus in (("server", SERVER_CPUS), ("client", CLIENT_CPUS)):
+            for role, cpus, procs in (("server", server_cpus, server_procs), ("client", client_cpus, client_procs)):
                 role_spec = dict(spec, role=role, output=str(directory / f"{role}.json"))
                 command = role_command(binary, test=test, timeout_s=int(timeout_s))
                 with (directory / f"{role}.log").open("w") as log:
                     processes[role] = subprocess.Popen(
-                        ["taskset", "-c", cpus, *command] if platform_profile == LINUX else command,
-                        env=dict(env, ORDINARY_COST_LIFECYCLE_SPEC=json.dumps(role_spec)),
+                        ["taskset", "-c", cpus, *command] if linux else command,
+                        env=dict(env, GOMAXPROCS=procs, ORDINARY_COST_LIFECYCLE_SPEC=json.dumps(role_spec)),
                         stdout=log, stderr=subprocess.STDOUT,
                     )
             for role in ("client", "server"):
@@ -1134,7 +1330,7 @@ def run_lifecycle(binary, directory, controller, retired, timeout_s, record, pla
         def reject_nonfinite(value):
             raise ValueError(f"{role}: nonfinite JSON number {value}")
         record[role] = json.loads((directory / f"{role}.json").read_text(), parse_constant=reject_nonfinite)
-    check_lifecycle(record)
+    check_lifecycle(record, expected_go=expected_go)
     return record
 
 
@@ -1175,18 +1371,21 @@ class AttemptLedger:
 
     def observe(self, binary, directory, cell, round_, profile, seed, candidate, mode,
                 attempt=0, warmup_s=WARMUP_S, controller="reno", cpu_profile=False,
-                platform_profile=LINUX, host_sampler=False):
+                platform_profile=LINUX, host_sampler=False, placement=None, expected_go=GO_VERSION):
         record = dict(cell=cell, round=round_, profile=profile, seed=seed, candidate=candidate,
                       mode=mode, attempt=attempt)
         return self.charge(record, lambda: run_observation(
             binary, directory, cell, round_, profile, seed, warmup_s=warmup_s, timeout_s=self.timeout_s,
             record=record, controller=controller, cpu_profile=cpu_profile,
-            platform_profile=platform_profile, host_sampler=host_sampler))
+            platform_profile=platform_profile, host_sampler=host_sampler,
+            placement=placement, expected_go=expected_go))
 
-    def lifecycle(self, binary, directory, candidate, controller, retired, platform_profile=LINUX):
+    def lifecycle(self, binary, directory, candidate, controller, retired, platform_profile=LINUX,
+                  placement=None, expected_go=GO_VERSION):
         record = dict(candidate=candidate, mode=LIFECYCLE, attempt=0)
         return self.charge(record, lambda: run_lifecycle(
-            binary, directory, controller, retired, self.timeout_s, record, platform_profile))
+            binary, directory, controller, retired, self.timeout_s, record, platform_profile,
+            placement=placement, expected_go=expected_go))
 
     def charge(self, record, run):
         """Charges one attempt durably before run launches anything, and keeps the charge
@@ -1208,10 +1407,19 @@ class AttemptLedger:
             self.save()
 
 
-def check_prerequisites(system, machine, which, platform_profile=LINUX):
+def check_prerequisites(system, machine, which, platform_profile=LINUX, release=None):
     if platform_profile == DARWIN:
         if (system, machine) != PROFILES[DARWIN]["host"]:
             raise RuntimeError(f"the native profile needs Darwin arm64, not {system} {machine}")
+        return
+    if platform_profile == LINUX_ARM64:
+        if (system, machine) != PROFILES[LINUX_ARM64]["host"]:
+            raise RuntimeError(f"needs Linux aarch64, not {system} {machine}")
+        kernel_release = platform.release() if release is None else release
+        if "linuxkit" in kernel_release.lower():
+            raise RuntimeError(f"LinuxKit kernel {kernel_release!r} is Docker Desktop, not the native Linux ARM64 guest")
+        if not which("taskset"):
+            raise RuntimeError("taskset is required")
         return
     if system != "Linux" or machine != "x86_64":
         raise RuntimeError(f"needs Linux amd64, not {system} {machine}")
@@ -1263,12 +1471,152 @@ def run_campaign(binary, output, candidate, log, ledger, cells=None):
 SOURCE = Path(__file__).resolve().parents[2]
 
 
-def binary_identity(binary):
+def default_go_bin(platform_profile, go_version=GO_VERSION):
+    if platform_profile == LINUX_ARM64:
+        return str(ARM64_TOOLCHAIN_PREFIX / go_version / "bin" / "go")
+    return "go"
+
+
+def _isolated_go_env():
+    env = dict(os.environ)
+    env.update(GOTOOLCHAIN="local", GOENV="off", GOWORK="off")
+    return env
+
+
+def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VERSION):
+    """Verify an explicit prepared Go toolchain with GOTOOLCHAIN=local and hash its compiler
+    and internal/poll/fd_unix.go source (A0 consumer interface contract)."""
+    go_path = Path(go_bin).resolve(strict=True)
+    raw = subprocess.run(
+        [str(go_path), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH"],
+        capture_output=True, text=True, check=True, env=_isolated_go_env(),
+    ).stdout
+    info = json.loads(raw)
+    goversion = info.get("GOVERSION")
+    goroot_str = info.get("GOROOT")
+    goos, goarch = info.get("GOOS"), info.get("GOARCH")
+    if goversion != expected_version:
+        raise ValueError(f"prepared toolchain {go_path} reports GOVERSION {goversion!r}, want {expected_version!r}")
+    expected_identity = PROFILES[platform_profile]["identity"]
+    if (goos, goarch) != expected_identity:
+        raise ValueError(f"prepared toolchain {go_path} targets {goos}/{goarch}, want {expected_identity[0]}/{expected_identity[1]}")
+    if not goroot_str:
+        raise ValueError(f"prepared toolchain {go_path} reported empty GOROOT")
+    try:
+        goroot = Path(goroot_str).resolve(strict=True)
+        expected_go = (goroot / "bin" / "go").resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"prepared toolchain {go_path}: invalid GOROOT {goroot_str!r}: {error}") from error
+    if expected_go != go_path:
+        raise ValueError(f"prepared toolchain {go_path} does not match reported GOROOT {goroot}")
+    try:
+        compiler = (goroot / "pkg" / "tool" / f"{goos}_{goarch}" / "compile").resolve(strict=True)
+        poll_fd = (goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"prepared toolchain {go_path}: missing required compiler or poller source under {goroot}: {error}") from error
+    return {
+        "go_bin": str(go_path),
+        "goroot": str(goroot),
+        "goversion": goversion,
+        "goos": goos,
+        "goarch": goarch,
+        "gotoolchain": "local",
+        "go_bin_sha256": hashlib.sha256(go_path.read_bytes()).hexdigest(),
+        "compile_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
+        "poll_fd_unix_sha256": hashlib.sha256(poll_fd.read_bytes()).hexdigest(),
+    }
+
+
+def check_elf64_le(path, expected_machine):
+    """Require a 64-bit little-endian ELF executable with the expected e_machine."""
+    header = Path(path).read_bytes()[:64]
+    if len(header) < 20:
+        raise ValueError(f"{path}: truncated binary; expected ELF64 little-endian machine {expected_machine}")
+    magic, ei_class, ei_data, _, e_machine = struct.unpack_from("<4sBB10xHH", header, 0)
+    if magic != b"\x7fELF" or ei_class != 2 or ei_data != 1 or e_machine != expected_machine:
+        raise ValueError(
+            f"{path}: expected ELF64 little-endian machine {expected_machine}, "
+            f"got magic={magic!r} class={ei_class} data={ei_data} machine={e_machine}"
+        )
+    return e_machine
+
+
+def binary_identity(binary, go_bin="go", platform_profile=None, expected_version=GO_VERSION):
     path = Path(binary).resolve(strict=True)
-    build = subprocess.run(["go", "version", "-m", str(path)], capture_output=True, text=True, check=True).stdout
-    if not build.splitlines() or not build.splitlines()[0].endswith(": " + GO_VERSION):
-        raise ValueError(f"binary must be built with {GO_VERSION}")
-    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "build_info": build}
+    elf_machine = None
+    if platform_profile in ELF_MACHINES:
+        elf_machine = check_elf64_le(path, ELF_MACHINES[platform_profile])
+    if go_bin == "go" and platform_profile is None and expected_version == GO_VERSION:
+        build = subprocess.run(["go", "version", "-m", str(path)], capture_output=True, text=True, check=True).stdout
+    else:
+        build = subprocess.run(
+            [str(go_bin), "version", "-m", str(path)],
+            capture_output=True, text=True, check=True, env=_isolated_go_env(),
+        ).stdout
+    lines = build.splitlines()
+    if not lines or not lines[0].endswith(": " + expected_version):
+        raise ValueError(f"binary must be built with {expected_version}")
+    if platform_profile is not None:
+        settings = {}
+        for line in lines[1:]:
+            fields = line.split("\t")
+            if len(fields) >= 3 and fields[1] == "build" and "=" in fields[2]:
+                key, _, value = fields[2].partition("=")
+                settings[key] = value
+        expected_goos, expected_goarch = PROFILES[platform_profile]["identity"]
+        if settings.get("GOOS") != expected_goos or settings.get("GOARCH") != expected_goarch:
+            raise ValueError(
+                f"binary targets {settings.get('GOOS')}/{settings.get('GOARCH')}, "
+                f"want {expected_goos}/{expected_goarch}"
+            )
+    result = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "build_info": build}
+    if elf_machine is not None:
+        result["elf_machine"] = elf_machine
+    return result
+
+
+def linux_venue_identity(available_cpus=None):
+    """Capture native Linux guest identity without relabeling Docker Desktop LinuxKit."""
+    release = platform.release()
+    if "linuxkit" in release.lower():
+        raise RuntimeError(f"LinuxKit kernel {release!r} is Docker Desktop, not the native Linux ARM64 guest")
+    os_release = {}
+    os_release_path = Path("/etc/os-release")
+    if os_release_path.exists():
+        for line in os_release_path.read_text(errors="replace").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, _, val = line.partition("=")
+                os_release[key.strip()] = val.strip().strip('"')
+    cloud_serial = None
+    build_info_path = Path("/etc/cloud/build.info")
+    if build_info_path.exists():
+        for line in build_info_path.read_text(errors="replace").splitlines():
+            if line.startswith("serial:"):
+                cloud_serial = line.split(":", 1)[1].strip()
+                break
+    cpus = list(available_linux_cpus() if available_cpus is None else available_cpus)
+    venue = {
+        "uname": " ".join(platform.uname()),
+        "kernel_release": release,
+        "machine": platform.machine(),
+        "os_pretty_name": os_release.get("PRETTY_NAME"),
+        "os_version_id": os_release.get("VERSION_ID"),
+        "available_cpus": cpus,
+    }
+    if cloud_serial is not None:
+        venue["cloud_image_serial"] = cloud_serial
+    return venue
+
+
+def linux_source_identity(source, candidate):
+    """Read-only git source checkout identity matching the asserted candidate SHA."""
+    source_path = Path(source).resolve(strict=True)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
+    if commit != candidate:
+        raise ValueError(f"source checkout {source_path} is at {commit}, not candidate {candidate}")
+    tree = subprocess.run(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=source_path, capture_output=True, text=True, check=True).stdout
+    return {"commit": commit, "tree": tree, "clean": not status.strip()}
 
 
 # MP-MAC #1569 (protocol D12 A): the Darwin X11 verdict, computed read-only from the
@@ -1446,7 +1794,7 @@ def main(argv=None):
     parser.add_argument("--controller", choices=("reno", "bbrv3"), default="reno",
                         help="BBR runs the same workloads in smoke or diagnostic mode; the campaign stays Reno")
     parser.add_argument("--platform-profile", choices=sorted(PROFILES), default=LINUX,
-                        help="darwin-arm64 records native smoke, diagnostic or lifecycle-memory observations without a verdict")
+                        help="darwin-arm64 and linux-arm64 record smoke/diagnostic observations without a verdict")
     parser.add_argument("--host-sampler", choices=("none", "powermetrics"), default="none",
                         help="darwin-arm64 only: optional powermetrics plist host activity; needs privilege the driver never acquires")
     parser.add_argument("--cpu-profile", action="store_true",
@@ -1455,8 +1803,15 @@ def main(argv=None):
     parser.add_argument("--binary", required=True, help="the test binary built with -tags ordinarycost")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source", type=Path,
-                        help="darwin-arm64 only: the clean candidate checkout the binary must rebuild from byte for byte; "
+                        help="darwin-arm64 / linux-arm64: clean candidate checkout for source attribution; "
                              "default: the checkout holding this driver")
+    parser.add_argument("--go-bin",
+                        help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
+    parser.add_argument("--go-version", choices=PREPARED_GO_VERSIONS, default=GO_VERSION,
+                        help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
+    parser.add_argument("--server-cpus", help="Linux only: explicit CPU list for the server role (e.g. 0-3)")
+    parser.add_argument("--client-cpus", help="Linux only: explicit CPU list for the client role (e.g. 4-7)")
+    parser.add_argument("--counter-cpus", help="Linux only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
     parser.add_argument("--remaining-instances", required=True, type=int)
     parser.add_argument("--remaining-host-seconds", required=True, type=float)
     parser.add_argument("--timeout-seconds", required=True, type=float, help="maximum reserved duration per observation, including setup/cleanup")
@@ -1475,19 +1830,30 @@ def main(argv=None):
     if args.lifecycle_memory != bool(args.retired_lifecycle):
         parser.error("--lifecycle-memory and --retired-lifecycle go together")
     if args.lifecycle_memory:
+        if not PROFILES[args.platform_profile]["negotiated_multipath"]:
+            parser.error(f"negotiated lifecycle memory needs public multipath admission, which {args.platform_profile} does not have")
         if args.cpu_profile or args.revalidate_cell or args.host_sampler != "none":
             parser.error("--lifecycle-memory takes no CPU profile, revalidation or host sampler")
     native = args.platform_profile == DARWIN
+    arm64 = args.platform_profile == LINUX_ARM64
     cell_choice = args.smoke_cell or args.diagnostic_cell
     if cell_choice and cell_choice not in PROFILES[args.platform_profile]["cells"]:
         parser.error(f"{cell_choice} is not in the {args.platform_profile} inventory")
     if native and not (cell_choice or args.lifecycle_memory):
         parser.error("the native profile records smoke, diagnostic or lifecycle-memory observations; "
                      "Q1 selects any campaign protocol")
+    if arm64 and not cell_choice:
+        parser.error("linux-arm64 records smoke or diagnostic observations; Q1 selects any campaign protocol")
     if args.host_sampler != "none" and not native:
         parser.error("--host-sampler belongs to the native profile")
-    if args.source is not None and not native:
+    if args.source is not None and not (native or arm64):
         parser.error("--source belongs to the native profile")
+    if args.go_bin is not None and not arm64:
+        parser.error("--go-bin belongs to the linux-arm64 profile")
+    if args.go_version != GO_VERSION and not arm64:
+        parser.error("--go-version belongs to the linux-arm64 profile")
+    if (args.server_cpus is not None or args.client_cpus is not None or args.counter_cpus is not None) and not is_linux(args.platform_profile):
+        parser.error("--server-cpus, --client-cpus and --counter-cpus belong to Linux profiles")
     check_prerequisites(platform.system(), platform.machine(), shutil.which, args.platform_profile)
     if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
         parser.error("--candidate must be a full lowercase commit SHA")
@@ -1499,7 +1865,18 @@ def main(argv=None):
         parser.error("--revalidate-cell selects campaign cells")
     if bool(args.revalidate_cell) != bool(args.cause):
         parser.error("--revalidate-cell and --cause go together")
-    binary = binary_identity(args.binary)
+    placement = resolve_linux_placement(args.platform_profile, args.server_cpus, args.client_cpus, args.counter_cpus)
+    toolchain = None
+    venue = None
+    arm64_source = None
+    if arm64:
+        go_bin = args.go_bin or default_go_bin(LINUX_ARM64, args.go_version)
+        toolchain = prepared_toolchain_identity(go_bin, LINUX_ARM64, expected_version=args.go_version)
+        venue = linux_venue_identity(placement["available_cpus"])
+        arm64_source = linux_source_identity(args.source or SOURCE, args.candidate)
+        binary = binary_identity(args.binary, go_bin=go_bin, platform_profile=LINUX_ARM64, expected_version=args.go_version)
+    else:
+        binary = binary_identity(args.binary)
     if native:
         # Before any output or launch, and outside the ledger and every timeout (#1528).
         bound = candidate_binding.bind(args.source or SOURCE, args.candidate, {"binary": binary["path"]})
@@ -1513,9 +1890,9 @@ def main(argv=None):
         "platform_profile": args.platform_profile,
         "cpu_profile": args.cpu_profile, "timing_eligible": not args.cpu_profile,
         "comparator": {"candidate": args.candidate, "binary_sha256": binary["sha256"], "profile": CONTROL},
-        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": GO_VERSION,
+        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": args.go_version,
         "warmup_s": warmup, "window_s": WINDOW_S, "base_seed": BASE_SEED, "mode": mode,
-        "cells": [cell_choice] if native else schedule_cells(args.revalidate_cell), "revalidation_cause": args.cause,
+        "cells": [cell_choice] if (native or arm64) else schedule_cells(args.revalidate_cell), "revalidation_cause": args.cause,
         "remaining_instances": args.remaining_instances, "remaining_host_seconds": args.remaining_host_seconds,
         "per_invocation_timeout_s": args.timeout_seconds, "metric_boundaries": METRIC_BOUNDARIES,
     }
@@ -1528,8 +1905,13 @@ def main(argv=None):
     if native:
         identity.update(macos=platform.mac_ver()[0], pinning="none: Darwin offers no CPU affinity",
                         host_sampler=args.host_sampler, source=bound["source"])
+    elif arm64:
+        identity.update(server_cpus=placement["server_cpus"], client_cpus=placement["client_cpus"],
+                        counter_cpus=placement["counter_cpus"], cpu_placement=placement,
+                        toolchain=toolchain, venue=venue, source=arm64_source)
     else:
-        identity.update(server_cpus=SERVER_CPUS, client_cpus=CLIENT_CPUS, fixture_cpus_and_siblings=FIXTURE_CPUS)
+        identity.update(server_cpus=placement["server_cpus"], client_cpus=placement["client_cpus"],
+                        fixture_cpus_and_siblings=placement["counter_cpus"])
     (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
     def log(message):
@@ -1557,7 +1939,8 @@ def main(argv=None):
         if mode == LIFECYCLE:
             # One attempt, no rerun: a failed observation fails the run.
             record = ledger.lifecycle(binary["path"], args.output / LIFECYCLE, args.candidate,
-                                      args.controller, args.retired_lifecycle, args.platform_profile)
+                                      args.controller, args.retired_lifecycle, args.platform_profile,
+                                      placement=placement, expected_go=args.go_version)
             with (args.output / f"{LIFECYCLE}.jsonl").open("a") as file:
                 file.write(json.dumps(record) + "\n")
             summary.update(passed=True, judged=False, judgment=LIFECYCLE_NOT_JUDGED,
@@ -1572,25 +1955,34 @@ def main(argv=None):
         else:
             cell = cell_choice
             profiles = [CONTROL, OPTED_IN]
+            if not PROFILES[args.platform_profile]["negotiated_multipath"]:
+                profiles = [CONTROL]
+                summary["not_run"] = {OPTED_IN: LINUX_ARM64_OPTED_IN_REFUSED}
             ledger.require_capacity(len(profiles))
             records = []
             for profile in profiles:
-                quiet = ({"available": False, "reason": "no quiet-host test on the native profile"}
-                         if native else wait_quiet(log))
+                if native:
+                    quiet = {"available": False, "reason": "no quiet-host test on the native profile"}
+                elif arm64:
+                    quiet = {"available": False, "reason": "no historical quiet-host wait on linux-arm64; Q1 selects any host-activity protocol"}
+                else:
+                    quiet = wait_quiet(log) if placement["counter_cpus"] == FIXTURE_CPUS else wait_quiet(log, counter_cpus=placement["counter_cpus"])
                 record = ledger.observe(binary["path"], args.output / cell / profile, cell, 0,
                                         profile, BASE_SEED, args.candidate, mode, warmup_s=warmup,
                                         controller=args.controller, cpu_profile=args.cpu_profile,
                                         platform_profile=args.platform_profile,
-                                        host_sampler=args.host_sampler == "powermetrics")
+                                        host_sampler=args.host_sampler == "powermetrics",
+                                        placement=placement, expected_go=args.go_version)
                 record["quiet"] = quiet
                 records.append(record)
                 with (args.output / f"{mode}.jsonl").open("a") as file:
                     file.write(json.dumps(record) + "\n")
-            if native:
+            if native or arm64:
                 # Every record already passed check_observation; there is no threshold verdict,
                 # but a failed workload fails the semantic smoke.
                 failures = [failure for record in records for failure in workload_failures(record)]
-                summary.update(passed=not failures, judged=False, judgment=NATIVE_NOT_JUDGED,
+                summary.update(passed=not failures, judged=False,
+                               judgment=NATIVE_NOT_JUDGED if native else ARM64_NOT_JUDGED,
                                observations=len(records), workload_failures=failures)
             else:
                 verdict = judge_cell(cell, [tuple(records)])
