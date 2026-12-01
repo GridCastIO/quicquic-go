@@ -109,6 +109,38 @@ func TestReceivedPacketHistoryMaxNumAckRanges(t *testing.T) {
 	require.Equal(t, interval{Start: 2, End: 2}, hist.ranges[0])
 }
 
+func TestReceivedPacketHistoryDuplicateDetectionAfterEviction(t *testing.T) {
+	hist := newReceivedPacketHistory()
+	require.True(t, hist.ReceivedPacket(1)) // Extend the oldest range beyond its first packet.
+	for i := range protocol.MaxNumAckRanges + 1 {
+		require.True(t, hist.ReceivedPacket(protocol.PacketNumber(4*i)))
+	}
+
+	retained := slices.Collect(hist.Backward())
+	require.Len(t, retained, protocol.MaxNumAckRanges)
+	require.True(t, hist.IsPotentiallyDuplicate(1))
+	require.False(t, hist.ReceivedPacket(1))
+	require.Equal(t, retained, slices.Collect(hist.Backward()))
+	require.True(t, hist.IsPotentiallyDuplicate(4))
+	require.Equal(t, protocol.InvalidPacketNumber, hist.HighestMissingUpTo(1))
+	require.Equal(t, protocol.PacketNumber(2), hist.HighestMissingUpTo(2))
+	require.False(t, hist.IsPotentiallyDuplicate(2))
+	require.False(t, hist.IsPotentiallyDuplicate(3))
+	require.True(t, hist.ReceivedPacket(3))
+	require.False(t, hist.ReceivedPacket(3))
+
+	require.True(t, hist.ReceivedPacket(4*(protocol.MaxNumAckRanges+1)))
+	require.Len(t, slices.Collect(hist.Backward()), protocol.MaxNumAckRanges)
+	require.True(t, hist.IsPotentiallyDuplicate(4))
+	require.False(t, hist.IsPotentiallyDuplicate(5))
+
+	hist.DeleteBelow(2)
+	require.True(t, hist.IsPotentiallyDuplicate(4))
+	hist.DeleteBelow(8)
+	require.True(t, hist.IsPotentiallyDuplicate(7))
+	require.False(t, hist.ReceivedPacket(7))
+}
+
 func TestReceivedPacketHistoryDeleteBelow(t *testing.T) {
 	hist := newReceivedPacketHistory()
 
