@@ -445,3 +445,81 @@ func TestDeliverySamplerRenoHasNoSidecar(t *testing.T) {
 	require.Nil(t, h.congestionEvents)
 	require.True(t, h.DeliveryExpiry().IsZero())
 }
+
+func TestSentPacketHandlerCloseReleasesFrameHandlers(t *testing.T) {
+	t.Run("root spaces and path probes", func(t *testing.T) {
+		h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+		now := monotime.Now()
+
+		ctrlHandler := &mockFrameHandler{}
+		streamHandler := &mockFrameHandler{}
+		h.SentPacket(now, 0, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}, Handler: ctrlHandler}}, protocol.EncryptionInitial, protocol.ECNNon, 1200, false, false)
+		h.SentPacket(now, 1, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}, Handler: ctrlHandler}}, protocol.EncryptionHandshake, protocol.ECNNon, 1200, false, false)
+
+		// App-data packet carrying both a STREAM frame handler and a RESET_STREAM control handler.
+		sf := StreamFrame{Frame: &wire.StreamFrame{StreamID: 4, Data: []byte("out")}, Handler: streamHandler}
+		rf := Frame{Frame: &wire.ResetStreamFrame{StreamID: 4, ErrorCode: 1, FinalSize: 3}, Handler: ctrlHandler}
+		h.SentPacket(now, 2, protocol.InvalidPacketNumber, []StreamFrame{sf}, []Frame{rf}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
+
+		// Path probe packet carrying a frame handler.
+		h.SentPacket(now, 3, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PathChallengeFrame{}, Handler: ctrlHandler}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+
+		var allPkts []*packet
+		for _, ps := range []*packetNumberSpace{h.initialPackets, h.handshakePackets, h.appDataPackets} {
+			for _, p := range ps.history.Packets() {
+				allPkts = append(allPkts, p)
+			}
+			for _, p := range ps.history.PathProbes() {
+				allPkts = append(allPkts, p)
+			}
+		}
+		require.Len(t, allPkts, 5)
+
+		h.Close()
+
+		require.Nil(t, h.initialPackets)
+		require.Nil(t, h.handshakePackets)
+		require.False(t, h.appDataPackets.history.HasOutstandingPackets())
+		require.False(t, h.appDataPackets.history.HasOutstandingPathProbes())
+		require.Zero(t, h.bytesInFlight)
+		for _, p := range allPkts {
+			require.Nil(t, p.Frames)
+			require.Nil(t, p.StreamFrames)
+		}
+	})
+
+	t.Run("child path", func(t *testing.T) {
+		h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+		now := monotime.Time(time.Second)
+		h.DropPackets(protocol.EncryptionInitial, now)
+		h.DropPackets(protocol.EncryptionHandshake, now)
+		require.NoError(t, h.AddPath(1, 1200))
+		childHandler := h.RecoveryOnPath(1).(*sentPacketHandler)
+
+		ctrlHandler := &mockFrameHandler{}
+		streamHandler := &mockFrameHandler{}
+		sf := StreamFrame{Frame: &wire.StreamFrame{StreamID: 4, Data: []byte("out")}, Handler: streamHandler}
+		rf := Frame{Frame: &wire.ResetStreamFrame{StreamID: 4, ErrorCode: 1, FinalSize: 3}, Handler: ctrlHandler}
+		h.SentPacketWithContext(PacketContext{PathID: 1}, now, 0, protocol.InvalidPacketNumber, []StreamFrame{sf}, []Frame{rf}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
+
+		var childPkts []*packet
+		for _, p := range childHandler.appDataPackets.history.Packets() {
+			childPkts = append(childPkts, p)
+		}
+		require.Len(t, childPkts, 1)
+
+		h.Close()
+
+		require.False(t, childHandler.appDataPackets.history.HasOutstandingPackets())
+		require.Zero(t, childHandler.bytesInFlight)
+		for _, p := range childPkts {
+			require.Nil(t, p.Frames)
+			require.Nil(t, p.StreamFrames)
+		}
+	})
+}
+
+type mockFrameHandler struct{}
+
+func (*mockFrameHandler) OnAcked(wire.Frame) {}
+func (*mockFrameHandler) OnLost(wire.Frame)  {}

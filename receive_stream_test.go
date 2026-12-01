@@ -1630,14 +1630,68 @@ func TestReceiveStreamDrainsCompleteDataOnQualifyingRemoteClose(t *testing.T) {
 	})
 }
 
+func TestReceiveStreamMaxByteCountFINOnQualifyingRemoteClose(t *testing.T) {
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+	const tailLen = 3
+	const tailStart = protocol.MaxByteCount - tailLen
+
+	for _, withFIN := range []bool{true, false} {
+		name := "with FIN"
+		if !withFIN {
+			name = "without FIN"
+		}
+		t.Run(name, func(t *testing.T) {
+			sender := NewMockStreamSender(gomock.NewController(t))
+			fc := newTestStreamFlowControllerWithWindows(42, protocol.MaxByteCount, protocol.MaxByteCount, protocol.MaxByteCount)
+			str := newReceiveStream(42, sender, fc)
+
+			// Model a consumed prefix up to MaxByteCount-3 without allocating 4 EiB.
+			require.NoError(t, fc.UpdateHighestReceived(tailStart, false, monotime.Now()))
+			str.readPos = tailStart
+			str.frameQueue.readPos = tailStart
+			str.frameQueue.gaps[0][0].Start = tailStart
+
+			var released int
+			require.NoError(t, str.frameQueue.Push([]byte("end"), tailStart, func() { released++ }))
+			if withFIN {
+				require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: protocol.MaxByteCount, Fin: true}, monotime.Now()))
+			} else {
+				require.NoError(t, fc.UpdateHighestReceived(protocol.MaxByteCount, false, monotime.Now()))
+			}
+
+			str.closeForShutdown(remoteClose)
+
+			if withFIN {
+				require.Zero(t, released)
+				got, err := io.ReadAll(str)
+				require.NoError(t, err)
+				require.Equal(t, "end", string(got))
+				require.Equal(t, 1, released)
+
+				n, err := str.Read(make([]byte, 4))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+			} else {
+				require.Equal(t, 1, released)
+				n, err := str.Read(make([]byte, 4))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, remoteClose)
+			}
+		})
+	}
+}
+
 func TestReceiveStreamDrainsBlockedWaiterOnQualifyingRemoteClose(t *testing.T) {
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+
 	for _, peek := range []bool{false, true} {
 		name := "Read"
 		if peek {
 			name = "Peek"
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+"/drain to EOF", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				// Zero sender callbacks are permitted because shutdown is installed before resume.
 				sender := NewMockStreamSender(gomock.NewController(t))
 				str := newReceiveStream(42, sender, newTestStreamFlowController(42))
 
@@ -1659,14 +1713,81 @@ func TestReceiveStreamDrainsBlockedWaiterOnQualifyingRemoteClose(t *testing.T) {
 				}()
 				synctest.Wait()
 
-				// Back-to-back final STREAM(FIN) + qualifying remote close before waiter resumes.
-				require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 0, Data: []byte("done"), Fin: true}, monotime.Now()))
-				str.closeForShutdown(&qerr.ApplicationError{ErrorCode: 0x100, Remote: true})
+				// Install both FIN and qualifying remote close atomically under str.mutex
+				// so the blocked waiter cannot resume between them.
+				str.mutex.Lock()
+				require.NoError(t, str.handleStreamFrameImpl(&wire.StreamFrame{Offset: 0, Data: []byte("done"), Fin: true}, monotime.Now()))
+				_, changed := str.closeForShutdownLocked(remoteClose, true)
+				require.True(t, changed)
+				str.mutex.Unlock()
+				str.signalRead()
 				synctest.Wait()
 
-				res := <-resChan
-				require.Equal(t, "done", res.data)
-				require.ErrorIs(t, res.err, io.EOF)
+				select {
+				case res := <-resChan:
+					require.Equal(t, "done", res.data)
+					require.ErrorIs(t, res.err, io.EOF)
+				default:
+					t.Fatal("blocked waiter did not resume after FIN and qualifying close")
+				}
+			})
+		})
+
+		t.Run(name+"/CancelRead before resume returns local StreamError", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sender := NewMockStreamSender(gomock.NewController(t))
+				str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+
+				type result struct {
+					n   int
+					err error
+				}
+				resChan := make(chan result, 1)
+				go func() {
+					buf := make([]byte, 16)
+					var n int
+					var err error
+					if peek {
+						n, err = str.Peek(buf)
+					} else {
+						n, err = str.Read(buf)
+					}
+					resChan <- result{n: n, err: err}
+				}()
+				synctest.Wait()
+
+				var released int
+				str.mutex.Lock()
+				require.NoError(t, str.frameQueue.Push([]byte("done"), 0, func() { released++ }))
+				require.NoError(t, str.handleStreamFrameImpl(&wire.StreamFrame{Offset: 4, Fin: true}, monotime.Now()))
+				_, changed := str.closeForShutdownLocked(remoteClose, true)
+				require.True(t, changed)
+				require.False(t, str.cancelReadImpl(9))
+				str.mutex.Unlock()
+				str.signalRead()
+				synctest.Wait()
+
+				wantErr := &StreamError{StreamID: 42, ErrorCode: 9, Remote: false}
+				select {
+				case res := <-resChan:
+					require.Zero(t, res.n)
+					require.ErrorIs(t, res.err, wantErr)
+				default:
+					t.Fatal("blocked waiter did not resume after post-shutdown CancelRead")
+				}
+				require.Equal(t, 1, released)
+
+				// Subsequent read/peek returns the same local cancellation error.
+				var n int
+				var err error
+				if peek {
+					n, err = str.Peek(make([]byte, 4))
+				} else {
+					n, err = str.Read(make([]byte, 4))
+				}
+				require.Zero(t, n)
+				require.ErrorIs(t, err, wantErr)
+				require.Equal(t, 1, released)
 			})
 		})
 	}

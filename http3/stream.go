@@ -337,6 +337,14 @@ func (s *RequestStream) CancelRead(errorCode quic.StreamErrorCode) {
 	s.str.CancelRead(errorCode)
 }
 
+// finishReceiveTracking releases connection-level receive stream tracking
+// (including qlog obligations) without canceling the underlying QUIC receive half.
+func (s *RequestStream) finishReceiveTracking(err error) {
+	if ts, ok := s.str.datagramStream.(*stateTrackingStream); ok {
+		ts.closeReceive(err)
+	}
+}
+
 // CancelWrite aborts sending on this stream.
 // See [quic.Stream.CancelWrite] for more details.
 func (s *RequestStream) CancelWrite(errorCode quic.StreamErrorCode) {

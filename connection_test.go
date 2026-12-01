@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
@@ -470,6 +471,95 @@ func TestConnectionStatelessReset(t *testing.T) {
 			[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal, Trigger: qlog.ConnectionCloseTriggerStatelessReset}},
 			eventRecorder.Events(qlog.ConnectionClosed{}),
 		)
+	})
+}
+
+func TestConnectionCloseReleasesOrdinaryRecoveryAndDrainsHeldStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		tc := newServerTestConnection(t, mockCtrl, nil, false)
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+
+		// Use the real ordinary sentPacketHandler so teardown must release its records.
+		sph := ackhandler.NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, false, false, nil, protocol.PerspectiveServer, nil, utils.DefaultLogger)
+		tc.conn.sentPacketHandler = sph
+
+		// Create two opened outgoing bidirectional streams: one whose send half has an
+		// outstanding STREAM frame (abandoned after close) and one with a RESET_STREAM
+		// frame, plus complete buffered receive data on the caller-held stream.
+		params := &wire.TransportParameters{
+			MaxBidiStreamNum:               10,
+			InitialMaxStreamDataBidiRemote: 1024,
+			InitialMaxData:                 4096,
+		}
+		tc.conn.peerParams = params
+		tc.conn.connFlowController.UpdateSendWindow(params.InitialMaxData)
+		tc.conn.streamsMap.HandleTransportParameters(params)
+		heldStr, err := tc.conn.OpenStream()
+		require.NoError(t, err)
+		resetStr, err := tc.conn.OpenStream()
+		require.NoError(t, err)
+
+		var released1, released2 int
+		require.NoError(t, heldStr.receiveStr.frameQueue.Push([]byte("hello "), 0, func() { released1++ }))
+		require.NoError(t, heldStr.receiveStr.frameQueue.Push([]byte("world"), 6, func() { released2++ }))
+		require.NoError(t, heldStr.receiveStr.handleStreamFrame(&wire.StreamFrame{Offset: 11, Fin: true}, monotime.Now()))
+
+		now := monotime.Now()
+		_, err = heldStr.Write([]byte("req"))
+		require.NoError(t, err)
+		sf, _, _ := heldStr.sendStr.popStreamFrame(1200, protocol.Version1)
+		require.NotNil(t, sf.Frame)
+		require.NotNil(t, sf.Handler)
+
+		resetStr.CancelWrite(7)
+		rf, ok, _ := resetStr.sendStr.getControlFrame(now)
+		require.True(t, ok)
+		require.NotNil(t, rf.Handler)
+
+		sph.SentPacket(
+			now,
+			1,
+			protocol.InvalidPacketNumber,
+			[]ackhandler.StreamFrame{sf},
+			[]ackhandler.Frame{rf},
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false,
+			false,
+		)
+		require.True(t, sph.QueueProbePacket(protocol.Encryption1RTT))
+
+		errChan := make(chan error, 1)
+		go func() { errChan <- tc.conn.run() }()
+		remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+		tc.conn.setCloseError(&closeError{err: remoteClose})
+		synctest.Wait()
+
+		select {
+		case err := <-errChan:
+			require.ErrorIs(t, err, remoteClose)
+		default:
+			t.Fatal("connection run loop did not exit")
+		}
+
+		// Recovery no longer retains outstanding packets/handlers while tc.conn stays live.
+		require.False(t, sph.QueueProbePacket(protocol.Encryption1RTT))
+		require.Zero(t, released1)
+		require.Zero(t, released2)
+
+		// The application-held stream still drains its complete receive half to sticky EOF,
+		// firing each frame callback exactly once.
+		got, err := io.ReadAll(heldStr)
+		require.NoError(t, err)
+		require.Equal(t, "hello world", string(got))
+		require.Equal(t, 1, released1)
+		require.Equal(t, 1, released2)
+
+		n, err := heldStr.Read(make([]byte, 4))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
 	})
 }
 

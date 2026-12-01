@@ -668,7 +668,9 @@ func (c *Conn) run() (err error) {
 	}()
 
 	defer func() {
-		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
+		if h, ok := c.sentPacketHandler.(interface{ Close() }); ok {
+			h.Close()
+		} else if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.CloseDelivery()
 		}
 		c.framer.Close()

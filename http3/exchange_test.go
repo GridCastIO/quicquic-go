@@ -563,43 +563,107 @@ func TestExchangeResponseReadFailure(t *testing.T) {
 }
 
 func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
-	tr, client, server := exchangeTransport(t)
-	payload := []byte("complete buffered body")
-	respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
-	respWire = append(respWire, payload...)
+	t.Run("remote H3_NO_ERROR closes qlog and drains complete buffered response", func(t *testing.T) {
+		client, server := newConnPair(t)
+		rec := &streamLifetimeRecorder{closed: make(chan struct{})}
+		client.QlogTrace().(*qlogTrace).recorder = rec
+		tr := &Transport{Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) { return client, nil }}
+		t.Cleanup(func() { tr.Close() })
 
-	body := newExchangeInput()
-	t.Cleanup(func() {
-		if body.closes.Load() == 0 {
-			body.Close()
-		}
+		payload := []byte("complete buffered body")
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
+		respWire = append(respWire, payload...)
+
+		body := newExchangeInput()
+		t.Cleanup(func() {
+			if body.closes.Load() == 0 {
+				body.Close()
+			}
+		})
+		req := httptest.NewRequest(http.MethodPost, "https://example.com", body)
+		rsp, str := exchangeResponse(t, tr, server, req, respWire)
+		defer rsp.Body.Close()
+		receiveExchange(t, body.entered)
+		entry := exchangeEntry(t, tr)
+		rawConn := rsp.Body.(*exchangeBody).lifetime.stream.str.conn
+
+		// Finish the server's send half and wait until the client receives the full body + FIN.
+		require.NoError(t, str.Close())
+		first := make([]byte, 1)
+		_, err := io.ReadFull(rsp.Body, first)
+		require.NoError(t, err)
+		qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.datagramStream.QUICStream()
+		peekBuf := make([]byte, len(payload))
+		n, err := qstr.Peek(peekBuf)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, len(payload)-1, n)
+
+		// Server closes cleanly with H3_NO_ERROR while the request upload is still open.
+		require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+		receiveExchange(t, client.Context().Done())
+		receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
+
+		// Before resuming body reads, tracking, qlog shutdown, upload termination,
+		// and pooled usage release must all be complete.
+		require.False(t, rawConn.hasActiveStreams())
+		waitQlogBoundary(t, rec.closed)
+		require.EqualValues(t, 1, body.closes.Load())
+		require.Zero(t, entry.useCount.Load())
+
+		// The buffered complete response still drains cleanly to io.EOF.
+		rest, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, payload, append(first, rest...))
+		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError),
+			Remote:    true,
+		})
+
+		rec.mx.Lock()
+		defer rec.mx.Unlock()
+		require.Zero(t, rec.overlap)
+		require.Zero(t, rec.late)
 	})
-	req := httptest.NewRequest(http.MethodPost, "https://example.com", body)
-	rsp, str := exchangeResponse(t, tr, server, req, respWire)
-	defer rsp.Body.Close()
-	receiveExchange(t, body.entered)
-	entry := exchangeEntry(t, tr)
 
-	// Finish the server's send half and wait until the client receives the full body + FIN.
-	require.NoError(t, str.Close())
-	first := make([]byte, 1)
-	_, err := io.ReadFull(rsp.Body, first)
-	require.NoError(t, err)
-	qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.datagramStream.QUICStream()
-	peekBuf := make([]byte, len(payload))
-	n, err := qstr.Peek(peekBuf)
-	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, len(payload)-1, n)
+	t.Run("local close with incomplete body releases tracking and qlog before body close", func(t *testing.T) {
+		client, server := newConnPair(t)
+		rec := &streamLifetimeRecorder{closed: make(chan struct{})}
+		client.QlogTrace().(*qlogTrace).recorder = rec
+		tr := &Transport{Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) { return client, nil }}
+		t.Cleanup(func() { tr.Close() })
 
-	// Server closes cleanly with H3_NO_ERROR while the request upload is still open.
-	require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
-	receiveExchange(t, client.Context().Done())
-	receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
-	require.EqualValues(t, 1, body.closes.Load())
-	require.Zero(t, entry.useCount.Load())
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 100}).Append(nil)...)
+		respWire = append(respWire, []byte("partial")...)
 
-	// The buffered complete response still drains cleanly to io.EOF.
-	rest, err := io.ReadAll(rsp.Body)
-	require.NoError(t, err)
-	require.Equal(t, payload, append(first, rest...))
+		body := newExchangeInput()
+		t.Cleanup(func() {
+			if body.closes.Load() == 0 {
+				body.Close()
+			}
+		})
+		req := httptest.NewRequest(http.MethodPost, "https://example.com", body)
+		rsp, _ := exchangeResponse(t, tr, server, req, respWire)
+		receiveExchange(t, body.entered)
+		entry := exchangeEntry(t, tr)
+		rawConn := rsp.Body.(*exchangeBody).lifetime.stream.str.conn
+
+		require.NoError(t, client.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "local abort"))
+		receiveExchange(t, client.Context().Done())
+		receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
+
+		// Tracking and qlog must finish even before rsp.Body.Close() is called.
+		require.False(t, rawConn.hasActiveStreams())
+		waitQlogBoundary(t, rec.closed)
+		require.EqualValues(t, 1, body.closes.Load())
+		require.Zero(t, entry.useCount.Load())
+
+		_, err := rsp.Body.Read(make([]byte, 16))
+		require.ErrorIs(t, err, &Error{ErrorCode: ErrCodeInternalError, Remote: false})
+		require.NoError(t, rsp.Body.Close())
+
+		rec.mx.Lock()
+		defer rec.mx.Unlock()
+		require.Zero(t, rec.overlap)
+		require.Zero(t, rec.late)
+	})
 }

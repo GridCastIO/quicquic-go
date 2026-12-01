@@ -390,6 +390,33 @@ func (h *sentPacketHandler) CloseDelivery() {
 	}
 }
 
+// Close ends delivery tracking and releases all retained sent-packet records
+// (including STREAM and RESET_STREAM frame handlers) across this context and
+// all child paths after ordinary packet processing stops.
+func (h *sentPacketHandler) Close() {
+	for _, path := range h.paths {
+		path.Close()
+	}
+	h.CloseDelivery()
+	for _, ps := range []*packetNumberSpace{h.initialPackets, h.handshakePackets, h.appDataPackets} {
+		if ps == nil {
+			continue
+		}
+		for _, p := range ps.history.Packets() {
+			p.Frames, p.StreamFrames = nil, nil
+		}
+		for _, p := range ps.history.PathProbes() {
+			p.Frames, p.StreamFrames = nil, nil
+		}
+		ps.history.releaseRetained()
+	}
+	h.initialPackets, h.handshakePackets = nil, nil
+	h.appDataPackets = newPacketNumberSpace(0, true)
+	h.lostPackets.Reset()
+	h.ackCarriers.reset()
+	h.bytesInFlight = 0
+}
+
 func (d *congestionDispatch) pendingBytes() protocol.ByteCount {
 	if d.pending == nil {
 		return -1 // unavailable authority cannot establish zero pending work

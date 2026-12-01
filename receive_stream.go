@@ -96,6 +96,10 @@ func (s *ReceiveStream) StreamID() StreamID {
 	return s.streamID
 }
 
+func (s *ReceiveStream) hasFinalOffset() bool {
+	return s.finalOffset != protocol.MaxByteCount || (s.flowController != nil && s.flowController.hasReceivedFinalOffset())
+}
+
 // SetReceiveFinalSizeCallback sets a callback that is called when the receive stream's final size is known.
 // The final size is learned from a FIN or RESET_STREAM frame.
 // Most applications don't need this. It is mainly useful for protocol layers
@@ -106,10 +110,11 @@ func (s *ReceiveStream) StreamID() StreamID {
 // Setting a nil callback removes it if the final size is not yet known.
 func (s *ReceiveStream) SetReceiveFinalSizeCallback(callback func(int64)) {
 	s.mutex.Lock()
+	hasFinal := s.hasFinalOffset()
 	size := s.finalOffset
 
 	// final size is already known
-	if size != protocol.MaxByteCount {
+	if hasFinal {
 		s.mutex.Unlock()
 		if callback != nil {
 			callback(int64(size))
@@ -132,8 +137,10 @@ func (s *ReceiveStream) SetReceiveFinalSizeCallback(callback func(int64)) {
 // [TransportError] with [NoError] after the stream has already received all bytes
 // contiguously through FIN (and was opened or accepted before closure), Read
 // drains the remaining buffered bytes until returning [io.EOF]. Local closures,
-// other transport errors, incomplete streams, and remotely reset streams return
-// the connection-close error immediately.
+// other transport errors, incomplete streams, and RESET_STREAM_AT streams with
+// an unread reliable prefix discard buffered storage and return the
+// connection-close error immediately; an already-effective remote reset
+// (including plain RESET_STREAM) preserves its remote [StreamError].
 func (s *ReceiveStream) Read(p []byte) (int, error) {
 	return s.read(p, nil)
 }
@@ -197,7 +204,7 @@ func (s *ReceiveStream) isNewlyCompleted() bool {
 		return false
 	}
 	// We need to know the final offset (either via FIN or RESET_STREAM) for flow control accounting.
-	if s.finalOffset == protocol.MaxByteCount {
+	if !s.hasFinalOffset() {
 		return false
 	}
 	// We're done with the stream if it was cancelled locally...
@@ -244,12 +251,12 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 
 		for {
 			// Stop waiting on errors
-			if s.isAbruptlyShutdown() {
-				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
-			}
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
 				s.errorRead = true
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
+			}
+			if s.isAbruptlyShutdown() {
+				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 			}
 
 			deadline := s.deadline
@@ -423,7 +430,7 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 
 			// If the request extends beyond the stream's final offset,
 			// return the data available with EOF (once it's all received).
-			if s.readPos+protocol.ByteCount(len(b)) > s.finalOffset {
+			if s.hasFinalOffset() && s.readPos+protocol.ByteCount(len(b)) > s.finalOffset {
 				total := int(s.finalOffset - s.readPos)
 				needed := total - availableInCurrentFrame
 				// only return once all available data is contiguous
@@ -434,7 +441,7 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 			}
 		}
 
-		if s.currentFrameIsLast || s.readPos >= s.finalOffset {
+		if s.currentFrameIsLast || (s.hasFinalOffset() && s.readPos >= s.finalOffset) {
 			return 0, io.EOF
 		}
 
@@ -503,7 +510,7 @@ func (s *ReceiveStream) dequeueNextFrame() {
 	var offset protocol.ByteCount
 	s.releaseCurrentFrame()
 	offset, s.currentFrame, s.currentFrameDone = s.frameQueue.Pop()
-	s.currentFrameIsLast = offset+protocol.ByteCount(len(s.currentFrame)) >= s.finalOffset && !s.cancelledRemotely
+	s.currentFrameIsLast = s.hasFinalOffset() && offset+protocol.ByteCount(len(s.currentFrame)) >= s.finalOffset && !s.cancelledRemotely
 	s.readPosInFrame = 0
 }
 
@@ -667,7 +674,7 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 }
 
 func (s *ReceiveStream) takeReceiveFinalSizeCallback() (int64, func(int64)) {
-	if s.finalOffset == protocol.MaxByteCount {
+	if !s.hasFinalOffset() {
 		return 0, nil
 	}
 	callback := s.receiveFinalSizeCallback
@@ -726,7 +733,7 @@ func (s *ReceiveStream) canDrainCompleteLocked() bool {
 	if s.currentFrameIsLast && s.currentFrame == nil {
 		return false
 	}
-	if s.finalOffset == protocol.MaxByteCount {
+	if !s.hasFinalOffset() {
 		return false
 	}
 	return s.frameQueue.hasAllBytesUpTo(s.finalOffset)
@@ -749,9 +756,20 @@ func (s *ReceiveStream) closeUnacceptedForShutdown(err error) {
 
 func (s *ReceiveStream) closeForShutdownImpl(err error, allowDrain bool) {
 	s.mutex.Lock()
-	if s.closeForShutdownErr != nil {
-		s.mutex.Unlock()
+	receiveDoneCB, changed := s.closeForShutdownLocked(err, allowDrain)
+	s.mutex.Unlock()
+	if !changed {
 		return
+	}
+	if receiveDoneCB != nil {
+		receiveDoneCB(err, true)
+	}
+	s.signalRead()
+}
+
+func (s *ReceiveStream) closeForShutdownLocked(err error, allowDrain bool) (func(error, bool), bool) {
+	if s.closeForShutdownErr != nil {
+		return nil, false
 	}
 	s.closeForShutdownErr = err
 	s.drainAfterShutdown = allowDrain &&
@@ -763,11 +781,7 @@ func (s *ReceiveStream) closeForShutdownImpl(err error, allowDrain bool) {
 	s.receiveFinalSizeCallback = nil
 	receiveDoneCB := s.receiveDoneCallback
 	s.receiveDoneCallback = nil
-	s.mutex.Unlock()
-	if receiveDoneCB != nil {
-		receiveDoneCB(err, true)
-	}
-	s.signalRead()
+	return receiveDoneCB, true
 }
 
 // signalRead performs a non-blocking send on the readChan
