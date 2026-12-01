@@ -231,7 +231,8 @@ RACE_REQUIRED=(
   TestNativeEndpointMemberReturnPrecedesDeadlineReset TestNativeEndpointQueuedExpiry TestNativeEndpointClaimRevocation
   TestNativeEndpointSubmissionFacts TestNativeEndpointOverdueBorrow TestNativeEndpointMixedMemberGeometry
   TestNativeEndpointPartialMemberLeavesUntouchedSuffix TestNativeEndpointMemberBorrowAndCreditSurviveCancellation
-  TestNativeEndpointDeadlineMemberFacts TestNativeNaturalTurnGroupsRealEmission TestNativeGroupBarriersAndBounds
+  TestNativeEndpointDeadlineMemberFacts TestNativeNaturalTurnGroupsRealEmission TestNativeFrozenGroupSharedRefusalAndExpiry
+  TestNativeGroupBarriersAndBounds
   TestNativeLiveCloseDuringCurrentWrite TestNativeCloseObligation TestNativeSealStopsCapturedProducers TestNativeParticipantLimit
   TestE24SoftwareCiphertextBeforeNativeAndFinalFence
   TestBBRNativeCreditPartialMember TestBBRNativeCreditRefusalDoesNotPack TestBBRNativeLargeMemberOutcomes
@@ -239,12 +240,12 @@ RACE_REQUIRED=(
   TestE23HardwareFallbackKeepsOneSlotAcrossReplacement TestNativeSegmentedRegistrationMismatchSettles
   TestE07WriterOOBScratch TestE17SharedOOBNativeRetries
 )
-run_required() {
+run_required() (
   local -n required_tests=$1
   shift
   local log
   log="$(mktemp)"
-  trap 'rm -f "$log"' RETURN
+  trap 'rm -f "$log"' EXIT
   "$@" | tee "$log"
   if grep -Eq '^[[:space:]]*--- SKIP:' "$log"; then
     echo "ERROR: skipped test observed" >&2
@@ -257,7 +258,7 @@ run_required() {
       return 1
     fi
   done
-}
+)
 for ver in go1.26.11 go1.27.4; do
   run_required SMOKE_REQUIRED env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
     '^(TestReadECNFlags(IPv4|IPv6|DualStack)|TestSendPacketsWithECNOn(IPv4|IPv6)|TestSysConnPacketInfo(IPv4|IPv6|DualStack)|TestSysConnSend(GSO|ShortSegmentLimit)|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback)|TestNativeEndpointUDP|TestNativeRouteLoopback|TestMultipathPlatform.*|TestMultipathPublicRefusal)$' .
