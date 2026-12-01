@@ -787,10 +787,8 @@ def main():
     parser.add_argument("--binary")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--profile", choices=tuple(PROFILES), default="linux-docker",
-                        help="explicit execution identity; linux-arm64-docker executes ordinary control and matrix discovery "
-                             "in P1 (public matrix and controlled negotiated-zero pass receipts require Q2 ARM64 admission) "
-                             "and refuses R14 smoke; darwin-native runs ordinary control, matrix discovery, matrix cases "
-                             "and negotiated-zero evidence, never R14 smoke")
+                        help="explicit execution identity; linux-arm64-docker and darwin-native run ordinary control, "
+                             "matrix discovery, matrix cases and negotiated-zero evidence, never R14 smoke")
     parser.add_argument("--build-identity", type=Path, help="darwin-native build record from native_build.py")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--smoke", action="store_true", help="run R14's two-path smoke instead of the ordinary control")

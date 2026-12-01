@@ -160,7 +160,10 @@ jobs:
               if extra_env:
                   env.update(extra_env)
 
-              list_cmd = ["go", "test", "-list", pattern, "."]
+              list_cmd = ["go", "test"]
+              if race:
+                  list_cmd.append("-race")
+              list_cmd.extend(["-list", pattern, "."])
               list_proc = subprocess.run(list_cmd, cwd=cwd, env=env, text=True, capture_output=True)
               if list_proc.returncode != 0:
                   print(list_proc.stdout, file=sys.stderr)

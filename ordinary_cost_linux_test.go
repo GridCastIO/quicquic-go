@@ -10,8 +10,7 @@ import (
 	"strconv"
 )
 
-// The Linux profiles grant through the public API. On Linux amd64 public admission is open;
-// on Linux arm64 public admission remains closed until Q2, so ConfigureMultipathIOV1 refuses.
+// Both Linux profiles (amd64 and arm64) grant through the public ConfigureMultipathIOV1 API.
 var ordinaryCostHost = func() ordinaryCostPlatformProfile {
 	switch runtime.GOARCH {
 	case "amd64":
