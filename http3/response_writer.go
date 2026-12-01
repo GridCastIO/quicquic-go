@@ -33,7 +33,6 @@ type responseWriter struct {
 	conn     *rawConn
 	header   http.Header
 	trailers map[string]struct{}
-	buf      []byte
 	status   int // status code passed to WriteHeader
 
 	// for responses smaller than maxSmallResponseSize, we buffer calls to Write,
@@ -71,7 +70,6 @@ func newResponseWriter(str *Stream, conn *rawConn, isHead bool, logger *slog.Log
 		str:    str,
 		conn:   conn,
 		header: http.Header{},
-		buf:    make([]byte, frameHeaderLen),
 		isHead: isHead,
 		logger: logger,
 	}
@@ -146,12 +144,12 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, http.ErrBodyNotAllowed
 	}
 
-	w.numWritten += int64(len(p))
-	if w.contentLen != 0 && w.numWritten > w.contentLen {
+	if w.contentLen != 0 && int64(len(p)) > w.contentLen-w.numWritten {
 		return 0, http.ErrContentLength
 	}
 
 	if w.isHead {
+		w.numWritten += int64(len(p))
 		return len(p), nil
 	}
 
@@ -160,10 +158,13 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		// This allows us to automatically set the Content-Length field.
 		if len(w.smallResponseBuf)+len(p) < maxSmallResponseSize {
 			w.smallResponseBuf = append(w.smallResponseBuf, p...)
+			w.numWritten += int64(len(p))
 			return len(p), nil
 		}
 	}
-	return w.doWrite(p)
+	n, err := w.doWrite(p)
+	w.numWritten += int64(n)
+	return n, err
 }
 
 func (w *responseWriter) doWrite(p []byte) (int, error) {
@@ -177,38 +178,14 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 		w.headerWritten = true
 	}
 
-	l := uint64(len(w.smallResponseBuf) + len(p))
-	if l == 0 {
+	if len(w.smallResponseBuf)+len(p) == 0 {
 		return 0, nil
 	}
-	df := &dataFrame{Length: l}
-	w.buf = w.buf[:0]
-	w.buf = df.Append(w.buf)
-	if work.recorder != nil {
-		work.recorder.RecordEvent(qlog.FrameCreated{
-			StreamID: w.str.StreamID(),
-			Raw:      qlog.RawInfo{Length: len(w.buf) + int(l), PayloadLength: int(l)},
-			Frame:    qlog.Frame{Frame: qlog.DataFrame{}},
-		})
-	}
-	if _, err := w.str.writeUnframed(w.buf); err != nil {
-		return 0, err
-	}
-	if len(w.smallResponseBuf) > 0 {
-		if _, err := w.str.writeUnframed(w.smallResponseBuf); err != nil {
-			return 0, err
-		}
+	n, flushedSmall, err := w.str.writeDataFrame(work.recorder, w.smallResponseBuf, p, false)
+	if flushedSmall || w.str.writeAborted {
 		w.smallResponseBuf = nil
 	}
-	var n int
-	if len(p) > 0 {
-		var err error
-		n, err = w.str.writeUnframed(p)
-		if err != nil {
-			return n, err
-		}
-	}
-	return n, nil
+	return n, err
 }
 
 func (w *responseWriter) writeHeader(status int) error {
@@ -270,6 +247,9 @@ func (w *responseWriter) writeHeader(status int) error {
 
 // finishResponse completes a normal response before the server closes the stream.
 func (w *responseWriter) finishResponse() {
+	if w.str.writeAborted {
+		return
+	}
 	// Response not written to the client yet, set Content-Length.
 	if !w.headerWritten {
 		if _, haveCL := w.header["Content-Length"]; !haveCL {
@@ -277,6 +257,9 @@ func (w *responseWriter) finishResponse() {
 		}
 	}
 	w.Flush()
+	if w.str.writeAborted {
+		return
+	}
 	w.flushTrailers()
 }
 

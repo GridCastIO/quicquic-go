@@ -228,6 +228,13 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 			})
 			return
 		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+			str.closeReceive(&quic.ApplicationError{
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			})
+			return
+		}
 		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		return
@@ -356,7 +363,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
-	str.Close()
+	hstr.Close()
 }
 
 // handleRequestHeaders owns the initial HEADERS role through decoding and

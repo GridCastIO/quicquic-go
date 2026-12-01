@@ -55,12 +55,16 @@ type frameParser struct {
 }
 
 func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
+	if p.truncatedFrame {
+		return nil, io.ErrUnexpectedEOF
+	}
 	r := &countingByteReader{Reader: quicvarint.NewReader(p.r)}
 	for {
 		t, err := quicvarint.Read(r)
 		if err != nil {
 			if err == io.EOF && r.NumRead > 0 {
 				p.truncatedFrame = true
+				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, err
 		}
@@ -68,6 +72,7 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 		if err != nil {
 			if err == io.EOF {
 				p.truncatedFrame = true
+				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, err
 		}
@@ -91,7 +96,11 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 				headerLen: r.NumRead,
 			}, nil
 		case 0x4: // SETTINGS
-			return parseSettingsFrame(r, l, p.streamID, qlogger)
+			f, err := parseSettingsFrame(r, l, p.streamID, qlogger)
+			if err == io.ErrUnexpectedEOF {
+				p.truncatedFrame = true
+			}
+			return f, err
 		case 0x3: // unsupported: CANCEL_PUSH
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
@@ -109,9 +118,17 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 				})
 			}
 		case 0x7: // GOAWAY
-			return parseGoAwayFrame(r, l, p.streamID, qlogger)
+			f, err := parseGoAwayFrame(r, l, p.streamID, qlogger)
+			if err == io.ErrUnexpectedEOF {
+				p.truncatedFrame = true
+			}
+			return f, err
 		case 0xf0700: // PRIORITY_UPDATE for a request stream
-			return parsePriorityUpdateFrame(r, l, p.streamID, qlogger)
+			f, err := parsePriorityUpdateFrame(r, l, p.streamID, qlogger)
+			if err == io.ErrUnexpectedEOF {
+				p.truncatedFrame = true
+			}
+			return f, err
 		case 0xf0701: // PRIORITY_UPDATE for a push stream
 			return nil, errPriorityUpdateForPush
 		case 0xd: // unsupported: MAX_PUSH_ID
@@ -147,6 +164,7 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 		if _, err := io.CopyN(io.Discard, r, int64(l)); err != nil {
 			if err == io.EOF {
 				p.truncatedFrame = true
+				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, err
 		}
@@ -198,8 +216,8 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 	}
 	buf := make([]byte, l)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, io.ErrUnexpectedEOF
 		}
 		return nil, err
 	}
@@ -318,6 +336,9 @@ func parseGoAwayFrame(r *countingByteReader, l uint64, streamID quic.StreamID, q
 	startLen := r.NumRead
 	id, err := quicvarint.Read(r)
 	if err != nil {
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	if r.NumRead-startLen != int(l) {
@@ -354,8 +375,8 @@ func parsePriorityUpdateFrame(r *countingByteReader, l uint64, streamID quic.Str
 	}
 	buf := make([]byte, l)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, io.ErrUnexpectedEOF
 		}
 		return nil, err
 	}

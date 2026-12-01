@@ -1,0 +1,552 @@
+package http3
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/quicvarint"
+	"github.com/stretchr/testify/require"
+)
+
+func waitForPeerAppError(t *testing.T, ctx context.Context, conn *quic.Conn, wantCode ErrCode) {
+	t.Helper()
+	select {
+	case <-conn.Context().Done():
+		require.ErrorIs(t, context.Cause(conn.Context()), &quic.ApplicationError{
+			Remote:    true,
+			ErrorCode: quic.ApplicationErrorCode(wantCode),
+		})
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for peer connection close %s", wantCode)
+	}
+}
+
+func assertSiblingStreamUsable(t *testing.T, ctx context.Context, client, server *quic.Conn) {
+	t.Helper()
+	require.NoError(t, client.Context().Err())
+	require.NoError(t, server.Context().Err())
+	s, err := client.OpenStream()
+	require.NoError(t, err)
+	_, err = s.Write([]byte("ok"))
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+
+	peer, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(scaleDuration(time.Second))))
+	got, err := io.ReadAll(peer)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(got))
+}
+
+func TestStreamLiveFramingValidBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wire         []byte
+		want         string
+		separateRead bool
+	}{
+		{
+			name: "complete DATA same-read EOF",
+			wire: getDataFrame([]byte("abc")),
+			want: "abc",
+		},
+		{
+			name:         "complete DATA next-read EOF",
+			wire:         getDataFrame([]byte("abc")),
+			want:         "abc",
+			separateRead: true,
+		},
+		{
+			name: "empty body",
+			wire: nil,
+			want: "",
+		},
+		{
+			name: "zero-length DATA frame",
+			wire: getDataFrame(nil),
+			want: "",
+		},
+		{
+			name: "complete unknown frame after DATA",
+			wire: append(getDataFrame([]byte("abc")), 0x21, 3, 'e', 'x', 't'),
+			want: "abc",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+			defer cancel()
+
+			cc := (&Transport{}).NewClientConn(client)
+			reqStr, err := cc.OpenRequestStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+			require.NoError(t, reqStr.Close())
+
+			srvStr, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+
+			if tc.separateRead {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				buf := make([]byte, len(tc.want))
+				_, err = io.ReadFull(rsp.Body, buf)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, string(buf))
+
+				// Deliver FIN separately after payload bytes were already read.
+				require.NoError(t, srvStr.Close())
+				n, err := rsp.Body.Read(make([]byte, 8))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+			} else {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+				require.NoError(t, srvStr.Close())
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				// Ensure FIN arrived with the buffered payload before reading.
+				if len(tc.wire) > 0 {
+					_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
+					require.ErrorIs(t, peekErr, io.EOF)
+				}
+				got, err := io.ReadAll(rsp.Body)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, string(got))
+			}
+
+			assertSiblingStreamUsable(t, ctx, client, server)
+		})
+	}
+}
+
+func TestStreamLiveFramingTruncatedClosesWithFrameError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wire         []byte
+		wantPrefix   string
+		separateRead bool
+	}{
+		{
+			name:       "truncated multi-byte frame type",
+			wire:       append(getDataFrame([]byte("abc")), 0x40),
+			wantPrefix: "abc",
+		},
+		{
+			name:       "truncated frame length missing",
+			wire:       append(getDataFrame([]byte("abc")), 0x00),
+			wantPrefix: "abc",
+		},
+		{
+			name:       "truncated multi-byte frame length",
+			wire:       append(getDataFrame([]byte("abc")), 0x00, 0x40),
+			wantPrefix: "abc",
+		},
+		{
+			name:       "truncated unknown frame payload",
+			wire:       append(getDataFrame([]byte("abc")), 0x21, 6, 'f', 'o', 'o'),
+			wantPrefix: "abc",
+		},
+		{
+			name:       "declared DATA frame with zero payload bytes",
+			wire:       (&dataFrame{Length: 5}).Append(nil),
+			wantPrefix: "",
+		},
+		{
+			name:       "truncated DATA payload same-read EOF",
+			wire:       append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantPrefix: "abc",
+		},
+		{
+			name:         "truncated DATA payload next-read EOF",
+			wire:         append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantPrefix:   "abc",
+			separateRead: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+			defer cancel()
+
+			cc := (&Transport{}).NewClientConn(client)
+			reqStr, err := cc.OpenRequestStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+			require.NoError(t, reqStr.Close())
+
+			srvStr, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+
+			if tc.separateRead {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				// Read available prefix first without EOF.
+				buf := make([]byte, len(tc.wantPrefix))
+				_, err = io.ReadFull(rsp.Body, buf)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantPrefix, string(buf))
+
+				// Now send FIN mid-frame; next Read must return io.ErrUnexpectedEOF.
+				require.NoError(t, srvStr.Close())
+				n, err := rsp.Body.Read(make([]byte, 8))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+				// Sticky on repeated read.
+				n, err = rsp.Body.Read(make([]byte, 8))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+				require.NoError(t, srvStr.Close())
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				// Synchronize so the full truncated wire bytes + FIN are buffered before reading.
+				_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
+				require.ErrorIs(t, peekErr, io.EOF)
+
+				if tc.name == "truncated DATA payload same-read EOF" {
+					// Single Read delivers available prefix alongside io.ErrUnexpectedEOF.
+					buf := make([]byte, 16)
+					n, err := rsp.Body.Read(buf)
+					require.Equal(t, tc.wantPrefix, string(buf[:n]))
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				} else {
+					got, err := io.ReadAll(rsp.Body)
+					require.Equal(t, tc.wantPrefix, string(got))
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				}
+
+				// Sticky on repeated read.
+				n, err := rsp.Body.Read(make([]byte, 8))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			}
+
+			waitForPeerAppError(t, ctx, server, ErrCodeFrameError)
+			require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+				Remote:    false,
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			})
+		})
+	}
+}
+
+func TestStreamLiveFramingTruncatedInitialHeaderAndRequestBody(t *testing.T) {
+	t.Run("client ReadResponse truncated initial frame header", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		cc := (&Transport{}).NewClientConn(client)
+		reqStr, err := cc.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		require.NoError(t, reqStr.Close())
+
+		srvStr, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		_, err = srvStr.Write([]byte{0x01}) // HEADERS type without length
+		require.NoError(t, err)
+		require.NoError(t, srvStr.Close())
+
+		_, err = reqStr.ReadResponse()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		waitForPeerAppError(t, ctx, server, ErrCodeFrameError)
+	})
+
+	t.Run("server HandleRequestStream truncated initial frame header", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		s := &Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("handler must not be invoked for truncated initial frame header")
+		})}
+		hconn, err := s.NewRawServerConn(server)
+		require.NoError(t, err)
+
+		cliStr, err := client.OpenStream()
+		require.NoError(t, err)
+		_, err = cliStr.Write([]byte{0x01}) // HEADERS type without length
+		require.NoError(t, err)
+		require.NoError(t, cliStr.Close())
+
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		hconn.HandleRequestStream(incoming)
+
+		waitForPeerAppError(t, ctx, client, ErrCodeFrameError)
+	})
+
+	t.Run("server request body truncated DATA payload", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		bodyRes := make(chan struct {
+			data string
+			err  error
+		}, 1)
+		s := &Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, err := io.ReadAll(r.Body)
+			bodyRes <- struct {
+				data string
+				err  error
+			}{data: string(data), err: err}
+		})}
+		hconn, err := s.NewRawServerConn(server)
+		require.NoError(t, err)
+
+		cliStr, err := client.OpenStream()
+		require.NoError(t, err)
+		wire := append(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com", nil)), (&dataFrame{Length: 8}).Append(nil)...)
+		wire = append(wire, []byte("abc")...)
+		_, err = cliStr.Write(wire)
+		require.NoError(t, err)
+		require.NoError(t, cliStr.Close())
+
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		hconn.HandleRequestStream(incoming)
+
+		res := <-bodyRes
+		require.Equal(t, "abc", res.data)
+		require.ErrorIs(t, res.err, io.ErrUnexpectedEOF)
+		waitForPeerAppError(t, ctx, client, ErrCodeFrameError)
+	})
+}
+
+func TestStreamLiveFramingPeerResetRetainsStreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire []byte
+	}{
+		{
+			name: "reset mid-DATA payload",
+			wire: append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+		},
+		{
+			name: "reset mid-frame header",
+			wire: append(getDataFrame([]byte("abc")), 0x00),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+			defer cancel()
+
+			cc := (&Transport{}).NewClientConn(client)
+			reqStr, err := cc.OpenRequestStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+			require.NoError(t, reqStr.Close())
+
+			srvStr, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+			require.NoError(t, err)
+
+			rsp, err := reqStr.ReadResponse()
+			require.NoError(t, err)
+			defer rsp.Body.Close()
+
+			// Wait for the partial bytes to be read, then reset the stream instead of FIN.
+			buf := make([]byte, 3)
+			_, err = io.ReadFull(rsp.Body, buf)
+			require.NoError(t, err)
+			require.Equal(t, "abc", string(buf))
+
+			srvStr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+
+			_, err = io.ReadAll(rsp.Body)
+			require.NotErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.ErrorIs(t, err, &Error{
+				Remote:    true,
+				ErrorCode: ErrCodeRequestCanceled,
+			})
+
+			assertSiblingStreamUsable(t, ctx, client, server)
+		})
+	}
+}
+
+func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		wire              []byte
+		initialTruncated  bool
+		separateRead      bool
+		wantBody          string
+		wantErr           error
+		wantPeerCloseCode ErrCode
+	}{
+		{
+			name:              "truncated DATA payload same-read EOF closes with H3_FRAME_ERROR",
+			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "truncated DATA payload next-read EOF closes with H3_FRAME_ERROR",
+			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			separateRead:      true,
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "declared DATA with zero payload bytes closes with H3_FRAME_ERROR",
+			wire:              (&dataFrame{Length: 5}).Append(nil),
+			wantBody:          "",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "truncated frame length closes with H3_FRAME_ERROR",
+			wire:              append(getDataFrame([]byte("abc")), 0x00),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "truncated frame type closes with H3_FRAME_ERROR",
+			wire:              append(getDataFrame([]byte("abc")), 0x40),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "truncated initial response header closes with H3_FRAME_ERROR",
+			wire:              []byte{0x01},
+			initialTruncated:  true,
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "complete final DATA same-read EOF closes with H3_NO_ERROR",
+			wire:              getDataFrame([]byte("abc")),
+			wantBody:          "abc",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+		{
+			name:              "complete final DATA next-read EOF closes with H3_NO_ERROR",
+			wire:              getDataFrame([]byte("abc")),
+			separateRead:      true,
+			wantBody:          "abc",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+			defer cancel()
+
+			cc := (&Transport{}).NewClientConn(client)
+			reqStr, err := cc.OpenRequestStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+			// Close send half so receive completion is the sole remaining stream obligation.
+			require.NoError(t, reqStr.Close())
+
+			srvStr, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+
+			// Server sends SETTINGS + GOAWAY while stream 0 is the only active stream.
+			ctrlBytes := quicvarint.Append(nil, streamTypeControlStream)
+			ctrlBytes = (&settingsFrame{}).Append(ctrlBytes)
+			ctrlBytes = (&goAwayFrame{StreamID: 4}).Append(ctrlBytes)
+			ctrlStr, err := server.OpenUniStream()
+			require.NoError(t, err)
+			_, err = ctrlStr.Write(ctrlBytes)
+			require.NoError(t, err)
+
+			select {
+			case <-cc.goAwayCtx.Done():
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for client to process GOAWAY")
+			}
+			require.NoError(t, client.Context().Err(), "connection must stay open while final stream is active")
+
+			if tc.initialTruncated {
+				_, err = srvStr.Write(tc.wire)
+				require.NoError(t, err)
+				require.NoError(t, srvStr.Close())
+
+				_, err = reqStr.ReadResponse()
+				require.ErrorIs(t, err, tc.wantErr)
+			} else if tc.separateRead {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				buf := make([]byte, len(tc.wantBody))
+				_, err = io.ReadFull(rsp.Body, buf)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantBody, string(buf))
+
+				require.NoError(t, srvStr.Close())
+				n, err := rsp.Body.Read(make([]byte, 8))
+				require.Zero(t, n)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.ErrorIs(t, err, io.EOF)
+				}
+			} else {
+				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
+				require.NoError(t, err)
+				require.NoError(t, srvStr.Close())
+
+				rsp, err := reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+
+				_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
+				require.ErrorIs(t, peekErr, io.EOF)
+
+				got, err := io.ReadAll(rsp.Body)
+				require.Equal(t, tc.wantBody, string(got))
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+
+			waitForPeerAppError(t, ctx, server, tc.wantPeerCloseCode)
+			require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+				Remote:    false,
+				ErrorCode: quic.ApplicationErrorCode(tc.wantPeerCloseCode),
+			})
+		})
+	}
+}

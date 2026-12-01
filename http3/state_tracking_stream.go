@@ -129,14 +129,30 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
 	n, err := s.Stream.Read(b)
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-		s.mx.Lock()
-		observed := s.rawReceiveObserved
-		s.mx.Unlock()
-		if !observed {
-			s.closeReceive(err)
-		}
+		s.finishReceive(err)
 	}
 	return n, err
+}
+
+// readDeferringEOF reads from the underlying stream without retiring receive
+// tracking on io.EOF, allowing the HTTP/3 framing layer to classify a truncated
+// frame (and close the connection with H3_FRAME_ERROR) before clearStream can
+// trigger graceful GOAWAY shutdown with H3_NO_ERROR.
+func (s *stateTrackingStream) readDeferringEOF(b []byte) (int, error) {
+	n, err := s.Stream.Read(b)
+	if err != nil && err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded) {
+		s.finishReceive(err)
+	}
+	return n, err
+}
+
+func (s *stateTrackingStream) finishReceive(err error) {
+	s.mx.Lock()
+	observed := s.rawReceiveObserved
+	s.mx.Unlock()
+	if !observed {
+		s.closeReceive(err)
+	}
 }
 
 func (s *stateTrackingStream) SendDatagram(b []byte) error {
