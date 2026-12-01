@@ -2882,6 +2882,7 @@ func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monoti
 	case protocol.Encryption0RTT:
 		c.streamsMap.ResetFor0RTT()
 		c.framer.Handle0RTTRejection()
+		c.retransmissionQueue.discardEarlyBlockedFrames()
 		c.connFlowController.Reset()
 	}
 }
@@ -3241,9 +3242,8 @@ func (c *Conn) AcceptUniStream(ctx context.Context) (*ReceiveStream, error) {
 }
 
 // OpenStream opens a new bidirectional QUIC stream.
-// There is no signaling to the peer about new streams:
-// The peer can only accept the stream after data has been sent on the stream,
-// or the stream has been reset or closed.
+// Opening a stream is local. The peer can accept it once it learns about the
+// stream, for example from data, a FIN, a reset, or a STREAM_DATA_BLOCKED frame.
 // When reaching the peer's stream limit, it is not possible to open a new stream until the
 // peer raises the stream limit. In that case, a [StreamLimitReachedError] is returned.
 func (c *Conn) OpenStream() (*Stream, error) {
@@ -3252,17 +3252,15 @@ func (c *Conn) OpenStream() (*Stream, error) {
 
 // OpenStreamSync opens a new bidirectional QUIC stream.
 // It blocks until a new stream can be opened.
-// There is no signaling to the peer about new streams:
-// The peer can only accept the stream after data has been sent on the stream,
-// or the stream has been reset or closed.
+// Opening a stream is local. The peer can accept it once it learns about the
+// stream, for example from data, a FIN, a reset, or a STREAM_DATA_BLOCKED frame.
 func (c *Conn) OpenStreamSync(ctx context.Context) (*Stream, error) {
 	return c.streamsMap.OpenStreamSync(ctx)
 }
 
 // OpenUniStream opens a new outgoing unidirectional QUIC stream.
-// There is no signaling to the peer about new streams:
-// The peer can only accept the stream after data has been sent on the stream,
-// or the stream has been reset or closed.
+// Opening a stream is local. The peer can accept it once it learns about the
+// stream, for example from data, a FIN, a reset, or a STREAM_DATA_BLOCKED frame.
 // When reaching the peer's stream limit, it is not possible to open a new stream until the
 // peer raises the stream limit. In that case, a [StreamLimitReachedError] is returned.
 func (c *Conn) OpenUniStream() (*SendStream, error) {
@@ -3271,9 +3269,8 @@ func (c *Conn) OpenUniStream() (*SendStream, error) {
 
 // OpenUniStreamSync opens a new outgoing unidirectional QUIC stream.
 // It blocks until a new stream can be opened.
-// There is no signaling to the peer about new streams:
-// The peer can only accept the stream after data has been sent on the stream,
-// or the stream has been reset or closed.
+// Opening a stream is local. The peer can accept it once it learns about the
+// stream, for example from data, a FIN, a reset, or a STREAM_DATA_BLOCKED frame.
 func (c *Conn) OpenUniStreamSync(ctx context.Context) (*SendStream, error) {
 	return c.streamsMap.OpenUniStreamSync(ctx)
 }
