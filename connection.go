@@ -2618,11 +2618,9 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
-		if c.pathZeroOwnsSharedDatagramLimit() {
-			maxPayloadSize := datagramPayloadLimitForLen(mtu, c.pathZeroDestConnIDLen)
-			if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
-				c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
-			}
+		maxPayloadSize := datagramPayloadLimitForLen(mtu, c.pathZeroDestConnIDLen)
+		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) && c.pathZeroOwnsSharedDatagramLimit() {
+			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
 		}
 		// Aggregate admission can already reflect a larger surviving path. Observe
 		// this finder's ACK transition independently of that shared estimate.
@@ -3639,7 +3637,8 @@ func (c *Conn) pathZeroOwnsSharedDatagramLimit() bool {
 		return true
 	}
 	zero := c.pathCredit.members[0]
-	return zero != nil && c.pathCredit.zeroCarries() && c.pathCredit.primaryEligible(zero)
+	// zeroCarries already checks live, not retired, not fencing, and routeUsable.
+	return zero != nil && !zero.suspect && c.pathCredit.zeroCarries()
 }
 
 func (c *Conn) publishPathZeroDatagramLimit(mtu protocol.ByteCount, connIDLen int) {

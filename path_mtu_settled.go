@@ -35,12 +35,19 @@ func (s *pathMTUSettled) settle() {
 //
 // After the channel closes because the search concluded, the DATAGRAM limit
 // stays the same while the connection remains on its first path, except for
-// recovery on a jumbo-active connection. A local size refusal lowers it to the
-// tested stage-one size and closes PathMTUFallbackV1. Failed confirmation can
-// lower it again to the initial packet size. Confirming that size restarts
-// standard discovery. Confirmed fallback permits backed-off discovery retries,
-// which can raise the limit again after probe acknowledgments. Later shrink can
-// repeat recovery without another signal. Settled
+// recovery on a jumbo-active connection and peer destination connection ID
+// length changes above 13 bytes. On a jumbo-active connection, a local size
+// refusal lowers it to the tested stage-one size and closes PathMTUFallbackV1.
+// Failed confirmation can lower it again to the initial packet size. Confirming
+// that size restarts standard discovery. Confirmed fallback permits backed-off
+// discovery retries, which can raise the limit again after probe
+// acknowledgments. Later shrink can repeat recovery without another signal.
+// Separately, at a fixed MTU on the first path, destination connection ID
+// lengths of 0..13 bytes share the same single-path DATAGRAM ceiling, while
+// each additional byte from 14 through 20 lowers that ceiling by 1 byte (up to
+// 7 bytes total), so rotating active destination connection IDs across the
+// 13-byte threshold or within 14..20 bytes can change the maximum payload size
+// SendDatagram reports when the MTU-based ceiling constrains admission. Settled
 // means that the search is over, not that the path will keep that size.
 //
 // A path change resets the DATAGRAM limit to the initial packet size, and

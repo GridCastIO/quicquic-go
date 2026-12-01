@@ -232,6 +232,7 @@ func (p *pathCreditRegistry) selectRoute(now monotime.Time) (route, steerTo *pat
 	var storage [2]pathView
 	views := storage[:0]
 	limit := protocol.MaxByteCount
+	var zeroLimit protocol.ByteCount
 	var ordered [maxPathHistoryUnits + 1]*pathMember
 	for _, m := range p.orderedMembers(ordered[:0]) {
 		if !p.primaryEligible(m) {
@@ -241,6 +242,7 @@ func (p *pathCreditRegistry) selectRoute(now monotime.Time) (route, steerTo *pat
 		var size protocol.ByteCount
 		if m.id == 0 {
 			size = datagramPayloadLimit(p.conn.maxPacketSize(), p.conn.connIDManager.Get())
+			zeroLimit = size
 		} else {
 			size = datagramPayloadLimit(protocol.ByteCount(p.pmtuObservation(m.id)), m.route.connID)
 		}
@@ -249,7 +251,11 @@ func (p *pathCreditRegistry) selectRoute(now monotime.Time) (route, steerTo *pat
 	}
 	if limit != protocol.MaxByteCount {
 		p.conn.pathPayloadLimit.Store(uint32(limit))
-		if !p.zeroCarries() {
+		if p.conn.pathZeroOwnsSharedDatagramLimit() {
+			// pathZeroOwnsSharedDatagramLimit implies primaryEligible(members[0]),
+			// so the loop above populated zeroLimit with path zero's own observation.
+			p.conn.maxPayloadSizeEstimate.Store(uint32(zeroLimit))
+		} else {
 			// SendDatagram also bounds by path zero's estimate, which no longer applies.
 			p.conn.maxPayloadSizeEstimate.Store(uint32(limit))
 		}
