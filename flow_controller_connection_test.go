@@ -81,6 +81,9 @@ func TestConnectionFlowControllerBlockedOffsets(t *testing.T) {
 
 	check(true, 0)
 	check(false, 0)
+	fc.Reset()
+	check(true, 0)
+	check(false, 0)
 	require.True(t, fc.UpdateSendWindow(8))
 	check(false, 0)
 	require.True(t, fc.TryAddBytesSent(8))

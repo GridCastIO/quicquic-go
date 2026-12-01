@@ -159,6 +159,35 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 	}
 }
 
+func TestFramerFINAtZeroSendCredit(t *testing.T) {
+	const streamID protocol.StreamID = 4
+	conn := newConnectionFlowController(0, 0, nil, nil, nil)
+	fr := newFramer(conn)
+	fc := newStreamFlowController(streamID, conn, 0, 0, 0, nil, nil)
+	sender := NewMockStreamSender(gomock.NewController(t))
+	str := newSendStream(context.Background(), streamID, sender, fc, false)
+	sender.EXPECT().onHasStreamData(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
+		fr.AddActiveStream(id, str)
+	})
+	require.NoError(t, str.Close())
+
+	checkFIN := func() ackhandler.StreamFrame {
+		t.Helper()
+		frames, streams, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+		require.Empty(t, frames)
+		require.Len(t, streams, 1)
+		require.True(t, streams[0].Frame.Fin)
+		require.Empty(t, streams[0].Frame.Data)
+		return streams[0]
+	}
+	fin := checkFIN()
+	sender.EXPECT().onHasStreamRetransmission(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
+		fr.AddStreamWithRetransmission(id, str)
+	})
+	fin.Handler.OnLost(fin.Frame)
+	checkFIN()
+}
+
 func TestFramerReportsZeroSendCredit(t *testing.T) {
 	const streamID protocol.StreamID = 4
 	connectionBlockedAtZero := ackhandler.Frame{Frame: &wire.DataBlockedFrame{MaximumData: 0}}
