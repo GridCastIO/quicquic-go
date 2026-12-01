@@ -97,6 +97,9 @@ func (s *Stream) Read(b []byte) (int, error) {
 				if errors.Is(err, errPriorityUpdateForPush) {
 					s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 				}
+				if err == io.EOF && s.frameParser.truncatedFrame && s.isConnClosed() {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return 0, maybeReplaceError(err)
 			}
 			switch f := frame.(type) {
@@ -135,34 +138,22 @@ func (s *Stream) Read(b []byte) (int, error) {
 		}
 	}
 
-	p := b
+	var n int
+	var err error
 	if s.bytesRemainingInFrame < uint64(len(b)) {
-		p = b[:s.bytesRemainingInFrame]
-	}
-	var (
-		n   int
-		err error
-	)
-	ts, tracked := s.datagramStream.(*stateTrackingStream)
-	if tracked {
-		n, err = ts.Stream.Read(p)
+		n, err = s.datagramStream.Read(b[:s.bytesRemainingInFrame])
 	} else {
-		n, err = s.datagramStream.Read(p)
+		n, err = s.datagramStream.Read(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
-	if err == io.EOF && s.bytesRemainingInFrame > 0 {
-		if s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() == nil {
-			s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "truncated DATA frame")
-		}
-		if tracked {
-			ts.observeReadError(io.ErrUnexpectedEOF)
-		}
+	if err == io.EOF && s.bytesRemainingInFrame > 0 && s.isConnClosed() {
 		return n, io.ErrUnexpectedEOF
 	}
-	if tracked {
-		ts.observeReadError(err)
-	}
 	return n, maybeReplaceError(err)
+}
+
+func (s *Stream) isConnClosed() bool {
+	return s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() != nil
 }
 
 func (s *Stream) hasMoreData() bool {

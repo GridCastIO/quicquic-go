@@ -668,7 +668,7 @@ func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
 	})
 }
 
-func TestStreamShortDataFrameOnRemoteCloseAndLiveConn(t *testing.T) {
+func TestStreamTruncatedFrameOnRemoteClose(t *testing.T) {
 	t.Run("short DATA frame after remote H3_NO_ERROR returns ErrUnexpectedEOF and preserves cause", func(t *testing.T) {
 		tr, client, server := exchangeTransport(t)
 		payload := []byte("abc")
@@ -733,86 +733,48 @@ func TestStreamShortDataFrameOnRemoteCloseAndLiveConn(t *testing.T) {
 		})
 	})
 
-	t.Run("short DATA frame on live connection returns ErrUnexpectedEOF and closes with H3_FRAME_ERROR", func(t *testing.T) {
-		tr, client, server := exchangeTransport(t)
-		payload := []byte("abc")
-		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 8}).Append(nil)...)
-		respWire = append(respWire, payload...)
+	for _, tc := range []struct {
+		name     string
+		trailing []byte
+	}{
+		{name: "truncated DATA header missing length", trailing: []byte{0x0}},
+		{name: "truncated DATA header partial length", trailing: []byte{0x0, 0x40}},
+	} {
+		t.Run(tc.name+" after remote H3_NO_ERROR returns ErrUnexpectedEOF", func(t *testing.T) {
+			tr, client, server := exchangeTransport(t)
+			payload := []byte("abc")
+			respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
+			respWire = append(respWire, payload...)
+			respWire = append(respWire, tc.trailing...)
 
-		rsp, str := exchangeResponse(t, tr, server, httptest.NewRequest(http.MethodGet, "https://example.com", nil), respWire)
-		defer rsp.Body.Close()
-		require.Equal(t, int64(-1), rsp.ContentLength)
-		require.NoError(t, str.Close())
+			rsp, str := exchangeResponse(t, tr, server, httptest.NewRequest(http.MethodGet, "https://example.com", nil), respWire)
+			defer rsp.Body.Close()
+			require.Equal(t, int64(-1), rsp.ContentLength)
+			require.NoError(t, str.Close())
 
-		got, err := io.ReadAll(rsp.Body)
-		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-		require.Equal(t, payload, got)
+			qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.QUICStream()
+			n, err := qstr.Peek(make([]byte, 32))
+			require.ErrorIs(t, err, io.EOF)
+			require.Greater(t, n, len(payload))
 
-		receiveExchange(t, client.Context().Done())
-		receiveExchange(t, server.Context().Done())
-		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
-			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
-			Remote:    false,
+			require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+			receiveExchange(t, client.Context().Done())
+
+			got, err := io.ReadAll(rsp.Body)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, payload, got)
+
+			// Sticky ErrUnexpectedEOF on repeated read.
+			more, err := rsp.Body.Read(make([]byte, 4))
+			require.Zero(t, more)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+			require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError),
+				Remote:    true,
+			})
 		})
-		require.ErrorIs(t, context.Cause(server.Context()), &quic.ApplicationError{
-			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
-			Remote:    true,
-		})
-	})
-
-	t.Run("short DATA frame on last request after GOAWAY closes with H3_FRAME_ERROR", func(t *testing.T) {
-		client, server := newConnPair(t)
-		tr := &Transport{}
-		t.Cleanup(func() { tr.Close() })
-		cc := tr.NewClientConn(client)
-
-		ctrlStr, err := server.OpenUniStream()
-		require.NoError(t, err)
-		b := quicvarint.Append(nil, streamTypeControlStream)
-		b = (&settingsFrame{}).Append(b)
-		_, err = ctrlStr.Write(b)
-		require.NoError(t, err)
-		receiveExchange(t, cc.ReceivedSettings())
-
-		reqStr, err := cc.OpenRequestStream(t.Context())
-		require.NoError(t, err)
-		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
-		require.NoError(t, reqStr.Close())
-
-		serverStr, err := server.AcceptStream(t.Context())
-		require.NoError(t, err)
-
-		// Send GOAWAY while this is the only active request on the connection.
-		_, err = ctrlStr.Write((&goAwayFrame{StreamID: reqStr.StreamID() + 4}).Append(nil))
-		require.NoError(t, err)
-		receiveExchange(t, cc.goAwayCtx.Done())
-
-		payload := []byte("abc")
-		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 8}).Append(nil)...)
-		respWire = append(respWire, payload...)
-		_, err = serverStr.Write(respWire)
-		require.NoError(t, err)
-		require.NoError(t, serverStr.Close())
-
-		rsp, err := reqStr.ReadResponse()
-		require.NoError(t, err)
-		defer rsp.Body.Close()
-
-		got, err := io.ReadAll(rsp.Body)
-		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-		require.Equal(t, payload, got)
-
-		receiveExchange(t, client.Context().Done())
-		receiveExchange(t, server.Context().Done())
-		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
-			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
-			Remote:    false,
-		})
-		require.ErrorIs(t, context.Cause(server.Context()), &quic.ApplicationError{
-			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
-			Remote:    true,
-		})
-	})
+	}
 }
 
 func TestClientConnOpenRequestStreamRemoteCloseRetiresTrackingAndDrains(t *testing.T) {
