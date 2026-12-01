@@ -1470,7 +1470,7 @@ func TestRenoECNMixedPathProbeACK(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var recorder events.Recorder
-			h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, &recorder, utils.DefaultLogger)
+			h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, &recorder, utils.DefaultLogger).(*sentPacketHandler)
 			now := monotime.Now()
 			h.DropPackets(protocol.EncryptionInitial, now)
 			h.DropPackets(protocol.EncryptionHandshake, now)
@@ -1503,6 +1503,11 @@ func TestRenoECNMixedPathProbeACK(t *testing.T) {
 			pns = append(pns, send(protocol.ECNNon, true))
 			ack(baseline+tc.delta, pns...)
 
+			if tc.alreadyCapable {
+				tracker := h.ecnTracker.(*ecnTracker)
+				require.Equal(t, ecnStateCapable, tracker.state)
+				require.EqualValues(t, 2, tracker.numAckedECT0)
+			}
 			var states []qlog.ECNStateUpdated
 			for _, event := range recorder.Events() {
 				if state, ok := event.(qlog.ECNStateUpdated); ok {
