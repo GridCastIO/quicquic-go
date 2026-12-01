@@ -513,7 +513,7 @@ class DeferredInterrupts:
         if self.pending and (error is None or isinstance(error, Exception)):
             number = self.pending[0]
             handler = self.previous[number]
-            if callable(handler):
+            if callable(handler) and handler is not signal.default_int_handler:
                 handler(number, None)
             if error is None:
                 raise KeyboardInterrupt(signal.Signals(number).name)
@@ -766,23 +766,30 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
                 print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}", file=sys.stderr)
         except BaseException:
             interrupt_errors = []
-            if proc is not None and not reaped:
-                kill_error = terminate_process_group(proc, privileged=privileged)
-                if kill_error is not None:
-                    interrupt_errors.append(kill_error)
-                try:
-                    proc.communicate(timeout=REAP_TIMEOUT_S)
-                    reaped = True
-                except subprocess.TimeoutExpired:
-                    interrupt_errors.append("cleanup error: interrupted child did not exit after kill")
-                    reaped = False
-                if privileged:
-                    if kill_error is None and reaped:
+            if proc is not None:
+                already_reaped = reaped or type(proc.returncode) is int
+                if already_reaped:
+                    if privileged:
                         chown_error = _chown_directory(directory)
                         if chown_error is not None:
                             interrupt_errors.append(chown_error)
-                    else:
-                        interrupt_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
+                else:
+                    kill_error = terminate_process_group(proc, privileged=privileged)
+                    if kill_error is not None:
+                        interrupt_errors.append(kill_error)
+                    try:
+                        proc.communicate(timeout=REAP_TIMEOUT_S)
+                        reaped = True
+                    except subprocess.TimeoutExpired:
+                        interrupt_errors.append("cleanup error: interrupted child did not exit after kill")
+                        reaped = False
+                    if privileged:
+                        if kill_error is None and reaped:
+                            chown_error = _chown_directory(directory)
+                            if chown_error is not None:
+                                interrupt_errors.append(chown_error)
+                        else:
+                            interrupt_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
             if interrupt_errors:
                 print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}", file=sys.stderr)
             raise

@@ -1635,6 +1635,49 @@ class PrivilegedTeardownAndChownGatingTests(unittest.TestCase):
             self.assertEqual(seen[0][0][:3], ("sudo", "-n", "chown"))
             self.assertIsNotNone(seen[0][1])
 
+    def test_interrupt_after_communicate_reap_skips_signaling_and_still_runs_chown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4000
+            fake_proc.returncode = None
+
+            def communicate_reaps_then_sigterm(timeout=None):
+                fake_proc.returncode = 0
+                os.kill(os.getpid(), signal.SIGTERM)
+                return ("", "")
+
+            fake_proc.communicate.side_effect = communicate_reaps_then_sigterm
+            calls = []
+
+            def fake_capture(*cmd, **kwargs):
+                calls.append(cmd)
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "true"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver, "terminate_process_group") as mock_terminate,
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                    driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=30)
+
+            mock_terminate.assert_not_called()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:3], ("sudo", "-n", "chown"))
+
+    def test_deferred_sigint_preserves_signal_name_and_exception_cause(self):
+        with self.assertRaisesRegex(KeyboardInterrupt, "SIGINT") as ctx:
+            with driver.DeferredInterrupts():
+                os.kill(os.getpid(), signal.SIGINT)
+                raise OSError("launch failed")
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+
 
 if __name__ == "__main__":
     unittest.main()
