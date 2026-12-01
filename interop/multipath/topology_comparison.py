@@ -11,11 +11,13 @@ import os
 import platform
 import resource
 import select
+import shutil
 import signal
 import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -51,8 +53,10 @@ RELAY_CPU_SOURCE = ("udprelay process user+system time, RUSAGE_CHILDREN across i
 # runs are example-level native observations that protocol X13 reads.
 EVIDENCE_CLASS = {
     c1.LINUX: "linux public-profile functional control: every arm through public interfaces",
+    c1.LINUX_ARM64: "linux-arm64 ordinary-arm readiness smoke: multipath arms refused until public Linux ARM64 admission (Q2)",
     c1.DARWIN: "darwin public-profile native observation: every arm through public interfaces; example-level",
 }
+ARM64_RELAY_CPUS = "8-9"
 NOT_JUDGED = ("topology comparison observations are apparatus records; no throughput, fairness or "
               "statistical criterion applies, and Q1 selects any comparison protocol")
 METRIC_BOUNDARIES = {
@@ -163,7 +167,7 @@ def check_ready(ready, topology):
     return fronts
 
 
-def check_observation(observation, expected, platform_profile):
+def check_observation(observation, expected, platform_profile, expected_go=None):
     """The verify role validated the comparison; this checks that the observation is the one
     requested and carries the C1 metrics the summary reads."""
     if not isinstance(observation, dict) or observation.get("version") != VERSION:
@@ -176,6 +180,10 @@ def check_observation(observation, expected, platform_profile):
     if observation.get("platform") != {"profile": platform_profile, "goos": goos, "goarch": goarch}:
         raise ValueError(f"observation platform {observation.get('platform')} is not {platform_profile}")
     server, client = observation.get("server") or {}, observation.get("client") or {}
+    if expected_go is not None:
+        for role, record in (("server", server), ("client", client)):
+            if record.get("go") != expected_go:
+                raise ValueError(f"observation {role} toolchain {record.get('go')!r} is not {expected_go!r}")
     for role, record in (("server", server), ("client", client)):
         if c1.check_metric(f"{role} self_cpu", record.get("self_cpu"), "ns") is None:
             raise ValueError(f"{role} self_cpu is unavailable; the window has no CPU evidence")
@@ -207,7 +215,7 @@ def check_relay_cpu(metric):
 
 
 def run_observation(test_binary, relay_binary, directory, topology, arm, controller, seed,
-                    platform_profile, warmup_s, window_s, timeout_s, record=None):
+                    platform_profile, warmup_s, window_s, timeout_s, record=None, placement=None, expected_go=None):
     """One observation. Every launched child (relay, server, client) is terminated and reaped,
     even after a partial launch, a failure or an interrupt; the relay's CPU is its own."""
     record = record if record is not None else {}
@@ -220,7 +228,8 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
     deadline = begun + timeout_s
     try:
         observation = observe(test_binary, relay_binary, directory, env, base, platform_profile,
-                              warmup_s, window_s, timeout_s, deadline, record, launched)
+                              warmup_s, window_s, timeout_s, deadline, record, launched,
+                              placement=placement, expected_go=expected_go)
         if time.monotonic() > deadline:
             raise ValueError("the observation was accepted only after its deadline")
     finally:
@@ -231,7 +240,7 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
 
 
 def observe(test_binary, relay_binary, directory, env, base, platform_profile, warmup_s, window_s,
-            timeout_s, deadline, record, launched):
+            timeout_s, deadline, record, launched, placement=None, expected_go=None):
     topology, arm = base["topology"], base["arm"]
     processes, usage = {}, {}
     relay_cpu = {"value": None, "unit": "ns", "source": RELAY_CPU_SOURCE, "available": False,
@@ -239,6 +248,17 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     config = directory / "relay-config.json"
     run_role(test_binary, env, dict(base, role="relay-config", output=str(config)), directory / "relay-config.log",
              max(1, deadline - time.monotonic()), launched)
+    counter_cpus = placement["counter_cpus"] if placement is not None else None
+    sched_before = c1.schedstat_running_ns() if counter_cpus is not None else None
+    if counter_cpus is not None:
+        c1.schedstat_sum_ns(sched_before, counter_cpus)
+    softirq_before = c1.softirqd_ns(counter_cpus, require_all=True) if counter_cpus is not None else None
+
+    def pin(command, role):
+        if placement is None:
+            return command
+        cpus = placement.get(f"{role}_cpus")
+        return ["taskset", "-c", cpus, *command] if cpus is not None else command
 
     def reap(role, process, timeout=None):
         # Only this function reaps children, so each RUSAGE_CHILDREN delta is one child's.
@@ -253,8 +273,10 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     with deferred_interrupts() as interrupts:
         try:
             with (directory / "relay.log").open("w") as log:
-                relay = subprocess.Popen([str(relay_binary), "-config", str(config), "-record", str(directory / "relay.json")],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
+                relay = subprocess.Popen(
+                    pin([str(relay_binary), "-config", str(config), "-record", str(directory / "relay.json")], "relay"),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env,
+                )
             processes["relay"] = relay
             launched["relay"] = str(relay_binary)
             with interrupts.interruptible():
@@ -264,7 +286,7 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
             for role in ("server", "client"):
                 role_spec = dict(spec, role=role, output=str(directory / f"{role}.json"))
                 with (directory / f"{role}.log").open("w") as log:
-                    processes[role] = subprocess.Popen(role_command(test_binary, timeout_s),
+                    processes[role] = subprocess.Popen(pin(role_command(test_binary, timeout_s), role),
                                                        env=dict(env, **{SPEC_ENV: json.dumps(role_spec)}),
                                                        stdout=log, stderr=subprocess.STDOUT)
             for role in ("server", "client"):
@@ -295,6 +317,16 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
                 record.update(topology=topology, arm=arm, controller=base["controller"], seed=base["seed"],
                               platform_profile=platform_profile, process_cpu_s=usage, relay_cpu=relay_cpu,
                               exit={role: process.returncode for role, process in processes.items()})
+                if placement is not None:
+                    record["cpu_placement"] = placement
+    if counter_cpus is not None:
+        sched_after = c1.schedstat_running_ns()
+        running_delta = c1.schedstat_sum_ns(sched_after, counter_cpus) - c1.schedstat_sum_ns(sched_before, counter_cpus)
+        record["scheduler_counters"] = {
+            "counter_cpus": list(counter_cpus),
+            "running_ns": running_delta,
+            "softirqd_ns": c1.softirqd_ns(counter_cpus, require_all=True) - softirq_before,
+        }
     for role in ("server", "client"):
         check_role_log(role, (directory / f"{role}.log").read_text())
     check_relay_cpu(relay_cpu)
@@ -309,7 +341,10 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     def reject_nonfinite(value):
         raise ValueError(f"nonfinite JSON number {value}")
     observation = json.loads(observation_path.read_text(), parse_constant=reject_nonfinite)
-    check_observation(observation, base, platform_profile)
+    if expected_go is not None:
+        check_observation(observation, base, platform_profile, expected_go=expected_go)
+    else:
+        check_observation(observation, base, platform_profile)
     return observation
 
 
@@ -355,7 +390,10 @@ def summarize(record):
     return summary
 
 
-def check_host(system, machine, platform_profile):
+def check_host(system, machine, platform_profile, which=shutil.which, release=None):
+    if platform_profile == c1.LINUX_ARM64:
+        c1.check_prerequisites(system, machine, which, platform_profile, release=release)
+        return
     if (system, machine) != c1.PROFILES[platform_profile]["host"]:
         raise RuntimeError(f"the {platform_profile} profile needs {' '.join(c1.PROFILES[platform_profile]['host'])}, not {system} {machine}")
 
@@ -583,9 +621,19 @@ def main(argv=None):
     parser.add_argument("--candidate", required=True, help="the exact 40-character product commit under observation")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source", type=Path,
-                        help="darwin-arm64 only: the clean candidate checkout both binaries must rebuild from byte for byte; "
+                        help="darwin-arm64 / linux-arm64: clean candidate checkout for source attribution; "
                              "default: the checkout holding this driver")
     parser.add_argument("--platform-profile", choices=sorted(c1.PROFILES), default=c1.LINUX)
+    parser.add_argument("--go-bin",
+                        help="linux-arm64: path to the prepared A0 Go executable invoked with GOTOOLCHAIN=local")
+    parser.add_argument("--go-version", choices=c1.PREPARED_GO_VERSIONS, default=c1.GO_VERSION,
+                        help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
+    parser.add_argument("--host-venue-receipt", type=Path,
+                        help="linux-arm64: optional JSON file supplying host-side lima_yaml_sha256 and cloud_config_yaml_sha256 for A0 venue binding")
+    parser.add_argument("--server-cpus", help="linux-arm64 only: explicit CPU list for the server role (e.g. 0-3)")
+    parser.add_argument("--client-cpus", help="linux-arm64 only: explicit CPU list for the client role (e.g. 4-7)")
+    parser.add_argument("--relay-cpus", help="linux-arm64 only: explicit CPU list for the udprelay process (e.g. 8-9)")
+    parser.add_argument("--counter-cpus", help="linux-arm64 only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
     parser.add_argument("--topology", required=True, choices=sorted(TOPOLOGIES))
     parser.add_argument("--arm", required=True, action="append", choices=list(ARMS),
                         help="repeatable; the arms run once each, in the order given")
@@ -597,8 +645,18 @@ def main(argv=None):
                         help="maximum duration of one observation, including setup, drain and cleanup")
     args = parser.parse_args(argv)
     native = args.platform_profile == c1.DARWIN
-    if args.source is not None and not native:
-        parser.error("--source belongs to the darwin-arm64 profile")
+    arm64 = args.platform_profile == c1.LINUX_ARM64
+    if args.source is not None and not (native or arm64):
+        parser.error("--source belongs to darwin-arm64 or linux-arm64")
+    if args.go_bin is not None and not arm64:
+        parser.error("--go-bin belongs to the linux-arm64 profile")
+    if args.go_version != c1.GO_VERSION and not arm64:
+        parser.error("--go-version belongs to the linux-arm64 profile")
+    if args.host_venue_receipt is not None and not arm64:
+        parser.error("--host-venue-receipt belongs to the linux-arm64 profile")
+    cpu_args = (args.server_cpus, args.client_cpus, args.relay_cpus, args.counter_cpus)
+    if any(value is not None for value in cpu_args) and not arm64:
+        parser.error("--server-cpus, --client-cpus, --relay-cpus and --counter-cpus belong to the linux-arm64 profile")
     if len(set(args.arm)) != len(args.arm):
         parser.error("each arm runs once")
     for arm in args.arm:
@@ -610,81 +668,124 @@ def main(argv=None):
     warmup, window = MODES[args.mode]
     if args.timeout_seconds < SETUP_S + warmup + window + DRAIN_S + 10:
         parser.error("--timeout-seconds does not cover setup, warmup, window, drain and cleanup")
-    check_host(platform.system(), platform.machine(), args.platform_profile)
-    binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
-    if native:
-        # One snapshot binds both binaries, before any output or launch (#1528).
-        bound = candidate_binding.bind(args.source or c1.SOURCE, args.candidate,
-                                       {name: binary["path"] for name, binary in binaries.items()})
-        for name, binary in binaries.items():
-            binary["binding"] = bound["bindings"][name]
-    args.output.mkdir(parents=True, exist_ok=False)
-    identity = {
-        "version": VERSION, "candidate": args.candidate, "binaries": binaries, "platform_profile": args.platform_profile,
-        "topology": args.topology, "arms": args.arm, "controller": args.controller, "mode": args.mode, "seed": args.seed,
-        "warmup_s": warmup, "window_s": window, "per_observation_timeout_s": args.timeout_seconds,
-        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": c1.GO_VERSION,
-        "pinning": "none: Q1 selects any CPU placement", "metric_boundaries": METRIC_BOUNDARIES,
-        "evidence_class": EVIDENCE_CLASS[args.platform_profile],
-    }
-    if native:
-        identity.update(macos=platform.mac_ver()[0], source=bound["source"])
-    (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    check_host(platform.system(), platform.machine(), args.platform_profile, which=shutil.which)
+    placement = None
+    if arm64:
+        placement = c1.resolve_linux_placement(
+            c1.LINUX_ARM64,
+            server_cpus=args.server_cpus,
+            client_cpus=args.client_cpus,
+            counter_cpus=args.counter_cpus,
+            relay_cpus=args.relay_cpus if args.relay_cpus is not None else ARM64_RELAY_CPUS,
+        )
+    toolchain = venue = arm64_source = None
+    with contextlib.ExitStack() as run_stack:
+        if arm64:
+            go_bin = args.go_bin or c1.default_go_bin(c1.LINUX_ARM64, args.go_version)
+            toolchain = c1.prepared_toolchain_identity(go_bin, c1.LINUX_ARM64, expected_version=args.go_version)
+            verified_go = toolchain["go_bin"]
+            venue = c1.linux_venue_identity(placement["available_cpus"], host_venue=args.host_venue_receipt)
+            source_path = args.source or c1.SOURCE
+            arm64_source = c1.linux_source_identity(source_path, args.candidate)
+            binaries = {
+                "test": c1.binary_identity(args.test_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+                "relay": c1.binary_identity(args.relay_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+            }
+            bound_root = Path(run_stack.enter_context(tempfile.TemporaryDirectory(prefix="arm64-bound-bin-")))
+            launch_binaries = {}
+            for name, binary in binaries.items():
+                stage_dir = bound_root / name
+                binary["binding"] = c1.bind_linux_arm64_binary(
+                    source_path, args.candidate, binary, toolchain,
+                    source_identity=arm64_source, stage_dir=stage_dir,
+                )
+                launch_binaries[name] = str(stage_dir / Path(binary["path"]).name)
+        else:
+            binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
+            launch_binaries = {name: binary["path"] for name, binary in binaries.items()}
+        if native:
+            # One snapshot binds both binaries, before any output or launch (#1528).
+            bound = candidate_binding.bind(args.source or c1.SOURCE, args.candidate,
+                                           {name: binary["path"] for name, binary in binaries.items()})
+            for name, binary in binaries.items():
+                binary["binding"] = bound["bindings"][name]
+        args.output.mkdir(parents=True, exist_ok=False)
+        identity = {
+            "version": VERSION, "candidate": args.candidate, "binaries": binaries, "platform_profile": args.platform_profile,
+            "topology": args.topology, "arms": args.arm, "controller": args.controller, "mode": args.mode, "seed": args.seed,
+            "warmup_s": warmup, "window_s": window, "per_observation_timeout_s": args.timeout_seconds,
+            "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": args.go_version,
+            "pinning": "none: Q1 selects any CPU placement" if placement is None else placement,
+            "metric_boundaries": METRIC_BOUNDARIES,
+            "evidence_class": EVIDENCE_CLASS[args.platform_profile],
+        }
+        if native:
+            identity.update(macos=platform.mac_ver()[0], source=bound["source"])
+        elif arm64:
+            identity.update(cpu_placement=placement, toolchain=toolchain, venue=venue, source=arm64_source)
+        elif placement is not None:
+            identity["cpu_placement"] = placement
+        (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
-    def interrupt_on_sigterm(signum, frame):
-        raise KeyboardInterrupt("SIGTERM")
+        def interrupt_on_sigterm(signum, frame):
+            raise KeyboardInterrupt("SIGTERM")
 
-    previous_sigterm = signal.signal(signal.SIGTERM, interrupt_on_sigterm)
-    summary = {"version": VERSION, "passed": False, "judged": False, "judgment": NOT_JUDGED, "mode": args.mode,
-               "platform_profile": args.platform_profile, "evidence_class": EVIDENCE_CLASS[args.platform_profile],
-               "topology": args.topology, "controller": args.controller, "seed": args.seed, "observations": []}
-    try:
-        for arm in args.arm:
-            # The attempt is identifiable before setup, so any failure leaves a terminal row.
-            record = {"status": "started", "topology": args.topology, "arm": arm, "controller": args.controller,
-                      "seed": args.seed, "platform_profile": args.platform_profile}
+        previous_sigterm = signal.signal(signal.SIGTERM, interrupt_on_sigterm)
+        summary = {"version": VERSION, "passed": False, "judged": False, "judgment": NOT_JUDGED, "mode": args.mode,
+                   "platform_profile": args.platform_profile, "evidence_class": EVIDENCE_CLASS[args.platform_profile],
+                   "topology": args.topology, "controller": args.controller, "seed": args.seed, "observations": []}
+        try:
+            for arm in args.arm:
+                # The attempt is identifiable before setup, so any failure leaves a terminal row.
+                record = {"status": "started", "topology": args.topology, "arm": arm, "controller": args.controller,
+                          "seed": args.seed, "platform_profile": args.platform_profile}
 
-            def failed(error):
-                record.update(status="failed", error=f"{type(error).__name__}: {error}")
-                if error.__cause__ is not None:
-                    record["cause"] = f"{type(error.__cause__).__name__}: {error.__cause__}"
-                summary["observations"].append({"topology": args.topology, "arm": arm, "status": "failed",
-                                                "error": record["error"], **({"cause": record["cause"]} if "cause" in record else {})})
-            # Only the observation itself is interruptible: its outcome, summary row and ledger
-            # row are published together before a cancellation stops the run.
-            with c1.DeferredInterrupts() as interrupts:
-                outcome = None
-                try:
-                    with interrupts.interruptible():
-                        run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
-                                        args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
-                                        args.timeout_seconds, record)
-                except BaseException as error:
-                    outcome = error
-                if outcome is None:
+                def failed(error):
+                    record.update(status="failed", error=f"{type(error).__name__}: {error}")
+                    if error.__cause__ is not None:
+                        record["cause"] = f"{type(error.__cause__).__name__}: {error.__cause__}"
+                    summary["observations"].append({"topology": args.topology, "arm": arm, "status": "failed",
+                                                    "error": record["error"], **({"cause": record["cause"]} if "cause" in record else {})})
+                # Only the observation itself is interruptible: its outcome, summary row and ledger
+                # row are published together before a cancellation stops the run.
+                with c1.DeferredInterrupts() as interrupts:
+                    outcome = None
                     try:
-                        row = dict(summarize(record), status="succeeded")
-                    except Exception as error:
+                        with interrupts.interruptible():
+                            if arm64:
+                                run_observation(launch_binaries["test"], launch_binaries["relay"], args.output / args.topology / arm,
+                                                args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                                args.timeout_seconds, record, placement=placement, expected_go=args.go_version)
+                            else:
+                                run_observation(launch_binaries["test"], launch_binaries["relay"], args.output / args.topology / arm,
+                                                args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                                args.timeout_seconds, record)
+                    except BaseException as error:
                         outcome = error
-                    else:
-                        record["status"] = "succeeded"
-                        summary["observations"].append(row)
-                if outcome is not None:
-                    failed(outcome)
-                with (args.output / "observations.jsonl").open("a") as file:
-                    file.write(json.dumps(record) + "\n")
-                if not isinstance(outcome, (type(None), Exception)):
-                    raise outcome  # cancellation stops the run: no later arm launches
-        summary["passed"] = (len(summary["observations"]) == len(args.arm)
-                             and all("error" not in o and not o["workload_failures"] for o in summary["observations"]))
-    except KeyboardInterrupt as error:
-        summary.update(passed=False, error=f"KeyboardInterrupt: {error}")
-    finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        with c1.DeferredInterrupts():
-            (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
-    print(f"done: {args.topology} {' '.join(args.arm)}, passed {summary['passed']}", flush=True)
-    return 0 if summary["passed"] else 1
+                    if outcome is None:
+                        try:
+                            row = dict(summarize(record), status="succeeded")
+                        except Exception as error:
+                            outcome = error
+                        else:
+                            record["status"] = "succeeded"
+                            summary["observations"].append(row)
+                    if outcome is not None:
+                        failed(outcome)
+                    with (args.output / "observations.jsonl").open("a") as file:
+                        file.write(json.dumps(record) + "\n")
+                    if not isinstance(outcome, (type(None), Exception)):
+                        raise outcome  # cancellation stops the run: no later arm launches
+            summary["passed"] = (len(summary["observations"]) == len(args.arm)
+                                 and all("error" not in o and not o["workload_failures"] for o in summary["observations"]))
+        except KeyboardInterrupt as error:
+            summary.update(passed=False, error=f"KeyboardInterrupt: {error}")
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            with c1.DeferredInterrupts():
+                (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        print(f"done: {args.topology} {' '.join(args.arm)}, passed {summary['passed']}", flush=True)
+        return 0 if summary["passed"] else 1
 
 
 if __name__ == "__main__":

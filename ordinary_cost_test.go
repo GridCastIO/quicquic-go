@@ -1,4 +1,4 @@
-//go:build ordinarycost && ((linux && amd64) || (darwin && arm64))
+//go:build ordinarycost && ((linux && (amd64 || arm64)) || (darwin && arm64))
 
 package quic
 
@@ -112,6 +112,12 @@ var (
 		negotiatedMultipath: true, gso: true, legacyRSSKB: true,
 		grantSeam: "public Transport.ConfigureMultipathIOV1",
 	}
+	ordinaryCostLinuxARM64 = ordinaryCostPlatformProfile{
+		name: "linux-arm64", goos: "linux", goarch: "arm64",
+		cells:               []string{"stream-gso-on", "stream-gso-off", "datagram-batch-on", "datagram-batch-off", "mixed-bulk", "stateless-pressure"},
+		negotiatedMultipath: false, gso: true, legacyRSSKB: true,
+		grantSeam: "public Transport.ConfigureMultipathIOV1",
+	}
 	ordinaryCostDarwinARM64 = ordinaryCostPlatformProfile{
 		name: "darwin-arm64", goos: "darwin", goarch: "arm64",
 		cells:               []string{"stream", "datagram", "mixed-bulk", "stateless-pressure"},
@@ -142,11 +148,19 @@ func (s ordinaryCostSpec) validateFor(platform ordinaryCostPlatformProfile) erro
 	default:
 		return errors.New("unknown ordinary-cost controller")
 	}
+	switch s.Profile {
+	case "", "unregistered", "opted-in":
+	default:
+		return fmt.Errorf("unknown ordinary-cost profile %q", s.Profile)
+	}
 	if !slices.Contains(platform.cells, s.Cell) {
 		return fmt.Errorf("cell %q is not in the %s inventory", s.Cell, platform.name)
 	}
-	if s.Cell == "mixed-bulk" && s.granted() && !platform.negotiatedMultipath {
-		return fmt.Errorf("opted-in mixed-bulk needs negotiated multipath, which %s does not admit publicly", platform.name)
+	if s.granted() && !platform.negotiatedMultipath {
+		if s.Cell == "mixed-bulk" {
+			return fmt.Errorf("opted-in mixed-bulk needs negotiated multipath, which %s does not admit publicly", platform.name)
+		}
+		return fmt.Errorf("opted-in %s needs public multipath admission (Transport.ConfigureMultipathIOV1), which %s does not admit publicly", s.Cell, platform.name)
 	}
 	return nil
 }
@@ -422,17 +436,80 @@ func ordinaryCostClientTLS() *tls.Config {
 	return &tls.Config{RootCAs: testdata.GetRootCA(), ServerName: "localhost", NextProtos: []string{ordinaryCostALPN}}
 }
 
-func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
+func ordinaryCostOpenTransportWithWait(
+	t testing.TB,
+	address string,
+	granted bool,
+	grant func(*Transport) error,
+	waitStopped func(*Transport, context.Context) error,
+) (*Transport, func() bool, func()) {
 	t.Helper()
 	addr, err := net.ResolveUDPAddr("udp", address)
 	require.NoError(t, err)
 	socket, err := net.ListenUDP("udp", addr)
 	require.NoError(t, err)
-	t.Cleanup(func() { socket.Close() })
 	tr := &Transport{Conn: socket, ConnectionIDLength: 4}
-	if granted {
-		require.NoError(t, ordinaryCostGrant(tr))
+	var stopMu sync.Mutex
+	var closed, joined bool
+	stop := func() bool {
+		stopMu.Lock()
+		defer stopMu.Unlock()
+		if !closed {
+			_ = tr.Close()
+			closed = true
+		}
+		if !granted {
+			return false
+		}
+		if joined {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
+		defer cancel()
+		if waitStopped(tr, ctx) == nil {
+			joined = true
+		}
+		return joined
 	}
+	var closeSocketOnce sync.Once
+	closeAll := func() {
+		// Always close transport and require a confirmed native write-authority join
+		// before closing the caller-owned UDP socket; a timed-out wait only stops waiting.
+		// If the bounded wait expires, report the timeout and retain cleanup ownership
+		// through the eventual grant return before closing the socket.
+		if granted {
+			if !stop() {
+				t.Errorf("ordinary cost transport did not join native write authority within %s; waiting for eventual grant return before closing UDP socket", ordinaryCostStopTimeout)
+				if waitStopped(tr, context.Background()) != nil {
+					return
+				}
+				stopMu.Lock()
+				joined = true
+				stopMu.Unlock()
+			}
+		} else {
+			_ = stop()
+		}
+		closeSocketOnce.Do(func() { _ = socket.Close() })
+	}
+	if granted {
+		if err := grant(tr); err != nil {
+			_ = socket.Close()
+			require.NoError(t, err)
+		}
+	}
+	return tr, stop, closeAll
+}
+
+func ordinaryCostOpenTransport(t testing.TB, address string, granted bool, grant func(*Transport) error) (*Transport, func() bool, func()) {
+	t.Helper()
+	return ordinaryCostOpenTransportWithWait(t, address, granted, grant, (*Transport).WaitMultipathIOStoppedV1)
+}
+
+func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
+	t.Helper()
+	tr, _, closeAll := ordinaryCostOpenTransport(t, address, granted, ordinaryCostGrant)
+	t.Cleanup(closeAll)
 	return tr
 }
 
@@ -641,16 +718,63 @@ type ordinaryCostServerResult struct {
 func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostServerResult {
 	t.Helper()
 	require.NoError(t, spec.validateFor(ordinaryCostHost))
+	return ordinaryCostRunServerWithGrant(t, spec, ordinaryCostGrant, ordinaryCostHost.grantSeam)
+}
+
+func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, controller string) []ordinaryCostServerConnResult {
+	t.Helper()
+	// Copy entries under the lock and release it before any fatal assertions so
+	// deferred s.workers.Wait() cannot deadlock against a finishing worker calling s.record.
+	s.mutex.Lock()
+	entries := append([]*ordinaryCostServerConn(nil), s.conns...)
+	s.mutex.Unlock()
+	results := make([]ordinaryCostServerConnResult, 0, len(entries))
+	for _, entry := range entries {
+		require.Equal(t, controller, entry.conn.CongestionControlV1())
+		stats := entry.conn.ConnectionStats()
+		cause, timedOut := ordinaryCostCloseCause(entry.conn)
+		label, _ := entry.label.Load().(string)
+		negotiated, err := entry.conn.MultipathNegotiatedV1()
+		require.NoError(t, err)
+		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
+		results = append(results, ordinaryCostServerConnResult{
+			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
+			PacketsSent: stats.PacketsSent, PacketsLost: lost.Value, Lost: lost, BytesSent: stats.BytesSent,
+			CloseCause: cause, TimeoutClose: timedOut,
+		})
+	}
+	require.NotEmpty(t, entries, "no connection reached the server")
+	return results
+}
+
+func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant func(*Transport) error, grantSeam string) *ordinaryCostServerResult {
+	t.Helper()
 	line := spec.timeline()
 	var key StatelessResetKey
 	binary.BigEndian.PutUint64(key[:], spec.Seed)
-	tr := ordinaryCostTransport(t, spec.Address, spec.granted())
+	tr, stopTransport, closeTransportAndSocket := ordinaryCostOpenTransport(t, spec.Address, spec.granted(), grant)
+	// Runs last even on fatal assertions: transport close + WaitMultipathIOStoppedV1
+	// precede caller-owned socket close.
+	defer closeTransportAndSocket()
 	tr.StatelessResetKey = &key
 	// Both controllers advertise where public admission exists, so their workloads match.
 	advertised := spec.granted() && ordinaryCostHost.negotiatedMultipath
 	listener, err := tr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, advertised, spec.controller()))
 	require.NoError(t, err)
+	var listenerOnce sync.Once
+	closeListener := func() error {
+		var closeErr error
+		listenerOnce.Do(func() { closeErr = listener.Close() })
+		return closeErr
+	}
 	s := &ordinaryCostServer{line: line, histograms: map[string]*ordinaryCostHistogram{}}
+	// Failure-safe LIFO teardown inside the server goroutine: close listener, stop
+	// transport (joining native grant), and wait for all workers before closeTransportAndSocket.
+	defer func() {
+		_ = closeListener()
+		_ = stopTransport()
+		s.workers.Wait()
+	}()
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
@@ -675,7 +799,7 @@ func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostSer
 		ApplicationSendCallBoundary: "elapsed Stream.Write / SendDatagram call time; neither native return nor peer delivery",
 	}
 	if result.Granted {
-		result.GrantSeam = ordinaryCostHost.grantSeam
+		result.GrantSeam = grantSeam
 	}
 	time.Sleep(time.Until(line.window))
 	usageStart := ordinaryCostRusage()
@@ -696,33 +820,15 @@ func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostSer
 	result.HeapInuseEnd = ordinaryCostHeapInuse()
 
 	// The client holds its connections past the end, so any close seen here is the run's.
-	s.mutex.Lock()
-	for _, entry := range s.conns {
-		require.Equal(t, spec.controller(), entry.conn.CongestionControlV1())
-		stats := entry.conn.ConnectionStats()
-		cause, timedOut := ordinaryCostCloseCause(entry.conn)
-		label, _ := entry.label.Load().(string)
-		negotiated, err := entry.conn.MultipathNegotiatedV1()
-		require.NoError(t, err)
-		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
-		result.Connections = append(result.Connections, ordinaryCostServerConnResult{
-			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
-			PacketsSent: stats.PacketsSent, PacketsLost: lost.Value, Lost: lost, BytesSent: stats.BytesSent,
-			CloseCause: cause, TimeoutClose: timedOut,
-		})
-	}
-	conns := len(s.conns)
-	s.mutex.Unlock()
-	require.NotZero(t, conns, "no connection reached the server")
+	result.Connections = ordinaryCostCollectServerConns(t, s, spec.controller())
 	result.GSOCapable = s.gso.Load()
 
 	time.Sleep(ordinaryCostDrain)
-	require.NoError(t, listener.Close())
-	require.NoError(t, tr.Close())
+	require.NoError(t, closeListener())
 	if spec.granted() {
-		ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
-		defer cancel()
-		result.Joined = tr.WaitMultipathIOStoppedV1(ctx) == nil
+		result.Joined = stopTransport()
+	} else {
+		require.NoError(t, tr.Close())
 	}
 	s.workers.Wait()
 	s.mutex.Lock()
@@ -1064,20 +1170,22 @@ func TestOrdinaryCostRole(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec.Output, data, 0o644))
 }
 
-// TestOrdinaryCostAdmission checks both platform inventories on any host: Reno and BBR
-// run the same workloads, and both platforms admit multipath publicly, so both negotiate
-// mixed bulk. A profile without public admission would refuse it rather than replace it.
+// TestOrdinaryCostAdmission checks all platform inventories on any host: Reno and BBR
+// run the same workloads, Linux amd64 and Darwin arm64 admit multipath publicly, and
+// Linux arm64 keeps public grants and negotiated mixed bulk refused until Q2.
 func TestOrdinaryCostAdmission(t *testing.T) {
-	unadmitted := ordinaryCostDarwinARM64
-	unadmitted.name, unadmitted.negotiatedMultipath = "unadmitted", false
-	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostDarwinARM64, unadmitted} {
+	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostLinuxARM64, ordinaryCostDarwinARM64} {
 		for _, controller := range []string{"", "reno", "bbrv3"} {
 			for _, cell := range platform.cells {
 				for _, profile := range []string{"unregistered", "opted-in"} {
 					spec := ordinaryCostSpec{Controller: controller, Cell: cell, Profile: profile}
 					err := spec.validateFor(platform)
-					if cell == "mixed-bulk" && profile == "opted-in" && !platform.negotiatedMultipath {
-						require.ErrorContains(t, err, "negotiated multipath", "%s %s", platform.name, cell)
+					if profile == "opted-in" && !platform.negotiatedMultipath {
+						if cell == "mixed-bulk" {
+							require.ErrorContains(t, err, "negotiated multipath", "%s %s", platform.name, cell)
+						} else {
+							require.ErrorContains(t, err, "public multipath admission", "%s %s", platform.name, cell)
+						}
 						continue
 					}
 					require.NoError(t, err, "%s %s %s %s", platform.name, controller, cell, profile)
@@ -1086,12 +1194,19 @@ func TestOrdinaryCostAdmission(t *testing.T) {
 		}
 		require.ErrorContains(t, (ordinaryCostSpec{Controller: "unknown", Cell: "stateless-pressure"}).validateFor(platform), "controller")
 		require.ErrorContains(t, (ordinaryCostSpec{Cell: "no-such-cell"}).validateFor(platform), "inventory")
+		require.ErrorContains(t, (ordinaryCostSpec{Profile: "unknown", Cell: "stateless-pressure"}).validateFor(platform), "profile")
 	}
 	// Each inventory names its own wirings; neither borrows the other's acceleration arms.
 	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream-gso-on"}).validateFor(ordinaryCostDarwinARM64), "inventory")
 	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream"}).validateFor(ordinaryCostLinuxAMD64), "inventory")
+	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream"}).validateFor(ordinaryCostLinuxARM64), "inventory")
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxAMD64))
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostDarwinARM64))
+	require.ErrorContains(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxARM64), "negotiated multipath")
+	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "unregistered"}).validateFor(ordinaryCostLinuxARM64))
+	require.True(t, ordinaryCostLinuxARM64.gso, "Linux arm64 requires GSO capability on non-disabled cells")
+	require.True(t, ordinaryCostLinuxARM64.legacyRSSKB, "Linux arm64 reads /proc/self/status VmHWM in kB")
+	require.False(t, ordinaryCostLinuxARM64.negotiatedMultipath, "Linux arm64 public admission stays closed until Q2")
 	for cell, workload := range map[string]string{
 		"stream-gso-on": "stream", "stream-gso-off": "stream", "stream": "stream",
 		"datagram-batch-on": "datagram", "datagram-batch-off": "datagram", "datagram": "datagram",
@@ -1247,8 +1362,12 @@ func TestOrdinaryCostCells(t *testing.T) {
 				off := cell == "stream-gso-off" || cell == "datagram-batch-off"
 				name := controller + "/" + profile + "/" + cell
 				spec := ordinaryCostSpec{Controller: controller, Cell: cell, Profile: profile, Seed: 1}
-				// Both host profiles admit multipath publicly, so no workload is absent.
-				require.NoError(t, spec.validateFor(ordinaryCostHost), name)
+				if err := spec.validateFor(ordinaryCostHost); err != nil {
+					// Pre-activation profiles (such as Linux arm64 before Q2) refuse opted-in
+					// cells rather than bypassing public ConfigureMultipathIOV1.
+					require.True(t, profile == "opted-in" && !ordinaryCostHost.negotiatedMultipath, name)
+					continue
+				}
 				if controller == "bbrv3" && off {
 					continue
 				}
@@ -1273,8 +1392,11 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		defer close(servers)
 		servers <- ordinaryCostRunServer(t, spec)
 	}()
+	// Ensure a failed client still waits for the server goroutine before cleanup finishes.
+	joinServer := sync.OnceValue(func() *ordinaryCostServerResult { return <-servers })
+	t.Cleanup(func() { joinServer() })
 	client := ordinaryCostRunClient(t, spec)
-	server := <-servers
+	server := joinServer()
 	require.NotNil(t, server)
 	for _, result := range []struct {
 		cpu      float64
@@ -1365,5 +1487,147 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		require.NotZero(t, client.Flood.Resets, "unknown connection IDs draw stateless resets")
 	} else {
 		require.Nil(t, client.Flood)
+	}
+}
+
+type ordinaryCostCaptureTB struct {
+	testing.TB
+	mu       sync.Mutex
+	errors   []string
+	failedCh chan struct{}
+	once     sync.Once
+}
+
+func (c *ordinaryCostCaptureTB) Errorf(format string, args ...any) {
+	c.mu.Lock()
+	c.errors = append(c.errors, fmt.Sprintf(format, args...))
+	c.mu.Unlock()
+}
+
+func (c *ordinaryCostCaptureTB) Fatalf(format string, args ...any) {
+	c.Errorf(format, args...)
+	c.FailNow()
+}
+
+func (c *ordinaryCostCaptureTB) FailNow() {
+	c.once.Do(func() {
+		if c.failedCh != nil {
+			close(c.failedCh)
+		}
+	})
+	runtime.Goexit()
+}
+
+func TestOrdinaryCostOpenTransportWaitBeforeSocketClose(t *testing.T) {
+	var attempts atomic.Int32
+	timedOut := make(chan struct{})
+	releaseGrant := make(chan struct{})
+	capTB := &ordinaryCostCaptureTB{TB: t}
+	tr, stop, closeAll := ordinaryCostOpenTransportWithWait(
+		capTB,
+		"127.0.0.1:0",
+		true,
+		func(tr *Transport) error { return tr.configureNativeIO(ordinaryCostWriteBudget) },
+		func(tr *Transport, ctx context.Context) error {
+			if attempts.Add(1) == 1 {
+				return context.DeadlineExceeded
+			}
+			close(timedOut)
+			<-releaseGrant
+			return tr.WaitMultipathIOStoppedV1(ctx)
+		},
+	)
+	udpConn, ok := tr.Conn.(*net.UDPConn)
+	require.True(t, ok)
+
+	// A single registered cleanup invocation handles a timed-out first wait by
+	// reporting the timeout and retaining ownership through the eventual grant return
+	// before closing the caller-owned UDP socket.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		closeAll()
+	}()
+	select {
+	case <-timedOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not enter eventual-join wait after timeout")
+	}
+	require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), "socket must stay open while eventual grant join is still pending")
+	capTB.mu.Lock()
+	require.Len(t, capTB.errors, 1)
+	require.Contains(t, capTB.errors[0], "waiting for eventual grant return")
+	capTB.mu.Unlock()
+
+	close(releaseGrant)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not finish after eventual grant join")
+	}
+	require.Equal(t, int32(2), attempts.Load())
+	require.True(t, stop(), "successful eventual join must be latched")
+	require.ErrorIs(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), net.ErrClosed, "socket must close once eventual grant join succeeds")
+}
+
+func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
+	serverTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = serverTr.Close() })
+	ln, err := serverTr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, false, "reno"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = clientTr.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type acceptResult struct {
+		conn *Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
+	go func() {
+		conn, acceptErr := ln.Accept(ctx)
+		accepted <- acceptResult{conn: conn, err: acceptErr}
+	}()
+	clientConn, err := clientTr.Dial(ctx, ln.Addr(), ordinaryCostClientTLS(), ordinaryCostConfig(t, false, "reno"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
+	res := <-accepted
+	require.NoError(t, res.err)
+	serverConn := res.conn
+	t.Cleanup(func() { _ = serverConn.CloseWithError(0, "done") })
+
+	s := &ordinaryCostServer{
+		histograms: map[string]*ordinaryCostHistogram{},
+		conns:      []*ordinaryCostServerConn{{conn: serverConn}},
+	}
+	releaseWorker := make(chan struct{})
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		<-releaseWorker
+		s.record(ordinaryCostOrdinary, &ordinaryCostHistogram{}, 0)
+	}()
+
+	capTB := &ordinaryCostCaptureTB{TB: t, failedCh: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer s.workers.Wait()
+		ordinaryCostCollectServerConns(capTB, s, "bbrv3")
+	}()
+
+	select {
+	case <-capTB.failedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("controller mismatch assertion did not fail promptly")
+	}
+	close(releaseWorker)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server teardown deadlocked waiting for worker to record after fatal assertion")
 	}
 }

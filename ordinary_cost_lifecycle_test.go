@@ -1,4 +1,4 @@
-//go:build ordinarycost && ((linux && amd64) || (darwin && arm64))
+//go:build ordinarycost && ((linux && (amd64 || arm64)) || (darwin && arm64))
 
 package quic
 
@@ -538,10 +538,8 @@ func TestOrdinaryCostLifecyclePhases(t *testing.T) {
 	_, err = ordinaryCostSampleAt(ordinaryCostRetired, "client", true, 1, "closed", states(retired("retiring")), memory)
 	require.Error(t, err, "a requested retirement is not an observed one")
 
-	// Both host profiles admit multipath publicly; a profile without that admission refuses.
-	unadmitted := ordinaryCostDarwinARM64
-	unadmitted.name, unadmitted.negotiatedMultipath = "unadmitted", false
-	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostDarwinARM64, unadmitted} {
+	// Linux amd64 and Darwin arm64 admit multipath publicly; Linux arm64 refuses until Q2.
+	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostLinuxARM64, ordinaryCostDarwinARM64} {
 		for _, controller := range []string{"reno", "bbrv3"} {
 			for _, retired := range []string{"retained", "closed"} {
 				err := ordinaryCostLifecycleSpec{Controller: controller, Retired: retired}.validateFor(platform)
@@ -577,6 +575,21 @@ func TestOrdinaryCostLifecycle(t *testing.T) {
 		require.Error(t, err, "the address is taken")
 		require.Empty(t, server.Controller)
 	})
+	if !ordinaryCostHost.negotiatedMultipath {
+		spec := ordinaryCostLifecycleSpec{Controller: "reno", Retired: "closed", Address: address(), TimeoutNS: int64(5 * time.Second)}
+		require.ErrorContains(t, spec.validateFor(ordinaryCostHost), "public multipath admission")
+		client, err := ordinaryCostRunLifecycleClient(t.Context(), spec, ordinaryCostConfig(t, true, "reno"))
+		require.ErrorIs(t, err, ErrMultipathUnsupportedV1, "the public grant refuses")
+		require.Empty(t, client.Samples)
+		require.False(t, client.Negotiated)
+		require.Empty(t, client.Controller)
+		server, err := ordinaryCostRunLifecycleServer(t.Context(), spec, ordinaryCostConfig(t, true, "reno"))
+		require.ErrorIs(t, err, ErrMultipathUnsupportedV1)
+		require.False(t, server.Negotiated)
+		require.Empty(t, server.Controller)
+		return
+	}
+
 	for _, controller := range []string{"reno", "bbrv3"} {
 		t.Run(controller, func(t *testing.T) {
 			spec := ordinaryCostLifecycleSpec{Controller: controller, Retired: "closed", Address: address(), TimeoutNS: int64(20 * time.Second)}

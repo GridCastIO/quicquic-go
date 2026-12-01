@@ -1,4 +1,4 @@
-//go:build ordinarycost && ((linux && amd64) || (darwin && arm64))
+//go:build ordinarycost && ((linux && (amd64 || arm64)) || (darwin && arm64))
 
 package quic
 
