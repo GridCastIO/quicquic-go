@@ -1,4 +1,4 @@
-//go:build ordinarycost && linux && amd64
+//go:build ordinarycost && linux && (amd64 || arm64)
 
 package quic
 
@@ -6,11 +6,22 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 )
 
-// The Linux profile grants through the public API that its multipath support qualifies.
-var ordinaryCostHost = ordinaryCostLinuxAMD64
+// The Linux profiles grant through the public API. On Linux amd64 public admission is open;
+// on Linux arm64 public admission remains closed until Q2, so ConfigureMultipathIOV1 refuses.
+var ordinaryCostHost = func() ordinaryCostPlatformProfile {
+	switch runtime.GOARCH {
+	case "amd64":
+		return ordinaryCostLinuxAMD64
+	case "arm64":
+		return ordinaryCostLinuxARM64
+	default:
+		panic("unsupported Linux ordinary-cost architecture: " + runtime.GOARCH)
+	}
+}()
 
 func ordinaryCostGrant(tr *Transport) error {
 	return tr.ConfigureMultipathIOV1(ordinaryCostWriteBudget)

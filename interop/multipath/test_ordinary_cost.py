@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import struct
 import time
 import unittest
 import tempfile
@@ -47,7 +48,11 @@ def unavailable(unit, reason="no producer", source="fixture producer"):
 CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
 LOST_SOURCE = "ConnectionStats().PacketsLost"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
-RSS_SOURCE = {"linux-amd64": "/proc/self/status VmHWM", "darwin-arm64": "getrusage(RUSAGE_SELF).ru_maxrss"}
+RSS_SOURCE = {
+    "linux-amd64": "/proc/self/status VmHWM",
+    "linux-arm64": "/proc/self/status VmHWM",
+    "darwin-arm64": "getrusage(RUSAGE_SELF).ru_maxrss",
+}
 
 
 def identity(platform):
@@ -62,7 +67,9 @@ def lost(controller):
 
 
 def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform="linux-amd64", controller="reno", **changes):
-    linux = platform == "linux-amd64"
+    linux = platform in ("linux-amd64", "linux-arm64")
+    amd64 = platform == "linux-amd64"
+    negotiated = driver.PROFILES[platform]["negotiated_multipath"]
     rss_unit, scale = ("kB", 1024) if linux else ("bytes", 1)
     rss = 1000 if linux else 1024000
     connection = {"label": "ordinary", "timeout_close": False, "close_cause": "", "controller": controller,
@@ -75,7 +82,7 @@ def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform
         "profile": profile,
         "round": round_,
         "seed": driver.BASE_SEED + 100 * cells.index(cell) + round_,
-        "mode": "campaign" if linux else "smoke",
+        "mode": "campaign" if amd64 else "smoke",
         "platform_profile": platform,
         "controller": controller,
         "server": {
@@ -83,8 +90,7 @@ def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform
             "controller": controller,
             "platform": identity(platform),
             "granted": profile == "opted-in",
-            # Both profiles admit multipath publicly, so every opted-in server advertises it.
-            "multipath_advertised": profile == "opted-in",
+            "multipath_advertised": negotiated and profile == "opted-in",
             "gso_capable": linux and cell not in ("stream-gso-off", "datagram-batch-off"),
             "window_cpu_s": 60.0,
             "self_cpu": metric(60 * 10**9, "ns", CPU_SOURCE),
@@ -948,7 +954,9 @@ class ProducerSourceTests(unittest.TestCase):
     def test_readback_expects_what_the_producers_emit(self):
         common = {"self_cpu": "ordinaryCostCPUSource", "packets_lost_metric": "ordinaryCostLostSource",
                   "useful_bytes": "ordinaryCostUsefulSource"}
-        for platform, file in (("linux-amd64", "ordinary_cost_linux_test.go"), ("darwin-arm64", "ordinary_cost_darwin_test.go")):
+        for platform, file in (("linux-amd64", "ordinary_cost_linux_test.go"),
+                               ("linux-arm64", "ordinary_cost_linux_test.go"),
+                               ("darwin-arm64", "ordinary_cost_darwin_test.go")):
             expected = {field: self.go_const("ordinary_cost_test.go", name) for field, name in common.items()}
             expected["peak_rss"] = self.go_const(file, "ordinaryCostRSSSource")
             with self.subTest(platform=platform):
@@ -2345,6 +2353,663 @@ class DarwinVerdictTests(unittest.TestCase):
         self.refused("grant does not match", attempts)
         (attempts[2] / "diagnostic.jsonl").unlink()
         self.refused("diagnostic.jsonl", attempts)
+
+
+def fake_elf(e_machine=183, ei_class=2, ei_data=1):
+    """Minimal 64-byte ELF header (e_machine 183 = EM_AARCH64, 62 = EM_X86_64)."""
+    return struct.pack("<4sBB10xHH", b"\x7fELF", ei_class, ei_data, 2, e_machine) + b"\x00" * 44
+
+
+class LinuxArm64ProfileTests(unittest.TestCase):
+    """MP-ARM-C1 (#1508): explicit linux-arm64 profile, prepared toolchain attribution,
+    validated A0 CPU sets and scheduler-counter propagation, and pre-activation refusal."""
+
+    def test_profile_inventory_identity_gso_and_pre_activation_refusal(self):
+        profile = driver.PROFILES[driver.LINUX_ARM64]
+        self.assertEqual(profile["host"], ("Linux", "aarch64"))
+        self.assertEqual(profile["identity"], ("linux", "arm64"))
+        self.assertEqual(profile["cells"], driver.CELLS)
+        self.assertEqual(profile["rss_unit"], "kB")
+        self.assertTrue(profile["gso"])
+        self.assertFalse(profile["negotiated_multipath"])
+
+        for cell in driver.CELLS:
+            for controller in ("reno", "bbrv3"):
+                record = observation(cell, "unregistered", platform=driver.LINUX_ARM64, controller=controller)
+                driver.check_observation(record)
+                # GSO is required on every cell without disable override, including mixed and pressure.
+                flipped = copy.deepcopy(record)
+                flipped["server"]["gso_capable"] = not flipped["server"]["gso_capable"]
+                with self.subTest(gso_flip=cell, controller=controller), self.assertRaisesRegex(ValueError, "acceleration"):
+                    driver.check_observation(flipped)
+
+        # Public grants and negotiated multipath stay refused until Q2.
+        for cell in ("stream-gso-on", "mixed-bulk", "stateless-pressure"):
+            opted = observation(cell, "opted-in", platform=driver.LINUX_ARM64)
+            with self.subTest(opted_in=cell), self.assertRaisesRegex(ValueError, "public multipath"):
+                driver.check_observation(opted)
+
+        # C-014: pre-activation ARM64 unregistered records must reject multipath_negotiated=True
+        # on either server connections or client flows independently.
+        control_ok = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
+        driver.check_observation(control_ok)
+        bad_server_mp = copy.deepcopy(control_ok)
+        bad_server_mp["server"]["connections"][0]["multipath_negotiated"] = True
+        with self.assertRaisesRegex(ValueError, "server connections must record multipath_negotiated false"):
+            driver.check_observation(bad_server_mp)
+        bad_client_mp = copy.deepcopy(control_ok)
+        bad_client_mp["client"]["flows"][0]["multipath_negotiated"] = True
+        with self.assertRaisesRegex(ValueError, "client flows must record multipath_negotiated false"):
+            driver.check_observation(bad_client_mp)
+
+        # Wrong platform identity, RSS unit, or Linux campaign admission must fail.
+        for role in ("server", "client"):
+            bad = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
+            bad[role]["platform"] = identity(driver.LINUX)
+            with self.subTest(bad_identity=role), self.assertRaisesRegex(ValueError, "identity"):
+                driver.check_observation(bad)
+        bad_rss = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
+        bad_rss["server"]["peak_rss_end"]["unit"] = "bytes"
+        with self.assertRaisesRegex(ValueError, "RSS"):
+            driver.check_observation(bad_rss)
+        bad_alias = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
+        bad_alias["server"]["rss_kb_end"] += 1
+        with self.assertRaisesRegex(ValueError, "rss_kb_end"):
+            driver.check_observation(bad_alias)
+        with self.assertRaisesRegex(ValueError, "campaign inventory"):
+            driver.check_accounting([observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64, mode="campaign")])
+
+    def test_prerequisites_require_native_aarch64_non_linuxkit_and_taskset(self):
+        driver.check_prerequisites("Linux", "aarch64", lambda name: "/usr/bin/taskset",
+                                   driver.LINUX_ARM64, release="6.8.0-142-generic")
+        for system, machine, which, release, pattern in (
+            ("Linux", "x86_64", lambda _: "/usr/bin/taskset", "6.8.0-142-generic", "Linux aarch64"),
+            ("Darwin", "arm64", lambda _: "/usr/bin/taskset", "27.2.0", "Linux aarch64"),
+            ("Linux", "aarch64", lambda _: None, "6.8.0-142-generic", "taskset"),
+            ("Linux", "aarch64", lambda _: "/usr/bin/taskset", "7.0.14-linuxkit", "LinuxKit"),
+        ):
+            with self.subTest(system=system, machine=machine, release=release), self.assertRaisesRegex(RuntimeError, pattern):
+                driver.check_prerequisites(system, machine, which, driver.LINUX_ARM64, release=release)
+
+    def test_cpu_list_parsing_and_placement_validation(self):
+        self.assertEqual(driver.parse_cpu_list("0-3"), (0, 1, 2, 3))
+        self.assertEqual(driver.parse_cpu_list("0,2,4-5"), (0, 2, 4, 5))
+        for bad in ("", " ", "-1", "5-2", "1,1", "0-2,2", "a-b", "0-1-2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                driver.parse_cpu_list(bad)
+
+        available = tuple(range(12))
+        placement = driver.validate_linux_placement("0-3", "4-7", None, available)
+        self.assertEqual(placement["server_cpus"], "0-3")
+        self.assertEqual(placement["client_cpus"], "4-7")
+        self.assertEqual(placement["server_cpu_ids"], [0, 1, 2, 3])
+        self.assertEqual(placement["client_cpu_ids"], [4, 5, 6, 7])
+        self.assertEqual(placement["counter_cpus"], [0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(placement["available_cpus"], list(available))
+        self.assertIn("host", placement["host_core_attribution"].lower())
+
+        # Historical amd64 masks (8-11 / 12-15 / 24-31), overlapping roles, and uncovered counters fail.
+        for server, client, counters, pattern in (
+            ("8-11", "12-15", None, "available"),
+            ("0-3", "4-7", "8-15,24-31", "available"),
+            ("0-3", "3-6", None, "overlap"),
+            ("0-3", "4-7", "0-5", "cover"),
+            ("0-3", "4-7", "0-7,12", "available"),
+        ):
+            with self.subTest(server=server, client=client, counters=counters), self.assertRaisesRegex(ValueError, pattern):
+                driver.validate_linux_placement(server, client, counters, available)
+
+    def test_scheduler_counters_use_validated_cpu_set(self):
+        running = {cpu: (cpu + 1) * 100 for cpu in range(12)}
+        self.assertEqual(driver.schedstat_sum_ns(running, [0, 1, 2, 3]), 1000)
+        with self.assertRaisesRegex(ValueError, "missing from /proc/schedstat"):
+            driver.schedstat_sum_ns(running, [0, 12])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            # C-003: empty /proc or missing ksoftirqd/N must fail when require_all=True.
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                with self.assertRaisesRegex(ValueError, r"missing or unreadable.*\[0, 1, 2, 3\]"):
+                    driver.softirqd_ns([0, 1, 2, 3], require_all=True)
+
+            # Complete zero-tick counters for 0..3 are valid, and extraneous ksoftirqd/8 is ignored.
+            for pid, cpu, ticks in ((10, 0, 0), (11, 1, 0), (12, 2, 0), (13, 3, 0), (14, 8, 999)):
+                (proc / str(pid)).mkdir()
+                fields = ["S"] + ["0"] * 10 + [str(ticks), "0"]
+                (proc / str(pid) / "stat").write_text(f"{pid} (ksoftirqd/{cpu}) " + " ".join(fields) + "\n")
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                self.assertEqual(driver.softirqd_ns([0, 1, 2, 3], require_all=True), 0.0)
+
+            # Nonzero ticks on CPU 0 with complete coverage across 0..3.
+            fields = ["S"] + ["0"] * 10 + ["10", "0"]
+            (proc / "10" / "stat").write_text("10 (ksoftirqd/0) " + " ".join(fields) + "\n")
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                self.assertAlmostEqual(driver.softirqd_ns([0, 1, 2, 3], require_all=True), 10 * 1e9 / 100)
+
+            # Removing ksoftirqd/2 fails naming [2].
+            (proc / "12" / "stat").unlink()
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                with self.assertRaisesRegex(ValueError, r"missing or unreadable.*\[2\]"):
+                    driver.softirqd_ns([0, 1, 2, 3], require_all=True)
+
+    def test_prepared_toolchain_and_arm64_binary_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            goroot = root / "go1.27.4"
+            go_bin = goroot / "bin" / "go"
+            compiler = goroot / "pkg" / "tool" / "linux_arm64" / "compile"
+            poll = goroot / "src" / "internal" / "poll" / "fd_unix.go"
+            for path, content in ((go_bin, b"fake-go"), (compiler, b"fake-compile"), (poll, b"package poll\n")):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            pin = {
+                "goroot": str(goroot.resolve()),
+                "go_bin": str(go_bin.resolve()),
+                "go_bin_sha256": hashlib.sha256(b"fake-go").hexdigest(),
+                "compile_sha256": hashlib.sha256(b"fake-compile").hexdigest(),
+                "poll_fd_unix_sha256": hashlib.sha256(b"package poll\n").hexdigest(),
+            }
+            env_json = json.dumps({"GOVERSION": "go1.27.4", "GOROOT": str(goroot.resolve()), "GOOS": "linux", "GOARCH": "arm64"})
+            seen_env = {}
+
+            def fake_run(cmd, **kwargs):
+                seen_env.update(kwargs.get("env") or {})
+                return mock.Mock(stdout=env_json)
+
+            # C-005: conflicting ambient GOROOT/GOOS/GOARCH/GOFLAGS are cleared by _isolated_go_env.
+            ambient = {"GOROOT": "/wrong/root", "GOOS": "darwin", "GOARCH": "amd64", "GOFLAGS": "-mod=readonly"}
+            with mock.patch.dict(os.environ, ambient), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}):
+                info = driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+            self.assertEqual(seen_env.get("GOTOOLCHAIN"), "local")
+            self.assertEqual(seen_env.get("GOENV"), "off")
+            self.assertEqual(seen_env.get("GOWORK"), "off")
+            for forbidden in ("GOROOT", "GOOS", "GOARCH", "GOFLAGS"):
+                self.assertNotIn(forbidden, seen_env)
+            self.assertEqual(info["goversion"], "go1.27.4")
+            self.assertEqual(info["goroot"], str(goroot.resolve()))
+            self.assertEqual(info["go_bin"], str(go_bin.resolve()))
+            self.assertEqual(info["poll_fd_unix_sha256"], pin["poll_fd_unix_sha256"])
+
+            # C-004: alternate installation path and symlink-relocated A0 pin are refused BEFORE executing.
+            alt_go = root / "alt" / "bin" / "go"
+            alt_go.parent.mkdir(parents=True)
+            alt_go.write_bytes(b"fake-go")
+            with mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse before exec")), \
+                    self.assertRaisesRegex(ValueError, "refusing alternate installation"):
+                driver.prepared_toolchain_identity(alt_go, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            linked_root = root / "linked-go1.27.4"
+            linked_root.symlink_to(goroot.resolve())
+            linked_pin = dict(pin, goroot=str(linked_root), go_bin=str(linked_root / "bin" / "go"))
+            with mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": linked_pin}), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse relocated pin before exec")), \
+                    self.assertRaisesRegex(ValueError, "refusing alternate installation"):
+                driver.prepared_toolchain_identity(linked_root / "bin" / "go", driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # C-004: tampered bin/go, compile, or fd_unix.go digest fails BEFORE execution.
+            for field in ("go_bin_sha256", "compile_sha256", "poll_fd_unix_sha256"):
+                bad_pin = dict(pin, **{field: "0" * 64})
+                with self.subTest(bad_digest=field), \
+                        mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": bad_pin}), \
+                        mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse before exec")), \
+                        self.assertRaisesRegex(ValueError, "does not match A0"):
+                    driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # Unknown Go pin is refused.
+            with self.assertRaisesRegex(ValueError, "unsupported prepared Go pin"):
+                driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.0")
+
+            # Clean source checkout succeeds; dirty checkout or wrong commit is refused.
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("mockgen_tmp.go\n")
+            (repo / "go.mod").write_text("module github.com/GridCastIO/quicquic-go\n\ngo 1.27\n")
+            (repo / "fixture.go").write_text("package quic\n")
+            (repo / "fixture_test.go").write_text("package quic\n")
+            (repo / "cmd" / "udprelay").mkdir(parents=True)
+            (repo / "cmd" / "udprelay" / "main.go").write_text("package main\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            src_ident = driver.linux_source_identity(repo, head)
+            self.assertTrue(src_ident["clean"])
+            self.assertEqual(src_ident["commit"], head)
+            with self.assertRaisesRegex(ValueError, "not candidate"):
+                driver.linux_source_identity(repo, "0" * 40)
+            (repo / "fixture.go").write_text("package quic // dirty\n")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
+            # Even when hidden from git status via assume-unchanged, private-index snapshot catches it.
+            subprocess.run(["git", "update-index", "--assume-unchanged", "fixture.go"], cwd=repo, check=True)
+            self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True).stdout, "")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
+            subprocess.run(["git", "update-index", "--no-assume-unchanged", "fixture.go"], cwd=repo, check=True)
+            (repo / "fixture.go").write_text("package quic\n")
+
+            # C-002 / C-010 / C-015: candidate build binding verifies selected sources against
+            # the recorded tree (rejecting gitignored Go files on both test and build forms),
+            # rebuilds byte-identically, and stages the verified executable into stage_dir.
+            arm_bin = root / "ordinary.test"
+            arm_bin.write_bytes(fake_elf(183))
+            build_out = (
+                f"{arm_bin}: go1.27.4\n"
+                "\tpath\tgithub.com/GridCastIO/quicquic-go.test\n"
+                "\tmod\tgithub.com/GridCastIO/quicquic-go\t(devel)\n"
+                "\tbuild\t-tags=ordinarycost\n"
+                "\tbuild\tCGO_ENABLED=0\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+            )
+            relay_bin = root / "udprelay"
+            relay_bin.write_bytes(fake_elf(183))
+            relay_build_out = (
+                f"{relay_bin}: go1.27.4\n"
+                "\tpath\tgithub.com/GridCastIO/quicquic-go/cmd/udprelay\n"
+                "\tmod\tgithub.com/GridCastIO/quicquic-go\t(devel)\n"
+                "\tbuild\tCGO_ENABLED=0\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+                "\tbuild\tvcs=git\n"
+            )
+            real_run = subprocess.run
+            rebuilt_bytes = arm_bin.read_bytes()
+            include_ignored = [False]
+
+            def fake_bind_run(cmd, **kwargs):
+                if cmd[0] == "git":
+                    return real_run(cmd, **kwargs)
+                self.assertEqual(cmd[0], str(go_bin.resolve()), "must reuse verified absolute go_bin")
+                if cmd[1] == "list" and "-m" in cmd:
+                    return mock.Mock(stdout=f"github.com/GridCastIO/quicquic-go\t{repo.resolve()}\n")
+                if cmd[1] == "list" and "-json" in cmd:
+                    cwd_dir = Path(kwargs["cwd"]).resolve()
+                    is_relay = cwd_dir == (repo / "cmd" / "udprelay").resolve()
+                    go_files = ["main.go"] if is_relay else ["fixture.go"]
+                    if include_ignored[0]:
+                        go_files.append("mockgen_tmp.go")
+                    pkg_obj = {
+                        "Dir": str(cwd_dir),
+                        "Module": {"Main": True, "GoMod": str((repo / "go.mod").resolve())},
+                        "GoFiles": go_files,
+                        "TestGoFiles": [] if is_relay else ["fixture_test.go"],
+                    }
+                    return mock.Mock(stdout=json.dumps(pkg_obj) + "\n")
+                if cmd[1] in ("test", "build"):
+                    out_idx = cmd.index("-o") + 1
+                    Path(cmd[out_idx]).write_bytes(rebuilt_bytes)
+                    return mock.Mock(stdout="")
+                raise AssertionError(f"unexpected command {cmd}")
+
+            bin_record = {"path": str(arm_bin.resolve()), "sha256": hashlib.sha256(arm_bin.read_bytes()).hexdigest(),
+                          "build_info": build_out, "elf_machine": 183}
+            relay_record = {"path": str(relay_bin.resolve()), "sha256": hashlib.sha256(relay_bin.read_bytes()).hexdigest(),
+                            "build_info": relay_build_out, "elf_machine": 183}
+            stage_dir = root / "staged-bin"
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run):
+                bound = driver.bind_linux_arm64_binary(repo, head, bin_record, info, stage_dir=stage_dir)
+            self.assertEqual(bound["method"], driver.ARM64_BIND_METHOD)
+            self.assertEqual(bound["form"], "test")
+            self.assertEqual(bound["go_bin"], str(go_bin.resolve()))
+            self.assertEqual(bound["sha256"], bin_record["sha256"])
+            self.assertEqual((stage_dir / arm_bin.name).read_bytes(), arm_bin.read_bytes())
+
+            # Git-ignored source compiled into either test or build form is refused even when git status is clean.
+            (repo / "mockgen_tmp.go").write_text("package quic\n")
+            (repo / "cmd" / "udprelay" / "mockgen_tmp.go").write_text("package main\n")
+            self.assertEqual(driver.linux_source_identity(repo, head)["clean"], True)
+            include_ignored[0] = True
+            for form_name, rec in (("test", bin_record), ("build", relay_record)):
+                with self.subTest(ignored_form=form_name), \
+                        mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run), \
+                        self.assertRaisesRegex(ValueError, "recorded tree omits"):
+                    driver.bind_linux_arm64_binary(repo, head, rec, info)
+            include_ignored[0] = False
+            (repo / "mockgen_tmp.go").unlink()
+            (repo / "cmd" / "udprelay" / "mockgen_tmp.go").unlink()
+
+            rebuilt_bytes = fake_elf(183) + b"different-revision"
+            bad_stage = root / "bad-staged-bin"
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run), \
+                    self.assertRaisesRegex(ValueError, "does not match a clean candidate rebuild"):
+                driver.bind_linux_arm64_binary(repo, head, bin_record, info, stage_dir=bad_stage)
+            self.assertFalse((bad_stage / arm_bin.name).exists(), "failed rebuild must not leave staged binary")
+
+            # C-009 / C-017: venue applicability distinguishes bound, guest-only-unbound-host, and
+            # drift across host config digests AND live A0 guest package versions (python3, git, etc.).
+            host_ok = {
+                "lima_yaml_sha256": driver.A0_VENUE_IDENTITY["lima_yaml_sha256"],
+                "cloud_config_yaml_sha256": driver.A0_VENUE_IDENTITY["cloud_config_yaml_sha256"],
+            }
+            fake_os_release = 'PRETTY_NAME="Ubuntu 24.04.4 LTS"\nVERSION_ID="24.04"\n'
+            fake_build_info = "build_name: server\nserial: 20260814\n"
+
+            orig_exists, orig_read = Path.exists, Path.read_text
+            with mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"), \
+                    mock.patch.object(driver.platform, "machine", return_value="aarch64"), \
+                    mock.patch.object(driver, "linux_kernel_package", return_value="installed 6.8.0-142.142"), \
+                    mock.patch.object(driver, "linux_package_versions", return_value=dict(driver.A0_VENUE_PACKAGES)), \
+                    mock.patch.object(Path, "exists", lambda p: True if str(p) in ("/etc/os-release", "/etc/cloud/build.info") else orig_exists(p)), \
+                    mock.patch.object(Path, "read_text", lambda p, *a, **kw: fake_os_release if str(p) == "/etc/os-release" else (fake_build_info if str(p) == "/etc/cloud/build.info" else orig_read(p, *a, **kw))):
+                v_unbound = driver.linux_venue_identity(available_cpus=tuple(range(12)))
+                self.assertEqual(v_unbound["a0_applicability"], "guest-only-unbound-host")
+                self.assertTrue(v_unbound["a0_guest_match"])
+                self.assertFalse(v_unbound["a0_host_match"])
+
+                v_bound = driver.linux_venue_identity(available_cpus=tuple(range(12)), host_venue=host_ok)
+                self.assertEqual(v_bound["a0_applicability"], "bound")
+                self.assertTrue(v_bound["a0_guest_match"])
+                self.assertTrue(v_bound["a0_host_match"])
+                self.assertEqual(v_bound["a0_drift"], [])
+                self.assertEqual(v_bound["packages"], driver.A0_VENUE_PACKAGES)
+
+                v_drift = driver.linux_venue_identity(available_cpus=tuple(range(12)),
+                                                      host_venue=dict(host_ok, lima_yaml_sha256="0" * 64))
+                self.assertEqual(v_drift["a0_applicability"], "drift")
+                self.assertTrue(any("lima_yaml_sha256" in d for d in v_drift["a0_drift"]))
+
+                for drifted_pkg in ("python3", "git"):
+                    drifted = dict(driver.A0_VENUE_PACKAGES, **{drifted_pkg: "installed 9.9.9-drifted"})
+                    with self.subTest(drifted_pkg=drifted_pkg), \
+                            mock.patch.object(driver, "linux_package_versions", return_value=drifted):
+                        v_pkg_drift = driver.linux_venue_identity(available_cpus=tuple(range(12)), host_venue=host_ok)
+                    self.assertEqual(v_pkg_drift["a0_applicability"], "drift")
+                    self.assertFalse(v_pkg_drift["a0_guest_match"])
+                    self.assertTrue(any(f"package {drifted_pkg}" in d for d in v_pkg_drift["a0_drift"]))
+
+            # Wrong GOVERSION (e.g. /usr/local/go go1.27.0) or wrong GOARCH fails.
+            for bad_env, pattern in (
+                ({"GOVERSION": "go1.27.0", "GOROOT": str(goroot.resolve()), "GOOS": "linux", "GOARCH": "arm64"}, "go1.27.4"),
+                ({"GOVERSION": "go1.27.4", "GOROOT": str(goroot.resolve()), "GOOS": "linux", "GOARCH": "amd64"}, "linux/arm64"),
+                ({"GOVERSION": "go1.27.4", "GOROOT": str(root / "other"), "GOOS": "linux", "GOARCH": "arm64"}, "GOROOT"),
+            ):
+                with self.subTest(bad_env=bad_env), \
+                        mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}), \
+                        mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(bad_env))), \
+                        self.assertRaisesRegex(ValueError, pattern):
+                    driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # Binary ELF + go version -m checks on linux-arm64.
+            amd_bin = root / "ordinary-amd64.test"
+            amd_bin.write_bytes(fake_elf(62))
+            with mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=build_out)):
+                ident = driver.binary_identity(arm_bin, go_bin=go_bin, platform_profile=driver.LINUX_ARM64, expected_version="go1.27.4")
+            self.assertEqual(ident["elf_machine"], 183)
+            with mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=build_out)), \
+                    self.assertRaisesRegex(ValueError, "ELF64 little-endian"):
+                driver.binary_identity(amd_bin, go_bin=go_bin, platform_profile=driver.LINUX_ARM64, expected_version="go1.27.4")
+            bad_arch = build_out.replace("GOARCH=arm64", "GOARCH=amd64")
+            with mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=bad_arch)), \
+                    self.assertRaisesRegex(ValueError, "linux/arm64"):
+                driver.binary_identity(arm_bin, go_bin=go_bin, platform_profile=driver.LINUX_ARM64, expected_version="go1.27.4")
+
+    def test_linux_arm64_ordinary_launch_seam_propagates_cpus_counters_and_refuses_opted_in(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "fixture.test"
+            binary.write_bytes(fake_elf(183))
+            launched_commands, launched_envs, seen_softirq = [], [], []
+
+            class Process:
+                returncode = 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            real_popen = subprocess.Popen
+
+            def launch(command, env=None, stdout=None, **kwargs):
+                if env is None or "ORDINARY_COST_SPEC" not in env:
+                    return real_popen(command, env=env, stdout=stdout, **kwargs)
+                launched_commands.append(command)
+                launched_envs.append(env)
+                spec = json.loads(env["ORDINARY_COST_SPEC"])
+                stdout.write("--- PASS: TestOrdinaryCostRole (0.01s)\n")
+                record = observation(spec["cell"], spec["profile"], platform=driver.LINUX_ARM64, controller=spec["controller"])
+                Path(spec["output"]).write_text(json.dumps(record[spec["role"]]))
+                return Process()
+
+            def softirq_spy(counter_cpus=driver.FIXTURE_CPUS, require_all=False):
+                self.assertTrue(require_all, "linux-arm64 must require complete per-CPU softirq counters")
+                seen_softirq.append(list(counter_cpus))
+                return 0.0
+
+            sched_calls = [0]
+
+            def high_schedstat():
+                sched_calls[0] += 1
+                # Above-threshold guest CPU delta (20s across CPUs 0..7) to verify C-006.
+                base = 0 if sched_calls[0] % 2 == 1 else 20 * 10**9
+                return {cpu: base if cpu == 0 else 0 for cpu in range(12)}
+
+            def invoke(output, *extra):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
+                    stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
+                    stack.enter_context(mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"))
+                    stack.enter_context(mock.patch.object(driver.platform, "platform", return_value="Linux-6.8.0-142-generic-aarch64"))
+                    stack.enter_context(mock.patch.object(driver.shutil, "which", return_value="/usr/bin/taskset"))
+                    stack.enter_context(mock.patch.object(driver, "available_linux_cpus", return_value=tuple(range(12))))
+                    stack.enter_context(mock.patch.object(driver, "wait_quiet", side_effect=AssertionError("historical quiet wait must not run on linux-arm64")))
+                    stack.enter_context(mock.patch.object(driver, "schedstat_running_ns", side_effect=high_schedstat))
+                    stack.enter_context(mock.patch.object(driver, "softirqd_ns", side_effect=softirq_spy))
+                    stack.enter_context(mock.patch.object(driver, "prepared_toolchain_identity", return_value={
+                        "go_bin": "/prepared/go1.27.4/bin/go", "goroot": "/prepared/go1.27.4",
+                        "goversion": "go1.27.4", "goos": "linux", "goarch": "arm64", "gotoolchain": "local",
+                        "go_bin_sha256": "1" * 64, "compile_sha256": "2" * 64, "poll_fd_unix_sha256": "3" * 64,
+                    }))
+                    stack.enter_context(mock.patch.object(driver, "linux_venue_identity", return_value={
+                        "uname": "Linux lima-infra-garm-warm-linux-arm64 6.8.0-142-generic aarch64",
+                        "kernel_release": "6.8.0-142-generic", "os_pretty_name": "Ubuntu 24.04.4 LTS",
+                        "available_cpus": list(range(12)), "a0_applicability": "guest-only-unbound-host",
+                    }))
+                    stack.enter_context(mock.patch.object(driver, "linux_source_identity", return_value={
+                        "commit": "a" * 40, "tree": "b" * 40, "clean": True,
+                    }))
+                    stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
+                        "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.27.4\n", "elf_machine": 183,
+                    }))
+                    staged_paths = []
+
+                    def fake_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                        if stage_dir is not None:
+                            Path(stage_dir).mkdir(parents=True, exist_ok=True)
+                            dest = Path(stage_dir) / Path(b["path"]).name
+                            dest.write_bytes(Path(b["path"]).read_bytes())
+                            staged_paths.append(str(dest))
+                        return {
+                            "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                            "form": "test", "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                            "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
+                        }
+
+                    stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", side_effect=fake_stage_bind))
+                    stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
+                    stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=launch))
+                    stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    return driver.main([
+                        "--platform-profile", driver.LINUX_ARM64, "--candidate", "a" * 40, "--binary", str(binary),
+                        "--output", str(output), "--remaining-instances", "2", "--remaining-host-seconds", "300",
+                        "--timeout-seconds", "135", *extra,
+                    ])
+
+            out1 = root / "out1"
+            code = invoke(out1, "--smoke-cell", "stream-gso-on", "--controller", "bbrv3")
+            self.assertEqual(code, 0)
+            summary = json.loads((out1 / "summary.json").read_text())
+            self.assertTrue(summary["passed"])
+            self.assertFalse(summary["judged"])
+            self.assertEqual(summary["observations"], 1, "only unregistered arm runs before Q2")
+            self.assertIn("opted-in", summary["not_run"])
+            rec1 = json.loads((out1 / "smoke.jsonl").read_text().splitlines()[0])
+            self.assertGreater(rec1["foreign_cpu_s"], 10.0)
+            self.assertNotIn("contaminated", rec1, "C-006: amd64 contamination threshold must not apply to linux-arm64")
+            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            for cmd in launched_commands:
+                self.assertNotEqual(cmd[3], str(binary), "must launch verified run-owned staged binary, not caller path")
+                self.assertTrue(cmd[3].endswith(f"/{binary.name}"))
+                self.assertFalse(Path(cmd[3]).exists(), "run-owned staged binary directory cleaned up after join")
+            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
+            self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]])
+            ident = json.loads((out1 / "identity.json").read_text())
+            self.assertEqual(ident["server_cpus"], "0-3")
+            self.assertEqual(ident["client_cpus"], "4-7")
+            self.assertEqual(ident["counter_cpus"], [0, 1, 2, 3, 4, 5, 6, 7])
+            self.assertIn("toolchain", ident)
+            self.assertIn("venue", ident)
+            self.assertIn("source", ident)
+            self.assertEqual(ident["binary"]["binding"]["method"], driver.ARM64_BIND_METHOD)
+            self.assertIn("host_core_attribution", ident["cpu_placement"])
+
+            # Custom valid CPU sets and alternate prepared pin (go1.26.11) propagate cleanly.
+            launched_commands.clear()
+            launched_envs.clear()
+            seen_softirq.clear()
+            out2 = root / "out2"
+            code = invoke(out2, "--smoke-cell", "mixed-bulk", "--server-cpus", "0-1", "--client-cpus", "2-3")
+            self.assertEqual(code, 0)
+            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-1"], ["taskset", "-c", "2-3"]])
+            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["2", "2"])
+            self.assertEqual(seen_softirq, [[0, 1, 2, 3], [0, 1, 2, 3]])
+
+            # Partial launch failure on linux-arm64 kills and reaps the launched server and keeps the charge.
+            partial_procs = []
+
+            class PartialProc:
+                returncode = None
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+                def kill(self):
+                    self.returncode = -9
+
+            def partial_launch(command, env=None, stdout=None, **kwargs):
+                if env is None or "ORDINARY_COST_SPEC" not in env:
+                    return real_popen(command, env=env, stdout=stdout, **kwargs)
+                if partial_procs:
+                    raise OSError("client launch failed")
+                proc = PartialProc()
+                partial_procs.append(proc)
+                return proc
+
+            out_partial = root / "out-partial"
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
+                stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
+                stack.enter_context(mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"))
+                stack.enter_context(mock.patch.object(driver.platform, "platform", return_value="Linux-6.8.0-142-generic-aarch64"))
+                stack.enter_context(mock.patch.object(driver.shutil, "which", return_value="/usr/bin/taskset"))
+                stack.enter_context(mock.patch.object(driver, "available_linux_cpus", return_value=tuple(range(12))))
+                stack.enter_context(mock.patch.object(driver, "schedstat_running_ns", return_value=dict.fromkeys(range(12), 0)))
+                stack.enter_context(mock.patch.object(driver, "softirqd_ns", return_value=0.0))
+                stack.enter_context(mock.patch.object(driver, "prepared_toolchain_identity", return_value={
+                    "go_bin": "/prepared/go1.26.11/bin/go", "goroot": "/prepared/go1.26.11",
+                    "goversion": "go1.26.11", "goos": "linux", "goarch": "arm64", "gotoolchain": "local",
+                    "go_bin_sha256": "1" * 64, "compile_sha256": "2" * 64, "poll_fd_unix_sha256": "3" * 64,
+                }))
+                stack.enter_context(mock.patch.object(driver, "linux_venue_identity", return_value={
+                    "uname": "Linux lima-infra-garm-warm-linux-arm64 6.8.0-142-generic aarch64",
+                    "kernel_release": "6.8.0-142-generic", "available_cpus": list(range(12)),
+                }))
+                stack.enter_context(mock.patch.object(driver, "linux_source_identity", return_value={
+                    "commit": "a" * 40, "tree": "b" * 40, "clean": True,
+                }))
+                stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
+                    "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.26.11\n", "elf_machine": 183,
+                }))
+                stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", return_value={
+                    "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                    "form": "test", "toolchain": "go1.26.11", "go_bin": "/prepared/go1.26.11/bin/go",
+                    "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
+                }))
+                stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=partial_launch))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                code = driver.main([
+                    "--platform-profile", driver.LINUX_ARM64, "--go-version", "go1.26.11",
+                    "--candidate", "a" * 40, "--binary", str(binary), "--output", str(out_partial),
+                    "--remaining-instances", "2", "--remaining-host-seconds", "300",
+                    "--timeout-seconds", "135", "--smoke-cell", "stream-gso-on",
+                ])
+            self.assertEqual(code, 1)
+            self.assertEqual(len(partial_procs), 1)
+            self.assertEqual(partial_procs[0].returncode, -9, "first child killed and reaped on partial launch")
+            partial_summary = json.loads((out_partial / "summary.json").read_text())
+            self.assertEqual(partial_summary["instances_charged"], 1)
+            self.assertEqual(partial_summary["attempts"][0]["status"], "failed")
+            self.assertEqual(json.loads((out_partial / "identity.json").read_text())["go"], "go1.26.11")
+
+            # Out-of-range CPU sets, campaign mode, lifecycle mode, and powermetrics fail before output/launch.
+            for extra, pattern in (
+                (("--smoke-cell", "stream-gso-on", "--server-cpus", "8-11", "--client-cpus", "12-15"), "available"),
+                ((), "smoke or diagnostic"),
+                (("--lifecycle-memory", "--retired-lifecycle", "closed"), "public multipath"),
+                (("--smoke-cell", "stream-gso-on", "--host-sampler", "powermetrics"), "host-sampler"),
+            ):
+                bad_out = root / f"bad-{abs(hash(extra))}"
+                stderr = io.StringIO()
+                with self.subTest(extra=extra), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises((SystemExit, ValueError)) as raised:
+                        invoke(bad_out, *extra)
+                    detail = stderr.getvalue() if isinstance(raised.exception, SystemExit) else str(raised.exception)
+                    self.assertRegex(detail, pattern)
+                self.assertFalse(bad_out.exists(), "refused before creating output or launching roles")
+
+            # linux-amd64 keeps historical fixed CPU placement and refuses linux-arm64-only CPU override flags.
+            amd64_out = root / "bad-amd64-cpus"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                driver.main([
+                    "--platform-profile", driver.LINUX, "--candidate", "a" * 40, "--binary", str(binary),
+                    "--output", str(amd64_out), "--remaining-instances", "2", "--remaining-host-seconds", "300",
+                    "--timeout-seconds", "135", "--smoke-cell", "stream-gso-on", "--server-cpus", "0-3",
+                ])
+            self.assertIn("linux-arm64", stderr.getvalue())
+            self.assertFalse(amd64_out.exists())
+
+    def test_linux_arm64_lifecycle_refusal_and_cpu_propagation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            record = {}
+            with self.assertRaisesRegex(ValueError, "public multipath"):
+                driver.run_lifecycle(str(root / "bin"), root / "life", "reno", "closed", 40, record,
+                                     platform_profile=driver.LINUX_ARM64)
+            self.assertFalse((root / "life").exists(), "refused before launching anything")
+
+            # Custom validated placement propagates to taskset -c at the lifecycle launch seam.
+            commands = []
+
+            class Process:
+                returncode = 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    self.returncode = -9
+
+            def launch(command, env=None, stdout=None, **kwargs):
+                commands.append(command)
+                spec = json.loads(env["ORDINARY_COST_LIFECYCLE_SPEC"])
+                stdout.write("--- PASS: TestOrdinaryCostLifecycleRole (0.01s)\n")
+                rec = lifecycle_record(spec["controller"], spec["retired_lifecycle"], platform=driver.LINUX)
+                Path(spec["output"]).write_text(json.dumps(rec[spec["role"]]))
+                return Process()
+
+            placement = driver.validate_linux_placement("0-3", "4-7", None, tuple(range(12)))
+            with mock.patch.object(driver.subprocess, "Popen", side_effect=launch):
+                driver.run_lifecycle(str(root / "bin"), root / "life-ok", "reno", "closed", 40, {},
+                                     platform_profile=driver.LINUX, placement=placement)
+            self.assertEqual([cmd[:3] for cmd in commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
 
 
 if __name__ == "__main__":
