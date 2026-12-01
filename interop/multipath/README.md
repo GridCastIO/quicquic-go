@@ -212,10 +212,11 @@ Run accounting regressions with the discovery command above. Full execution need
 python3 interop/multipath/native_qualification.py --candidate "$(git rev-parse HEAD)" --output /path/to/new/results
 ```
 
-On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata/private-endpoint smoke, public refusal, and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run on each prepared A0 pin (`go1.26.11`, `go1.27.4`) with `GOTOOLCHAIN=local`, failing immediately on any test failure or `SKIP` so every required case must pass on both pins:
+On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata/private-endpoint smoke, public refusal, and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run on each prepared A0 pin (`go1.26.11`, `go1.27.4`) after unsetting `GOROOT`, verifying `go env` and all three A0 per-pin SHA-256 digests under `GOTOOLCHAIN=local`, and failing immediately on any test failure, `SKIP`, or missing/duplicate `PASS` so every required case must pass exactly once per invocation on both pins:
 
 ```bash
 set -euo pipefail
+unset GOROOT
 PREFIX=/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains
 SMOKE_REQUIRED=(
   TestReadECNFlagsIPv4 TestReadECNFlagsIPv6 TestReadECNFlagsDualStack
@@ -241,7 +242,7 @@ RACE_REQUIRED=(
   TestE07WriterOOBScratch TestE17SharedOOBNativeRetries
 )
 run_required() (
-  local -n required_tests=$1
+  local required_ref="${1}[@]"
   shift
   local log
   log="$(mktemp)"
@@ -251,20 +252,65 @@ run_required() (
     echo "ERROR: skipped test observed" >&2
     return 1
   fi
-  local name
-  for name in "${required_tests[@]}"; do
-    if ! grep -Eq "^--- PASS: ${name} \\(" "$log"; then
-      echo "ERROR: missing required PASS for ${name}" >&2
+  local name count rc
+  for name in "${!required_ref}"; do
+    count=0
+    rc=0
+    count="$(grep -Ec "^--- PASS: ${name} \\(" "$log")" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+      echo "ERROR: grep failed checking ${name} (exit ${rc})" >&2
+      return 1
+    fi
+    if [ "$count" -ne 1 ]; then
+      echo "ERROR: expected exactly 1 PASS for ${name}, observed ${count}" >&2
       return 1
     fi
   done
 )
-for ver in go1.26.11 go1.27.4; do
-  run_required SMOKE_REQUIRED env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
+verify_a0_pin() {
+  local ver="$1" bin_sha="$2" compile_sha="$3" poll_sha="$4"
+  local goroot="${PREFIX}/${ver}"
+  local gobin="${goroot}/bin/go"
+  if [ -L "$goroot" ] || [ ! -x "$gobin" ]; then
+    echo "ERROR: invalid A0 pin ${goroot}" >&2
+    return 1
+  fi
+  printf '%s  %s\n%s  %s\n%s  %s\n' \
+    "$bin_sha"     "${goroot}/bin/go" \
+    "$compile_sha" "${goroot}/pkg/tool/linux_arm64/compile" \
+    "$poll_sha"    "${goroot}/src/internal/poll/fd_unix.go" | sha256sum -c -
+  local kv key want got
+  for kv in \
+    "GOVERSION=${ver}" \
+    "GOROOT=${goroot}" \
+    "GOOS=linux" \
+    "GOARCH=arm64" \
+    "GOTOOLCHAIN=local"; do
+    key="${kv%%=*}"
+    want="${kv#*=}"
+    got="$(env -u GOROOT GOTOOLCHAIN=local "$gobin" env "$key")"
+    if [ "$got" != "$want" ]; then
+      echo "ERROR: ${ver} go env ${key}: got '${got}', expected '${want}'" >&2
+      return 1
+    fi
+  done
+}
+run_pin() {
+  local ver="$1" bin_sha="$2" compile_sha="$3" poll_sha="$4"
+  verify_a0_pin "$ver" "$bin_sha" "$compile_sha" "$poll_sha"
+  run_required SMOKE_REQUIRED env -u GOROOT GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
     '^(TestReadECNFlags(IPv4|IPv6|DualStack)|TestSendPacketsWithECNOn(IPv4|IPv6)|TestSysConnPacketInfo(IPv4|IPv6|DualStack)|TestSysConnSend(GSO|ShortSegmentLimit)|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback)|TestNativeEndpointUDP|TestNativeRouteLoopback|TestMultipathPlatform.*|TestMultipathPublicRefusal)$' .
-  run_required RACE_REQUIRED env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -v -run \
+  run_required RACE_REQUIRED env -u GOROOT GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -v -run \
     '^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*|TestNativeNaturalTurnGroupsRealEmission|TestNativeFrozenGroupSharedRefusalAndExpiry|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRNative.*|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$' .
-done
+}
+run_pin go1.26.11 \
+  2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb \
+  fcd8ab38428db95acaa3e732570798c354ccbf8521394396acc29549c3e69d68 \
+  689fb78bb32b8e810fa1dd2ded475a79574f24a8f40260af2d4a3273392bc2cc
+run_pin go1.27.4 \
+  59c65090beeda377c09007eb8fae1c6aadf0a7b551e65ee13d461092d29e8005 \
+  4070e0e743ba23672219a3687a1f9bfb489fa5c95bfb6584b4f33932339f92ef \
+  675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162
 ```
 
 Public Linux ARM64 multipath admission stays closed until Q2.
