@@ -40,7 +40,7 @@ func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 		}
 	}
 	if s.finished {
-		if highestOffset > s.queue.ReadPos() {
+		if len(f.Data) > 0 && highestOffset > s.queue.ReadPos() {
 			// reject crypto data received after this stream was already finished
 			return &qerr.TransportError{
 				ErrorCode:    qerr.ProtocolViolation,

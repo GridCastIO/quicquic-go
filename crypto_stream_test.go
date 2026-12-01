@@ -115,8 +115,10 @@ func TestCryptoStreamReceiveDataAfterFinish(t *testing.T) {
 	str := newCryptoStream()
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
 	require.Equal(t, []byte("foobar"), str.GetCryptoData())
-	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Offset: 16*1024 + 1}))
+	emptyFrame := &wire.CryptoFrame{Offset: 16*1024 + 1}
+	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
 	require.NoError(t, str.Finish())
+	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
 	// receiving a retransmission is ok
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("bar"), Offset: 3}))
 	// but receiving new data is not
