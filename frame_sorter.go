@@ -84,6 +84,10 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 	if len(s.gaps) == 0 {
 		return errDuplicateStreamData
 	}
+	lastChunk := s.gaps[len(s.gaps)-1]
+	if offset >= lastChunk[len(lastChunk)-1].End {
+		return errDuplicateStreamData
+	}
 
 	start := offset
 	end := offset + protocol.ByteCount(len(data))
@@ -284,8 +288,11 @@ func (s *frameSorter) rebalance(c int) {
 		return
 	}
 	if len(s.gaps[c]) == 0 {
-		// The next chunk moves to c. It is never empty, since the last chunk holds the last gap.
+		// The next chunk moves to c. If c was the last chunk, the earlier chunks keep their existing neighbors.
 		s.gaps = slices.Delete(s.gaps, c, c+1)
+		if c == len(s.gaps) {
+			return
+		}
 	}
 	// Merge chunk c with its neighbors, if they hold at most maxGapChunkLen/2 gaps together.
 	// Merging only at half capacity, and not whenever two chunks fit into one,
