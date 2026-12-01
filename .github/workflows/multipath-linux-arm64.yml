@@ -29,13 +29,22 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go }}
           check-latest: false
-      - name: Verify native Linux ARM64 runner and Go toolchain
+      - name: Verify exact source, native Linux ARM64 runner, and Go toolchain
+        env:
+          EXPECTED_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          LOG_DIR="$RUNNER_TEMP/linux-arm64-multipath"
+          mkdir -p "$LOG_DIR"
+          git rev-parse HEAD 'HEAD^{tree}' | tee "$LOG_DIR/source.txt"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
           uname -a
           go version
           test "$(uname -m)" = aarch64
@@ -133,13 +142,18 @@ jobs:
               r"|TestPacketCeilingRefusesNativeMultipathIO|TestGSOError)$"
           )
           X5A_REQUIRED = {
-              "TestMultipathSupportedCombinations", "TestMultipathBBRPublicTransferAndJoin",
-              "TestMultipathAggregateTransferAndJoin", "TestMultipathMigrateAndDetach",
-              "TestMultipathSharedTransportSurvivorDelivery", "TestMultipathOrdinaryPeerFallback",
-              "TestMultipathSupportMatchesEvidence", "TestMultipathExplicitGrantLifecycle",
-              "TestMultipathAddrOwnedLifecycle", "TestMultipathPlatformAdmission",
-              "TestMultipathPlatformMatchesExpectation",
-              "TestPacketCeilingRefusesNativeMultipathIO", "TestGSOError",
+              "TestMultipathExplicitGrantLifecycle", "TestMultipathAddrOwnedLifecycle",
+              "TestMultipathCallerOwnedCloseReachesPeer", "TestMultipathCallerSocketRefusal",
+              "TestMultipathUnsupportedCombinations", "TestPacketCeilingRefusesNativeMultipathIO",
+              "TestPathPolicyLocalResultsDoNotCountTowardSuspicion", "TestGSOError",
+              "TestMultipathPlatformAdmission", "TestMultipathPlatformMatchesExpectation",
+              "TestMultipathConfigSelection", "TestMultipathSelectionPublicPolicyBoundary",
+              "TestMultipathSupportedCombinations", "TestMultipathAggregateRejectsChangedController",
+              "TestMultipathServerSelectedConfig", "TestMultipathOrdinaryPeerFallback",
+              "TestMultipathMigrateAndDetach", "TestMultipathSharedTransportSurvivorDelivery",
+              "TestMultipathOpenSnapshotsAndAbandon", "TestPathDetachAuthority",
+              "TestMultipathBBRPublicTransferAndJoin", "TestMultipathAggregateTransferAndJoin",
+              "TestMultipathSupportMatchesEvidence",
           }
 
           X5B_RE = r"^TestMultipathHTTP3"
@@ -207,8 +221,7 @@ jobs:
                           raise SystemExit(f"{label}: package reported fail")
                       continue
                   if "/" in test:
-                      root = test.split("/", 1)[0]
-                      if action == "skip" and root not in allowed_skips:
+                      if action == "skip":
                           sub_skips.append(test)
                       elif action == "fail":
                           sub_fails.append(test)
