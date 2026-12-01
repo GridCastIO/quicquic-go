@@ -17,8 +17,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from native_darwin import (GO_LIST_FILE_FIELDS, Profile, build_env, check_build_sources, selected_sources, source_identity,
-                           tree_paths)
+from native_darwin import (GO_LIST_FILE_FIELDS, Profile, build_env, check_build_sources,
+                           read_only_source_identity as source_identity, selected_sources, tree_paths)
 
 METHOD = "rebuild-from-candidate/v1"
 # The go command's output depends on which flags were given, not only on the settings it

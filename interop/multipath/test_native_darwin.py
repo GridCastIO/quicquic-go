@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location("native_darwin", Path(__file__).with_name("native_darwin.py"))
@@ -473,6 +474,73 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(clean["head_tree"], dirty["head_tree"])
         self.assertNotEqual(dirty["head_tree"], dirty["tree"], "the untracked file is part of the built tree")
         self.assertEqual("?? b.go", runner.capture("git", "status", "--porcelain", cwd=source), "the real index is untouched")
+
+    def test_read_only_source_identity_leaves_object_store_untouched(self):
+        def object_files(repo_path):
+            raw = runner.capture("git", "rev-parse", "--git-path", "objects", cwd=repo_path)
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        source = root / "repo:with:colon"
+        source.mkdir()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid")
+        runner.capture(*git, "init", "-q", cwd=source)
+        (source / "a.go").write_text("package a\n")
+        runner.capture(*git, "add", "a.go", cwd=source)
+        runner.capture(*git, "commit", "-q", "-m", "a", cwd=source)
+        baseline_objects = object_files(source)
+
+        clean = runner.read_only_source_identity(source)
+        self.assertTrue(clean["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+
+        # Modified tracked file, untracked file, and assume-unchanged edit all report dirty with zero object growth.
+        (source / "a.go").write_text("package a // modified\n")
+        (source / "u.go").write_text("package a // untracked\n")
+        dirty = runner.read_only_source_identity(source)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+        (source / "u.go").unlink()
+
+        runner.capture("git", "update-index", "--assume-unchanged", "a.go", cwd=source)
+        self.assertEqual("", runner.capture("git", "status", "--porcelain", cwd=source))
+        hidden_dirty = runner.read_only_source_identity(source)
+        self.assertFalse(hidden_dirty["clean"])
+        self.assertEqual(object_files(source), baseline_objects)
+        runner.capture("git", "update-index", "--no-assume-unchanged", "a.go", cwd=source)
+        (source / "a.go").write_text("package a\n")
+
+        # Linked worktree: dirty inspection leaves the shared object store untouched.
+        worktree = root / "linked-wt"
+        runner.capture(*git, "worktree", "add", "-q", "--detach", str(worktree), "HEAD", cwd=source)
+        wt_baseline = object_files(worktree)
+        (worktree / "a.go").write_text("package a // wt dirty\n")
+        (worktree / "wt_untracked.go").write_text("package a\n")
+        wt_dirty = runner.read_only_source_identity(worktree)
+        self.assertFalse(wt_dirty["clean"])
+        self.assertEqual(object_files(worktree), wt_baseline)
+        self.assertEqual(object_files(source), wt_baseline)
+
+        # Existing GIT_ALTERNATE_OBJECT_DIRECTORIES is preserved when objects live only in that alternate.
+        alt_store = root / "alt-objects"
+        real_objects = source / ".git" / "objects"
+        real_objects.rename(alt_store)
+        real_objects.mkdir()
+        alt_baseline = sorted(str(p.relative_to(alt_store)) for p in alt_store.rglob("*") if p.is_file())
+        with mock.patch.dict(os.environ, {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alt_store)}):
+            alt_clean = runner.read_only_source_identity(source)
+            self.assertTrue(alt_clean["clean"])
+            (source / "a.go").write_text("package a // alt dirty\n")
+            alt_dirty = runner.read_only_source_identity(source)
+            self.assertFalse(alt_dirty["clean"])
+        self.assertEqual(object_files(source), [])
+        self.assertEqual(sorted(str(p.relative_to(alt_store)) for p in alt_store.rglob("*") if p.is_file()), alt_baseline)
 
 
 class BuildSourceTests(unittest.TestCase):

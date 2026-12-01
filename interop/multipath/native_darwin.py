@@ -437,16 +437,48 @@ def native_identity():
     }
 
 
-def source_identity(source):
+def _format_git_alternate(path):
+    """Format one directory path for GIT_ALTERNATE_OBJECT_DIRECTORIES per git(1) rules."""
+    text = str(path)
+    if any(ch in text for ch in (os.pathsep, '"', "\\")):
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def source_identity(source, *, isolate_objects=False):
     """The tree is the working tree that was built, tracked and untracked files not
-    ignored, written through a private index; clean means it equals HEAD's tree."""
+    ignored, written through a private index; clean means it equals HEAD's tree.
+    When isolate_objects is True, git writes objects into an ephemeral temporary
+    object directory with the repository's object store (and any pre-existing
+    alternates) configured as read-only alternates."""
     head_tree = capture("git", "rev-parse", "HEAD^{tree}", cwd=source)
     with tempfile.TemporaryDirectory() as directory:
         env = os.environ | {"GIT_INDEX_FILE": str(Path(directory) / "index")}
+        if isolate_objects:
+            raw_objects = capture("git", "rev-parse", "--git-path", "objects", env=os.environ, cwd=source)
+            objects_dir = Path(raw_objects)
+            if not objects_dir.is_absolute():
+                objects_dir = Path(source) / objects_dir
+            objects_dir = objects_dir.resolve()
+            temp_objects = Path(directory) / "objects"
+            temp_objects.mkdir()
+            alt_entry = _format_git_alternate(objects_dir)
+            existing_alts = os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES", "")
+            env["GIT_OBJECT_DIRECTORY"] = str(temp_objects)
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = (
+                f"{alt_entry}{os.pathsep}{existing_alts}" if existing_alts else alt_entry
+            )
         capture("git", "read-tree", "HEAD", env=env, cwd=source)
         capture("git", "add", "--all", env=env, cwd=source)
         tree = capture("git", "write-tree", env=env, cwd=source)
     return {"commit": capture("git", "rev-parse", "HEAD", cwd=source), "tree": tree, "head_tree": head_tree, "clean": tree == head_tree}
+
+
+def read_only_source_identity(source):
+    """Read-only variant of source_identity that never writes loose objects into the
+    repository's object store; intended for clean-only snapshot callers."""
+    return source_identity(source, isolate_objects=True)
 
 
 # The file lists `go help list` declares as package build inputs. Only the package
