@@ -1,0 +1,275 @@
+name: Linux ARM64 multipath
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions: read-all
+
+# Keep every command on the toolchain installed by setup-go.
+env:
+  GOTOOLCHAIN: local
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  linux-arm64-multipath:
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [ "1.26.11", "1.27.4" ]
+    runs-on: ubuntu-24.04-arm
+    name: Linux ARM64 multipath (Go ${{ matrix.go }})
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          check-latest: false
+      - name: Verify exact source, native Linux ARM64 runner, and Go toolchain
+        env:
+          EXPECTED_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          LOG_DIR="$RUNNER_TEMP/linux-arm64-multipath"
+          mkdir -p "$LOG_DIR"
+          git rev-parse HEAD 'HEAD^{tree}' | tee "$LOG_DIR/source.txt"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          uname -a
+          go version
+          test "$(uname -m)" = aarch64
+          test "$(go env GOTOOLCHAIN)" = local
+          test "$(go env GOVERSION)" = "go${{ matrix.go }}"
+          test "$(go env GOOS)" = linux
+          test "$(go env GOARCH)" = arm64
+      - name: Run skip-sensitive Linux ARM64 X3, X4 (-race), and X5a-X5c suites
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          REPO = Path.cwd()
+          LOG_DIR = Path(os.environ["RUNNER_TEMP"]) / "linux-arm64-multipath"
+          LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+          X3_RE = (
+              r"^(TestReadECNFlags(IPv4|IPv6|DualStack)"
+              r"|TestSendPacketsWithECNOn(IPv4|IPv6)"
+              r"|TestSysConnPacketInfo(IPv4|IPv6|DualStack)"
+              r"|TestSysConnSend(GSO|ShortSegmentLimit)"
+              r"|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback|ReadPacketInfoInheritance)"
+              r"|TestNativeEndpointUDP|TestNativeRouteLoopback"
+              r"|TestMultipathPlatformAdmission|TestMultipathPlatformMatchesExpectation)$"
+          )
+          X3_REQUIRED = {
+              "TestReadECNFlagsIPv4", "TestReadECNFlagsIPv6", "TestReadECNFlagsDualStack",
+              "TestSendPacketsWithECNOnIPv4", "TestSendPacketsWithECNOnIPv6",
+              "TestSysConnPacketInfoIPv4", "TestSysConnPacketInfoIPv6", "TestSysConnPacketInfoDualStack",
+              "TestSysConnSendGSO", "TestSysConnSendShortSegmentLimit",
+              "TestGROProbeOnTransportOwnedSocket", "TestGRONotEnabledOnCallerSuppliedSocket",
+              "TestGRODisabledByEnv", "TestGROEndToEndLoopback", "TestGROReadPacketInfoInheritance",
+              "TestNativeEndpointUDP", "TestNativeRouteLoopback",
+              "TestMultipathPlatformAdmission", "TestMultipathPlatformMatchesExpectation",
+          }
+
+          X4A_RE = (
+              r"^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*"
+              r"|TestNativeNaturalTurnGroupsRealEmission|TestNativeFrozenGroupSharedRefusalAndExpiry"
+              r"|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*"
+              r"|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions"
+              r"|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint"
+              r"|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit"
+              r"|TestEndpointPublic.*|TestEndpointResponse.*|TestEndpointAuxiliaryAdmission.*"
+              r"|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRPath.*|TestBBRNative.*"
+              r"|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestNativeOrdinary.*"
+              r"|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles"
+              r"|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$"
+          )
+          X4A_REQUIRED = {
+              # 28 E1 RACE_REQUIRED names
+              "TestNativeIOGrantValidation", "TestNativeIOStopAndJoin",
+              "TestNativeEndpointMemberReturnPrecedesDeadlineReset", "TestNativeEndpointQueuedExpiry",
+              "TestNativeEndpointClaimRevocation", "TestNativeEndpointSubmissionFacts",
+              "TestNativeEndpointOverdueBorrow", "TestNativeEndpointMixedMemberGeometry",
+              "TestNativeEndpointPartialMemberLeavesUntouchedSuffix",
+              "TestNativeEndpointMemberBorrowAndCreditSurviveCancellation",
+              "TestNativeEndpointDeadlineMemberFacts", "TestNativeNaturalTurnGroupsRealEmission",
+              "TestNativeFrozenGroupSharedRefusalAndExpiry", "TestNativeGroupBarriersAndBounds",
+              "TestNativeLiveCloseDuringCurrentWrite", "TestNativeCloseObligation",
+              "TestNativeSealStopsCapturedProducers", "TestNativeParticipantLimit",
+              "TestE24SoftwareCiphertextBeforeNativeAndFinalFence", "TestBBRNativeCreditPartialMember",
+              "TestBBRNativeCreditRefusalDoesNotPack", "TestBBRNativeLargeMemberOutcomes",
+              "TestNativeProtectionCoalescedScope", "TestNativeSoftwareBuffersSurvivePrimaryReplacement",
+              "TestE23HardwareFallbackKeepsOneSlotAcrossReplacement",
+              "TestNativeSegmentedRegistrationMismatchSettles", "TestE07WriterOOBScratch",
+              "TestE17SharedOOBNativeRetries",
+              # 14 mandatory Q1 race names (C-013)
+              "TestEndpointPublicQueuedExpiryAndClose", "TestEndpointPublicOverdueBorrow",
+              "TestEndpointPublicErrorCertainty", "TestNativeEndpointExpiredClaimAndNextDeadline",
+              "TestNativeEndpointFairLargeAdmission", "TestNativeEndpointClassAndParticipantLimits",
+              "TestNativeEndpointDiagnosticSaturation", "TestNativeEndpointServiceTurns",
+              "TestBBRPathTwoPathTransfer", "TestBBRPathLocalWriteFailureIsBackpressure",
+              "TestNativeOrdinaryDatagramDisposal", "TestNativeOrdinaryBBRAcceptedMembers",
+              "TestNativeOrdinarySegmentPrefix", "TestNativeOrdinaryAcceptedSuffix",
+          }
+
+          X4B_RE = r"^(TestLocalBBR.*|TestBBR.*)$"
+          X4B_REQUIRED = {
+              "TestBBRPathSamePNIndependentSamples", "TestBBRPathOldGenerationFeedback",
+              "TestBBRPathAggregateDeliveryStore", "TestBBRPathECNOldGenerationCEAfterMigration",
+              "TestBBRPTOConfirmationLifecycle", "TestBBRFullLifecycleDisposal",
+              "TestLocalBBREmptyCompletionPreservesObservations",
+              "TestLocalBBRAcceptedMemberScalarEquivalence",
+          }
+
+          X5A_RE = (
+              r"^(TestMultipath.*|TestPathMigration.*|TestPathAdmission.*|TestPathDetachAuthority"
+              r"|TestPathPolicy.*|TestPathFailure.*|TestAggregate.*"
+              r"|TestPacketCeilingRefusesNativeMultipathIO|TestGSOError)$"
+          )
+          X5A_REQUIRED = {
+              "TestMultipathExplicitGrantLifecycle", "TestMultipathAddrOwnedLifecycle",
+              "TestMultipathCallerOwnedCloseReachesPeer", "TestMultipathCallerSocketRefusal",
+              "TestMultipathUnsupportedCombinations", "TestPacketCeilingRefusesNativeMultipathIO",
+              "TestPathPolicyLocalResultsDoNotCountTowardSuspicion", "TestGSOError",
+              "TestMultipathPlatformAdmission", "TestMultipathPlatformMatchesExpectation",
+              "TestMultipathConfigSelection", "TestMultipathSelectionPublicPolicyBoundary",
+              "TestMultipathSupportedCombinations", "TestMultipathAggregateRejectsChangedController",
+              "TestMultipathServerSelectedConfig", "TestMultipathOrdinaryPeerFallback",
+              "TestMultipathMigrateAndDetach", "TestMultipathSharedTransportSurvivorDelivery",
+              "TestMultipathOpenSnapshotsAndAbandon", "TestPathDetachAuthority",
+              "TestMultipathBBRPublicTransferAndJoin", "TestMultipathAggregateTransferAndJoin",
+              "TestMultipathSupportMatchesEvidence",
+          }
+
+          X5B_RE = r"^TestMultipathHTTP3"
+          X5B_REQUIRED = {
+              "TestMultipathHTTP3DefaultClientOwnsItsEndpoint",
+              "TestMultipathHTTP3CallerSockets",
+          }
+
+          X5C_RE = r"^(TestMultipathOrdinaryPeerFallback|TestMultipathExplicitGrantLifecycle)$"
+          X5C_REQUIRED = {
+              "TestMultipathOrdinaryPeerFallback",
+              "TestMultipathExplicitGrantLifecycle",
+          }
+
+          def run_suite(label, pkg_dir, pattern, required, *, race=False, allowed_skips=frozenset(), extra_env=None):
+              cwd = REPO / pkg_dir
+              env = os.environ.copy()
+              if extra_env:
+                  env.update(extra_env)
+
+              list_cmd = ["go", "test"]
+              if race:
+                  list_cmd.append("-race")
+              list_cmd.extend(["-list", pattern, "."])
+              list_proc = subprocess.run(list_cmd, cwd=cwd, env=env, text=True, capture_output=True)
+              if list_proc.returncode != 0:
+                  print(list_proc.stdout, file=sys.stderr)
+                  print(list_proc.stderr, file=sys.stderr)
+                  raise SystemExit(f"{label}: go test -list failed with exit {list_proc.returncode}")
+              listed = [line.strip() for line in list_proc.stdout.splitlines() if line.strip().startswith("Test")]
+              listed_set = set(listed)
+              missing_from_list = sorted(required - listed_set)
+              if missing_from_list:
+                  raise SystemExit(f"{label}: mandatory tests missing from -list: {missing_from_list}")
+              if len(listed) != len(listed_set):
+                  raise SystemExit(f"{label}: duplicate names in -list")
+
+              cmd = ["go", "test", "-json", "-count=1", "-timeout=10m"]
+              if race:
+                  cmd.append("-race")
+              cmd.extend(["-run", pattern, "."])
+              print(f"=== {label} ({pkg_dir}, {len(listed)} listed tests, race={race}) ===", flush=True)
+              proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True)
+              log_path = LOG_DIR / f"{label}.jsonl"
+              log_path.write_text(proc.stdout)
+              if proc.stderr:
+                  (LOG_DIR / f"{label}.stderr.txt").write_text(proc.stderr)
+                  print(proc.stderr, file=sys.stderr)
+
+              top_terminal = {}
+              sub_skips = []
+              sub_fails = []
+              pkg_pass = False
+              for raw in proc.stdout.splitlines():
+                  raw = raw.strip()
+                  if not raw:
+                      continue
+                  event = json.loads(raw)
+                  action = event.get("Action")
+                  test = event.get("Test")
+                  if not test:
+                      if action == "pass":
+                          pkg_pass = True
+                      elif action == "fail":
+                          raise SystemExit(f"{label}: package reported fail")
+                      continue
+                  if "/" in test:
+                      if action == "skip":
+                          sub_skips.append(test)
+                      elif action == "fail":
+                          sub_fails.append(test)
+                      continue
+                  if action in ("pass", "fail", "skip"):
+                      top_terminal.setdefault(test, []).append(action)
+
+              if proc.returncode != 0:
+                  raise SystemExit(f"{label}: go test exited {proc.returncode}")
+              if not pkg_pass:
+                  raise SystemExit(f"{label}: missing package pass event")
+              if sub_fails:
+                  raise SystemExit(f"{label}: failing subtests: {sub_fails}")
+              if sub_skips:
+                  raise SystemExit(f"{label}: unexpected skipped subtests: {sub_skips}")
+
+              for name in sorted(listed_set):
+                  actions = top_terminal.get(name, [])
+                  if len(actions) != 1:
+                      raise SystemExit(f"{label}: {name} expected 1 terminal action, got {actions}")
+                  outcome = actions[0]
+                  if name in allowed_skips:
+                      if outcome != "skip":
+                          raise SystemExit(f"{label}: expected allowed skip {name} to skip on linux/arm64, got {outcome}")
+                  else:
+                      if outcome != "pass":
+                          raise SystemExit(f"{label}: {name} expected pass, got {outcome}")
+
+              extra_executed = sorted(set(top_terminal) - listed_set)
+              if extra_executed:
+                  raise SystemExit(f"{label}: unexpected top-level tests executed: {extra_executed}")
+              missing_required_pass = sorted(n for n in required if top_terminal.get(n) != ["pass"])
+              if missing_required_pass:
+                  raise SystemExit(f"{label}: required tests did not pass: {missing_required_pass}")
+              print(f"PASS {label}: {len(listed_set) - len(allowed_skips & listed_set)} passed, {len(allowed_skips & listed_set)} expected skip(s)", flush=True)
+
+          run_suite("X3", ".", X3_RE, X3_REQUIRED)
+          run_suite("X4a", ".", X4A_RE, X4A_REQUIRED, race=True)
+          run_suite("X4b", "internal/ackhandler", X4B_RE, X4B_REQUIRED, race=True)
+          run_suite("X5a", ".", X5A_RE, X5A_REQUIRED, allowed_skips=frozenset({"TestMultipathPublicRefusal"}))
+          run_suite("X5b", "http3", X5B_RE, X5B_REQUIRED, allowed_skips=frozenset({"TestMultipathHTTP3PublicRefusal"}))
+          run_suite("X5c", ".", X5C_RE, X5C_REQUIRED, extra_env={"QUIC_GO_DISABLE_ECN": "true"})
+          PY
+      - name: Upload Linux ARM64 multipath test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-arm64-multipath-go${{ matrix.go }}
+          path: ${{ runner.temp }}/linux-arm64-multipath/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -757,16 +757,17 @@ class DarwinVerdictTests(unittest.TestCase):
 
 
 class LinuxArm64ComparisonTests(unittest.TestCase):
-    """MP-ARM-C1 (#1508): explicit linux-arm64 profile, pre-activation refusal of multipath arms,
-    prepared toolchain attribution, and validated CPU/scheduler-counter propagation."""
+    """MP-ARM-C1 (#1508) / MP-ARM-Q2 (#1510): explicit linux-arm64 profile, public multipath arm
+    admission, prepared toolchain attribution, and validated CPU/scheduler-counter propagation."""
 
     def test_refusals_host_checks_and_evidence_class_on_linux_arm64(self):
-        self.assertIn("refused", driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
+        self.assertNotIn("refused", driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
+        self.assertIn("public interfaces", driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
         for controller in driver.CONTROLLERS:
-            for arm in ("single-a", "single-b", "pair"):
+            for arm in ("single-a", "single-b", "pair", "primary-backup"):
                 self.assertIsNone(driver.refusal(c1.LINUX_ARM64, arm, controller))
-            for arm in ("primary-backup", "aggregate"):
-                self.assertIn("negotiated multipath", driver.refusal(c1.LINUX_ARM64, arm, controller))
+        self.assertIsNone(driver.refusal(c1.LINUX_ARM64, "aggregate", "bbrv3"))
+        self.assertIn("requires bbrv3", driver.refusal(c1.LINUX_ARM64, "aggregate", "reno"))
         driver.check_host("Linux", "aarch64", c1.LINUX_ARM64, which=lambda _: "/usr/bin/taskset", release="6.8.0-142-generic")
         for system, machine, which, release, pattern in (
             ("Linux", "x86_64", lambda _: "/usr/bin/taskset", "6.8.0-142-generic", "Linux aarch64"),
@@ -928,10 +929,18 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                         ])
                 self.assertFalse(stale_out.exists(), "stale binary refused before creating output")
 
-            # Multipath arms, out-of-range CPUs, and overlapping role CPUs fail before output/launch.
+            # Aggregate arm runs with bbrv3 on linux-arm64 after activation.
+            seen_commands.clear()
+            seen_softirq.clear()
+            out_agg = root / "out-agg"
+            code = invoke(out_agg, "--topology", "disjoint", "--arm", "aggregate", "--controller", "bbrv3")
+            self.assertEqual(code, 0)
+            self.assertEqual(seen_commands, [["taskset", "-c", "8-9"], ["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            self.assertEqual(seen_softirq, [list(range(10)), list(range(10))])
+
+            # Reno aggregate, out-of-range CPUs, and overlapping role CPUs fail before output/launch.
             for extra in (
-                ("--topology", "disjoint", "--arm", "primary-backup"),
-                ("--topology", "disjoint", "--arm", "aggregate"),
+                ("--topology", "disjoint", "--arm", "aggregate", "--controller", "reno"),
                 ("--topology", "disjoint", "--arm", "single-a", "--server-cpus", "8-11", "--client-cpus", "12-15"),
                 ("--topology", "disjoint", "--arm", "single-a", "--server-cpus", "0-3", "--client-cpus", "4-7", "--relay-cpus", "6-9"),
             ):

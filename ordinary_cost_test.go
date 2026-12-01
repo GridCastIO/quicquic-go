@@ -116,7 +116,7 @@ var (
 	ordinaryCostLinuxARM64 = ordinaryCostPlatformProfile{
 		name: "linux-arm64", goos: "linux", goarch: "arm64",
 		cells:               []string{"stream-gso-on", "stream-gso-off", "datagram-batch-on", "datagram-batch-off", "mixed-bulk", "stateless-pressure"},
-		negotiatedMultipath: false, gso: true, legacyRSSKB: true,
+		negotiatedMultipath: true, gso: true, legacyRSSKB: true,
 		grantSeam: "public Transport.ConfigureMultipathIOV1",
 	}
 	ordinaryCostDarwinARM64 = ordinaryCostPlatformProfile{
@@ -1188,8 +1188,8 @@ func TestOrdinaryCostRole(t *testing.T) {
 }
 
 // TestOrdinaryCostAdmission checks all platform inventories on any host: Reno and BBR
-// run the same workloads, Linux amd64 and Darwin arm64 admit multipath publicly, and
-// Linux arm64 keeps public grants and negotiated mixed bulk refused until Q2.
+// run the same workloads, and Linux amd64, Linux arm64, and Darwin arm64 all admit
+// multipath publicly.
 func TestOrdinaryCostAdmission(t *testing.T) {
 	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostLinuxARM64, ordinaryCostDarwinARM64} {
 		for _, controller := range []string{"", "reno", "bbrv3"} {
@@ -1219,11 +1219,11 @@ func TestOrdinaryCostAdmission(t *testing.T) {
 	require.ErrorContains(t, (ordinaryCostSpec{Cell: "stream"}).validateFor(ordinaryCostLinuxARM64), "inventory")
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxAMD64))
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostDarwinARM64))
-	require.ErrorContains(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxARM64), "negotiated multipath")
+	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "opted-in"}).validateFor(ordinaryCostLinuxARM64))
 	require.NoError(t, (ordinaryCostSpec{Cell: "mixed-bulk", Profile: "unregistered"}).validateFor(ordinaryCostLinuxARM64))
 	require.True(t, ordinaryCostLinuxARM64.gso, "Linux arm64 requires GSO capability on non-disabled cells")
 	require.True(t, ordinaryCostLinuxARM64.legacyRSSKB, "Linux arm64 reads /proc/self/status VmHWM in kB")
-	require.False(t, ordinaryCostLinuxARM64.negotiatedMultipath, "Linux arm64 public admission stays closed until Q2")
+	require.True(t, ordinaryCostLinuxARM64.negotiatedMultipath, "Linux arm64 admits public multipath")
 	for cell, workload := range map[string]string{
 		"stream-gso-on": "stream", "stream-gso-off": "stream", "stream": "stream",
 		"datagram-batch-on": "datagram", "datagram-batch-off": "datagram", "datagram": "datagram",

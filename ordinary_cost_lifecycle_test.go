@@ -538,7 +538,7 @@ func TestOrdinaryCostLifecyclePhases(t *testing.T) {
 	_, err = ordinaryCostSampleAt(ordinaryCostRetired, "client", true, 1, "closed", states(retired("retiring")), memory)
 	require.Error(t, err, "a requested retirement is not an observed one")
 
-	// Linux amd64 and Darwin arm64 admit multipath publicly; Linux arm64 refuses until Q2.
+	// Linux amd64, Linux arm64, and Darwin arm64 all admit multipath publicly.
 	for _, platform := range []ordinaryCostPlatformProfile{ordinaryCostLinuxAMD64, ordinaryCostLinuxARM64, ordinaryCostDarwinARM64} {
 		for _, controller := range []string{"reno", "bbrv3"} {
 			for _, retired := range []string{"retained", "closed"} {

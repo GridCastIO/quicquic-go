@@ -100,8 +100,7 @@ CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
 LOST_SOURCE = "ConnectionStats().PacketsLost"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
 # A platform profile owns its inventory, host tuple, RSS unit and collectors, and what it can claim.
-# linux-amd64 and darwin-arm64 admit multipath publicly; linux-arm64 keeps public admission
-# closed until Q2, so public opted-in grants and negotiated multipath stay refused there.
+# linux-amd64, linux-arm64 and darwin-arm64 all admit multipath publicly.
 PROFILES = {
     LINUX: {"host": ("Linux", "x86_64"), "identity": ("linux", "amd64"), "cells": CELLS, "rss_unit": "kB",
             "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "/proc/self/status VmHWM",
@@ -110,7 +109,7 @@ PROFILES = {
     LINUX_ARM64: {"host": ("Linux", "aarch64"), "identity": ("linux", "arm64"), "cells": CELLS, "rss_unit": "kB",
                   "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "/proc/self/status VmHWM",
                               "packets_lost_metric": LOST_SOURCE, "useful_bytes": USEFUL_SOURCE},
-                  "gso": True, "negotiated_multipath": False},
+                  "gso": True, "negotiated_multipath": True},
     DARWIN: {"host": ("Darwin", "arm64"), "identity": ("darwin", "arm64"), "cells": NATIVE_CELLS, "rss_unit": "bytes",
              "sources": {"self_cpu": CPU_SOURCE, "peak_rss": "getrusage(RUSAGE_SELF).ru_maxrss",
                          "packets_lost_metric": LOST_SOURCE, "useful_bytes": USEFUL_SOURCE},
@@ -119,10 +118,8 @@ PROFILES = {
 RSS_SCALE = {"kB": 1024, "bytes": 1}
 NATIVE_NOT_JUDGED = ("native observations are semantic smoke records; Linux thresholds and foreign-CPU "
                      "arithmetic do not transfer, and Q1 selects any comparative protocol")
-ARM64_NOT_JUDGED = ("linux-arm64 observations are readiness smoke records; amd64 Reno thresholds and "
-                    "historical quiet-host rules do not transfer, and Q1 selects any comparative protocol")
-LINUX_ARM64_OPTED_IN_REFUSED = ("opted-in cells require public Transport.ConfigureMultipathIOV1 admission, "
-                                "which linux-arm64 does not admit until Q2; no private bypass is used")
+ARM64_NOT_JUDGED = ("linux-arm64 diagnostic observations carry no inline campaign verdict; "
+                    "Q1 binds the paired comparison procedure")
 HOST_CORE_ATTRIBUTION_UNTRACED = ("untraced: guest vCPU IDs do not identify host performance/efficiency cores; "
                                   "the host owns P/E-core placement")
 
@@ -2262,8 +2259,9 @@ def main(argv=None):
     if native and not (cell_choice or args.lifecycle_memory):
         parser.error("the native profile records smoke, diagnostic or lifecycle-memory observations; "
                      "Q1 selects any campaign protocol")
-    if arm64 and not cell_choice:
-        parser.error("linux-arm64 records smoke or diagnostic observations; Q1 selects any campaign protocol")
+    if arm64 and not (cell_choice or args.lifecycle_memory):
+        parser.error("linux-arm64 records smoke, diagnostic or lifecycle-memory observations; "
+                     "Q1 selects any campaign protocol")
     if args.host_sampler != "none" and not native:
         parser.error("--host-sampler belongs to the native profile")
     if args.source is not None and not (native or arm64):
@@ -2387,9 +2385,6 @@ def main(argv=None):
             else:
                 cell = cell_choice
                 profiles = [CONTROL, OPTED_IN]
-                if not PROFILES[args.platform_profile]["negotiated_multipath"]:
-                    profiles = [CONTROL]
-                    summary["not_run"] = {OPTED_IN: LINUX_ARM64_OPTED_IN_REFUSED}
                 ledger.require_capacity(len(profiles))
                 records = []
                 for profile in profiles:

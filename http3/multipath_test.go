@@ -18,12 +18,12 @@ import (
 )
 
 // expectedMultipathProfile states the qualified public profile independently of the quic
-// package's gate: Linux amd64, and Darwin arm64 running Darwin 27 (macOS 27), read through
-// sysctl. A wrong production gate fails these tests instead of skipping them.
+// package's gate: Linux amd64 and arm64, and Darwin arm64 running Darwin 27 (macOS 27),
+// read through sysctl. A wrong production gate fails these tests instead of skipping them.
 func expectedMultipathProfile(t *testing.T) bool {
 	t.Helper()
 	switch runtime.GOOS + "/" + runtime.GOARCH {
-	case "linux/amd64":
+	case "linux/amd64", "linux/arm64":
 		return true
 	case "darwin/arm64":
 		return testDarwinKernelMajor(t) == 27
@@ -44,7 +44,7 @@ func multipathQUICConfig(t *testing.T) *quic.Config {
 func requireMultipathProfile(t *testing.T) {
 	t.Helper()
 	if !expectedMultipathProfile(t) {
-		t.Skipf("multipath is qualified only on linux/amd64 and darwin/arm64 with Darwin 27, not %s/%s", runtime.GOOS, runtime.GOARCH)
+		t.Skipf("multipath is qualified only on linux/amd64, linux/arm64, and darwin/arm64 with Darwin 27, not %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 }
 
