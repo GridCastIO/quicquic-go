@@ -13,12 +13,28 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import time
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 GO_VERSIONS = ["go1.26.11", "go1.27.4"]
 SUPPORTED_ARCHES = {
     "amd64": {"machines": ("x86_64", "amd64"), "elf_machine": 62},
     "arm64": {"machines": ("aarch64", "arm64"), "elf_machine": 183},
+}
+# Exact prepared distribution digests bound by MP-ARM-A0
+# (docs/audits/2026-11-30-linux-arm64-a0-venue-receipt.md).
+A0_ARM64_TOOLCHAIN_DIGESTS = {
+    "go1.26.11": {
+        "go_bin_sha256": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb",
+        "compile_sha256": "fcd8ab38428db95acaa3e732570798c354ccbf8521394396acc29549c3e69d68",
+        "internal/poll/fd_unix.go": "689fb78bb32b8e810fa1dd2ded475a79574f24a8f40260af2d4a3273392bc2cc",
+    },
+    "go1.27.4": {
+        "go_bin_sha256": "59c65090beeda377c09007eb8fae1c6aadf0a7b551e65ee13d461092d29e8005",
+        "compile_sha256": "4070e0e743ba23672219a3687a1f9bfb489fa5c95bfb6584b4f33932339f92ef",
+        "internal/poll/fd_unix.go": "675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162",
+    },
 }
 RUNTIME_TOOLS = ("strace", "sudo", "unshare", "ip", "nft")
 TOLERANCE_MS = 20.0
@@ -178,25 +194,55 @@ def is_sha256(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
 
 
+def check_exact_dict(actual, expected, label):
+    if not isinstance(actual, dict) or set(actual.keys()) != set(expected.keys()):
+        raise ValueError(f"invalid {label}: {actual!r}")
+    for key, expected_val in expected.items():
+        actual_val = actual[key]
+        if type(actual_val) is not type(expected_val) or actual_val != expected_val:
+            raise ValueError(f"invalid {label} field {key}: got {actual_val!r} ({type(actual_val).__name__}), expected {expected_val!r} ({type(expected_val).__name__})")
+
+
+def check_toolchain_digests(go, arch, digests):
+    if arch != "arm64":
+        return
+    expected = A0_ARM64_TOOLCHAIN_DIGESTS[go]
+    for key, want in expected.items():
+        got = digests.get(key)
+        if got != want:
+            raise ValueError(f"toolchain {go} arm64 {key} digest mismatch against A0: got {got!r}, expected {want!r}")
+
+
 def check_results(results):
     if not isinstance(results, dict):
         raise ValueError("results must be a JSON object")
+    candidate = results.get("candidate")
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise ValueError(f"results missing non-empty candidate: {candidate!r}")
+    if "mode" not in results or results["mode"] not in ("run", "build-only"):
+        raise ValueError(f"results missing or unsupported mode: {results.get('mode')!r}")
+    mode = results["mode"]
     if results.get("goos") != "linux":
         raise ValueError(f"results goos {results.get('goos')!r} is not 'linux'")
     arch = results.get("arch")
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"unsupported results arch: {arch!r}")
+    host_machine = results.get("host_machine")
+    if not isinstance(host_machine, str) or not host_machine:
+        raise ValueError(f"results missing host_machine: {host_machine!r}")
+    host_arch = normalize_arch("linux", host_machine)
+    if host_arch != arch:
+        raise ValueError(f"results host_machine {host_machine!r} ({host_arch}) does not match results arch {arch!r}")
     profile = results.get("profile")
     if profile not in PROFILES:
         raise ValueError(f"unsupported results profile: {profile!r}")
-    mode = results.get("mode", "run")
-    if mode not in ("run", "build-only"):
-        raise ValueError(f"unsupported results mode: {mode!r}")
     toolchains = results.get("toolchains")
     if not isinstance(toolchains, dict) or set(toolchains.keys()) != set(GO_VERSIONS):
         raise ValueError(f"results toolchains must match {GO_VERSIONS}, got {sorted(toolchains) if isinstance(toolchains, dict) else type(toolchains).__name__}")
     toolchain_prefix = results.get("toolchain_prefix")
-    if toolchain_prefix is not None and (not isinstance(toolchain_prefix, str) or not toolchain_prefix):
+    if arch == "arm64" and (not isinstance(toolchain_prefix, str) or not toolchain_prefix.strip()):
+        raise ValueError(f"arm64 results require non-empty toolchain_prefix: {toolchain_prefix!r}")
+    if toolchain_prefix is not None and (not isinstance(toolchain_prefix, str) or not toolchain_prefix.strip()):
         raise ValueError(f"invalid toolchain_prefix: {toolchain_prefix!r}")
     expected_machine = SUPPORTED_ARCHES[arch]["elf_machine"]
     for go in GO_VERSIONS:
@@ -209,7 +255,7 @@ def check_results(results):
             raise ValueError(f"toolchain {go}: goos mismatch {meta.get('goos')!r}")
         if meta.get("goarch") != arch:
             raise ValueError(f"toolchain {go}: goarch mismatch {meta.get('goarch')!r}")
-        if meta.get("elf_machine") != expected_machine:
+        if type(meta.get("elf_machine")) is not int or meta.get("elf_machine") != expected_machine:
             raise ValueError(f"toolchain {go}: elf_machine mismatch {meta.get('elf_machine')!r}")
         goroot = meta.get("goroot")
         if not isinstance(goroot, str) or not goroot:
@@ -224,6 +270,7 @@ def check_results(results):
         for digest_key in ("go_bin_sha256", "compile_sha256", "internal/poll/fd_unix.go", "test_binary_sha256"):
             if not is_sha256(meta.get(digest_key)):
                 raise ValueError(f"toolchain {go}: invalid SHA-256 for {digest_key}")
+        check_toolchain_digests(go, arch, meta)
     instances = results.get("instances")
     if not isinstance(instances, list):
         raise ValueError("results instances must be a list")
@@ -231,15 +278,18 @@ def check_results(results):
     if mode == "build-only":
         if instances:
             raise ValueError("build-only results must not contain executed instances")
-        if status != build_only_status(profile, arch=arch):
-            raise ValueError(f"invalid build-only status: {status!r}")
+        check_exact_dict(status, build_only_status(profile, arch=arch), "build-only status")
         return
     pairs = []
     for record in instances:
         if not isinstance(record, dict):
             raise ValueError(f"malformed instance record: {record!r}")
-        if record.get("failure") is not None or record.get("exit") != 0:
-            raise ValueError(f"results contain failed instance: {record!r}")
+        if "failure" not in record or record["failure"] is not None:
+            raise ValueError(f"results contain failed or incomplete instance: {record!r}")
+        if "cleanup_error" in record and record["cleanup_error"] is not None:
+            raise ValueError(f"results contain instance cleanup_error: {record!r}")
+        if type(record.get("exit")) is not int or record["exit"] != 0:
+            raise ValueError(f"results contain non-zero or non-integer exit: {record!r}")
         if record.get("arch") != arch:
             raise ValueError(f"instance arch {record.get('arch')!r} does not match results arch {arch!r}")
         rec_go, rec_class = record.get("go"), record.get("class")
@@ -247,8 +297,7 @@ def check_results(results):
             raise ValueError(f"instance missing go/class identity: {record!r}")
         pairs.append((rec_go, rec_class))
     check_accounting(pairs, profile)
-    if status != status_for(profile, arch=arch):
-        raise ValueError(f"invalid run status: {status!r}")
+    check_exact_dict(status, status_for(profile, arch=arch), "run status")
 
 
 def normalize_arch(system, machine):
@@ -260,10 +309,17 @@ def normalize_arch(system, machine):
     raise ValueError(f"native qualification requires Linux amd64 or arm64, got {system}/{machine}")
 
 
-def resolve_toolchain(go, toolchain_prefix=None):
+def resolve_toolchain(go, toolchain_prefix=None, *, arch="amd64"):
+    if arch not in SUPPORTED_ARCHES:
+        raise ValueError(f"unsupported arch: {arch}")
     if toolchain_prefix is None:
+        if arch == "arm64":
+            raise ValueError("arm64 requires --toolchain-prefix bound to A0 prepared toolchains")
         return Path("go"), None, go
-    expected_goroot = (Path(toolchain_prefix) / go).resolve()
+    resolved_prefix = Path(toolchain_prefix).resolve()
+    expected_goroot = resolved_prefix / go
+    if expected_goroot.is_symlink() or expected_goroot.resolve() != expected_goroot:
+        raise ValueError(f"prepared toolchain pin directory for {go} must not be redirected: {expected_goroot}")
     go_bin = expected_goroot / "bin" / "go"
     if not go_bin.is_file() or not os.access(go_bin, os.X_OK):
         raise ValueError(f"missing prepared toolchain executable for {go}: {go_bin}")
@@ -277,9 +333,9 @@ def check_prerequisites(system, machine, which, *, arch=None, toolchain_prefix=N
             raise ValueError(f"unsupported arch: {arch}")
         if arch != host_arch:
             raise ValueError(f"requested arch {arch} does not match native host arch {host_arch}")
-    if toolchain_prefix is not None:
+    if toolchain_prefix is not None or host_arch == "arm64":
         for go in GO_VERSIONS:
-            resolve_toolchain(go, toolchain_prefix)
+            resolve_toolchain(go, toolchain_prefix, arch=host_arch)
     elif which("go") is None:
         raise ValueError("missing prerequisite: go")
     if require_runtime_tools:
@@ -289,8 +345,8 @@ def check_prerequisites(system, machine, which, *, arch=None, toolchain_prefix=N
     return host_arch
 
 
-def capture(*command, env=None):
-    return subprocess.run(command, env=env, check=True, capture_output=True, text=True).stdout.strip()
+def capture(*command, env=None, cwd=None):
+    return subprocess.run(command, env=env, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def sha256_file(path):
@@ -332,12 +388,18 @@ def check_go_version_m(output, go, arch):
         raise ValueError(f"go version -m missing -tags=nativequal: {tags!r}")
 
 
+def check_test_listing(list_output, binary):
+    listed = [line.strip() for line in list_output.splitlines() if line.strip().startswith("Test")]
+    if listed != ["TestNativeQualification"]:
+        raise ValueError(f"built binary {binary} must list TestNativeQualification exactly once, got {listed!r}")
+
+
 def build(go, output, *, arch="amd64", toolchain_prefix=None, runner=capture):
     if arch not in SUPPORTED_ARCHES:
         raise ValueError(f"unsupported arch: {arch}")
-    go_bin, expected_goroot, gotoolchain = resolve_toolchain(go, toolchain_prefix)
+    go_bin, expected_goroot, gotoolchain = resolve_toolchain(go, toolchain_prefix, arch=arch)
     env = os.environ | {"GOTOOLCHAIN": gotoolchain, "CGO_ENABLED": "0", "GOFLAGS": "-buildvcs=false"}
-    reported = json.loads(runner(str(go_bin), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH", "GOTOOLCHAIN", env=env))
+    reported = json.loads(runner(str(go_bin), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH", "GOTOOLCHAIN", env=env, cwd=REPO_ROOT))
     if reported.get("GOVERSION") != go:
         raise ValueError(f"requested {go}, got {reported.get('GOVERSION')}")
     if reported.get("GOOS") != "linux":
@@ -352,13 +414,20 @@ def build(go, output, *, arch="amd64", toolchain_prefix=None, runner=capture):
     goroot = Path(raw_goroot).resolve()
     if expected_goroot is not None and goroot != expected_goroot:
         raise ValueError(f"mismatched GOROOT for {go}: expected {expected_goroot}, got {goroot}")
-    binary = output / f"{go}.test"
-    runner(str(go_bin), "test", "-c", "-tags=nativequal", "-o", str(binary), ".", env=env)
-    elf_machine = check_elf_binary(binary, arch)
-    check_go_version_m(runner(str(go_bin), "version", "-m", str(binary), env=env), go, arch)
     resolved_go_bin = goroot / "bin" / "go"
     compile_bin = goroot / "pkg" / "tool" / f"linux_{arch}" / "compile"
     poll_source = goroot / "src" / "internal" / "poll" / "fd_unix.go"
+    digests = {
+        "go_bin_sha256": sha256_file(resolved_go_bin),
+        "compile_sha256": sha256_file(compile_bin),
+        "internal/poll/fd_unix.go": sha256_file(poll_source),
+    }
+    check_toolchain_digests(go, arch, digests)
+    binary = Path(output).resolve() / f"{go}.test"
+    runner(str(go_bin), "test", "-c", "-tags=nativequal", "-o", str(binary), ".", env=env, cwd=REPO_ROOT)
+    elf_machine = check_elf_binary(binary, arch)
+    check_go_version_m(runner(str(go_bin), "version", "-m", str(binary), env=env, cwd=REPO_ROOT), go, arch)
+    check_test_listing(runner(str(binary), "-test.list=^TestNativeQualification$", env=env, cwd=REPO_ROOT), binary)
     return binary, {
         "go": go,
         "goos": "linux",
@@ -366,9 +435,7 @@ def build(go, output, *, arch="amd64", toolchain_prefix=None, runner=capture):
         "gotoolchain": gotoolchain,
         "goroot": str(goroot),
         "go_bin": str(resolved_go_bin),
-        "go_bin_sha256": sha256_file(resolved_go_bin),
-        "compile_sha256": sha256_file(compile_bin),
-        "internal/poll/fd_unix.go": sha256_file(poll_source),
+        **digests,
         "test_binary": str(binary),
         "test_binary_sha256": sha256_file(binary),
         "elf_machine": elf_machine,
@@ -431,6 +498,23 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
         except subprocess.TimeoutExpired:
             cleanup_errors.append("cleanup error: timed-out child did not exit after kill")
             returncode = proc.poll()
+    except BaseException:
+        interrupt_errors = []
+        kill_error = terminate_process_group(proc, privileged=privileged)
+        if kill_error is not None:
+            interrupt_errors.append(kill_error)
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            interrupt_errors.append("cleanup error: interrupted child did not exit after kill")
+        if privileged:
+            try:
+                capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
+            except (subprocess.CalledProcessError, OSError) as error:
+                interrupt_errors.append(f"cleanup error: {error}")
+        if interrupt_errors:
+            print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}", file=sys.stderr)
+        raise
     elapsed = time.monotonic() - started
     if privileged:
         try:

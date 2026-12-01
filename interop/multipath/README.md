@@ -212,14 +212,23 @@ Run accounting regressions with the discovery command above. Full execution need
 python3 interop/multipath/native_qualification.py --candidate "$(git rev-parse HEAD)" --output /path/to/new/results
 ```
 
-On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata/private-endpoint smoke, public refusal, and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run on each prepared A0 pin (`go1.26.11`, `go1.27.4`) with `GOTOOLCHAIN=local`:
+On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata/private-endpoint smoke, public refusal, and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run on each prepared A0 pin (`go1.26.11`, `go1.27.4`) with `GOTOOLCHAIN=local`, failing immediately on any test failure or `SKIP` so every required case must pass on both pins:
 
-```sh
+```bash
+set -euo pipefail
 PREFIX=/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains
+run_no_skip() {
+  local log
+  log="$(mktemp)"
+  trap 'rm -f "$log"' RETURN
+  "$@" | tee "$log"
+  ! grep -Eq '^[[:space:]]*--- SKIP:' "$log"
+  grep -Eq '^[[:space:]]*--- PASS:' "$log"
+}
 for ver in go1.26.11 go1.27.4; do
-  GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
+  run_no_skip env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
     '^(TestReadECNFlags(IPv4|IPv6|DualStack)|TestSendPacketsWithECNOn(IPv4|IPv6)|TestSysConnPacketInfo(IPv4|IPv6|DualStack)|TestSysConnSend(GSO|ShortSegmentLimit)|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback)|TestNativeEndpointUDP|TestNativeRouteLoopback|TestMultipathPlatform.*|TestMultipathPublicRefusal)$' .
-  GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -run \
+  run_no_skip env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -v -run \
     '^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRNative.*|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$' .
 done
 ```
