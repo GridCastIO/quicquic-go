@@ -2241,6 +2241,134 @@ with (
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][:3], ("sudo", "-n", "chown"))
 
+    def test_caller_blocked_pending_signal_is_not_promoted_on_restore(self):
+        # A signal already blocked by the caller before entering DeferredInterrupts
+        # must stay blocked and pending for the caller rather than raising KeyboardInterrupt.
+        orig_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        orig_term = signal.getsignal(signal.SIGTERM)
+        seen = []
+
+        def catch_term(signum, frame):
+            seen.append(signum)
+
+        try:
+            signal.signal(signal.SIGTERM, catch_term)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            os.kill(os.getpid(), signal.SIGTERM)
+            with driver.DeferredInterrupts():
+                pass
+            self.assertEqual(seen, [], "caller-blocked SIGTERM must remain blocked inside and on exit")
+            self.assertIn(signal.SIGTERM, signal.sigpending())
+            self.assertIs(signal.getsignal(signal.SIGTERM), catch_term)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, orig_mask)
+            signal.signal(signal.SIGTERM, orig_term)
+        self.assertEqual(seen, [signal.SIGTERM])
+
+    def test_broken_stderr_pipe_still_restores_handlers_and_propagates_interrupt(self):
+        # A failing stderr write during deferred diagnostic emission must not skip
+        # signal restoration or displace the pending KeyboardInterrupt.
+        orig_int = signal.getsignal(signal.SIGINT)
+        orig_term = signal.getsignal(signal.SIGTERM)
+
+        class BrokenStderr:
+            def write(self, data):
+                raise BrokenPipeError("broken stderr pipe")
+
+            def flush(self):
+                raise BrokenPipeError("broken stderr pipe")
+
+        def custom_term(signum, frame):
+            pass
+
+        try:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            signal.signal(signal.SIGTERM, custom_term)
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                fake_bin = out / "go1.26.11.test"
+                fake_bin.write_text("")
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4000
+                fake_proc.returncode = -9
+                fake_proc.communicate.side_effect = [
+                    subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                    ("", ""),
+                ]
+
+                def fail_and_sigterm(*cmd, **kwargs):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    raise subprocess.CalledProcessError(1, list(cmd), stderr="sudo: denied\n")
+
+                with (
+                    mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                    mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                    mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(driver, "capture", side_effect=fail_and_sigterm),
+                    mock.patch.object(driver.sys, "stderr", BrokenStderr()),
+                ):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                        driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+                self.assertIs(signal.getsignal(signal.SIGTERM), custom_term)
+        finally:
+            signal.signal(signal.SIGINT, orig_int)
+            signal.signal(signal.SIGTERM, orig_term)
+
+    def test_sigterm_immediately_before_sig_setmask_still_preserves_flushed_stderr(self):
+        # C-004: even if SIGTERM arrives after sigpending() and immediately before SIG_SETMASK
+        # under inherited SIG_DFL, cleanup_errors was already flushed before restore() began.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver_path = Path(__file__).with_name("native_qualification.py").resolve()
+            script = f"""
+import importlib.util, os, pathlib, signal, subprocess
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("native_qualification", {str(driver_path)!r})
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+out = pathlib.Path({str(root / "out")!r})
+out.mkdir()
+fake_bin = out / "go1.26.11.test"
+fake_bin.write_text("")
+fake_proc = mock.MagicMock()
+fake_proc.pid = 4000
+fake_proc.returncode = -9
+fake_proc.communicate.side_effect = [
+    subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+    ("", ""),
+]
+
+real_sigmask = signal.pthread_sigmask
+def sigterm_before_unmask(how, mask):
+    if how == signal.SIG_SETMASK:
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real_sigmask(how, mask)
+
+with (
+    mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+    mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+    mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+    mock.patch.object(
+        driver,
+        "capture",
+        side_effect=subprocess.CalledProcessError(1, ["sudo", "-n", "kill"], stderr="sudo: denied\\n"),
+    ),
+    mock.patch.object(driver.signal, "pthread_sigmask", side_effect=sigterm_before_unmask),
+):
+    driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+"""
+            res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, -signal.SIGTERM)
+            self.assertIn("process-group cleanup error", res.stderr)
+            self.assertIn("withheld chown", res.stderr)
+
     def test_restore_masks_signals_so_sigint_cannot_leave_sigterm_unrestored(self):
         # C-005: SIGINT arriving between restoring SIGINT and SIGTERM must not interrupt
         # restoration; both dispositions and the caller's original signal mask must be restored.

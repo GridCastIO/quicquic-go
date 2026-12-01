@@ -489,7 +489,10 @@ class DeferredInterrupts:
     def _report_deferred_once(self):
         if not self._deferred_reported and self._on_deferred is not None:
             self._deferred_reported = True
-            self._on_deferred()
+            try:
+                self._on_deferred()
+            except OSError:
+                pass
 
     def __enter__(self):
         self.pending, self.armed, self.installed = [], False, []
@@ -515,13 +518,14 @@ class DeferredInterrupts:
                 previous = self.previous[number]
                 signal.signal(number, signal.SIG_DFL if previous is None else previous)
             self.installed = []
-            # Check for signals delivered while masked during restoration before
-            # unmasking, where SIG_DFL could terminate immediately or a returning
-            # custom handler could otherwise swallow the cancellation.
+            # Check for signals newly delivered while masked during restoration
+            # (excluding any signal already blocked in the caller's previous_mask)
+            # before unmasking, where SIG_DFL could terminate immediately or a
+            # returning custom handler could otherwise swallow the cancellation.
             newly_pending = [
                 number
                 for number in self.SIGNALS
-                if number in signals_to_block and number in signal.sigpending()
+                if number in signals_to_block and number not in previous_mask and number in signal.sigpending()
             ]
             if newly_pending:
                 if report_if_pending:
@@ -864,11 +868,14 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
 
     def report_deferred_cleanup_errors():
         if cleanup_errors:
-            print(
-                f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}",
-                file=sys.stderr,
-                flush=True,
-            )
+            try:
+                print(
+                    f"native_qualification cleanup ({go}/{name}): {'; '.join(cleanup_errors)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError:
+                pass
 
     with DeferredInterrupts(on_deferred=report_deferred_cleanup_errors) as interrupts:
         try:
@@ -908,6 +915,11 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
                         cleanup_errors.append(chown_error)
                 else:
                     cleanup_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
+            # Flush any recorded cleanup failure before handing signal delivery
+            # back to the caller so even a SIG_DFL delivery right at unmask
+            # never loses the diagnostic.
+            if cleanup_errors:
+                interrupts._report_deferred_once()
         except BaseException:
             interrupt_errors = []
             if proc is not None:
@@ -944,17 +956,22 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
                         else:
                             interrupt_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
             if interrupt_errors:
-                print(
-                    f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                try:
+                    print(
+                        f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except OSError:
+                    pass
             raise
         else:
             if privileged:
                 chown_error = _chown_directory(directory)
                 if chown_error is not None:
                     cleanup_errors.append(chown_error)
+            if cleanup_errors:
+                interrupts._report_deferred_once()
     elapsed = time.monotonic() - started
     try:
         (directory / "test.log").write_text((stdout or "") + (stderr or ""))
