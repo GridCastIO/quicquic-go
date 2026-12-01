@@ -181,12 +181,14 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 				return frames, streams
 			}
 			sender := NewMockStreamSender(gomock.NewController(t))
-			write := func() *SendStream {
+			registerActiveStream := func(id protocol.StreamID, str *SendStream) {
+				fr.AddActiveStream(id, str)
+			}
+			writeNewStream := func() *SendStream {
+				t.Helper()
 				fc := newStreamFlowController(streamID, conn, 0, 0, tc.streamCredit, nil, nil)
 				str := newSendStream(context.Background(), streamID, sender, fc, false)
-				sender.EXPECT().onHasStreamData(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
-					fr.AddActiveStream(id, str)
-				})
+				sender.EXPECT().onHasStreamData(streamID, str).Do(registerActiveStream)
 				n, err := str.Write([]byte("abc"))
 				require.NoError(t, err)
 				require.Equal(t, 3, n)
@@ -197,7 +199,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			require.Empty(t, frames)
 			require.Empty(t, payload)
 
-			str := write()
+			str := writeNewStream()
 			frames, payload = appendFrames()
 			require.Empty(t, payload)
 			require.Equal(t, tc.want, frames)
@@ -208,9 +210,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			var nextBlocked []ackhandler.Frame
 			if tc.streamCredit == 0 {
 				// MAX_STREAM_DATA makes the pending stream eligible for scheduling again.
-				sender.EXPECT().onHasStreamData(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
-					fr.AddActiveStream(id, str)
-				})
+				sender.EXPECT().onHasStreamData(streamID, str).Do(registerActiveStream)
 				str.updateSendWindow(2)
 				nextBlocked = append(nextBlocked, ackhandler.Frame{Frame: &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: 2}})
 			}
@@ -229,7 +229,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			fr.Handle0RTTRejection()
 			conn.Reset()
 			conn.UpdateSendWindow(tc.connectionCredit)
-			write()
+			writeNewStream()
 			frames, payload = appendFrames()
 			require.Empty(t, payload)
 			require.Equal(t, tc.want, frames)

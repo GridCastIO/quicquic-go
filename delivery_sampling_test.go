@@ -441,7 +441,8 @@ func TestDeliverySamplerNoDataReasons(t *testing.T) {
 			c := newEmissionTestConnection(t, false).conn
 			now := monotime.Now()
 			c.emission.bbr = newBBRSendPolicy(1_000_000, 1200, now)
-			ackhandler.EnableDeliverySampling(c.sentPacketHandler, &deliveryTestSink{}, c.emission.deliveryPendingBytes)
+			sink := &deliveryTestSink{}
+			ackhandler.EnableDeliverySampling(c.sentPacketHandler, sink, c.emission.deliveryPendingBytes)
 			c.framer.enableDeliveryObservations()
 			c.peerParams = &wire.TransportParameters{}
 			c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 1})
@@ -451,7 +452,14 @@ func TestDeliverySamplerNoDataReasons(t *testing.T) {
 			go func() { _, _ = s.Write([]byte("blocked payload")); close(done) }()
 			synctest.Wait()
 			t.Cleanup(func() { s.CancelWrite(0); synctest.Wait(); <-done })
-			require.NoError(t, c.triggerSending(now).err)
+			require.True(t, c.triggerSending(now).progress, "the blocked control frames are sent")
+			entry := <-c.emission.queue.(*sendQueue).queue
+			entry.release()
+			require.Len(t, sink.sends, 1)
+			pn := sink.sends[0].Packet.PacketNumber
+			_, err = c.sentPacketHandler.ReceivedAck(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: pn, Largest: pn}}}, protocol.Encryption1RTT, now.Add(time.Millisecond))
+			require.NoError(t, err)
+			require.NoError(t, c.triggerSending(now.Add(2*time.Millisecond)).err)
 			stats := c.sentPacketHandler.(interface {
 				DeliveryStats() congestion.DeliveryStats
 			}).DeliveryStats()
