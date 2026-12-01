@@ -145,7 +145,9 @@ func (c *RawServerConn) onStreamClosed(id quic.StreamID) {
 	}
 }
 
-func (c *RawServerConn) stopIdleTimer() {
+// stopIdleTimerQuietly permanently disables the idle timer without invoking the logger.
+// It is safe to call from abrupt QUIC teardown callbacks while QUIC holds stream-map locks.
+func (c *RawServerConn) stopIdleTimerQuietly() {
 	if c.idleTimer == nil {
 		return
 	}
@@ -153,6 +155,13 @@ func (c *RawServerConn) stopIdleTimer() {
 	c.idleTimerClosed = true
 	c.idleTimer.Stop()
 	c.rawConn.streamMx.Unlock()
+}
+
+func (c *RawServerConn) stopIdleTimer() {
+	if c.idleTimer == nil {
+		return
+	}
+	c.stopIdleTimerQuietly()
 	c.logIdleTimer("stop")
 }
 
@@ -214,6 +223,9 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 	if err != nil {
 		if errors.Is(err, errPriorityUpdateForPush) {
 			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+			str.closeReceive(&quic.ApplicationError{
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected),
+			})
 			return
 		}
 		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
@@ -222,7 +234,12 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 	}
 	hf, ok := frame.(*headersFrame)
 	if !ok {
-		conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "expected first frame to be a HEADERS frame")
+		const msg = "expected first frame to be a HEADERS frame"
+		conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), msg)
+		str.closeReceive(&quic.ApplicationError{
+			ErrorCode:    quic.ApplicationErrorCode(ErrCodeFrameUnexpected),
+			ErrorMessage: msg,
+		})
 		return
 	}
 	req := c.handleRequestHeaders(str, hf, maxHeaderBytes, work)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,29 +254,120 @@ func testServerRequestHandling(t *testing.T,
 	return hfs, content
 }
 
+type nopQlogRecorder struct{}
+
+func (nopQlogRecorder) RecordEvent(qlogwriter.Event) {}
+func (nopQlogRecorder) Close() error                 { return nil }
+
+type http3OnlyQlogTrace struct {
+	recorder qlogwriter.Recorder
+	forHTTP3 atomic.Bool
+}
+
+func (t *http3OnlyQlogTrace) SupportsSchemas(schema string) bool {
+	if schema == qlog.EventSchema {
+		t.forHTTP3.Store(true)
+		return true
+	}
+	return false
+}
+
+func (t *http3OnlyQlogTrace) AddProducer() qlogwriter.Recorder {
+	if t.forHTTP3.Swap(false) {
+		return t.recorder
+	}
+	return nopQlogRecorder{}
+}
+
 func TestServerFirstFrameNotHeaders(t *testing.T) {
-	clientConn, serverConn := newConnPair(t)
-	str, err := clientConn.OpenStream()
-	require.NoError(t, err)
+	dataPayload := func() []byte {
+		var buf bytes.Buffer
+		buf.Write((&dataFrame{Length: 6}).Append(nil))
+		buf.Write([]byte("foobar"))
+		return buf.Bytes()
+	}()
+	priorityUpdateForPushPayload := func() []byte {
+		b := quicvarint.Append(nil, 0xf0701)
+		b = quicvarint.Append(b, 42)
+		return append(b, make([]byte, 42)...)
+	}()
 
-	var buf bytes.Buffer
-	buf.Write((&dataFrame{Length: 6}).Append(nil))
-	buf.Write([]byte("foobar"))
-	_, err = str.Write(buf.Bytes())
-	require.NoError(t, err)
-	require.NoError(t, str.Close())
+	for _, frameCase := range []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "DATA frame", payload: dataPayload},
+		{name: "PRIORITY_UPDATE for push", payload: priorityUpdateForPushPayload},
+	} {
+		for _, optIn := range []bool{false, true} {
+			mode := "default"
+			if optIn {
+				mode = "opt_in"
+			}
+			t.Run(frameCase.name+"/"+mode, func(t *testing.T) {
+				rec := &streamLifetimeRecorder{closed: make(chan struct{})}
+				rawConnCh := make(chan *RawServerConn, 1)
+				drainCh := make(chan *connDrainTracker, 1)
 
-	s := &Server{}
-	go s.ServeQUICConn(serverConn)
+				serverConf := &quic.Config{
+					Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+						return &http3OnlyQlogTrace{recorder: rec}
+					},
+				}
+				clientConn, serverConn, _ := newCustomConnPair(t, &quic.Config{}, serverConf, false)
+				str, err := clientConn.OpenStream()
+				require.NoError(t, err)
 
-	select {
-	case <-clientConn.Context().Done():
-		err := context.Cause(clientConn.Context())
-		var appErr *quic.ApplicationError
-		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameUnexpected), appErr.ErrorCode)
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
+				_, err = str.Write(frameCase.payload)
+				require.NoError(t, err)
+				require.NoError(t, str.Close())
+
+				s := &Server{
+					CloseDrainedConnectionsOnShutdown: optIn,
+					testOnRawServerConn: func(c *RawServerConn) {
+						rawConnCh <- c
+					},
+					testOnDrainTracker: func(d *connDrainTracker) {
+						drainCh <- d
+					},
+				}
+				served := make(chan error, 1)
+				go func() { served <- s.ServeQUICConn(serverConn) }()
+
+				select {
+				case <-clientConn.Context().Done():
+					err := context.Cause(clientConn.Context())
+					var appErr *quic.ApplicationError
+					require.ErrorAs(t, err, &appErr)
+					require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameUnexpected), appErr.ErrorCode)
+				case <-time.After(time.Second):
+					t.Fatal("timeout")
+				}
+
+				_ = waitServerResult(t, served)
+				select {
+				case <-rec.closed:
+				case <-time.After(time.Second):
+					t.Fatal("qlog recorder did not close after fatal initial-frame exit")
+				}
+				rec.mx.Lock()
+				overlap, late := rec.overlap, rec.late
+				rec.mx.Unlock()
+				require.Zero(t, overlap)
+				require.Zero(t, late)
+
+				hconn := <-rawConnCh
+				require.False(t, hconn.rawConn.hasActiveStreams(), "stream must be removed after fatal initial-frame exit")
+				if optIn {
+					drain := <-drainCh
+					drain.mx.Lock()
+					pending, failed := drain.pending, drain.failed
+					drain.mx.Unlock()
+					require.Zero(t, pending, "fatal initial-frame exit must settle all drain obligations")
+					require.True(t, failed, "fatal initial-frame exit must fail-close drain tracking")
+				}
+			})
+		}
 	}
 }
 
