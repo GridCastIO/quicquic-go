@@ -1455,6 +1455,92 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestRenoECNMixedPathProbeACK(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		alreadyCapable bool
+		marked         int
+		delta          uint64
+		failure        string
+	}{
+		{name: "testing", marked: 1, delta: 1},
+		{name: "capable", alreadyCapable: true, marked: 1, delta: 1},
+		{name: "missing feedback", marked: 1, failure: ecnFailedNoECNCounts},
+		{name: "insufficient feedback", marked: 2, delta: 1, failure: ecnFailedTooFewECNCounts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var recorder events.Recorder
+			h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, &recorder, utils.DefaultLogger)
+			now := monotime.Now()
+			h.DropPackets(protocol.EncryptionInitial, now)
+			h.DropPackets(protocol.EncryptionHandshake, now)
+			const level = protocol.Encryption1RTT
+			send := func(mark protocol.ECN, probe bool) protocol.PacketNumber {
+				pn := h.PopPacketNumber(level)
+				h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, level, mark, 1200, false, probe)
+				return pn
+			}
+			ack := func(ect0 uint64, pns ...protocol.PacketNumber) {
+				t.Helper()
+				now = now.Add(time.Millisecond)
+				_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns...), ECT0: ect0}, level, now)
+				require.NoError(t, err)
+			}
+
+			var baseline uint64
+			if tc.alreadyCapable {
+				baseline = 1
+				ack(baseline, send(h.ECNMode(true), false))
+			}
+			var pns []protocol.PacketNumber
+			for range tc.marked {
+				pns = append(pns, send(h.ECNMode(true), false))
+			}
+			pns = append(pns, send(protocol.ECNNon, true))
+			ack(baseline+tc.delta, pns...)
+
+			var states []qlog.ECNStateUpdated
+			for _, event := range recorder.Events() {
+				if state, ok := event.(qlog.ECNStateUpdated); ok {
+					states = append(states, state)
+				}
+			}
+			wantState := qlog.ECNStateUpdated{State: qlog.ECNStateCapable}
+			wantMark := protocol.ECT0
+			if tc.failure != "" {
+				wantState = qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: tc.failure}
+				wantMark = protocol.ECNNon
+			}
+			require.Equal(t, []qlog.ECNStateUpdated{{State: qlog.ECNStateTesting}, wantState}, states)
+			require.Equal(t, wantMark, h.ECNMode(true))
+		})
+	}
+}
+
+func TestRenoECNPathProbeACKWithoutData(t *testing.T) {
+	h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+	now := monotime.Now()
+	h.DropPackets(protocol.EncryptionInitial, now)
+	h.DropPackets(protocol.EncryptionHandshake, now)
+	const level = protocol.Encryption1RTT
+	pn := h.PopPacketNumber(level)
+	h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{pingFrame(pn)}, level, h.ECNMode(true), 1200, false, false)
+	ackProbe := func(ect0 uint64) {
+		t.Helper()
+		now = now.Add(time.Millisecond)
+		probe := h.PopPacketNumber(level)
+		h.SentPacket(now, probe, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PathChallengeFrame{}}}, level, protocol.ECNNon, 1200, false, true)
+		_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(probe), ECT0: ect0}, level, now.Add(time.Millisecond))
+		require.NoError(t, err)
+	}
+
+	// A cumulative count can advance without a newly acknowledged testing packet.
+	ackProbe(1)
+	require.Equal(t, ecnStateTesting, h.ecnTracker.(*ecnTracker).state)
+	ackProbe(0)
+	require.Equal(t, protocol.ECNNon, h.ECNMode(true), "the validator still detects a counter decrease")
+}
+
 func TestSentPacketHandlerPathProbeCapacity(t *testing.T) {
 	sph := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
 	now := monotime.Now()

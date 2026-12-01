@@ -96,7 +96,9 @@ func TestBBRPathECNCrossPathAckTarget(t *testing.T) {
 	p0 := sendMarkedPathPacket(h, 17, now, pingFrame)
 	p1 := sendMarkedPathPacket(h, 17, now, pingFrame)
 	z0 := sendMarkedPathPacket(h, 0, now, pingFrame)
-	ecnPathAck(t, h, 17, 0, now.Add(50*time.Millisecond), 2, 0, p0, p1)
+	probe := ctx.PopPacketNumber(protocol.Encryption1RTT)
+	h.SentPacketWithContext(PacketContext{PathID: 17}, now, probe, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PathChallengeFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+	ecnPathAck(t, h, 17, 0, now.Add(50*time.Millisecond), 2, 0, p0, p1, probe)
 	e := lastFeedback(t, &path.congestionRecorder).ECN
 	require.Equal(t, congestion.ECNCounts{ECT0: 2}, e.Accepted, "the target path's validator takes the counts")
 	require.True(t, e.Eligible)
@@ -294,7 +296,7 @@ func TestBBRPathECNLocalEvidence(t *testing.T) {
 	h.DropPackets(protocol.EncryptionInitial, now)
 	h.DropPackets(protocol.EncryptionHandshake, now)
 	auth := &testECNAuthority{drained: true, capable: true}
-	ctx, _ := addTestBBRPath(t, h, 17, auth)
+	ctx, path := addTestBBRPath(t, h, 17, auth)
 	require.NotNil(t, ctx.local.ecn)
 	require.Same(t, ctx.local.ecn, ctx.bbrECN.local)
 	require.NotSame(t, h.local.ecn, ctx.local.ecn)
@@ -319,7 +321,12 @@ func TestBBRPathECNLocalEvidence(t *testing.T) {
 
 	a, ta := register(now.Add(4 * time.Millisecond))
 	require.NoError(t, h.CompleteLocalPacket(ta, LocalPacketAccepted, now.Add(5*time.Millisecond)))
-	ecnPathAck(t, h, 17, 17, now.Add(6*time.Millisecond), 2, 0, a)
+	probe := ctx.PopPacketNumber(protocol.Encryption1RTT)
+	require.NoError(t, h.RegisterLocalPathProbe(PacketContext{PathID: 17, TupleGeneration: 1}, now.Add(5*time.Millisecond), probe, []Frame{{Frame: &wire.PathChallengeFrame{}}}, 1200))
+	ecnPathAck(t, h, 17, 17, now.Add(6*time.Millisecond), 2, 0, a, probe)
+	feedback := lastFeedback(t, &path.congestionRecorder).ECN
+	require.True(t, feedback.Eligible)
+	require.Equal(t, congestion.ECNCounts{ECT0: 1}, feedback.Delta)
 	_, uncertain := register(now.Add(7 * time.Millisecond))
 	require.NoError(t, h.CompleteLocalPacket(uncertain, LocalPacketUncertain, now.Add(8*time.Millisecond)))
 	var higher []protocol.PacketNumber

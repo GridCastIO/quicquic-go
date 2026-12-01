@@ -464,6 +464,41 @@ func TestSentPathTupleECN(t *testing.T) {
 	})
 }
 
+func TestRenoECNMixedPathProbeACKAfterTupleRestart(t *testing.T) {
+	h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, true, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+	now := monotime.Time(time.Second)
+	h.DropPackets(protocol.EncryptionInitial, now)
+	h.DropPackets(protocol.EncryptionHandshake, now)
+	const pathID protocol.PathID = 17
+	require.NoError(t, h.AddPath(pathID, 1200))
+	target := h.path(pathID)
+	carrierECN, targetECN := h.ecnTracker.(*ecnTracker), target.ecnTracker.(*ecnTracker)
+
+	carrierPN := sendMarkedPathPacket(h, 0, now, pingFrame)
+	ecnPathAck(t, h, 0, 0, now.Add(time.Millisecond), 1, 0, carrierPN)
+	oldPN := sendMarkedPathPacket(h, pathID, now, pingFrame)
+	ecnPathAck(t, h, pathID, pathID, now.Add(time.Millisecond), 1, 0, oldPN)
+	require.Equal(t, ecnStateCapable, targetECN.state)
+
+	now = now.Add(2 * time.Millisecond)
+	target.MigratedPath(now, 1200)
+	target.RestartTupleECN()
+	const level = protocol.Encryption1RTT
+	newTuple := PacketContext{PathID: pathID, TupleGeneration: 1}
+	data := target.PopPacketNumber(level)
+	require.Greater(t, data, oldPN)
+	h.SentPacketWithContext(newTuple, now, data, protocol.InvalidPacketNumber, nil, []Frame{pingFrame(data)}, level, target.ECNMode(true), 1200, false, false)
+	probe := target.PopPacketNumber(level)
+	h.SentPacketWithContext(newTuple, now, probe, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PathChallengeFrame{}}}, level, protocol.ECNNon, 1200, false, true)
+	ecnPathAck(t, h, pathID, 0, now.Add(time.Millisecond), 2, 0, data, probe)
+
+	require.Equal(t, ecnStateCapable, targetECN.state)
+	require.EqualValues(t, 2, targetECN.numAckedECT0)
+	require.Equal(t, protocol.ECT0, target.ECNMode(true))
+	require.Equal(t, ecnStateCapable, carrierECN.state)
+	require.EqualValues(t, 1, carrierECN.numAckedECT0)
+}
+
 // A turn may take a path's span to exactly its strict share, not past it, and no
 // turn runs once the oldest outstanding ack-eliciting record is older than one PTO.
 // Both reads leave recovery unchanged.
