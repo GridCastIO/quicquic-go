@@ -1173,14 +1173,14 @@ func TestHTTPDeadlines(t *testing.T) {
 		t.Run("truncated frame FIN", func(t *testing.T) {
 			ln, err := quic.Listen(newUDPConnLocalhost(t), http3.ConfigureTLSConfig(getTLSConfig()), getQuicConfig(nil))
 			require.NoError(t, err)
-			defer ln.Close()
 
+			serverCtx, cancelServer := context.WithTimeout(t.Context(), scaleDuration(5*time.Second))
+			serverDone := make(chan struct{})
 			serverErr := make(chan error, 1)
 			serverCloseCause := make(chan error, 1)
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
-				defer cancel()
-				conn, err := ln.Accept(ctx)
+				defer close(serverDone)
+				conn, err := ln.Accept(serverCtx)
 				if err != nil {
 					serverErr <- err
 					return
@@ -1195,7 +1195,7 @@ func TestHTTPDeadlines(t *testing.T) {
 					serverErr <- err
 					return
 				}
-				str, err := conn.AcceptStream(ctx)
+				str, err := conn.AcceptStream(serverCtx)
 				if err != nil {
 					serverErr <- err
 					return
@@ -1222,10 +1222,15 @@ func TestHTTPDeadlines(t *testing.T) {
 				select {
 				case <-conn.Context().Done():
 					serverCloseCause <- context.Cause(conn.Context())
-				case <-ctx.Done():
-					serverCloseCause <- ctx.Err()
+				case <-serverCtx.Done():
+					serverCloseCause <- serverCtx.Err()
 				}
 			}()
+			t.Cleanup(func() {
+				cancelServer()
+				assert.NoError(t, ln.Close(), "close raw QUIC listener")
+				<-serverDone
+			})
 
 			cl := newHTTP3Client(t)
 			port := ln.Addr().(*net.UDPAddr).Port

@@ -244,7 +244,7 @@ func TestParserSettingsFrame(t *testing.T) {
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
 
-	// empty input returns io.EOF; truncated headers return io.ErrUnexpectedEOF
+	// empty input returns io.EOF; truncated frame data returns io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}
@@ -438,7 +438,7 @@ func TestParserGoAwayFrame(t *testing.T) {
 	data = quicvarint.Append(data, uint64(quicvarint.Len(100)))
 	data = quicvarint.Append(data, 100)
 
-	// empty input returns io.EOF; truncated headers return io.ErrUnexpectedEOF
+	// empty input returns io.EOF; truncated frame data returns io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}

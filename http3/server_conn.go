@@ -218,7 +218,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 	connCtx := c.serverContext
 	maxHeaderBytes := c.requestMaxHeaderBytes()
 
-	fp := &frameParser{closeConn: conn.CloseWithError, r: str, streamID: str.StreamID()}
+	fp := &frameParser{closeConn: conn.CloseWithError, r: unclassifiedReader{r: str}, streamID: str.StreamID()}
 	frame, err := fp.ParseNext(qlogger)
 	if err != nil {
 		if errors.Is(err, errPriorityUpdateForPush) {
