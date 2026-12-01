@@ -175,6 +175,7 @@ retransmissions:
 			streamFrameLen += sf.Frame.Length(v)
 		}
 	}
+	var hasNewStreamData bool
 	// pop STREAM frames, until less than 128 bytes are left in the packet
 	for urgency := range f.incrementalStreams {
 		numActiveStreams := f.incrementalStreams[urgency].Len() + f.nonIncrementalStreams[urgency].Len()
@@ -183,7 +184,10 @@ retransmissions:
 			if protocol.MinStreamFrameSize > maxLen {
 				break
 			}
-			sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
+			sf, blocked, hasMoreData := f.getNextStreamFrame(maxLen, int8(urgency), v)
+			if hasMoreData || blocked != nil || (sf.Frame != nil && sf.Frame.DataLen() > 0) {
+				hasNewStreamData = true
+			}
 			if sf.Frame != nil {
 				streamFrames = append(streamFrames, sf)
 				maxLen -= sf.Frame.Length(v)
@@ -206,16 +210,19 @@ retransmissions:
 		}
 	}
 
-	// The only way to become blocked on connection-level flow control is by sending STREAM frames.
-	if isBlocked, offset := f.connFlowController.IsNewlyBlocked(); isBlocked {
-		blocked := &wire.DataBlockedFrame{MaximumData: offset}
-		l := blocked.Length(v)
-		// In case it doesn't fit, queue it for the next packet.
-		if maxLen >= l {
-			frames = append(frames, ackhandler.Frame{Frame: blocked})
-			controlFrameLen += l
-		} else {
-			f.controlFrames = append(f.controlFrames, blocked)
+	// A zero connection limit can also mean we have yet to receive the peer's
+	// transport parameters. Only report blocking when there is new stream data.
+	if hasNewStreamData {
+		if isBlocked, offset := f.connFlowController.IsNewlyBlocked(); isBlocked {
+			blocked := &wire.DataBlockedFrame{MaximumData: offset}
+			l := blocked.Length(v)
+			// In case it doesn't fit, queue it for the next packet.
+			if maxLen >= l {
+				frames = append(frames, ackhandler.Frame{Frame: blocked})
+				controlFrameLen += l
+			} else {
+				f.controlFrames = append(f.controlFrames, blocked)
+			}
 		}
 	}
 
@@ -375,7 +382,7 @@ func (f *framer) getNextStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
 	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
+) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
 	if f.nonIncrementalStreams[urgency].Empty() || (!f.lastSendWasIncremental[urgency] && !f.incrementalStreams[urgency].Empty()) {
 		return f.getNextIncrementalStreamFrame(maxLen, urgency, v)
 	}
@@ -386,19 +393,19 @@ func (f *framer) getNextIncrementalStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
 	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
+) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
 	queue := &f.incrementalStreams[urgency]
 	if queue.Empty() {
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 	entry := queue.PopFront()
 	str, ok := f.activeStreams[entry.id]
 	if !ok {
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 	_, _, generation := str.priority()
 	if generation != entry.generation {
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 
 	frame, blocked, hasMoreData := f.popStreamFrame(entry.id, str, maxLen, v)
@@ -406,28 +413,28 @@ func (f *framer) getNextIncrementalStreamFrame(
 		queue.PushBack(entry)
 	}
 	f.lastSendWasIncremental[urgency] = true
-	return frame, blocked
+	return frame, blocked, hasMoreData
 }
 
 func (f *framer) getNextNonIncrementalStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
 	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
+) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
 	queue := &f.nonIncrementalStreams[urgency]
 	if queue.Empty() {
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 	id, queuedGeneration := queue.Peek()
 	str, ok := f.activeStreams[id]
 	if !ok {
 		queue.Pop()
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 	_, _, generation := str.priority()
 	if generation != queuedGeneration {
 		queue.Pop()
-		return ackhandler.StreamFrame{}, nil
+		return ackhandler.StreamFrame{}, nil, false
 	}
 
 	frame, blocked, hasMoreData := f.popStreamFrame(id, str, maxLen, v)
@@ -435,7 +442,7 @@ func (f *framer) getNextNonIncrementalStreamFrame(
 		queue.Pop()
 	}
 	f.lastSendWasIncremental[urgency] = false
-	return frame, blocked
+	return frame, blocked, hasMoreData
 }
 
 func (f *framer) popStreamFrame(

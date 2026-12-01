@@ -176,6 +176,24 @@ func TestStreamSendWindow(t *testing.T) {
 	require.False(t, fc.IsNewlyBlocked()) // we're blocked, but not on stream flow control
 }
 
+func TestStreamFlowControllerBlockedOffsets(t *testing.T) {
+	fc := newTestStreamFlowController(42)
+	check := func(wantBlocked bool, wantOffset protocol.ByteCount) {
+		t.Helper()
+		blocked, offset := fc.isNewlyBlocked()
+		require.Equal(t, wantBlocked, blocked)
+		require.Equal(t, wantOffset, offset)
+	}
+
+	check(true, 0)
+	check(false, 0)
+	require.True(t, fc.UpdateSendWindow(8))
+	check(false, 0)
+	require.True(t, fc.TryAddBytesSent(8))
+	check(true, 8)
+	check(false, 0)
+}
+
 func TestStreamFlowControllerTryAddBytesSent(t *testing.T) {
 	connFC := newConnectionFlowController(
 		protocol.MaxByteCount,

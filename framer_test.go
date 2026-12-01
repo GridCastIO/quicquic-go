@@ -2,6 +2,7 @@ package quic
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math/rand/v2"
 	"testing"
@@ -14,6 +15,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
+
+func newTestFramerWithSendCredit() *framer {
+	conn := newConnectionFlowController(0, 0, nil, nil, nil)
+	conn.UpdateSendWindow(protocol.MaxByteCount)
+	return newFramer(conn)
+}
 
 func TestFramerControlFrames(t *testing.T) {
 	pc := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 6, 7, 8}}
@@ -115,7 +122,7 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 	const streamID = 5
 	str := NewMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	framer.AddActiveStream(streamID, str)
 	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(size protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
@@ -149,6 +156,113 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 		require.Empty(t, streamFrames)
 		require.Len(t, frames, 1)
 		require.Equal(t, &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: dataLen}, frames[0].Frame)
+	}
+}
+
+func TestFramerFINAtZeroSendCredit(t *testing.T) {
+	const streamID protocol.StreamID = 4
+	conn := newConnectionFlowController(0, 0, nil, nil, nil)
+	fr := newFramer(conn)
+	fc := newStreamFlowController(streamID, conn, 0, 0, 0, nil, nil)
+	sender := NewMockStreamSender(gomock.NewController(t))
+	str := newSendStream(context.Background(), streamID, sender, fc, false)
+	sender.EXPECT().onHasStreamData(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
+		fr.AddActiveStream(id, str)
+	})
+	require.NoError(t, str.Close())
+
+	checkFIN := func() ackhandler.StreamFrame {
+		t.Helper()
+		frames, streams, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+		require.Empty(t, frames)
+		require.Len(t, streams, 1)
+		require.True(t, streams[0].Frame.Fin)
+		require.Empty(t, streams[0].Frame.Data)
+		return streams[0]
+	}
+	fin := checkFIN()
+	sender.EXPECT().onHasStreamRetransmission(streamID, str).Do(func(id protocol.StreamID, str *SendStream) {
+		fr.AddStreamWithRetransmission(id, str)
+	})
+	fin.Handler.OnLost(fin.Frame)
+	checkFIN()
+}
+
+func TestFramerReportsZeroSendCredit(t *testing.T) {
+	const streamID protocol.StreamID = 4
+	connectionBlockedAtZero := ackhandler.Frame{Frame: &wire.DataBlockedFrame{MaximumData: 0}}
+	streamBlockedAtZero := ackhandler.Frame{Frame: &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: 0}}
+	for _, tc := range []struct {
+		name                           string
+		connectionCredit, streamCredit protocol.ByteCount
+		want                           []ackhandler.Frame
+	}{
+		{"connection", 0, 32, []ackhandler.Frame{connectionBlockedAtZero}},
+		{"stream", 32, 0, []ackhandler.Frame{streamBlockedAtZero}},
+		{"both", 0, 0, []ackhandler.Frame{streamBlockedAtZero, connectionBlockedAtZero}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newConnectionFlowController(0, 0, nil, nil, nil)
+			conn.UpdateSendWindow(tc.connectionCredit)
+			fr := newFramer(conn)
+			appendFrames := func() ([]ackhandler.Frame, []ackhandler.StreamFrame) {
+				frames, streams, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+				return frames, streams
+			}
+			sender := NewMockStreamSender(gomock.NewController(t))
+			registerActiveStream := func(id protocol.StreamID, str *SendStream) {
+				fr.AddActiveStream(id, str)
+			}
+			writeNewStream := func() *SendStream {
+				t.Helper()
+				fc := newStreamFlowController(streamID, conn, 0, 0, tc.streamCredit, nil, nil)
+				str := newSendStream(context.Background(), streamID, sender, fc, false)
+				sender.EXPECT().onHasStreamData(streamID, str).Do(registerActiveStream)
+				n, err := str.Write([]byte("abc"))
+				require.NoError(t, err)
+				require.Equal(t, 3, n)
+				return str
+			}
+
+			frames, payload := appendFrames()
+			require.Empty(t, frames)
+			require.Empty(t, payload)
+
+			str := writeNewStream()
+			frames, payload = appendFrames()
+			require.Empty(t, payload)
+			require.Equal(t, tc.want, frames)
+			frames, payload = appendFrames()
+			require.Empty(t, frames)
+			require.Empty(t, payload)
+
+			var nextBlocked []ackhandler.Frame
+			if tc.streamCredit == 0 {
+				// MAX_STREAM_DATA makes the pending stream eligible for scheduling again.
+				sender.EXPECT().onHasStreamData(streamID, str).Do(registerActiveStream)
+				str.updateSendWindow(2)
+				nextBlocked = append(nextBlocked, ackhandler.Frame{Frame: &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: 2}})
+			}
+			if tc.connectionCredit == 0 {
+				require.True(t, conn.UpdateSendWindow(2))
+				nextBlocked = append(nextBlocked, ackhandler.Frame{Frame: &wire.DataBlockedFrame{MaximumData: 2}})
+			}
+			frames, payload = appendFrames()
+			require.Len(t, payload, 1)
+			require.Equal(t, []byte("ab"), payload[0].Frame.Data)
+			require.Equal(t, nextBlocked, frames)
+			frames, payload = appendFrames()
+			require.Empty(t, frames)
+			require.Empty(t, payload)
+
+			fr.Handle0RTTRejection()
+			conn.Reset()
+			conn.UpdateSendWindow(tc.connectionCredit)
+			writeNewStream()
+			frames, payload = appendFrames()
+			require.Empty(t, payload)
+			require.Equal(t, tc.want, frames)
+		})
 	}
 }
 
@@ -283,7 +397,7 @@ func TestFramerAppendStreamFrames(t *testing.T) {
 	f2 := &wire.StreamFrame{StreamID: str2ID, Data: []byte("bar"), DataLenPresent: true}
 	totalLen := f1.Length(protocol.Version1) + f2.Length(protocol.Version1)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	require.False(t, framer.HasData())
 	// no frames added yet
 	controlFrames, fs, length := framer.Append(nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
@@ -448,7 +562,7 @@ func appendPriorityPackets(t *testing.T, framer *framer, numPackets int) []proto
 }
 
 func TestFramerSchedulesIncrementalStreams(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	framer.AddActiveStream(8, newMockPriorityStream(t, 8, 0, true, 3))
 	framer.AddActiveStream(0, newMockPriorityStream(t, 0, 1, true, 1))
 	framer.AddActiveStream(4, newMockPriorityStream(t, 4, 0, true, 2))
@@ -461,7 +575,7 @@ func TestFramerSchedulesIncrementalStreams(t *testing.T) {
 }
 
 func TestFramerSchedulesNonIncrementalStreams(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	framer.AddActiveStream(8, newMockPriorityStream(t, 8, 0, false, 2))
 	framer.AddActiveStream(0, newMockPriorityStream(t, 0, 1, false, 1))
 	framer.AddActiveStream(4, newMockPriorityStream(t, 4, 0, false, 3))
@@ -475,7 +589,7 @@ func TestFramerSchedulesNonIncrementalStreams(t *testing.T) {
 
 func TestFramerSchedulesReprioritizedStream(t *testing.T) {
 	const updatedStreamID = protocol.StreamID(8)
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	framer.AddActiveStream(4, newMockPriorityStream(t, 4, 1, true, 1))
 	framer.AddActiveStream(12, newMockPriorityStream(t, 12, 2, true, 1))
 
@@ -509,7 +623,7 @@ func TestFramerSchedulesReprioritizedStream(t *testing.T) {
 }
 
 func TestFramerAlternatesIncrementalAndNonIncrementalStreams(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	framer.AddActiveStream(8, newMockPriorityStream(t, 8, 0, true, 2))
 	framer.AddActiveStream(4, newMockPriorityStream(t, 4, 0, false, 3))
 	framer.AddActiveStream(12, newMockPriorityStream(t, 12, 0, true, 1))
@@ -629,7 +743,7 @@ func TestFramerMinStreamFrameSize(t *testing.T) {
 
 func TestFramerMinStreamFrameSizeMultipleStreamFrames(t *testing.T) {
 	const id = protocol.StreamID(42)
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 	str := NewMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
 	framer.AddActiveStream(id, str)
@@ -652,7 +766,7 @@ func TestFramerFillPacketOneStream(t *testing.T) {
 	const id = protocol.StreamID(42)
 	str := NewMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 
 	for i := protocol.MinStreamFrameSize; i < 2000; i++ {
 		str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(
@@ -685,7 +799,7 @@ func TestFramerFillPacketMultipleStreams(t *testing.T) {
 	str1.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
 	str2 := NewMockStreamFrameGetter(mockCtrl)
 	str2.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newTestFramerWithSendCredit()
 
 	for i := 2 * protocol.MinStreamFrameSize; i < 2000; i++ {
 		str1.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(

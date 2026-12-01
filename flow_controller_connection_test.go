@@ -69,3 +69,27 @@ func TestConnectionFlowControllerReset(t *testing.T) {
 	fc.Reset()
 	require.Zero(t, fc.SendWindowSize())
 }
+
+func TestConnectionFlowControllerBlockedOffsets(t *testing.T) {
+	fc := newConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
+	check := func(wantBlocked bool, wantOffset protocol.ByteCount) {
+		t.Helper()
+		blocked, offset := fc.IsNewlyBlocked()
+		require.Equal(t, wantBlocked, blocked)
+		require.Equal(t, wantOffset, offset)
+	}
+
+	check(true, 0)
+	check(false, 0)
+	fc.Reset()
+	check(true, 0)
+	check(false, 0)
+	require.True(t, fc.UpdateSendWindow(8))
+	check(false, 0)
+	require.True(t, fc.TryAddBytesSent(8))
+	check(true, 8)
+	check(false, 0)
+	fc.Reset()
+	check(true, 0)
+	check(false, 0)
+}

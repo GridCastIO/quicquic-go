@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -38,6 +39,44 @@ func newConfiguredEmissionTestConnection(t *testing.T, gso bool, config *Config)
 	c.sentPacketHandler.DropPackets(protocol.EncryptionInitial, monotime.Now())
 	c.sentPacketHandler.DropPackets(protocol.EncryptionHandshake, monotime.Now())
 	return tc
+}
+
+func TestEmissionDropsBlockedReportsOn0RTTRejection(t *testing.T) {
+	c := newEmissionTestConnection(t, false).conn
+	now := monotime.Now()
+	ping := &wire.PingFrame{}
+	lostEarlyFrame := c.retransmissionQueue.AckHandler(protocol.Encryption0RTT)
+	lostEarlyFrame.OnLost(&wire.DataBlockedFrame{MaximumData: 0})
+	lostEarlyFrame.OnLost(&wire.StreamDataBlockedFrame{StreamID: 4, MaximumStreamData: 0})
+	lostEarlyFrame.OnLost(ping)
+
+	c.dropEncryptionLevel(protocol.Encryption0RTT, now)
+	compose := func() payload {
+		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+	}
+	packet := compose()
+	require.Empty(t, packet.streamFrames)
+	require.Len(t, packet.frames, 1)
+	require.Same(t, ping, packet.frames[0].Frame)
+
+	c.peerParams = &wire.TransportParameters{}
+	c.streamsMap.UseResetMaps()
+	c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 1})
+	str, err := c.OpenUniStream()
+	require.NoError(t, err)
+	n, err := str.Write([]byte("new write"))
+	require.NoError(t, err)
+	require.Equal(t, len("new write"), n)
+
+	packet = compose()
+	require.Empty(t, packet.streamFrames)
+	require.Len(t, packet.frames, 2)
+	require.Equal(t, &wire.StreamDataBlockedFrame{StreamID: str.StreamID(), MaximumStreamData: 0}, packet.frames[0].Frame)
+	require.Equal(t, &wire.DataBlockedFrame{MaximumData: 0}, packet.frames[1].Frame)
+
+	packet = compose()
+	require.Empty(t, packet.frames)
+	require.Empty(t, packet.streamFrames)
 }
 
 func TestEmissionReceiveFairness(t *testing.T) {

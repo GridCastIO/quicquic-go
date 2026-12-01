@@ -2,6 +2,7 @@ package quic
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 
@@ -122,6 +123,19 @@ func (q *retransmissionQueue) DropPackets(encLevel protocol.EncryptionLevel) {
 	default:
 		panic(fmt.Sprintf("unexpected encryption level: %s", encLevel))
 	}
+}
+
+// discardEarlyBlockedFrames removes reports tied to the rejected send windows.
+// At rejection, queued application-data reports came from 0-RTT packets.
+func (q *retransmissionQueue) discardEarlyBlockedFrames() {
+	q.appData.other = slices.DeleteFunc(q.appData.other, func(f wire.Frame) bool {
+		switch f.(type) {
+		case *wire.DataBlockedFrame, *wire.StreamDataBlockedFrame:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 func (q *retransmissionQueue) AckHandler(encLevel protocol.EncryptionLevel) ackhandler.FrameHandler {
