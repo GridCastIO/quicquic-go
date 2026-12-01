@@ -35,13 +35,15 @@ func (s *pathMTUSettled) settle() {
 //
 // After the channel closes because the search concluded, the DATAGRAM limit
 // stays the same while the connection remains on its first path, except for
-// recovery on a jumbo-active connection. A local size refusal lowers it to the
-// tested stage-one size and closes PathMTUFallbackV1. Failed confirmation can
-// lower it again to the initial packet size. Confirming that size restarts
-// standard discovery. Confirmed fallback permits backed-off discovery retries,
-// which can raise the limit again after probe acknowledgments. Later shrink can
-// repeat recovery without another signal. Settled
-// means that the search is over, not that the path will keep that size.
+// recovery on a jumbo-active connection and peer destination connection ID
+// length transitions between <= 13 bytes and 14..20 bytes (which can shift the
+// single-path DATAGRAM limit by up to 7 bytes). A local size refusal lowers it
+// to the tested stage-one size and closes PathMTUFallbackV1. Failed
+// confirmation can lower it again to the initial packet size. Confirming that
+// size restarts standard discovery. Confirmed fallback permits backed-off
+// discovery retries, which can raise the limit again after probe
+// acknowledgments. Later shrink can repeat recovery without another signal.
+// Settled means that the search is over, not that the path will keep that size.
 //
 // A path change resets the DATAGRAM limit to the initial packet size, and
 // discovery then runs again on the new path. This includes a path change the

@@ -2618,11 +2618,9 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
 	if c.mtuDiscoverer != nil {
 		mtu := c.mtuDiscoverer.CurrentSize()
-		if c.pathZeroOwnsSharedDatagramLimit() {
-			maxPayloadSize := datagramPayloadLimitForLen(mtu, c.pathZeroDestConnIDLen)
-			if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) {
-				c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
-			}
+		maxPayloadSize := datagramPayloadLimitForLen(mtu, c.pathZeroDestConnIDLen)
+		if maxPayloadSize > protocol.ByteCount(c.maxPayloadSizeEstimate.Load()) && c.pathZeroOwnsSharedDatagramLimit() {
+			c.maxPayloadSizeEstimate.Store(uint32(maxPayloadSize))
 		}
 		// Aggregate admission can already reflect a larger surviving path. Observe
 		// this finder's ACK transition independently of that shared estimate.

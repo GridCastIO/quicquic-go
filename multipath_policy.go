@@ -141,6 +141,9 @@ func (p *pathCreditRegistry) noteLiveness(m *pathMember, now monotime.Time) {
 		if recovery, ok := p.recoveryOn(m.id).(interface{ ClearProbeCredit() }); ok {
 			recovery.ClearProbeCredit()
 		}
+		if m.id == 0 {
+			p.conn.publishCurrentPathZeroDatagramLimit(p.conn.maxPacketSize())
+		}
 		p.conn.scheduleSending()
 	}
 	p.reselect(now)
