@@ -2548,4 +2548,245 @@ func TestServerOptInAbruptTakeoverSkipsIdleTimerResetAndLog(t *testing.T) {
 	require.NotContains(t, logHandler.snapshot(), "reset", "no idle-timer reset log may be emitted after abrupt peer teardown")
 }
 
+type deadlineTriggerContext struct {
+	context.Context
+	done   chan struct{}
+	expire sync.Once
+	err    atomic.Pointer[error]
+}
+
+func newDeadlineTriggerContext(parent context.Context) (*deadlineTriggerContext, func()) {
+	c := &deadlineTriggerContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+	return c, func() {
+		c.expire.Do(func() {
+			err := context.DeadlineExceeded
+			c.err.Store(&err)
+			close(c.done)
+		})
+	}
+}
+
+func (c *deadlineTriggerContext) Done() <-chan struct{} { return c.done }
+
+func (c *deadlineTriggerContext) Err() error {
+	if p := c.err.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
+	awaitSignal := func(t *testing.T, signal <-chan struct{}, event string) {
+		t.Helper()
+		select {
+		case <-signal:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", event)
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		cancelParent bool
+	}{
+		{name: "canceled_parent_before_shutdown", cancelParent: true},
+		{name: "live_parent_control"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			client, server := newConnPair(t, withServerConnContext(func(context.Context, *quic.ClientInfo) (context.Context, error) {
+				return parent, nil
+			}))
+
+			handlerStarted := make(chan struct{})
+			handlerDone := make(chan struct{})
+			initialAcceptEntered := make(chan struct{})
+			postGoAwayAcceptEntered := make(chan struct{})
+			var initialAcceptOnce, postGoAwayAcceptOnce sync.Once
+			var acceptCalls atomic.Int32
+
+			s := &Server{
+				CloseDrainedConnectionsOnShutdown: true,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(handlerStarted)
+					defer close(handlerDone)
+					// Read from the live request stream so drained completion stays
+					// pending across parent-context cancellation and unblocks only on
+					// transport closure.
+					_, _ = io.ReadAll(r.Body)
+				}),
+			}
+			s.testAcceptStream = func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+				call := acceptCalls.Add(1)
+				if call == 2 && ctx == s.graceCtx {
+					initialAcceptOnce.Do(func() { close(initialAcceptEntered) })
+				}
+				if ctx == s.closeCtx {
+					postGoAwayAcceptOnce.Do(func() { close(postGoAwayAcceptEntered) })
+				}
+				return conn.AcceptStream(ctx)
+			}
+
+			served, shutdown := make(chan error, 1), make(chan error, 1)
+			go func() { served <- s.ServeQUICConn(server) }()
+
+			control := acceptServerControlStreamAndSettings(t, client)
+
+			// Open an active request without FIN to keep drained completion pending.
+			reqStr, err := client.OpenStream()
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "https://www.example.com/hold", nil)
+			req.ContentLength = -1
+			req.Body = nil
+			_, err = reqStr.Write(encodeRequest(t, req))
+			require.NoError(t, err)
+
+			awaitSignal(t, handlerStarted, "active request handler start")
+			awaitSignal(t, initialAcceptEntered, "initial graceful accept entry")
+
+			if tc.cancelParent {
+				cancelParent()
+				awaitSignal(t, server.Context().Done(), "server connection context cancellation")
+				require.NoError(t, client.Context().Err(), "QUIC transport must stay live after parent cancellation")
+			}
+
+			shutdownCtx, expireShutdown := newDeadlineTriggerContext(context.Background())
+			defer expireShutdown()
+			go func() { shutdown <- s.Shutdown(shutdownCtx) }()
+
+			// Distinguish graceful entry from escalation via wire GOAWAY and post-GOAWAY accept entry.
+			require.NoError(t, control.SetReadDeadline(time.Now().Add(2*time.Second)))
+			f, err := (&frameParser{r: control}).ParseNext(nil)
+			require.NoError(t, err, "peer must receive GOAWAY during graceful entry")
+			require.NoError(t, control.SetReadDeadline(time.Time{}))
+			require.Equal(t, &goAwayFrame{StreamID: 4}, f)
+
+			awaitSignal(t, postGoAwayAcceptEntered, "post-GOAWAY accept loop entry")
+			require.NoError(t, s.closeCtx.Err(), "escalation must not occur before shutdown deadline expiry")
+			require.NoError(t, client.Context().Err(), "peer connection must remain open before escalation")
+			select {
+			case err := <-shutdown:
+				t.Fatalf("Shutdown returned before deadline expiry: %v", err)
+			case err := <-served:
+				t.Fatalf("ServeQUICConn returned before deadline expiry: %v", err)
+			default:
+			}
+
+			// Trigger shutdown context deadline expiry without any peer-side cleanup.
+			expireShutdown()
+
+			require.ErrorIs(t, waitServerResult(t, shutdown), context.DeadlineExceeded)
+			require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+			requireRemoteH3NoError(t, client)
+			awaitSignal(t, handlerDone, "handler exit after escalation")
+
+			// Verify no second GOAWAY arrived on the control stream before server close.
+			_, nextErr := (&frameParser{r: control}).ParseNext(nil)
+			var appErr *quic.ApplicationError
+			require.ErrorAs(t, nextErr, &appErr, "expected control stream close after single GOAWAY, got %v", nextErr)
+			require.True(t, appErr.Remote)
+			require.Equal(t, quic.ApplicationErrorCode(ErrCodeNoError), appErr.ErrorCode)
+		})
+	}
+
+	t.Run("genuine_transport_teardown_concurrent_with_shutdown", func(t *testing.T) {
+		client, server := newConnPair(t)
+		initialAcceptEntered := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseAccept) })
+		defer releaseOnce()
+		var acceptCalls atomic.Int32
+
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+		}
+		s.testAcceptStream = func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+			if acceptCalls.Add(1) == 1 {
+				close(initialAcceptEntered)
+				<-releaseAccept
+			}
+			return conn.AcceptStream(ctx)
+		}
+
+		served, shutdown := make(chan error, 1), make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(server) }()
+		control := acceptServerControlStreamAndSettings(t, client)
+		awaitSignal(t, initialAcceptEntered, "initial accept entry")
+
+		// Peer closes the connection with a non-zero HTTP/3 error, and Shutdown
+		// cancels s.graceCtx before handleConn reads the AcceptStream result.
+		require.NoError(t, client.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "peer fault"))
+		awaitSignal(t, server.Context().Done(), "server transport close")
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		go func() { shutdown <- s.Shutdown(shutdownCtx) }()
+		awaitSignal(t, s.graceCtx.Done(), "graceful context cancellation")
+		releaseOnce()
+
+		require.NoError(t, waitServerResult(t, shutdown))
+		serveErr := waitServerResult(t, served)
+		var h3Err *Error
+		require.ErrorAs(t, serveErr, &h3Err)
+		require.True(t, h3Err.Remote)
+		require.Equal(t, ErrCodeInternalError, h3Err.ErrorCode)
+		require.Equal(t, int32(1), acceptCalls.Load(), "genuine terminal error must exit without entering graceful shutdown")
+
+		_, nextErr := (&frameParser{r: control}).ParseNext(nil)
+		require.Error(t, nextErr, "no GOAWAY may be sent on genuine teardown")
+	})
+
+	t.Run("concurrent_transport_close_after_grace_cancel", func(t *testing.T) {
+		client, server := newConnPair(t)
+		initialAcceptEntered := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseAccept) })
+		defer releaseOnce()
+		var acceptCalls atomic.Int32
+
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+		}
+		s.testAcceptStream = func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+			if acceptCalls.Add(1) == 1 {
+				close(initialAcceptEntered)
+				<-releaseAccept
+				// Simulate incomingStreamsMap.AcceptStream selecting <-ctx.Done()
+				// simultaneously with transport closure.
+				return nil, ctx.Err()
+			}
+			return conn.AcceptStream(ctx)
+		}
+
+		served, shutdown := make(chan error, 1), make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(server) }()
+		control := acceptServerControlStreamAndSettings(t, client)
+		awaitSignal(t, initialAcceptEntered, "initial accept entry")
+
+		require.NoError(t, client.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "peer fault"))
+		awaitSignal(t, server.Context().Done(), "server transport close")
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		go func() { shutdown <- s.Shutdown(shutdownCtx) }()
+		awaitSignal(t, s.graceCtx.Done(), "graceful context cancellation")
+		releaseOnce()
+
+		require.NoError(t, waitServerResult(t, shutdown))
+		serveErr := waitServerResult(t, served)
+		var h3Err *Error
+		require.ErrorAs(t, serveErr, &h3Err)
+		require.True(t, h3Err.Remote)
+		require.Equal(t, ErrCodeInternalError, h3Err.ErrorCode)
+		require.Equal(t, int32(2), acceptCalls.Load(), "subsequent AcceptStream(s.closeCtx) must immediately observe terminal close")
+
+		_, nextErr := (&frameParser{r: control}).ParseNext(nil)
+		require.Error(t, nextErr, "ctrlStr.Write on closed connection must not deliver GOAWAY")
+	})
+}
+
 var _ qlogwriter.Recorder = (*events.Recorder)(nil)
