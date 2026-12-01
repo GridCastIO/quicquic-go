@@ -100,9 +100,8 @@ func TestTopologyComparisonRelayConfigs(t *testing.T) {
 }
 
 // The fixture refuses exactly what the public constructor refuses on this host, so a
-// refused arm is never replaced and an admitted arm is really public. Linux amd64 and
-// Darwin 27 arm64 admit multipath publicly and refuse only Reno aggregate; Linux arm64
-// refuses every multipath arm until Q2.
+// refused arm is never replaced and an admitted arm is really public. Linux amd64,
+// Linux arm64, and Darwin 27 arm64 admit multipath publicly and refuse only Reno aggregate.
 func TestTopologyComparisonAdmission(t *testing.T) {
 	require.Equal(t, multipathProfileSupported(), ordinaryCostHost.negotiatedMultipath,
 		"the host profile follows the public platform gate")

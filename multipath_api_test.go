@@ -29,7 +29,7 @@ import (
 func requireMultipathProfile(t *testing.T) {
 	t.Helper()
 	if !expectedMultipathProfile(t) {
-		t.Skipf("multipath is qualified only on linux/amd64 and darwin/arm64 with Darwin 27, not %s/%s", runtime.GOOS, runtime.GOARCH)
+		t.Skipf("multipath is qualified only on linux/amd64, linux/arm64, and darwin/arm64 with Darwin 27, not %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 }
 

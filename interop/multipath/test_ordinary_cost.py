@@ -1618,7 +1618,7 @@ def path_state(wire_id, lifecycle="live", local_use="active", primary=False, val
 def lifecycle_record(controller="reno", retired="closed", heap=(4_000_000, 4_100_000, 4_010_000), platform="linux-amd64"):
     """A producer-shaped lifecycle-memory record, as ordinary_cost_lifecycle_test.go writes it
     on the platform: Linux reads VmHWM in kB, Darwin ru_maxrss in bytes."""
-    rss = (metric(20_000, "kB", RSS_SOURCE[platform], bytes=20_000 * 1024) if platform == "linux-amd64"
+    rss = (metric(20_000, "kB", RSS_SOURCE[platform], bytes=20_000 * 1024) if driver.is_linux(platform)
            else metric(20_480_000, "bytes", RSS_SOURCE[platform], bytes=20_480_000))
     states = (path_state(0, primary=True), path_state(1, local_use="backup", tuple_generation=1),
               path_state(1, lifecycle=retired, local_use="backup", tuple_generation=1))
@@ -2361,46 +2361,36 @@ def fake_elf(e_machine=183, ei_class=2, ei_data=1):
 
 
 class LinuxArm64ProfileTests(unittest.TestCase):
-    """MP-ARM-C1 (#1508): explicit linux-arm64 profile, prepared toolchain attribution,
-    validated A0 CPU sets and scheduler-counter propagation, and pre-activation refusal."""
+    """MP-ARM-C1 (#1508) / MP-ARM-Q2 (#1510): explicit linux-arm64 profile, prepared toolchain
+    attribution, validated A0 CPU sets and scheduler-counter propagation, and public admission."""
 
-    def test_profile_inventory_identity_gso_and_pre_activation_refusal(self):
+    def test_profile_inventory_identity_gso_and_public_admission(self):
         profile = driver.PROFILES[driver.LINUX_ARM64]
         self.assertEqual(profile["host"], ("Linux", "aarch64"))
         self.assertEqual(profile["identity"], ("linux", "arm64"))
         self.assertEqual(profile["cells"], driver.CELLS)
         self.assertEqual(profile["rss_unit"], "kB")
         self.assertTrue(profile["gso"])
-        self.assertFalse(profile["negotiated_multipath"])
+        self.assertTrue(profile["negotiated_multipath"])
 
         for cell in driver.CELLS:
             for controller in ("reno", "bbrv3"):
-                record = observation(cell, "unregistered", platform=driver.LINUX_ARM64, controller=controller)
-                driver.check_observation(record)
-                # GSO is required on every cell without disable override, including mixed and pressure.
-                flipped = copy.deepcopy(record)
-                flipped["server"]["gso_capable"] = not flipped["server"]["gso_capable"]
-                with self.subTest(gso_flip=cell, controller=controller), self.assertRaisesRegex(ValueError, "acceleration"):
-                    driver.check_observation(flipped)
+                for arm in ("unregistered", "opted-in"):
+                    record = observation(cell, arm, platform=driver.LINUX_ARM64, controller=controller)
+                    driver.check_observation(record)
+                    # GSO is required on every cell without disable override, including mixed and pressure.
+                    flipped = copy.deepcopy(record)
+                    flipped["server"]["gso_capable"] = not flipped["server"]["gso_capable"]
+                    with self.subTest(gso_flip=cell, controller=controller, arm=arm), self.assertRaisesRegex(ValueError, "acceleration"):
+                        driver.check_observation(flipped)
 
-        # Public grants and negotiated multipath stay refused until Q2.
-        for cell in ("stream-gso-on", "mixed-bulk", "stateless-pressure"):
-            opted = observation(cell, "opted-in", platform=driver.LINUX_ARM64)
-            with self.subTest(opted_in=cell), self.assertRaisesRegex(ValueError, "public multipath"):
-                driver.check_observation(opted)
-
-        # C-014: pre-activation ARM64 unregistered records must reject multipath_negotiated=True
-        # on either server connections or client flows independently.
-        control_ok = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
-        driver.check_observation(control_ok)
-        bad_server_mp = copy.deepcopy(control_ok)
-        bad_server_mp["server"]["connections"][0]["multipath_negotiated"] = True
-        with self.assertRaisesRegex(ValueError, "server connections must record multipath_negotiated false"):
-            driver.check_observation(bad_server_mp)
-        bad_client_mp = copy.deepcopy(control_ok)
-        bad_client_mp["client"]["flows"][0]["multipath_negotiated"] = True
-        with self.assertRaisesRegex(ValueError, "client flows must record multipath_negotiated false"):
-            driver.check_observation(bad_client_mp)
+        # Opted-in mixed-bulk requires a genuine negotiated two-live-path background flow.
+        mixed_opted = observation("mixed-bulk", "opted-in", platform=driver.LINUX_ARM64)
+        driver.check_observation(mixed_opted)
+        bad_mixed = copy.deepcopy(mixed_opted)
+        bad_mixed["client"]["flows"][1]["multipath_negotiated"] = False
+        with self.assertRaisesRegex(ValueError, "negotiated two-path"):
+            driver.check_observation(bad_mixed)
 
         # Wrong platform identity, RSS unit, or Linux campaign admission must fail.
         for role in ("server", "client"):
@@ -2749,7 +2739,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "linux/arm64"):
                 driver.binary_identity(arm_bin, go_bin=go_bin, platform_profile=driver.LINUX_ARM64, expected_version="go1.27.4")
 
-    def test_linux_arm64_ordinary_launch_seam_propagates_cpus_counters_and_refuses_opted_in(self):
+    def test_linux_arm64_ordinary_launch_seam_propagates_cpus_counters_and_runs_both_arms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / "fixture.test"
@@ -2768,10 +2758,16 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             real_popen = subprocess.Popen
 
             def launch(command, env=None, stdout=None, **kwargs):
-                if env is None or "ORDINARY_COST_SPEC" not in env:
+                if env is None or ("ORDINARY_COST_SPEC" not in env and "ORDINARY_COST_LIFECYCLE_SPEC" not in env):
                     return real_popen(command, env=env, stdout=stdout, **kwargs)
                 launched_commands.append(command)
                 launched_envs.append(env)
+                if "ORDINARY_COST_LIFECYCLE_SPEC" in env:
+                    spec = json.loads(env["ORDINARY_COST_LIFECYCLE_SPEC"])
+                    stdout.write("--- PASS: TestOrdinaryCostLifecycleRole (0.01s)\n")
+                    record = lifecycle_record(spec["controller"], spec["retired_lifecycle"], platform=driver.LINUX_ARM64)
+                    Path(spec["output"]).write_text(json.dumps(record[spec["role"]]))
+                    return Process()
                 spec = json.loads(env["ORDINARY_COST_SPEC"])
                 stdout.write("--- PASS: TestOrdinaryCostRole (0.01s)\n")
                 record = observation(spec["cell"], spec["profile"], platform=driver.LINUX_ARM64, controller=spec["controller"])
@@ -2848,18 +2844,20 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             summary = json.loads((out1 / "summary.json").read_text())
             self.assertTrue(summary["passed"])
             self.assertFalse(summary["judged"])
-            self.assertEqual(summary["observations"], 1, "only unregistered arm runs before Q2")
-            self.assertIn("opted-in", summary["not_run"])
-            rec1 = json.loads((out1 / "smoke.jsonl").read_text().splitlines()[0])
+            self.assertEqual(summary["observations"], 2, "both unregistered and opted-in arms run after activation")
+            self.assertNotIn("not_run", summary)
+            recs = [json.loads(line) for line in (out1 / "smoke.jsonl").read_text().splitlines()]
+            self.assertEqual([r["profile"] for r in recs], [driver.CONTROL, driver.OPTED_IN])
+            rec1 = recs[0]
             self.assertGreater(rec1["foreign_cpu_s"], 10.0)
             self.assertNotIn("contaminated", rec1, "C-006: amd64 contamination threshold must not apply to linux-arm64")
-            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]] * 2)
             for cmd in launched_commands:
                 self.assertNotEqual(cmd[3], str(binary), "must launch verified run-owned staged binary, not caller path")
                 self.assertTrue(cmd[3].endswith(f"/{binary.name}"))
                 self.assertFalse(Path(cmd[3]).exists(), "run-owned staged binary directory cleaned up after join")
-            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
-            self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]])
+            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4", "4", "4"])
+            self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7]] * 4)
             ident = json.loads((out1 / "identity.json").read_text())
             self.assertEqual(ident["server_cpus"], "0-3")
             self.assertEqual(ident["client_cpus"], "4-7")
@@ -2870,16 +2868,29 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual(ident["binary"]["binding"]["method"], driver.ARM64_BIND_METHOD)
             self.assertIn("host_core_attribution", ident["cpu_placement"])
 
-            # Custom valid CPU sets and alternate prepared pin (go1.26.11) propagate cleanly.
+            # Custom valid CPU sets propagate cleanly across both mixed-bulk arms.
             launched_commands.clear()
             launched_envs.clear()
             seen_softirq.clear()
             out2 = root / "out2"
             code = invoke(out2, "--smoke-cell", "mixed-bulk", "--server-cpus", "0-1", "--client-cpus", "2-3")
             self.assertEqual(code, 0)
-            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-1"], ["taskset", "-c", "2-3"]])
-            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["2", "2"])
-            self.assertEqual(seen_softirq, [[0, 1, 2, 3], [0, 1, 2, 3]])
+            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-1"], ["taskset", "-c", "2-3"]] * 2)
+            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["2", "2", "2", "2"])
+            self.assertEqual(seen_softirq, [[0, 1, 2, 3]] * 4)
+
+            # Lifecycle memory runs cleanly on linux-arm64 after activation with validated CPU sets.
+            launched_commands.clear()
+            launched_envs.clear()
+            out_life = root / "out-life"
+            code = invoke(out_life, "--lifecycle-memory", "--retired-lifecycle", "closed", "--controller", "bbrv3")
+            self.assertEqual(code, 0)
+            life_summary = json.loads((out_life / "summary.json").read_text())
+            self.assertTrue(life_summary["passed"])
+            self.assertEqual(life_summary["mode"], driver.LIFECYCLE)
+            self.assertEqual(life_summary["retired_lifecycle"], "closed")
+            self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
 
             # Partial launch failure on linux-arm64 kills and reaps the launched server and keeps the charge.
             partial_procs = []
@@ -2948,11 +2959,10 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual(partial_summary["attempts"][0]["status"], "failed")
             self.assertEqual(json.loads((out_partial / "identity.json").read_text())["go"], "go1.26.11")
 
-            # Out-of-range CPU sets, campaign mode, lifecycle mode, and powermetrics fail before output/launch.
+            # Out-of-range CPU sets, campaign mode, and powermetrics fail before output/launch.
             for extra, pattern in (
                 (("--smoke-cell", "stream-gso-on", "--server-cpus", "8-11", "--client-cpus", "12-15"), "available"),
-                ((), "smoke or diagnostic"),
-                (("--lifecycle-memory", "--retired-lifecycle", "closed"), "public multipath"),
+                ((), "smoke, diagnostic or lifecycle-memory"),
                 (("--smoke-cell", "stream-gso-on", "--host-sampler", "powermetrics"), "host-sampler"),
             ):
                 bad_out = root / f"bad-{abs(hash(extra))}"
@@ -2976,16 +2986,9 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertIn("linux-arm64", stderr.getvalue())
             self.assertFalse(amd64_out.exists())
 
-    def test_linux_arm64_lifecycle_refusal_and_cpu_propagation(self):
+    def test_linux_arm64_lifecycle_admission_and_cpu_propagation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            record = {}
-            with self.assertRaisesRegex(ValueError, "public multipath"):
-                driver.run_lifecycle(str(root / "bin"), root / "life", "reno", "closed", 40, record,
-                                     platform_profile=driver.LINUX_ARM64)
-            self.assertFalse((root / "life").exists(), "refused before launching anything")
-
-            # Custom validated placement propagates to taskset -c at the lifecycle launch seam.
             commands = []
 
             class Process:
@@ -3001,14 +3004,14 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 commands.append(command)
                 spec = json.loads(env["ORDINARY_COST_LIFECYCLE_SPEC"])
                 stdout.write("--- PASS: TestOrdinaryCostLifecycleRole (0.01s)\n")
-                rec = lifecycle_record(spec["controller"], spec["retired_lifecycle"], platform=driver.LINUX)
+                rec = lifecycle_record(spec["controller"], spec["retired_lifecycle"], platform=driver.LINUX_ARM64)
                 Path(spec["output"]).write_text(json.dumps(rec[spec["role"]]))
                 return Process()
 
             placement = driver.validate_linux_placement("0-3", "4-7", None, tuple(range(12)))
             with mock.patch.object(driver.subprocess, "Popen", side_effect=launch):
                 driver.run_lifecycle(str(root / "bin"), root / "life-ok", "reno", "closed", 40, {},
-                                     platform_profile=driver.LINUX, placement=placement)
+                                     platform_profile=driver.LINUX_ARM64, placement=placement)
             self.assertEqual([cmd[:3] for cmd in commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
 
     def test_arm64_binding_isolates_gocache_and_strips_gocacheprog(self):

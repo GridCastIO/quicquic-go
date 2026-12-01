@@ -53,7 +53,7 @@ RELAY_CPU_SOURCE = ("udprelay process user+system time, RUSAGE_CHILDREN across i
 # runs are example-level native observations that protocol X13 reads.
 EVIDENCE_CLASS = {
     c1.LINUX: "linux public-profile functional control: every arm through public interfaces",
-    c1.LINUX_ARM64: "linux-arm64 ordinary-arm readiness smoke: multipath arms refused until public Linux ARM64 admission (Q2)",
+    c1.LINUX_ARM64: "linux-arm64 public-profile native observation: every arm through public interfaces; example-level",
     c1.DARWIN: "darwin public-profile native observation: every arm through public interfaces; example-level",
 }
 ARM64_RELAY_CPUS = "8-9"

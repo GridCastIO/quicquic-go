@@ -1,0 +1,178 @@
+name: Independent multipath interoperability (Linux ARM64)
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'multipath*.go'
+      - 'native_*.go'
+      - 'sys_conn_*.go'
+      - 'interop/multipath/**'
+      - 'go.mod'
+      - '.github/workflows/multipath-interop*.yml'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      include_bbr:
+        description: 'Also run BBR primary/backup (6 cases) and BBR aggregate (6 cases)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+concurrency:
+  group: multipath-interop-arm64-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  independent-peer-linux-arm64:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - name: Bind exact source and execution venue
+        env:
+          EXPECTED_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RESULTS_DIR: ${{ runner.temp }}/multipath-interop-arm64
+        run: |
+          set -euo pipefail
+          echo "RESULTS_DIR=$RESULTS_DIR" >> "$GITHUB_ENV"
+          mkdir "$RESULTS_DIR"
+          git rev-parse HEAD 'HEAD^{tree}' > "$RESULTS_DIR"/source.txt
+          uname -a > "$RESULTS_DIR"/kernel.txt
+          lscpu > "$RESULTS_DIR"/cpu.txt
+          docker version > "$RESULTS_DIR"/docker-version.txt
+          docker info --format '{{json .}}' > "$RESULTS_DIR"/docker-info.json
+          python3 - <<'PY'
+          import json, os, platform
+          from pathlib import Path
+          Path(os.environ["RESULTS_DIR"], "runner.json").write_text(json.dumps({
+              "system": platform.uname()._asdict(), "emulation": False,
+              "runner": {key: os.environ.get(key) for key in ("RUNNER_OS", "RUNNER_ARCH", "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")},
+          }, indent=2) + "\n")
+          PY
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = aarch64
+      - name: Build the pinned independent peer once (linux/arm64)
+        run: |
+          set -euo pipefail
+          timeout 1200s docker build --platform linux/arm64 -f interop/multipath/Dockerfile \
+            --build-arg QGF_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+            --build-arg QGF_SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')" \
+            -t qgf-r17-arm64 . 2>&1 | tee "$RESULTS_DIR"/build.log
+          docker image inspect qgf-r17-arm64 > "$RESULTS_DIR"/image-inspect.json
+          test "$(docker image inspect qgf-r17-arm64 --format '{{.Architecture}}')" = arm64
+          docker image inspect qgf-r17-arm64 --format '{{.Id}}' > "$RESULTS_DIR"/image-id.txt
+          container=$(docker create --platform linux/arm64 --network none qgf-r17-arm64)
+          trap 'docker rm -f "$container" > /dev/null' EXIT
+          docker cp "$container:/src/build-packages.txt" "$RESULTS_DIR"/build-packages.txt
+      - name: Execute Reno 16 cases and separate negotiated-zero
+        run: |
+          set -euo pipefail
+          image=$(cat "$RESULTS_DIR"/image-id.txt)
+          ROOT="$RESULTS_DIR/reno"
+          mkdir -p "$ROOT"
+          cp "$RESULTS_DIR/docker-info.json" "$RESULTS_DIR/image-inspect.json" "$RESULTS_DIR/build-packages.txt" "$ROOT/"
+          container=
+          current=
+          cleanup() {
+            if test -n "$container"; then
+              docker inspect "$container" > "$current/container-inspect.json"
+              docker rm -f "$container" > /dev/null
+              container=
+            fi
+          }
+          trap cleanup EXIT
+          run_case() {
+            relative=$1
+            shift
+            current="$ROOT/$relative"
+            mkdir -p "$current"
+            container=$(docker create --platform linux/arm64 --network none \
+              --user "$(id -u):$(id -g)" \
+              -e QGF_IMAGE_ID="$image" -e PYTHONDONTWRITEBYTECODE=1 \
+              -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
+              -v "$ROOT:/results" "$image" \
+              --profile linux-arm64-docker \
+              --binary /usr/local/bin/qgf-r17-peer --test-binary /src/peer-matrix.test \
+              --output "/results/$relative/run" "$@")
+            timeout 150s docker start --attach "$container" 2>&1 | tee "$current/container.log"
+            test "$(docker inspect "$container" --format '{{.State.ExitCode}}')" = 0
+            cleanup
+            mv "$current/run/"* "$current/"
+            rmdir "$current/run"
+          }
+          for scenario in useful-transfer absent-negotiation path-zero-ack key-update-silent-path status-backup-failover abandon-reopen-late-feedback same-id-migration-rebinding unequal-mtu-invalid-frame; do
+            for role in client server; do
+              run_case "$scenario/$role" --matrix --scenario "$scenario" --role "$role"
+            done
+          done
+          run_case negotiated-zero --zero-vectors
+          python3 -B interop/multipath/run.py --profile linux-arm64-docker --validate-matrix --output "$ROOT"
+      - name: Execute optional BBR primary/backup and BBR aggregate matrices
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_bbr }}
+        run: |
+          set -euo pipefail
+          image=$(cat "$RESULTS_DIR"/image-id.txt)
+          container=
+          current=
+          cleanup() {
+            if test -n "$container"; then
+              docker inspect "$container" > "$current/container-inspect.json"
+              docker rm -f "$container" > /dev/null
+              container=
+            fi
+          }
+          trap cleanup EXIT
+          run_bbr_matrix() {
+            root_name=$1
+            shift
+            ROOT="$RESULTS_DIR/$root_name"
+            mkdir -p "$ROOT"
+            cp "$RESULTS_DIR/docker-info.json" "$RESULTS_DIR/image-inspect.json" "$RESULTS_DIR/build-packages.txt" "$ROOT/"
+            for scenario in useful-transfer abandon-reopen-late-feedback same-id-migration-rebinding; do
+              for role in client server; do
+                current="$ROOT/$scenario/$role"
+                mkdir -p "$current"
+                container=$(docker create --platform linux/arm64 --network none \
+                  --user "$(id -u):$(id -g)" \
+                  -e QGF_IMAGE_ID="$image" -e PYTHONDONTWRITEBYTECODE=1 \
+                  -e HOME=/tmp -e GOCACHE=/tmp/go-build -e GOPATH=/tmp/go \
+                  -v "$ROOT:/results" "$image" \
+                  --profile linux-arm64-docker \
+                  --binary /usr/local/bin/qgf-r17-peer --test-binary /src/peer-matrix.test \
+                  --output "/results/$scenario/$role/run" \
+                  --matrix --scenario "$scenario" --role "$role" "$@")
+                timeout 150s docker start --attach "$container" 2>&1 | tee "$current/container.log"
+                test "$(docker inspect "$container" --format '{{.State.ExitCode}}')" = 0
+                cleanup
+                mv "$current/run/"* "$current/"
+                rmdir "$current/run"
+              done
+            done
+            python3 -B interop/multipath/run.py --profile linux-arm64-docker --validate-matrix "$@" --output "$ROOT"
+          }
+          run_bbr_matrix bbr-pb --controller bbrv3
+          run_bbr_matrix bbr-agg --controller bbrv3 --policy aggregate
+      - name: Retain all attempts and raw peer evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: multipath-interop-arm64-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/multipath-interop-arm64/
+          if-no-files-found: error
+          retention-days: 90

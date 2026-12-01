@@ -50,10 +50,11 @@ type multipathSelection struct {
 // ignored when disabling, which is the default. On error the Config is unchanged.
 //
 // Multipath is experimental and opt-in. Its one supported profile is draft-21 QUIC v1
-// with Reno or experimental BBR on Linux amd64, or on Darwin 27 (macOS 27) arm64, over a
-// socket granted with [Transport.ConfigureMultipathIOV1]. BBR retains its documented cost
-// exceptions and unqualified controller status; Reno remains the default. Aggregate requires BBR and uses
-// uncoupled paced byte round-robin. It makes no general performance or fairness guarantee.
+// with Reno or experimental BBR on Linux amd64 and arm64, or on Darwin 27 (macOS 27)
+// arm64, over a socket granted with [Transport.ConfigureMultipathIOV1]. BBR retains its
+// documented cost exceptions and unqualified controller status; Reno remains the default.
+// Aggregate requires BBR and uses uncoupled paced byte round-robin. It makes no general
+// performance or fairness guarantee.
 // Additional validated paths start as local backups. Each sending endpoint must call
 // [Path.SetLocalUseV1] with "active" on paths it intends to use concurrently; selecting
 // aggregate alone does not activate them. [Path.StateV1] reports local use. Backups are
@@ -97,7 +98,7 @@ func (c *Config) MultipathEnabledV1() bool {
 // bounds one native request, and is between 1 ms and 1 s. It takes neither read deadlines
 // nor close ownership.
 //
-// Off Linux amd64 and Darwin 27 (macOS 27) arm64 it returns [ErrMultipathUnsupportedV1].
+// Off Linux amd64/arm64 and Darwin 27 (macOS 27) arm64 it returns [ErrMultipathUnsupportedV1].
 func (t *Transport) ConfigureMultipathIOV1(maxWriteDuration time.Duration) error {
 	if !multipathProfileSupported() {
 		return errMultipathPlatform
@@ -117,13 +118,13 @@ func (t *Transport) WaitMultipathIOStoppedV1(ctx context.Context) error {
 const multipathDarwinKernelMajor = 27
 
 // multipathPlatformAdmitted is the typed platform partition of the public profile: Linux
-// amd64, and Darwin arm64 whose kernel major is multipathDarwinKernelMajor. A Darwin kernel
-// release that can't be read is refused, as are iOS, Darwin amd64, other majors and every
-// other target. It reads no configuration; the controller, policy, version and socket
-// checks keep their own owners.
+// amd64 and arm64, and Darwin arm64 whose kernel major is multipathDarwinKernelMajor. A
+// Darwin kernel release that can't be read is refused, as are iOS, Darwin amd64, other
+// majors and every other target. It reads no configuration; the controller, policy,
+// version and socket checks keep their own owners.
 func multipathPlatformAdmitted(goos, goarch string, kernelMajor int, kernelErr error) bool {
 	switch {
-	case goos == "linux" && goarch == "amd64":
+	case goos == "linux" && (goarch == "amd64" || goarch == "arm64"):
 		return true
 	case goos == "darwin" && goarch == "arm64":
 		return kernelErr == nil && kernelMajor == multipathDarwinKernelMajor
@@ -140,7 +141,7 @@ var multipathProfileSupported = sync.OnceValue(func() bool {
 	return multipathPlatformAdmitted(runtime.GOOS, runtime.GOARCH, major, err)
 })
 
-var errMultipathPlatform = fmt.Errorf("%w: multipath is qualified only on linux/amd64 and on darwin/arm64 with Darwin 27 (macOS 27)", ErrMultipathUnsupportedV1)
+var errMultipathPlatform = fmt.Errorf("%w: multipath is qualified only on linux/amd64, linux/arm64, and darwin/arm64 with Darwin 27 (macOS 27)", ErrMultipathUnsupportedV1)
 
 // admitMultipath is the one capability gate. Every constructor and every server-selected
 // configuration passes it before advertisement or attachment, with the Config as the
