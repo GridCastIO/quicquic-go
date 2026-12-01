@@ -10,6 +10,54 @@ Preserve the public contract and wire interoperability under the version-aware c
 
 Closed experiment scripts, captures, profiles, receipts and historical prose are frozen evidence, including experiment helpers outside `docs/audits/`. Preserve their bytes, paths and hashes; use the [archive index](../audit-evidence.md) and each experiment's contract to identify them. Do not format, regenerate or modernize them in a maintenance sweep. Generated output and frozen evidence are different classes. Issue [#18](https://github.com/the-sarge/quic-go-fast/issues/18) governs cleanup before separately authorized collector reuse; the finite evidence scopes of [#44](https://github.com/the-sarge/quic-go-fast/issues/44) and [#46](https://github.com/the-sarge/quic-go-fast/issues/46) remain intact. A new maintained tool needs its own scope rather than silently converting historical evidence into a validation dependency. As a one-time exception for the module rename, commit `7d7c10d6b` updated only the imports in seven tag-gated root measurement and experiment harnesses, preserving their logic and keeping them compilable under their tags ([maintainer decision on issue #1109](https://github.com/GridCastIO/quicquic-go/issues/1109#issuecomment-6942678343)).
 
+## Storage for new raw evidence
+
+Keep the findings, reproduction commands, artifact sizes, SHA-256 digests, and retrieval instructions on the working branch. Store large raw captures such as `.pcap*`, `*.bin.gz`, and large tarballs in durable off-repository artifact storage or in separate Git commits held under `refs/records/<branch>`.
+
+Keep raw capture commits out of the history of all ordinary branches (`refs/heads/*`) and Git tags (`refs/tags/*`), including temporary branches and experimental tags. A record ref points to a commit and its ancestry. If an ordinary branch or tag also reaches a capture commit, ordinary clones still download its objects.
+
+For a new Git record, make the capture commit on a detached HEAD. Set `record` to a new record name, `tip` to the full commit SHA, and `bundle` to the absolute path of a new file in durable archive storage. Create and test the full Git bundle before publishing the record. Keep the record ref and bundle available while citations depend on them. Give each later publication a new record name.
+
+Set `ref` to `refs/records/$record`. The publication command uses an absent-ref lease and runs only after the restore and integrity checks succeed.
+
+```sh
+(
+  set -eu
+  ref="refs/records/$record"
+  git update-ref "$ref" "$tip" ""
+  git bundle create "$bundle" "$ref"
+  bundle_check=$(mktemp -d)
+  git init --bare "$bundle_check"
+  git -C "$bundle_check" fetch --no-tags "$bundle" "$ref:$ref"
+  test "$(git -C "$bundle_check" rev-parse "$ref")" = "$tip"
+  git -C "$bundle_check" fsck --full --no-dangling
+  git push --force-with-lease="$ref:" origin "$tip:$ref"
+)
+```
+
+Cite the full commit SHA in GitHub links. Record the exact ref, artifact path, and expected SHA-256 for readers, along with the bundle location or the durable storage locator. Verify public retrieval in a fresh repository. Set `ref` to the recorded ref, `tip` to the recorded SHA, and `artifact` to the file's repository-relative path. Compare the resulting digest with the recorded value.
+
+```sh
+(
+  set -eu
+  record_check=$(mktemp -d)
+  git init --bare "$record_check"
+  git -C "$record_check" fetch --no-tags https://github.com/GridCastIO/quicquic-go.git "$ref"
+  test "$(git -C "$record_check" rev-parse 'FETCH_HEAD^{commit}')" = "$tip"
+  git -C "$record_check" show "FETCH_HEAD:$artifact" > "$record_check/evidence-artifact"
+  shasum -a 256 "$record_check/evidence-artifact"
+)
+```
+
+Check reachability in a fresh full clone that fetches all ordinary branches and tags. Explicitly fetch the record with `--no-tags`. Set `capture_sha` to each capture-bearing commit's full SHA and check containment. A successful command with empty output confirms that the clone's ordinary remote heads and tags exclude that commit. See the [pilot receipt on issue #1629](https://github.com/GridCastIO/quicquic-go/issues/1629#issuecomment-7300721295).
+
+```sh
+reachability_check=$(mktemp -d) &&
+  git clone --no-checkout --no-single-branch --tags --origin origin https://github.com/GridCastIO/quicquic-go.git "$reachability_check" &&
+  git -C "$reachability_check" fetch --no-tags origin "$ref" &&
+  git -C "$reachability_check" for-each-ref --contains="$capture_sha" --format='%(refname)' refs/remotes/origin refs/tags
+```
+
 ## Existing enforcement
 
 [`.golangci.yml`](../../.golangci.yml) is authoritative for enabled linters, formatters and exclusions. It configures `gofmt`, `gofumpt` and `goimports`; dependency rules reject Ginkgo/Gomega in favor of standard Go tests, restrict random-number and RSA imports, and apply package-specific HTTP/3 and `quicvarint` restrictions. Generated-file handling, `internal/qtls`, test-file and path exclusions are intentional; do not describe the rules as exception-free.
