@@ -3637,7 +3637,8 @@ func (c *Conn) pathZeroOwnsSharedDatagramLimit() bool {
 		return true
 	}
 	zero := c.pathCredit.members[0]
-	return zero != nil && c.pathCredit.zeroCarries() && c.pathCredit.primaryEligible(zero)
+	// zeroCarries already checks live, not retired, not fencing, and routeUsable.
+	return zero != nil && !zero.suspect && c.pathCredit.zeroCarries()
 }
 
 func (c *Conn) publishPathZeroDatagramLimit(mtu protocol.ByteCount, connIDLen int) {
