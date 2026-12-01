@@ -45,7 +45,7 @@ type datagramQueue struct {
 	closeOnce sync.Once
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
-	sent      chan struct{} // used to notify Add that a datagram was dequeued
+	sent      chan struct{} // signals blocked Add callers that send capacity is available
 	sendDrops atomic.Uint64 // queued frames no eligible path could carry
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
@@ -92,17 +92,24 @@ func (h *datagramQueue) AddContext(ctx context.Context, f *wire.DatagramFrame) e
 	return h.addContext(ctx, f, protocol.Version1, false)
 }
 
+// signalSendCapacityLocked relays a wakeup token on the 1-buffered sent channel
+// whenever slots remain under sendMx, so multi-slot releases (bulk pruning or
+// coalesced dequeues) chain across parked addContext waiters.
+func (h *datagramQueue) signalSendCapacityLocked() {
+	if h.sendQueue.Len() < maxDatagramSendQueueLen {
+		select {
+		case h.sent <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, version protocol.Version, copyPayload bool) error {
 	h.sendMx.Lock()
 
 	for {
 		if err := ctx.Err(); err != nil {
-			if h.sendQueue.Len() < maxDatagramSendQueueLen {
-				select {
-				case h.sent <- struct{}{}:
-				default:
-				}
-			}
+			h.signalSendCapacityLocked()
 			h.sendMx.Unlock()
 			return err
 		}
@@ -117,12 +124,7 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, v
 		// committing the frame, closing the 0-RTT blocked-sender downgrade window.
 		if h.peerLimitSet {
 			if err := validatePeerDatagramFrameLimit(h.peerFrameLimit, f, version); err != nil {
-				if h.sendQueue.Len() < maxDatagramSendQueueLen {
-					select {
-					case h.sent <- struct{}{}:
-					default:
-					}
-				}
+				h.signalSendCapacityLocked()
 				h.sendMx.Unlock()
 				return err
 			}
@@ -132,6 +134,7 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, v
 				h.copySendPayload(f)
 			}
 			h.sendQueue.PushBack(f)
+			h.signalSendCapacityLocked()
 			h.sendMx.Unlock()
 			h.hasData()
 			return nil
@@ -209,10 +212,7 @@ func (h *datagramQueue) Pop() {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 	_ = h.sendQueue.PopFront()
-	select {
-	case h.sent <- struct{}{}:
-	default:
-	}
+	h.signalSendCapacityLocked()
 }
 
 // dropUnfit discards the next frame, which no eligible path can carry. It is
@@ -363,9 +363,6 @@ func (h *datagramQueue) discardOversizedLocked(room protocol.ByteCount, version 
 		}
 	}
 	if dropped {
-		select {
-		case h.sent <- struct{}{}:
-		default:
-		}
+		h.signalSendCapacityLocked()
 	}
 }

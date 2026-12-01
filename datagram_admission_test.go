@@ -672,6 +672,107 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 		})
 	})
 
+	t.Run("bulk_prune_downgrade_rejects_owned_and_wakes_multiple_fitting_waiters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+			c.restoreTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            wire.MaxDatagramSize,
+				ActiveConnectionIDLimit:         2,
+			})
+			defer c.datagramQueue.CloseWithError(errors.New("test cleanup"))
+
+			// Queue 124 fitting 50B frames and 4 oversized 500B frames (total 128).
+			// Freeing strictly more slots than fitting waiters (freedSlots > fittingWaiterCount)
+			// guarantees the oversized owned waiter also wakes and rejects regardless of
+			// channel wakeup order.
+			const freedSlots = 4
+			const fittingWaiterCount = 3
+			for range maxDatagramSendQueueLen - freedSlots {
+				require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'q'}, 50)))
+			}
+			for range freedSlots {
+				require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'b'}, 500)))
+			}
+
+			// Park a mixed waiter set: fitting waiter, oversized owned waiter, and
+			// two more fitting waiters.
+			fittingErrs := make([]chan error, fittingWaiterCount)
+			startFitting := func(idx int) {
+				ch := make(chan error, 1)
+				fittingErrs[idx] = ch
+				payload := bytes.Repeat([]byte{byte('a' + idx)}, 100)
+				go func() {
+					ch <- c.SendDatagramContext(context.Background(), payload)
+				}()
+				synctest.Wait()
+			}
+
+			startFitting(0)
+
+			ownedPayload := bytes.Repeat([]byte{'o'}, 500)
+			ownedErrCh := make(chan error, 1)
+			go func() {
+				ownedErrCh <- c.SendDatagramOwnedContextV1(context.Background(), ownedPayload)
+			}()
+			synctest.Wait()
+
+			for i := 1; i < fittingWaiterCount; i++ {
+				startFitting(i)
+			}
+
+			// Downgrade peer MaxDatagramFrameSize to 200: drops the 4 queued 500B frames
+			// in one bulk prune without calling Pop.
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            200,
+				ActiveConnectionIDLimit:         2,
+			}))
+			synctest.Wait()
+
+			var tooLarge *DatagramTooLargeError
+			select {
+			case err := <-ownedErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("oversized owned waiter did not wake and reject after bulk prune")
+			}
+			require.Equal(t, bytes.Repeat([]byte{'o'}, 500), ownedPayload, "rejected owned payload remains caller-owned")
+
+			for i, ch := range fittingErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+				default:
+					t.Fatalf("fitting waiter %d did not admit without Pop after bulk prune", i)
+				}
+			}
+			require.Equal(t, maxDatagramSendQueueLen-freedSlots+fittingWaiterCount, c.datagramQueue.sendQueue.Len())
+			require.EqualValues(t, freedSlots, c.datagramQueue.sendDrops.Load())
+
+			// Drain queue: no 500B frame entered, and all 3 fitting frames were admitted.
+			seenFitting := make(map[byte]bool, fittingWaiterCount)
+			for {
+				f := c.datagramQueue.Peek()
+				if f == nil {
+					break
+				}
+				require.LessOrEqual(t, f.Length(protocol.Version1), protocol.ByteCount(200))
+				if len(f.Data) == 100 {
+					seenFitting[f.Data[0]] = true
+				}
+				c.datagramQueue.Pop()
+			}
+			require.Len(t, seenFitting, fittingWaiterCount)
+		})
+	})
+
 	t.Run("upgrade_publishes_atomic_limit_under_sendMx", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
