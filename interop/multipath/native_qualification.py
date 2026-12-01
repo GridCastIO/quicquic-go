@@ -484,9 +484,16 @@ class DeferredInterrupts:
 
     def __init__(self, on_deferred=None):
         self._on_deferred = on_deferred
+        self._deferred_reported = False
+
+    def _report_deferred_once(self):
+        if not self._deferred_reported and self._on_deferred is not None:
+            self._deferred_reported = True
+            self._on_deferred()
 
     def __enter__(self):
         self.pending, self.armed, self.installed = [], False, []
+        self._delivered_on_restore = set()
         self.previous = {number: signal.getsignal(number) for number in self.SIGNALS}
         try:
             for number in self.SIGNALS:
@@ -498,15 +505,31 @@ class DeferredInterrupts:
             raise
         return self
 
-    def restore(self):
+    def restore(self, *, report_if_pending=False):
         if not self.installed:
             return
-        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set(self.installed))
+        signals_to_block = set(self.installed)
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals_to_block)
         try:
             for number in self.installed:
                 previous = self.previous[number]
                 signal.signal(number, signal.SIG_DFL if previous is None else previous)
             self.installed = []
+            # Check for signals delivered while masked during restoration before
+            # unmasking, where SIG_DFL could terminate immediately or a returning
+            # custom handler could otherwise swallow the cancellation.
+            newly_pending = [
+                number
+                for number in self.SIGNALS
+                if number in signals_to_block and number in signal.sigpending()
+            ]
+            if newly_pending:
+                if report_if_pending:
+                    self._report_deferred_once()
+                for number in newly_pending:
+                    if number not in self.pending:
+                        self.pending.append(number)
+                    self._delivered_on_restore.add(number)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
@@ -532,20 +555,26 @@ class DeferredInterrupts:
             self.armed = False
 
     def __exit__(self, kind, error, traceback):
+        can_report = error is None or isinstance(error, Exception)
+        if can_report and self.pending:
+            self._report_deferred_once()
         try:
-            self.restore()
+            self.restore(report_if_pending=can_report)
         except BaseException:
-            if (error is None or isinstance(error, Exception)) and self._on_deferred is not None:
-                self._on_deferred()
+            if can_report:
+                self._report_deferred_once()
             raise
         if isinstance(error, _DeferredInterrupt):
             raise KeyboardInterrupt(error.signal_name) from None
-        if self.pending and (error is None or isinstance(error, Exception)):
-            if self._on_deferred is not None:
-                self._on_deferred()
+        if self.pending and can_report:
+            self._report_deferred_once()
             number = self.pending[0]
             handler = self.previous[number]
-            if callable(handler) and handler is not signal.default_int_handler:
+            if (
+                number not in self._delivered_on_restore
+                and callable(handler)
+                and handler is not signal.default_int_handler
+            ):
                 handler(number, None)
             if error is None:
                 raise KeyboardInterrupt(signal.Signals(number).name)
@@ -830,20 +859,24 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
     cleanup_errors = []
     privileged = bool(CLASSES[name].get("drop_udp"))
     proc = None
-    communicated = False
+    completed_output = None
     reaped = False
 
     def report_deferred_cleanup_errors():
         if cleanup_errors:
-            print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}", file=sys.stderr)
+            print(
+                f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     with DeferredInterrupts(on_deferred=report_deferred_cleanup_errors) as interrupts:
         try:
             interrupts.raise_if_pending()
             proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
             with interrupts.interruptible():
-                stdout, stderr = proc.communicate(timeout=timeout)
-                communicated = True
+                completed_output = proc.communicate(timeout=timeout)
+            stdout, stderr = completed_output
             returncode = proc.returncode
             reaped = True
         except subprocess.TimeoutExpired:
@@ -878,7 +911,7 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
         except BaseException:
             interrupt_errors = []
             if proc is not None:
-                if communicated:
+                if completed_output is not None:
                     if privileged:
                         chown_error = _chown_directory(directory)
                         if chown_error is not None:
@@ -911,7 +944,11 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
                         else:
                             interrupt_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
             if interrupt_errors:
-                print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}", file=sys.stderr)
+                print(
+                    f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             raise
         else:
             if privileged:
