@@ -1679,10 +1679,11 @@ func (c *ordinaryCostGSORawConn) WritePacket(b []byte, addr net.Addr, oob []byte
 	return c.basicConn.WritePacket(b, addr, oob, 0, ecn)
 }
 
-func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) []*Conn {
+func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) ([]*Conn, func()) {
 	t.Helper()
+	serverUDP := newUDPConnLocalhost(t)
 	raw := &ordinaryCostGSORawConn{
-		basicConn: &basicConn{PacketConn: newUDPConnLocalhost(t), supportsDF: true},
+		basicConn: &basicConn{PacketConn: serverUDP, supportsDF: true},
 		gso:       gso,
 	}
 	serverTr := &Transport{Conn: raw, ConnectionIDLength: 4}
@@ -1691,8 +1692,17 @@ func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) []*Conn {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 
-	clientTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	clientUDP := newUDPConnLocalhost(t)
+	clientTr := &Transport{Conn: clientUDP, ConnectionIDLength: 4}
 	t.Cleanup(func() { _ = clientTr.Close() })
+
+	var aborted atomic.Bool
+	abortIO := func() {
+		aborted.Store(true)
+		_ = ln.Close()
+		_ = clientUDP.Close()
+		_ = serverUDP.Close()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	var acceptWG sync.WaitGroup
@@ -1717,13 +1727,22 @@ func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) []*Conn {
 		}()
 		clientConn, err := clientTr.Dial(ctx, ln.Addr(), ordinaryCostClientTLS(), ordinaryCostConfig(t, false, "reno"))
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
+		t.Cleanup(func() {
+			if !aborted.Load() {
+				_ = clientConn.CloseWithError(0, "done")
+			}
+		})
 		res := <-accepted
 		require.NoError(t, res.err)
-		t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
-		serverConns = append(serverConns, res.conn)
+		serverConn := res.conn
+		t.Cleanup(func() {
+			if !aborted.Load() {
+				_ = serverConn.CloseWithError(0, "done")
+			}
+		})
+		serverConns = append(serverConns, serverConn)
 	}
-	return serverConns
+	return serverConns, abortIO
 }
 
 func ordinaryCostLatchGSOFallback(t *testing.T, conn *Conn) {
@@ -1735,7 +1754,7 @@ func ordinaryCostLatchGSOFallback(t *testing.T, conn *Conn) {
 
 func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	t.Run("both_true", func(t *testing.T) {
-		conns := ordinaryCostAcceptServerConns(t, 2, true)
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
 		require.True(t, conns[0].ConnectionState().GSO)
 		require.True(t, conns[1].ConnectionState().GSO)
 		s := &ordinaryCostServer{
@@ -1751,7 +1770,7 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	})
 
 	t.Run("earlier_falls_back_later_true", func(t *testing.T) {
-		conns := ordinaryCostAcceptServerConns(t, 2, true)
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
 		require.True(t, conns[0].ConnectionState().GSO)
 		require.True(t, conns[1].ConnectionState().GSO)
 		ordinaryCostLatchGSOFallback(t, conns[0])
@@ -1770,7 +1789,7 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	})
 
 	t.Run("later_falls_back_earlier_true", func(t *testing.T) {
-		conns := ordinaryCostAcceptServerConns(t, 2, true)
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, true)
 		ordinaryCostLatchGSOFallback(t, conns[1])
 		require.True(t, conns[0].ConnectionState().GSO)
 		require.False(t, conns[1].ConnectionState().GSO)
@@ -1787,7 +1806,7 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	})
 
 	t.Run("both_false", func(t *testing.T) {
-		conns := ordinaryCostAcceptServerConns(t, 2, false)
+		conns, _ := ordinaryCostAcceptServerConns(t, 2, false)
 		require.False(t, conns[0].ConnectionState().GSO)
 		require.False(t, conns[1].ConnectionState().GSO)
 		s := &ordinaryCostServer{
@@ -1805,14 +1824,14 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	t.Run("earlier_falls_back_and_closes_early", func(t *testing.T) {
 		closeErr := make(chan error, 1)
 		closePending := false
-		// Register before ordinaryCostAcceptServerConns so LIFO cleanup tears down
-		// transports first before joining any in-flight close goroutine.
+		// Register before ordinaryCostAcceptServerConns so LIFO cleanup releases
+		// underlying sockets/transports first before joining any in-flight close goroutine.
 		t.Cleanup(func() {
 			if closePending {
 				<-closeErr
 			}
 		})
-		conns := ordinaryCostAcceptServerConns(t, 2, true)
+		conns, abortIO := ordinaryCostAcceptServerConns(t, 2, true)
 		ordinaryCostLatchGSOFallback(t, conns[0])
 		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
@@ -1825,6 +1844,7 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 			closePending = false
 			require.NoError(t, err)
 		case <-timer.C:
+			abortIO()
 			t.Fatal("earlier connection did not close promptly")
 		}
 		require.False(t, conns[0].ConnectionState().GSO)
