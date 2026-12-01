@@ -14,9 +14,40 @@ Closed experiment scripts, captures, profiles, receipts and historical prose are
 
 Keep the findings, reproduction commands, artifact sizes, SHA-256 digests, and retrieval instructions on the working branch. Store large raw captures such as `.pcap*`, `*.bin.gz`, and large tarballs in durable off-repository artifact storage or in separate Git commits held under `refs/records/<branch>`.
 
-Keep raw capture commits out of the history of every `refs/heads/*` branch and release tag, including temporary working branches. A record ref points to a commit and its ancestry. If an ordinary branch or release tag also reaches a capture commit, ordinary clones still download its objects.
+Keep raw capture commits out of the history of all ordinary branches (`refs/heads/*`) and Git tags (`refs/tags/*`), including temporary branches and experimental tags. A record ref points to a commit and its ancestry. If an ordinary branch or tag also reaches a capture commit, ordinary clones still download its objects.
 
-For Git records, preserve and test a durable bundle, then verify the exact record tip and a referenced artifact by fetching the full ref over public HTTPS in a fresh repository. Cite the full commit SHA in GitHub links and record the ref, artifact path, and digest so readers can verify what they retrieve. See the [archival pilot and verification steps (#1629)](https://github.com/GridCastIO/quicquic-go/issues/1629).
+For a new Git record, make the capture commit on a detached HEAD. Set `record` to a new record name, `tip` to the full commit SHA, and `bundle` to a new file in durable archive storage. Create and test the full Git bundle before publishing the record. Keep the record ref and bundle available while citations depend on them. Give each later publication a new record name.
+
+```sh
+ref="refs/records/$record"
+git update-ref "$ref" "$tip" ""
+git bundle create "$bundle" "$ref"
+git init --bare evidence-bundle-check.git
+git -C evidence-bundle-check.git fetch --no-tags "$bundle" "$ref:$ref"
+test "$(git -C evidence-bundle-check.git rev-parse "$ref")" = "$tip"
+git -C evidence-bundle-check.git fsck --full --no-dangling
+```
+
+Once the restore and integrity checks pass, publish the record.
+
+```sh
+git push --force-with-lease="$ref:" origin "$tip:$ref"
+```
+
+Cite the full commit SHA in GitHub links. Record the exact ref, artifact path, and expected SHA-256 for readers, along with the bundle location or the durable storage locator. Verify public retrieval in a fresh repository, with `artifact` set to the cited file's repository-relative path, and compare the reported digest:
+
+```sh
+git init --bare evidence-record-check.git
+git -C evidence-record-check.git fetch --no-tags https://github.com/GridCastIO/quicquic-go.git "$ref"
+test "$(git -C evidence-record-check.git rev-parse 'FETCH_HEAD^{commit}')" = "$tip"
+git -C evidence-record-check.git show "FETCH_HEAD:$artifact" | shasum -a 256
+```
+
+Check reachability in a fresh ordinary clone. Explicitly fetch the record with `--no-tags` and run this for each capture-bearing commit, using its full SHA as `capture_sha`. A successful command with empty output confirms that none of the clone's ordinary remote heads or tags contain that commit. See the [pilot receipt on issue #1629](https://github.com/GridCastIO/quicquic-go/issues/1629#issuecomment-7300721295).
+
+```sh
+git for-each-ref --contains="$capture_sha" --format='%(refname)' refs/remotes/origin refs/tags
+```
 
 ## Existing enforcement
 
