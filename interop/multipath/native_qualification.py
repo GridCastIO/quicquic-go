@@ -22,8 +22,9 @@ SUPPORTED_ARCHES = {
     "amd64": {"machines": ("x86_64", "amd64"), "elf_machine": 62},
     "arm64": {"machines": ("aarch64", "arm64"), "elf_machine": 183},
 }
-# Exact prepared distribution digests bound by MP-ARM-A0
+# Exact prepared distribution prefix and digests bound by MP-ARM-A0
 # (docs/audits/2026-11-30-linux-arm64-a0-venue-receipt.md).
+A0_ARM64_TOOLCHAIN_PREFIX = Path("/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains")
 A0_ARM64_TOOLCHAIN_DIGESTS = {
     "go1.26.11": {
         "go_bin_sha256": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb",
@@ -240,9 +241,12 @@ def check_results(results):
     if not isinstance(toolchains, dict) or set(toolchains.keys()) != set(GO_VERSIONS):
         raise ValueError(f"results toolchains must match {GO_VERSIONS}, got {sorted(toolchains) if isinstance(toolchains, dict) else type(toolchains).__name__}")
     toolchain_prefix = results.get("toolchain_prefix")
-    if arch == "arm64" and (not isinstance(toolchain_prefix, str) or not toolchain_prefix.strip()):
-        raise ValueError(f"arm64 results require non-empty toolchain_prefix: {toolchain_prefix!r}")
-    if toolchain_prefix is not None and (not isinstance(toolchain_prefix, str) or not toolchain_prefix.strip()):
+    if arch == "arm64":
+        if not isinstance(toolchain_prefix, str) or Path(toolchain_prefix) != A0_ARM64_TOOLCHAIN_PREFIX:
+            raise ValueError(
+                f"arm64 results require A0 toolchain_prefix {A0_ARM64_TOOLCHAIN_PREFIX}, got {toolchain_prefix!r}"
+            )
+    elif toolchain_prefix is not None and (not isinstance(toolchain_prefix, str) or not toolchain_prefix.strip()):
         raise ValueError(f"invalid toolchain_prefix: {toolchain_prefix!r}")
     expected_machine = SUPPORTED_ARCHES[arch]["elf_machine"]
     for go in GO_VERSIONS:
@@ -286,8 +290,8 @@ def check_results(results):
             raise ValueError(f"malformed instance record: {record!r}")
         if "failure" not in record or record["failure"] is not None:
             raise ValueError(f"results contain failed or incomplete instance: {record!r}")
-        if "cleanup_error" in record and record["cleanup_error"] is not None:
-            raise ValueError(f"results contain instance cleanup_error: {record!r}")
+        if "cleanup_error" in record:
+            raise ValueError(f"results contain instance cleanup_error key: {record!r}")
         if type(record.get("exit")) is not int or record["exit"] != 0:
             raise ValueError(f"results contain non-zero or non-integer exit: {record!r}")
         if record.get("arch") != arch:
@@ -317,6 +321,8 @@ def resolve_toolchain(go, toolchain_prefix=None, *, arch="amd64"):
             raise ValueError("arm64 requires --toolchain-prefix bound to A0 prepared toolchains")
         return Path("go"), None, go
     resolved_prefix = Path(toolchain_prefix).resolve()
+    if arch == "arm64" and resolved_prefix != A0_ARM64_TOOLCHAIN_PREFIX:
+        raise ValueError(f"arm64 requires A0 toolchain prefix {A0_ARM64_TOOLCHAIN_PREFIX}, got {resolved_prefix}")
     expected_goroot = resolved_prefix / go
     if expected_goroot.is_symlink() or expected_goroot.resolve() != expected_goroot:
         raise ValueError(f"prepared toolchain pin directory for {go} must not be redirected: {expected_goroot}")
@@ -565,6 +571,8 @@ def main():
     parser.add_argument("--toolchain-prefix", type=Path, default=None)
     parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
+    if not args.candidate.strip():
+        raise ValueError(f"candidate must be a non-empty string, got {args.candidate!r}")
     arch = check_prerequisites(
         platform.system(),
         platform.machine(),
@@ -597,6 +605,7 @@ def main():
         results["toolchains"][go] = meta
     if args.build_only:
         results["status"] = build_only_status(args.profile, arch=arch)
+        check_results(results)
         results_path = args.output / "results.json"
         results_path.write_text(json.dumps(results, indent=2) + "\n")
         check_results(json.loads(results_path.read_text()))
@@ -615,6 +624,7 @@ def main():
     check_accounting([(record["go"], record["class"]) for record in results["instances"]], args.profile)
     # Only a complete passing run records a status, so a stopped run claims nothing.
     results["status"] = status_for(args.profile, arch=arch)
+    check_results(results)
     results_path.write_text(json.dumps(results, indent=2) + "\n")
     check_results(json.loads(results_path.read_text()))
     print(json.dumps(results["status"]))

@@ -217,19 +217,52 @@ On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 -
 ```bash
 set -euo pipefail
 PREFIX=/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains
-run_no_skip() {
+SMOKE_REQUIRED=(
+  TestReadECNFlagsIPv4 TestReadECNFlagsIPv6 TestReadECNFlagsDualStack
+  TestSendPacketsWithECNOnIPv4 TestSendPacketsWithECNOnIPv6
+  TestSysConnPacketInfoIPv4 TestSysConnPacketInfoIPv6 TestSysConnPacketInfoDualStack
+  TestSysConnSendGSO TestSysConnSendShortSegmentLimit
+  TestGROProbeOnTransportOwnedSocket TestGRONotEnabledOnCallerSuppliedSocket TestGRODisabledByEnv TestGROEndToEndLoopback
+  TestNativeEndpointUDP TestNativeRouteLoopback
+  TestMultipathPlatformAdmission TestMultipathPlatformMatchesExpectation TestMultipathPublicRefusal
+)
+RACE_REQUIRED=(
+  TestNativeIOGrantValidation TestNativeIOStopAndJoin
+  TestNativeEndpointMemberReturnPrecedesDeadlineReset TestNativeEndpointQueuedExpiry TestNativeEndpointClaimRevocation
+  TestNativeEndpointSubmissionFacts TestNativeEndpointOverdueBorrow TestNativeEndpointMixedMemberGeometry
+  TestNativeEndpointPartialMemberLeavesUntouchedSuffix TestNativeEndpointMemberBorrowAndCreditSurviveCancellation
+  TestNativeEndpointDeadlineMemberFacts TestNativeNaturalTurnGroupsRealEmission TestNativeGroupBarriersAndBounds
+  TestNativeLiveCloseDuringCurrentWrite TestNativeCloseObligation TestNativeSealStopsCapturedProducers TestNativeParticipantLimit
+  TestE24SoftwareCiphertextBeforeNativeAndFinalFence
+  TestBBRNativeCreditPartialMember TestBBRNativeCreditRefusalDoesNotPack TestBBRNativeLargeMemberOutcomes
+  TestNativeProtectionCoalescedScope TestNativeSoftwareBuffersSurvivePrimaryReplacement
+  TestE23HardwareFallbackKeepsOneSlotAcrossReplacement TestNativeSegmentedRegistrationMismatchSettles
+  TestE07WriterOOBScratch TestE17SharedOOBNativeRetries
+)
+run_required() {
+  local -n required_tests=$1
+  shift
   local log
   log="$(mktemp)"
   trap 'rm -f "$log"' RETURN
   "$@" | tee "$log"
-  ! grep -Eq '^[[:space:]]*--- SKIP:' "$log"
-  grep -Eq '^[[:space:]]*--- PASS:' "$log"
+  if grep -Eq '^[[:space:]]*--- SKIP:' "$log"; then
+    echo "ERROR: skipped test observed" >&2
+    return 1
+  fi
+  local name
+  for name in "${required_tests[@]}"; do
+    if ! grep -Eq "^--- PASS: ${name} \\(" "$log"; then
+      echo "ERROR: missing required PASS for ${name}" >&2
+      return 1
+    fi
+  done
 }
 for ver in go1.26.11 go1.27.4; do
-  run_no_skip env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
+  run_required SMOKE_REQUIRED env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
     '^(TestReadECNFlags(IPv4|IPv6|DualStack)|TestSendPacketsWithECNOn(IPv4|IPv6)|TestSysConnPacketInfo(IPv4|IPv6|DualStack)|TestSysConnSend(GSO|ShortSegmentLimit)|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback)|TestNativeEndpointUDP|TestNativeRouteLoopback|TestMultipathPlatform.*|TestMultipathPublicRefusal)$' .
-  run_no_skip env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -v -run \
-    '^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRNative.*|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$' .
+  run_required RACE_REQUIRED env GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -v -run \
+    '^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*|TestNativeNaturalTurnGroupsRealEmission|TestNativeFrozenGroupSharedRefusalAndExpiry|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRNative.*|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$' .
 done
 ```
 

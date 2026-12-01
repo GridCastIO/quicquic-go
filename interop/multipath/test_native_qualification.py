@@ -264,21 +264,25 @@ class CommandTests(unittest.TestCase):
                 go_bin.write_text("#!/bin/sh\n")
                 go_bin.chmod(0o755)
             no_go = lambda tool: None if tool == "go" else f"/usr/bin/{tool}"
-            self.assertEqual(
-                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix),
-                "arm64",
-            )
-            self.assertEqual(
-                driver.check_prerequisites("linux", "arm64", no_go, arch="arm64", toolchain_prefix=prefix),
-                "arm64",
-            )
-            # build-only mode needs only the prepared toolchains, not runtime tracing/netns tools.
-            self.assertEqual(
-                driver.check_prerequisites(
-                    "linux", "aarch64", lambda _: None, arch="arm64", toolchain_prefix=prefix, require_runtime_tools=False
-                ),
-                "arm64",
-            )
+            # Non-A0 prefix is rejected for arm64 before building.
+            with self.assertRaisesRegex(ValueError, "A0 toolchain prefix"):
+                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix)
+            with mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()):
+                self.assertEqual(
+                    driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix),
+                    "arm64",
+                )
+                self.assertEqual(
+                    driver.check_prerequisites("linux", "arm64", no_go, arch="arm64", toolchain_prefix=prefix),
+                    "arm64",
+                )
+                # build-only mode needs only the prepared toolchains, not runtime tracing/netns tools.
+                self.assertEqual(
+                    driver.check_prerequisites(
+                        "linux", "aarch64", lambda _: None, arch="arm64", toolchain_prefix=prefix, require_runtime_tools=False
+                    ),
+                    "arm64",
+                )
             # Redirected symlink pin directory fails during prerequisites.
             real_pin = Path(tmp) / "elsewhere"
             (real_pin / "bin").mkdir(parents=True)
@@ -292,12 +296,14 @@ class CommandTests(unittest.TestCase):
                 go_bin.parent.mkdir(parents=True)
                 go_bin.write_text("#!/bin/sh\n")
                 go_bin.chmod(0o755)
-            with self.assertRaisesRegex(ValueError, "redirected"):
-                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=symlink_prefix)
+            with mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", symlink_prefix.resolve()):
+                with self.assertRaisesRegex(ValueError, "redirected"):
+                    driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=symlink_prefix)
             # Removing one prepared pin must fail.
             (prefix / driver.GO_VERSIONS[1] / "bin" / "go").unlink()
-            with self.assertRaisesRegex(ValueError, driver.GO_VERSIONS[1]):
-                driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix)
+            with mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()):
+                with self.assertRaisesRegex(ValueError, driver.GO_VERSIONS[1]):
+                    driver.check_prerequisites("linux", "aarch64", no_go, arch="arm64", toolchain_prefix=prefix)
 
 
 def make_elf(e_machine, ei_class=2, ei_data=1, magic=b"\x7fELF"):
@@ -370,7 +376,10 @@ class BuildAttributionTests(unittest.TestCase):
                 binary_bytes,
                 version_m,
             )
-            with mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.26.11": digests}):
+            with (
+                mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()),
+                mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.26.11": digests}),
+            ):
                 binary, meta = driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
             self.assertEqual(binary, (output / "go1.26.11.test").resolve())
             self.assertEqual(calls[0][0][0], str(go_bin.resolve()))
@@ -432,8 +441,9 @@ class BuildAttributionTests(unittest.TestCase):
                 version_m,
             )
             # Without patching A0 digests, synthetic files must fail before `go test -c`.
-            with self.assertRaisesRegex(ValueError, "digest mismatch against A0"):
-                driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
+            with mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()):
+                with self.assertRaisesRegex(ValueError, "digest mismatch against A0"):
+                    driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
             self.assertEqual(len(calls), 1, "go test -c must not run after digest mismatch")
             self.assertEqual(calls[0][0][1:3], ("env", "-json"))
 
@@ -457,13 +467,19 @@ class BuildAttributionTests(unittest.TestCase):
                 rel_out.mkdir()
                 rel_arg = Path(os.path.relpath(rel_out))
                 calls, runner = self.make_runner(env_report, make_elf(183), version_m)
-                with mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}):
+                with (
+                    mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()),
+                    mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}),
+                ):
                     binary, _ = driver.build("go1.27.4", rel_arg, arch="arm64", toolchain_prefix=prefix, runner=runner)
                 self.assertEqual(binary, (rel_out / "go1.27.4.test").resolve())
                 self.assertEqual(calls[1][2], driver.REPO_ROOT)
                 # Binary built without TestNativeQualification (e.g. wrong package) must fail.
                 _, bad_runner = self.make_runner(env_report, make_elf(183), version_m, list_output="")
-                with mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}):
+                with (
+                    mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()),
+                    mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}),
+                ):
                     with self.assertRaisesRegex(ValueError, "TestNativeQualification"):
                         driver.build("go1.27.4", rel_arg, arch="arm64", toolchain_prefix=prefix, runner=bad_runner)
             finally:
@@ -493,7 +509,10 @@ class BuildAttributionTests(unittest.TestCase):
             ):
                 with self.subTest(field=field):
                     _, runner = self.make_runner(base_env | {field: bad_value}, make_elf(183), valid_version_m)
-                    with mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.26.11": digests}):
+                    with (
+                        mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()),
+                        mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.26.11": digests}),
+                    ):
                         with self.assertRaisesRegex(ValueError, pattern):
                             driver.build("go1.26.11", output, arch="arm64", toolchain_prefix=prefix, runner=runner)
 
@@ -512,7 +531,10 @@ class BuildAttributionTests(unittest.TestCase):
                 "GOTOOLCHAIN": "local",
             }
             valid_version_m = "bin: go1.27.4\n\tbuild\t-tags=nativequal\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n"
-            with mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}):
+            with (
+                mock.patch.object(driver, "A0_ARM64_TOOLCHAIN_PREFIX", prefix.resolve()),
+                mock.patch.dict(driver.A0_ARM64_TOOLCHAIN_DIGESTS, {"go1.27.4": digests}),
+            ):
                 # Wrong ELF machine (amd64=62 on arm64 build)
                 _, runner = self.make_runner(base_env, make_elf(62), valid_version_m)
                 with self.assertRaisesRegex(ValueError, "ELF"):
@@ -534,7 +556,8 @@ class BuildAttributionTests(unittest.TestCase):
 
 
 class CleanupAndReadbackTests(unittest.TestCase):
-    def sample_toolchain(self, go, arch="arm64"):
+    def sample_toolchain(self, go, arch="arm64", prefix=None):
+        prefix_str = str(driver.A0_ARM64_TOOLCHAIN_PREFIX if prefix is None and arch == "arm64" else (prefix or "/opt/toolchains"))
         digests = (
             driver.A0_ARM64_TOOLCHAIN_DIGESTS[go]
             if arch == "arm64"
@@ -549,16 +572,17 @@ class CleanupAndReadbackTests(unittest.TestCase):
             "goos": "linux",
             "goarch": arch,
             "gotoolchain": "local",
-            "goroot": f"/opt/toolchains/{go}",
-            "go_bin": f"/opt/toolchains/{go}/bin/go",
+            "goroot": f"{prefix_str}/{go}",
+            "go_bin": f"{prefix_str}/{go}/bin/go",
             **digests,
             "test_binary": f"/tmp/out/{go}.test",
             "test_binary_sha256": "d" * 64,
             "elf_machine": driver.SUPPORTED_ARCHES[arch]["elf_machine"],
         }
 
-    def sample_results(self, profile="full", arch="arm64", mode="run", host_machine=None):
-        toolchains = {go: self.sample_toolchain(go, arch) for go in driver.GO_VERSIONS}
+    def sample_results(self, profile="full", arch="arm64", mode="run", host_machine=None, prefix=None):
+        prefix_str = str(driver.A0_ARM64_TOOLCHAIN_PREFIX if prefix is None and arch == "arm64" else (prefix or "/opt/toolchains"))
+        toolchains = {go: self.sample_toolchain(go, arch, prefix=prefix_str) for go in driver.GO_VERSIONS}
         if host_machine is None:
             host_machine = "aarch64" if arch == "arm64" else "x86_64"
         if mode == "build-only":
@@ -569,7 +593,7 @@ class CleanupAndReadbackTests(unittest.TestCase):
                 "goos": "linux",
                 "arch": arch,
                 "host_machine": host_machine,
-                "toolchain_prefix": "/opt/toolchains",
+                "toolchain_prefix": prefix_str,
                 "toolchains": toolchains,
                 "instances": [],
                 "status": driver.build_only_status(profile, arch=arch),
@@ -586,7 +610,7 @@ class CleanupAndReadbackTests(unittest.TestCase):
             "goos": "linux",
             "arch": arch,
             "host_machine": host_machine,
-            "toolchain_prefix": "/opt/toolchains",
+            "toolchain_prefix": prefix_str,
             "toolchains": toolchains,
             "instances": instances,
             "status": driver.status_for(profile, arch=arch),
@@ -718,7 +742,12 @@ class CleanupAndReadbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cleanup_error"):
             driver.check_results(with_cleanup_err)
 
-        # C-009: arm64 readback rejects synthetic 64-zero poller digest and missing toolchain_prefix
+        null_cleanup_err = self.sample_results("writer-yield", "arm64", "run")
+        null_cleanup_err["instances"][0]["cleanup_error"] = None
+        with self.assertRaisesRegex(ValueError, "cleanup_error"):
+            driver.check_results(null_cleanup_err)
+
+        # C-009: arm64 readback rejects synthetic 64-zero poller digest, missing prefix, and non-A0 prefix
         bad_poller = self.sample_results("full", "arm64", "build-only")
         bad_poller["toolchains"]["go1.26.11"]["internal/poll/fd_unix.go"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "digest mismatch against A0"):
@@ -728,6 +757,10 @@ class CleanupAndReadbackTests(unittest.TestCase):
         missing_prefix["toolchain_prefix"] = None
         with self.assertRaisesRegex(ValueError, "toolchain_prefix"):
             driver.check_results(missing_prefix)
+
+        non_a0_prefix = self.sample_results("full", "arm64", "build-only", prefix="/opt/toolchains")
+        with self.assertRaisesRegex(ValueError, "A0 toolchain_prefix"):
+            driver.check_results(non_a0_prefix)
 
         # build-only cannot claim full qualification or executed qualification
         bad_bo = self.sample_results("full", "arm64", "build-only")
@@ -842,6 +875,20 @@ class CleanupAndReadbackTests(unittest.TestCase):
             self.assertEqual(events[0][0], "killpg")
             self.assertEqual(events[1], ("capture", ("sudo", "-n", "chown")))
             self.assertIn("cleanup error", stderr_buf.getvalue())
+
+    def test_main_rejects_blank_candidate_before_creating_output_or_building(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "should-not-exist"
+            with (
+                mock.patch.object(sys, "argv", ["native_qualification.py", "--output", str(out), "--candidate", "   ", "--build-only"]),
+                mock.patch.object(driver, "check_prerequisites") as mock_prereq,
+                mock.patch.object(driver, "build") as mock_build,
+            ):
+                with self.assertRaisesRegex(ValueError, "candidate"):
+                    driver.main()
+            self.assertFalse(out.exists())
+            mock_prereq.assert_not_called()
+            mock_build.assert_not_called()
 
     def test_sudo_timeout_permission_error_is_recorded_as_cleanup_error(self):
         with tempfile.TemporaryDirectory() as tmp:
