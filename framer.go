@@ -52,6 +52,7 @@ type framer struct {
 
 	activeStreams         map[protocol.StreamID]queuedStream
 	retransmissionStreams map[protocol.StreamID]streamFrameGetter
+	closed                bool
 
 	incrementalStreams    [8]ringbuffer.RingBuffer[streamQueueEntry]
 	nonIncrementalStreams [8]minheap.Heap[protocol.StreamID, uint32 /* generation */]
@@ -66,6 +67,7 @@ type framer struct {
 	retransmissionQueue [8]ringbuffer.RingBuffer[protocol.StreamID]
 
 	controlFrameMutex          sync.Mutex
+	controlFramesClosed        bool
 	controlFrames              []wire.Frame
 	pathResponses              []*wire.PathResponseFrame
 	connFlowController         *connectionFlowController
@@ -306,6 +308,9 @@ func (f *framer) QueuedTooManyControlFrames() bool {
 func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	if f.closed {
+		return
+	}
 	if f.deliveryStreams != nil {
 		f.deliveryStreams[id] = str
 	}
@@ -325,6 +330,9 @@ func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFrameGetter) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	if f.closed {
+		return
+	}
 
 	urgency, _, _ := str.priority()
 	if _, ok := f.retransmissionStreams[id]; ok {
@@ -337,10 +345,29 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 func (f *framer) AddStreamWithControlFrames(id protocol.StreamID, str streamControlFrameGetter) {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
+	if f.controlFramesClosed {
+		return
+	}
 
 	if _, ok := f.streamsWithControlFrames[id]; !ok {
 		f.streamsWithControlFrames[id] = str
 	}
+}
+
+// Close releases all stream references retained by the framer on connection
+// teardown and prevents late concurrent callbacks from re-pinning streams.
+func (f *framer) Close() {
+	f.controlFrameMutex.Lock()
+	f.controlFramesClosed = true
+	clear(f.streamsWithControlFrames)
+	f.controlFrameMutex.Unlock()
+
+	f.mutex.Lock()
+	f.closed = true
+	f.deliveryStreams = nil
+	clear(f.activeStreams)
+	clear(f.retransmissionStreams)
+	f.mutex.Unlock()
 }
 
 // RemoveActiveStream is called when a stream completes.

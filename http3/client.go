@@ -289,7 +289,7 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 				// Transport decides whether untouched input is retried or closed.
 				lifetime.end(false)
 			} else {
-				lifetime.abort()
+				lifetime.abort(true)
 			}
 		}
 		if !requestStarted {

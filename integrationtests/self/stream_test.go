@@ -393,35 +393,52 @@ func TestReceiveStreamDrainOnRemoteClose(t *testing.T) {
 		completeData := GeneratePRData(16 << 10)
 		partialData := GeneratePRData(4 << 10)
 
-		serverDone := make(chan error, 1)
+		serverDone := make(chan struct{})
+		var serverErr error
 		readyToClose := make(chan struct{})
+		closeReady := func() {
+			select {
+			case <-readyToClose:
+			default:
+				close(readyToClose)
+			}
+		}
+		t.Cleanup(func() {
+			cancel()
+			closeReady()
+			<-serverDone
+		})
 		go func() {
+			defer close(serverDone)
 			sComplete, err := server.OpenUniStreamSync(ctx)
 			if err != nil {
-				serverDone <- err
+				serverErr = err
 				return
 			}
 			if _, err := sComplete.Write(completeData); err != nil {
-				serverDone <- err
+				serverErr = err
 				return
 			}
 			if err := sComplete.Close(); err != nil {
-				serverDone <- err
+				serverErr = err
 				return
 			}
 
 			sPartial, err := server.OpenUniStreamSync(ctx)
 			if err != nil {
-				serverDone <- err
+				serverErr = err
 				return
 			}
 			if _, err := sPartial.Write(partialData); err != nil {
-				serverDone <- err
+				serverErr = err
 				return
 			}
 
-			<-readyToClose
-			serverDone <- server.CloseWithError(0x100, "graceful")
+			select {
+			case <-readyToClose:
+				serverErr = server.CloseWithError(0x100, "graceful")
+			case <-ctx.Done():
+			}
 		}()
 
 		rComplete, err := client.AcceptUniStream(ctx)
@@ -441,8 +458,9 @@ func TestReceiveStreamDrainOnRemoteClose(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, len(partialData), n)
 
-		close(readyToClose)
-		require.NoError(t, <-serverDone)
+		closeReady()
+		<-serverDone
+		require.NoError(t, serverErr)
 
 		select {
 		case <-client.Context().Done():
@@ -477,7 +495,13 @@ func TestReceiveStreamDrainOnRemoteClose(t *testing.T) {
 		defer server.CloseWithError(0, "")
 
 		completeData := GeneratePRData(8 << 10)
+		serverDone := make(chan struct{})
+		t.Cleanup(func() {
+			cancel()
+			<-serverDone
+		})
 		go func() {
+			defer close(serverDone)
 			s, err := server.OpenUniStreamSync(ctx)
 			if err != nil {
 				return

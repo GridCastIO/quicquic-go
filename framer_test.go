@@ -857,3 +857,34 @@ func TestFramer0RTTRejection(t *testing.T) {
 	require.Contains(t, controlFrames, ackhandler.Frame{Frame: ping})
 	require.Contains(t, controlFrames, ackhandler.Frame{Frame: ncid})
 }
+
+func TestFramerCloseClearsStreamsAndRejectsLateAdds(t *testing.T) {
+	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	f.deliveryStreams = make(map[protocol.StreamID]streamFrameGetter)
+
+	str := NewMockStreamFrameGetter(gomock.NewController(t))
+	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
+	ctrlStr := NewMockStreamControlFrameGetter(gomock.NewController(t))
+
+	f.AddActiveStream(4, str)
+	f.AddStreamWithRetransmission(4, str)
+	f.AddStreamWithControlFrames(4, ctrlStr)
+	require.Len(t, f.activeStreams, 1)
+	require.Len(t, f.retransmissionStreams, 1)
+	require.Len(t, f.deliveryStreams, 1)
+	require.Len(t, f.streamsWithControlFrames, 1)
+
+	f.Close()
+	require.Empty(t, f.activeStreams)
+	require.Empty(t, f.retransmissionStreams)
+	require.Nil(t, f.deliveryStreams)
+	require.Empty(t, f.streamsWithControlFrames)
+
+	// Late concurrent callbacks after Close must not re-pin streams.
+	f.AddActiveStream(8, str)
+	f.AddStreamWithRetransmission(8, str)
+	f.AddStreamWithControlFrames(8, ctrlStr)
+	require.Empty(t, f.activeStreams)
+	require.Empty(t, f.retransmissionStreams)
+	require.Empty(t, f.streamsWithControlFrames)
+}

@@ -671,9 +671,7 @@ func (c *Conn) run() (err error) {
 		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.CloseDelivery()
 		}
-		c.framer.mutex.Lock()
-		c.framer.deliveryStreams = nil
-		c.framer.mutex.Unlock()
+		c.framer.Close()
 		c.closePacketAdmission()
 		releaseUndecryptablePackets(c.undecryptablePackets)
 		c.undecryptablePackets = nil

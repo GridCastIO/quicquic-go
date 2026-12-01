@@ -225,7 +225,7 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 		s.errorRead = true
 		return false, false, 0, s.cancelErr
 	}
-	if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
+	if s.isAbruptlyShutdown() {
 		return false, false, 0, s.closeForShutdownErr
 	}
 
@@ -244,7 +244,7 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 
 		for {
 			// Stop waiting on errors
-			if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
+			if s.isAbruptlyShutdown() {
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 			}
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
@@ -375,7 +375,7 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 		if s.cancelledLocally || s.isRemoteCancellationEffective() {
 			return 0, s.cancelErr
 		}
-		if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
+		if s.isAbruptlyShutdown() {
 			return 0, s.closeForShutdownErr
 		}
 
@@ -472,10 +472,14 @@ func (s *ReceiveStream) releaseCurrentFrame() {
 	}
 }
 
+func (s *ReceiveStream) isAbruptlyShutdown() bool {
+	return s.closeForShutdownErr != nil && !s.drainAfterShutdown
+}
+
 // readStorageIsTerminal uses the existing read state to seal storage admission.
 func (s *ReceiveStream) readStorageIsTerminal() bool {
 	return s.cancelledLocally ||
-		(s.closeForShutdownErr != nil && !s.drainAfterShutdown) ||
+		s.isAbruptlyShutdown() ||
 		s.isRemoteCancellationEffective() ||
 		(s.currentFrameIsLast && s.currentFrame == nil)
 }
@@ -746,12 +750,7 @@ func (s *ReceiveStream) closeUnacceptedForShutdown(err error) {
 func (s *ReceiveStream) closeForShutdownImpl(err error, allowDrain bool) {
 	s.mutex.Lock()
 	if s.closeForShutdownErr != nil {
-		if !allowDrain && s.drainAfterShutdown {
-			s.drainAfterShutdown = false
-			s.retireReadStorage()
-		}
 		s.mutex.Unlock()
-		s.signalRead()
 		return
 	}
 	s.closeForShutdownErr = err

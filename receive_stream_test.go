@@ -1691,6 +1691,7 @@ func TestReceiveStreamDoesNotDrainOnNonQualifyingCloseOrIncompleteStream(t *test
 		t.Run("non-qualifying close/"+tc.name, func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			str := newReceiveStream(42, sender, newTestStreamFlowController(42))
+			str.gateReceivePhase(newReceivePhase())
 			var released int
 			require.NoError(t, str.frameQueue.Push([]byte("abc"), 0, func() { released++ }))
 			require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Fin: true}, monotime.Now()))
@@ -1703,6 +1704,9 @@ func TestReceiveStreamDoesNotDrainOnNonQualifyingCloseOrIncompleteStream(t *test
 			require.Zero(t, n)
 			require.ErrorIs(t, err, tc.err)
 			n, err = str.Peek(make([]byte, 4))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, tc.err)
+			n, _, err = str.ReadReceivePhaseV1(make([]byte, 4))
 			require.Zero(t, n)
 			require.ErrorIs(t, err, tc.err)
 		})
