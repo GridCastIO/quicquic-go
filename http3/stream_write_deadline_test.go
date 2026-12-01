@@ -16,14 +16,16 @@ import (
 func TestStreamWriteDeadlineResetsIncompleteDataFrame(t *testing.T) {
 	body := []byte("body")
 	for _, cutoff := range []struct {
-		name          string
-		acceptedBytes int
-		payloadBytes  int
-		writeCalls    int
+		name                  string
+		acceptedBytes         int
+		payloadBytes          int
+		writeCalls            int
+		deadlineWithFullWrite bool
 	}{
-		{"partial header", 1, 0, 1},
-		{"complete header", 2, 0, 2},
-		{"partial payload", 3, 1, 2},
+		{"partial header", 1, 0, 1, false},
+		{"complete header before payload deadline", 2, 0, 2, false},
+		{"complete header with deadline", 2, 0, 1, true},
+		{"partial payload", 3, 1, 2, false},
 	} {
 		t.Run(cutoff.name, func(t *testing.T) {
 			for _, action := range []string{"write", "try write", "close"} {
@@ -35,7 +37,7 @@ func TestStreamWriteDeadlineResetsIncompleteDataFrame(t *testing.T) {
 					raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
 						n := min(len(p), remaining)
 						remaining -= n
-						if n < len(p) {
+						if n < len(p) || cutoff.deadlineWithFullWrite {
 							return n, os.ErrDeadlineExceeded
 						}
 						return n, nil

@@ -150,9 +150,14 @@ func (s *Stream) hasMoreData() bool {
 	return s.bytesRemainingInFrame > 0
 }
 
-// Write sends b in a DATA frame. A deadline that interrupts a partially written
-// frame cancels the send direction with H3_REQUEST_CANCELLED. The returned count
-// includes only payload bytes accepted by the underlying stream.
+// Write sends b in a DATA frame. The returned count includes only payload bytes
+// accepted by the underlying stream.
+//
+// If a deadline expires before the underlying stream accepts any frame bytes,
+// the caller can clear the deadline and retry. If a deadline leaves the frame
+// incomplete, Write cancels the send direction with H3_REQUEST_CANCELLED before
+// returning. This can happen with a zero payload count if some header bytes
+// were accepted. A complete frame, including an empty DATA frame, needs no reset.
 func (s *Stream) Write(b []byte) (int, error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
@@ -301,7 +306,7 @@ func (s *RequestStream) StreamID() quic.StreamID {
 	return s.str.StreamID()
 }
 
-// Write writes data to the stream.
+// Write sends data to the stream as described by [Stream.Write].
 //
 // It can only be used after the request has been sent using [RequestStream.SendRequestHeader].
 func (s *RequestStream) Write(b []byte) (int, error) {
