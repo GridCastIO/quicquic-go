@@ -738,11 +738,11 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		requireRemoteH3NoError(t, clientConn)
 		requireGoAwayQlogEvent(t, &serverRecorder, 4)
 
-		// Record what the slow receiver observes after server close without
-		// hard-requiring truncation so future ReceiveStream improvements (#1607)
-		// remain compatible with this server regression test.
+		// Because the full response through FIN was already buffered before
+		// H3_NO_ERROR arrived, the quicquic-go receiver drains it cleanly (#1607).
 		remaining, readErr := io.ReadAll(reqStr)
-		t.Logf("opt-in slow reader post-close read: %d/%d remaining bytes, err=%v", len(remaining), len(payload)-1, readErr)
+		require.NoError(t, readErr)
+		require.Equal(t, payload[1:], remaining)
 	})
 }
 

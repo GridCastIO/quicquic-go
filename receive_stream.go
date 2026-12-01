@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -39,6 +40,7 @@ type ReceiveStream struct {
 	completed           bool // set once we've called streamSender.onStreamCompleted
 	cancelledRemotely   bool
 	cancelledLocally    bool
+	drainAfterShutdown  bool
 	cancelErr           *StreamError
 	closeForShutdownErr error
 
@@ -126,6 +128,12 @@ func (s *ReceiveStream) SetReceiveFinalSizeCallback(callback func(int64)) {
 // Read reads data from the stream.
 // Read can be made to time out using [ReceiveStream.SetReadDeadline].
 // If the stream was canceled, the error is a [StreamError].
+// If the peer closes the connection with a remote [ApplicationError] or a remote
+// [TransportError] with [NoError] after the stream has already received all bytes
+// contiguously through FIN (and was opened or accepted before closure), Read
+// drains the remaining buffered bytes until returning [io.EOF]. Local closures,
+// other transport errors, incomplete streams, and remotely reset streams return
+// the connection-close error immediately.
 func (s *ReceiveStream) Read(p []byte) (int, error) {
 	return s.read(p, nil)
 }
@@ -185,7 +193,7 @@ func (s *ReceiveStream) read(p []byte, phase *uint64) (int, error) {
 }
 
 func (s *ReceiveStream) isNewlyCompleted() bool {
-	if s.completed {
+	if s.completed || s.closeForShutdownErr != nil {
 		return false
 	}
 	// We need to know the final offset (either via FIN or RESET_STREAM) for flow control accounting.
@@ -217,7 +225,7 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 		s.errorRead = true
 		return false, false, 0, s.cancelErr
 	}
-	if s.closeForShutdownErr != nil {
+	if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
 		return false, false, 0, s.closeForShutdownErr
 	}
 
@@ -228,12 +236,15 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 			s.dequeueNextFrame()
 		}
 		if s.currentFrame == nil && bytesRead > 0 {
+			if s.drainAfterShutdown {
+				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
+			}
 			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 		}
 
 		for {
 			// Stop waiting on errors
-			if s.closeForShutdownErr != nil {
+			if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 			}
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
@@ -290,8 +301,9 @@ func (s *ReceiveStream) readImpl(p []byte, phase *uint64) (hasStreamWindowUpdate
 		m := copy(p[bytesRead:], available)
 
 		// when a RESET_STREAM was received, the flow controller was already
-		// informed about the final offset for this stream
-		if !s.isRemoteCancellationEffective() {
+		// informed about the final offset for this stream; once closed for shutdown,
+		// the connection cannot send window updates anymore.
+		if !s.isRemoteCancellationEffective() && s.closeForShutdownErr == nil {
 			hasStream, hasConn := s.flowController.AddBytesRead(protocol.ByteCount(m))
 			if hasStream {
 				s.queuedMaxStreamData = true
@@ -336,6 +348,8 @@ func (s *ReceiveStream) isRemoteCancellationEffective() bool {
 // It respects the stream deadline set by [ReceiveStream.SetReadDeadline].
 // If the stream ends before len(b) bytes are available,
 // it returns the number of bytes peeked along with [io.EOF].
+// Like [ReceiveStream.Read], Peek drains buffered data from a complete stream
+// (all bytes through FIN received) after a qualifying remote connection close.
 func (s *ReceiveStream) Peek(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -361,7 +375,7 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 		if s.cancelledLocally || s.isRemoteCancellationEffective() {
 			return 0, s.cancelErr
 		}
-		if s.closeForShutdownErr != nil {
+		if s.closeForShutdownErr != nil && !s.drainAfterShutdown {
 			return 0, s.closeForShutdownErr
 		}
 
@@ -460,7 +474,9 @@ func (s *ReceiveStream) releaseCurrentFrame() {
 
 // readStorageIsTerminal uses the existing read state to seal storage admission.
 func (s *ReceiveStream) readStorageIsTerminal() bool {
-	return s.cancelledLocally || s.closeForShutdownErr != nil || s.isRemoteCancellationEffective() ||
+	return s.cancelledLocally ||
+		(s.closeForShutdownErr != nil && !s.drainAfterShutdown) ||
+		s.isRemoteCancellationEffective() ||
 		(s.currentFrameIsLast && s.currentFrame == nil)
 }
 
@@ -490,6 +506,10 @@ func (s *ReceiveStream) dequeueNextFrame() {
 // CancelRead aborts receiving on this stream.
 // It instructs the peer to stop transmitting stream data.
 // [ReceiveStream.Read] will unblock immediately, and future calls to it will fail.
+// When called on a complete stream still draining buffered data after a qualifying
+// remote connection close, CancelRead immediately discards the remaining buffered
+// storage and causes future reads to return a local [StreamError] without sending
+// a STOP_SENDING frame.
 // When called multiple times or after [ReceiveStream.Read] returns [io.EOF], it is a no-op.
 func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 	s.mutex.Lock()
@@ -521,6 +541,14 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	if s.closeForShutdownErr != nil {
+		if !s.drainAfterShutdown || s.errorRead || (s.currentFrameIsLast && s.currentFrame == nil) {
+			return false
+		}
+		s.cancelledLocally = true
+		s.drainAfterShutdown = false
+		s.cancelErr = &StreamError{StreamID: s.streamID, ErrorCode: errorCode, Remote: false}
+		s.retireReadStorage()
+		s.signalRead()
 		return false
 	}
 	s.cancelledLocally = true
@@ -677,13 +705,62 @@ func (s *ReceiveStream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// CloseForShutdown closes a stream abruptly.
-// It makes Read unblock (and return the error) immediately.
+func canDrainCompleteReceiveStreamOnShutdown(err error) bool {
+	if appErr, ok := errors.AsType[*qerr.ApplicationError](err); ok {
+		return appErr.Remote
+	}
+	if transportErr, ok := errors.AsType[*qerr.TransportError](err); ok {
+		return transportErr.Remote && transportErr.ErrorCode == qerr.NoError
+	}
+	return false
+}
+
+func (s *ReceiveStream) canDrainCompleteLocked() bool {
+	if s.cancelledLocally || s.cancelledRemotely {
+		return false
+	}
+	if s.currentFrameIsLast && s.currentFrame == nil {
+		return false
+	}
+	if s.finalOffset == protocol.MaxByteCount {
+		return false
+	}
+	return s.frameQueue.hasAllBytesUpTo(s.finalOffset)
+}
+
+// closeForShutdown closes a stream when the connection shuts down.
+// For an opened or accepted stream that has already received all bytes through FIN
+// (Data Recvd), a remote ApplicationError or remote TransportError(NoError) lets
+// the application drain the buffered data to io.EOF instead of discarding it.
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RESET.
 func (s *ReceiveStream) closeForShutdown(err error) {
+	s.closeForShutdownImpl(err, true)
+}
+
+// closeUnacceptedForShutdown abruptly closes an unaccepted incoming stream on
+// connection shutdown and immediately retires any buffered storage.
+func (s *ReceiveStream) closeUnacceptedForShutdown(err error) {
+	s.closeForShutdownImpl(err, false)
+}
+
+func (s *ReceiveStream) closeForShutdownImpl(err error, allowDrain bool) {
 	s.mutex.Lock()
+	if s.closeForShutdownErr != nil {
+		if !allowDrain && s.drainAfterShutdown {
+			s.drainAfterShutdown = false
+			s.retireReadStorage()
+		}
+		s.mutex.Unlock()
+		s.signalRead()
+		return
+	}
 	s.closeForShutdownErr = err
-	s.retireReadStorage()
+	s.drainAfterShutdown = allowDrain &&
+		canDrainCompleteReceiveStreamOnShutdown(err) &&
+		s.canDrainCompleteLocked()
+	if !s.drainAfterShutdown {
+		s.retireReadStorage()
+	}
 	s.receiveFinalSizeCallback = nil
 	receiveDoneCB := s.receiveDoneCallback
 	s.receiveDoneCallback = nil

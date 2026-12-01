@@ -1649,3 +1649,57 @@ func frameSorterFuzzPeek(t *testing.T, s *frameSorter, streamData []byte, receiv
 	}
 	require.Equal(t, streamData[offset:offset+length], p)
 }
+
+func TestFrameSorterHasAllBytesUpTo(t *testing.T) {
+	t.Run("empty stream at offset 0", func(t *testing.T) {
+		s := newFrameSorter()
+		require.True(t, s.hasAllBytesUpTo(0))
+		require.False(t, s.hasAllBytesUpTo(1))
+	})
+
+	t.Run("in-order and post-Pop", func(t *testing.T) {
+		s := newFrameSorter()
+		require.NoError(t, s.Push([]byte("hello"), 0, nil))
+		require.NoError(t, s.Push([]byte("world"), 5, nil))
+		require.True(t, s.hasAllBytesUpTo(10))
+		require.False(t, s.hasAllBytesUpTo(11))
+
+		offset, data, _ := s.Pop()
+		require.EqualValues(t, 0, offset)
+		require.Equal(t, []byte("hello"), data)
+		require.True(t, s.hasAllBytesUpTo(10))
+		require.False(t, s.hasAllBytesUpTo(11))
+	})
+
+	t.Run("out-of-order with gap then filled", func(t *testing.T) {
+		s := newFrameSorter()
+		require.NoError(t, s.Push([]byte("world"), 5, nil))
+		require.False(t, s.hasAllBytesUpTo(10))
+		require.NoError(t, s.Push([]byte("he"), 0, nil))
+		require.False(t, s.hasAllBytesUpTo(10))
+		require.NoError(t, s.Push([]byte("llo"), 2, nil))
+		require.True(t, s.hasAllBytesUpTo(10))
+		require.False(t, s.hasAllBytesUpTo(11))
+	})
+
+	t.Run("after discard", func(t *testing.T) {
+		s := newFrameSorter()
+		require.NoError(t, s.Push([]byte("abc"), 0, nil))
+		require.True(t, s.hasAllBytesUpTo(3))
+		s.discard()
+		require.False(t, s.hasAllBytesUpTo(0))
+		require.False(t, s.hasAllBytesUpTo(3))
+	})
+
+	t.Run("empty gaps when filled to MaxByteCount", func(t *testing.T) {
+		s := newFrameSorter()
+		require.NoError(t, s.Push([]byte("a"), protocol.MaxByteCount-1, nil))
+		require.False(t, s.hasAllBytesUpTo(protocol.MaxByteCount))
+		// Collapse the sole remaining prefix gap to exercise the empty-gaps state.
+		s.replaceGaps(gapPos{Chunk: 0, Index: 0}, gapPos{Chunk: 0, Index: 0}, nil)
+		require.Empty(t, s.gaps)
+		require.True(t, s.hasAllBytesUpTo(protocol.MaxByteCount))
+		s.discard()
+		require.False(t, s.hasAllBytesUpTo(protocol.MaxByteCount))
+	})
+}

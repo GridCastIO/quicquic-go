@@ -3,23 +3,27 @@ package quic
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 )
 
 type mockStream struct {
 	id protocol.StreamID
 
 	closed                bool
+	closedUnaccepted      bool
 	closeErr              error
 	sendWindow            protocol.ByteCount
 	supportsResetStreamAt bool
@@ -27,6 +31,12 @@ type mockStream struct {
 
 func (s *mockStream) closeForShutdown(err error) {
 	s.closed = true
+	s.closeErr = err
+}
+
+func (s *mockStream) closeUnacceptedForShutdown(err error) {
+	s.closed = true
+	s.closedUnaccepted = true
 	s.closeErr = err
 }
 
@@ -519,4 +529,84 @@ func TestStreamsMapIncomingRandomized(t *testing.T) {
 			t.Fatal("should have opened all streams")
 		}
 	})
+}
+
+func TestStreamsMapIncomingCloseWithErrorDistinguishesUnacceptedAndClearsMap(t *testing.T) {
+	m := newIncomingStreamsMap(
+		protocol.StreamTypeUni,
+		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
+		10,
+		func(wire.Frame) {},
+		protocol.PerspectiveServer,
+	)
+
+	first := protocol.FirstIncomingUniStreamServer
+	accepted, err := m.GetOrOpenStream(first)
+	require.NoError(t, err)
+	unaccepted, err := m.GetOrOpenStream(first + 4)
+	require.NoError(t, err)
+
+	got, err := m.AcceptStream(context.Background())
+	require.NoError(t, err)
+	require.Same(t, accepted, got)
+
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+	m.CloseWithError(remoteClose)
+
+	require.True(t, accepted.closed)
+	require.False(t, accepted.closedUnaccepted)
+	require.ErrorIs(t, accepted.closeErr, remoteClose)
+
+	require.True(t, unaccepted.closed)
+	require.True(t, unaccepted.closedUnaccepted)
+	require.ErrorIs(t, unaccepted.closeErr, remoteClose)
+
+	// Map entries are cleared and post-close DeleteStream is a safe no-op.
+	require.Empty(t, m.streams)
+	require.NoError(t, m.DeleteStream(first))
+	require.NoError(t, m.DeleteStream(first+4))
+}
+
+func TestStreamsMapIncomingCloseRetiresUnacceptedReceiveStreamStorage(t *testing.T) {
+	sender := NewMockStreamSender(gomock.NewController(t))
+	m := newIncomingStreamsMap(
+		protocol.StreamTypeUni,
+		func(id protocol.StreamID) *ReceiveStream {
+			return newReceiveStream(id, sender, newTestStreamFlowController(id))
+		},
+		10,
+		func(wire.Frame) {},
+		protocol.PerspectiveServer,
+	)
+
+	first := protocol.FirstIncomingUniStreamServer
+	accepted, err := m.GetOrOpenStream(first)
+	require.NoError(t, err)
+	unaccepted, err := m.GetOrOpenStream(first + 4)
+	require.NoError(t, err)
+
+	var acceptedReleased, unacceptedReleased int
+	require.NoError(t, accepted.frameQueue.Push([]byte("accepted"), 0, func() { acceptedReleased++ }))
+	require.NoError(t, accepted.handleStreamFrame(&wire.StreamFrame{Offset: 8, Fin: true}, monotime.Now()))
+	require.NoError(t, unaccepted.frameQueue.Push([]byte("unaccepted"), 0, func() { unacceptedReleased++ }))
+	require.NoError(t, unaccepted.handleStreamFrame(&wire.StreamFrame{Offset: 10, Fin: true}, monotime.Now()))
+
+	got, err := m.AcceptStream(context.Background())
+	require.NoError(t, err)
+	require.Same(t, accepted, got)
+
+	remoteClose := &qerr.ApplicationError{ErrorCode: 0x100, Remote: true}
+	m.CloseWithError(remoteClose)
+
+	// Unaccepted stream storage is immediately retired; accepted complete stream drains to EOF.
+	require.Equal(t, 1, unacceptedReleased)
+	require.Zero(t, acceptedReleased)
+
+	_, err = unaccepted.Read(make([]byte, 4))
+	require.ErrorIs(t, err, remoteClose)
+
+	data, err := io.ReadAll(accepted)
+	require.NoError(t, err)
+	require.Equal(t, "accepted", string(data))
+	require.Equal(t, 1, acceptedReleased)
 }

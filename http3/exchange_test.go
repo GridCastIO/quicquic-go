@@ -561,3 +561,45 @@ func TestExchangeResponseReadFailure(t *testing.T) {
 	receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
 	require.Zero(t, entry.useCount.Load())
 }
+
+func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
+	tr, client, server := exchangeTransport(t)
+	payload := []byte("complete buffered body")
+	respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
+	respWire = append(respWire, payload...)
+
+	body := newExchangeInput()
+	t.Cleanup(func() {
+		if body.closes.Load() == 0 {
+			body.Close()
+		}
+	})
+	req := httptest.NewRequest(http.MethodPost, "https://example.com", body)
+	rsp, str := exchangeResponse(t, tr, server, req, respWire)
+	defer rsp.Body.Close()
+	receiveExchange(t, body.entered)
+	entry := exchangeEntry(t, tr)
+
+	// Finish the server's send half and wait until the client receives the full body + FIN.
+	require.NoError(t, str.Close())
+	first := make([]byte, 1)
+	_, err := io.ReadFull(rsp.Body, first)
+	require.NoError(t, err)
+	qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.datagramStream.QUICStream()
+	peekBuf := make([]byte, len(payload))
+	n, err := qstr.Peek(peekBuf)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, len(payload)-1, n)
+
+	// Server closes cleanly with H3_NO_ERROR while the request upload is still open.
+	require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+	receiveExchange(t, client.Context().Done())
+	receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
+	require.EqualValues(t, 1, body.closes.Load())
+	require.Zero(t, entry.useCount.Load())
+
+	// The buffered complete response still drains cleanly to io.EOF.
+	rest, err := io.ReadAll(rsp.Body)
+	require.NoError(t, err)
+	require.Equal(t, payload, append(first, rest...))
+}

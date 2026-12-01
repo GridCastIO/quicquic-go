@@ -176,6 +176,9 @@ func (m *outgoingStreamsMap[T]) DeleteStream(id protocol.StreamID) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	if m.closeErr != nil {
+		return nil
+	}
 	if _, ok := m.streams[id]; !ok {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.StreamStateError,
@@ -244,6 +247,7 @@ func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 	for _, str := range m.streams {
 		str.closeForShutdown(err)
 	}
+	clear(m.streams)
 	for _, c := range m.openQueue {
 		if c != nil {
 			close(c)

@@ -259,6 +259,11 @@ func (s *Stream) closeForShutdown(err error) {
 	s.receiveStr.closeForShutdown(err)
 }
 
+func (s *Stream) closeUnacceptedForShutdown(err error) {
+	s.sendStr.closeForShutdown(err)
+	s.receiveStr.closeUnacceptedForShutdown(err)
+}
+
 // checkIfCompleted is called from the uniStreamSender, when one of the stream halves is completed.
 // It makes sure that the onStreamCompleted callback is only called if both receive and send side have completed.
 func (s *Stream) checkIfCompleted() {

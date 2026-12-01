@@ -12,6 +12,7 @@ import (
 
 type incomingStream interface {
 	closeForShutdown(error)
+	closeUnacceptedForShutdown(error)
 }
 
 // When a stream is deleted before it was accepted, we can't delete it from the map immediately.
@@ -169,6 +170,9 @@ func (m *incomingStreamsMap[T]) DeleteStream(id protocol.StreamID) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	if m.closeErr != nil {
+		return nil
+	}
 	if err := m.deleteStream(id); err != nil {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.StreamStateError,
@@ -211,9 +215,14 @@ func (m *incomingStreamsMap[T]) deleteStream(id protocol.StreamID) error {
 func (m *incomingStreamsMap[T]) CloseWithError(err error) {
 	m.mutex.Lock()
 	m.closeErr = err
-	for _, entry := range m.streams {
-		entry.stream.closeForShutdown(err)
+	for id, entry := range m.streams {
+		if id >= m.nextStreamToAccept {
+			entry.stream.closeUnacceptedForShutdown(err)
+		} else {
+			entry.stream.closeForShutdown(err)
+		}
 	}
+	clear(m.streams)
 	m.mutex.Unlock()
 	close(m.newStreamChan)
 }

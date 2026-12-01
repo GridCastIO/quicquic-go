@@ -401,6 +401,18 @@ func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0
 }
 
+// hasAllBytesUpTo reports whether every byte in [0, offset) has been received
+// without gaps and the sorter has not been discarded.
+func (s *frameSorter) hasAllBytesUpTo(offset protocol.ByteCount) bool {
+	if s.queue == nil {
+		return false
+	}
+	if len(s.gaps) == 0 {
+		return true
+	}
+	return s.gaps[0][0].Start >= offset
+}
+
 var errTooLittleData = errors.New("too little data")
 
 // Peek copies len(p) consecutive bytes starting at offset into p, without removing them.

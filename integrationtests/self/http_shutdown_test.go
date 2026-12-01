@@ -871,3 +871,66 @@ func TestGracefulShutdownNonClosingPeer(t *testing.T) {
 		})
 	}
 }
+
+func TestGracefulShutdownDrainsCompleteBufferedResponse(t *testing.T) {
+	payload := bytes.Repeat([]byte("r"), 32<<10)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/body", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	})
+	var server *http3.Server
+	port := startHTTPServer(t, mux, func(s *http3.Server) {
+		s.CloseDrainedConnectionsOnShutdown = true
+		server = s
+	})
+	t.Cleanup(func() { closeHTTPFixtureServer(t, server) })
+
+	dialed := make(chan *quic.Conn, 1)
+	tr := &http3.Transport{
+		TLSClientConfig: getTLSClientConfigWithoutServerName(),
+		QUICConfig:      getQuicConfig(nil),
+		Dial: func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+			conn, err := dialAddrEarlyLocalhost(ctx, addr, tlsConf, conf)
+			if err == nil {
+				dialed <- conn
+			}
+			return conn, err
+		},
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	reqCtx, cancelReq := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/body", port), nil)
+	require.NoError(t, err)
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	// Read 1 byte of the body, leaving the remaining response buffered while
+	// the server shuts down with CloseDrainedConnectionsOnShutdown enabled.
+	first := make([]byte, 1)
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+
+	clientConn := <-dialed
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+	defer cancelShutdown()
+	require.NoError(t, server.Shutdown(shutdownCtx))
+
+	// Confirm the client observed the server's H3_NO_ERROR close before reading the rest.
+	select {
+	case <-clientConn.Context().Done():
+		var appErr *quic.ApplicationError
+		require.ErrorAs(t, context.Cause(clientConn.Context()), &appErr)
+		require.True(t, appErr.Remote)
+		require.Equal(t, quic.ApplicationErrorCode(http3.ErrCodeNoError), appErr.ErrorCode)
+	case <-time.After(scaleDuration(2 * time.Second)):
+		t.Fatal("client did not observe remote H3_NO_ERROR close")
+	}
+
+	rest, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, payload, append(first, rest...))
+}
