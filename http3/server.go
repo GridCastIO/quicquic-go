@@ -1001,9 +1001,10 @@ func (s *Server) Close() error {
 // [Server.Close] (closing serving admitted connections, including those admitted via
 // [Server.ServeQUICConn], and opt-in connections still in guarded setup; in default mode,
 // blocked in-progress control-stream setup still waits for setup or connection closure and
-// can be interrupted by a [Server.ServeQUICConn] caller closing the connection, while an
-// already-returned live setup error remains caller-owned); handlers that ignore cancellation
-// can still outlive the deadline.
+// can be interrupted by a [Server.ServeQUICConn] caller closing the supplied connection,
+// while a supplied connection that remains live after [Server.ServeQUICConn] already
+// returned a setup error remains the caller's responsibility to close); handlers that
+// ignore cancellation can still outlive the deadline.
 // Calling Shutdown concurrently with [Server.ListenAndServe] may race with UDP socket creation;
 // use [Server.Serve] to avoid this.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -1033,7 +1034,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// might not close before the context is canceled.
 		// In this case, escalate to Close, which closes serving admitted connections
 		// (including ServeQUICConn connections) and opt-in connections in guarded setup,
-		// while waiting on any blocked default-mode control-stream setup.
+		// while waiting on any blocked default-mode control-stream setup; a supplied
+		// connection that remains live after default-mode ServeQUICConn already returned
+		// a setup error remains the caller's responsibility to close.
 		_ = s.Close()
 		return ctx.Err()
 	}
