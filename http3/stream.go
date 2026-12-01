@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"os"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
@@ -52,7 +53,8 @@ type Stream struct {
 	conn        *rawConn
 	frameParser *frameParser
 
-	buf []byte // used as a temporary buffer when writing the HTTP/3 frame headers
+	buf          []byte // used as a temporary buffer when writing the HTTP/3 frame headers
+	writeAborted bool   // the send side was canceled after a deadline interrupted a DATA frame
 
 	bytesRemainingInFrame uint64
 
@@ -148,6 +150,9 @@ func (s *Stream) hasMoreData() bool {
 	return s.bytesRemainingInFrame > 0
 }
 
+// Write sends b in a DATA frame. A deadline that interrupts a partially written
+// frame cancels the send direction with H3_REQUEST_CANCELLED. The returned count
+// includes only payload bytes accepted by the underlying stream.
 func (s *Stream) Write(b []byte) (int, error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
@@ -163,10 +168,30 @@ func (s *Stream) Write(b []byte) (int, error) {
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
-	if _, err := s.writeUnframed(s.buf); err != nil {
+	headerBytes, err := s.writeUnframed(s.buf)
+	if err != nil {
+		s.abortTimedOutFrame(err, headerBytes > 0 && (headerBytes < len(s.buf) || len(b) > 0))
 		return 0, err
 	}
-	return s.writeUnframed(b)
+	n, err := s.writeUnframed(b)
+	s.abortTimedOutFrame(err, n < len(b))
+	return n, err
+}
+
+func (s *Stream) abortTimedOutFrame(err error, incomplete bool) {
+	if incomplete && errors.Is(err, os.ErrDeadlineExceeded) {
+		s.writeAborted = true
+		s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+	}
+}
+
+// Close closes the send direction. If a deadline already canceled an unfinished
+// DATA frame, Close reports that cancellation.
+func (s *Stream) Close() error {
+	if s.writeAborted {
+		return errors.New("http3: send direction canceled after a DATA frame write timed out")
+	}
+	return s.datagramStream.Close()
 }
 
 // TryWriteAll writes b in a DATA frame if the entire frame can be queued immediately.
@@ -295,8 +320,8 @@ func (s *RequestStream) TryWriteAll(b []byte) error {
 	return s.str.TryWriteAll(b)
 }
 
-// Close closes the send-direction of the stream.
-// It does not close the receive-direction of the stream.
+// Close closes the send direction as described by [Stream.Close].
+// The receive direction remains open.
 func (s *RequestStream) Close() error {
 	return s.str.Close()
 }
