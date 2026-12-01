@@ -1477,7 +1477,11 @@ func TestRenoECNMixedPathProbeACK(t *testing.T) {
 			const level = protocol.Encryption1RTT
 			send := func(mark protocol.ECN, probe bool) protocol.PacketNumber {
 				pn := h.PopPacketNumber(level)
-				h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, level, mark, 1200, false, probe)
+				var frame wire.Frame = &wire.PingFrame{}
+				if probe {
+					frame = &wire.PathChallengeFrame{}
+				}
+				h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: frame}}, level, mark, 1200, false, probe)
 				return pn
 			}
 			ack := func(ect0 uint64, pns ...protocol.PacketNumber) {
