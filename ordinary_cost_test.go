@@ -436,31 +436,53 @@ func ordinaryCostClientTLS() *tls.Config {
 	return &tls.Config{RootCAs: testdata.GetRootCA(), ServerName: "localhost", NextProtos: []string{ordinaryCostALPN}}
 }
 
-func ordinaryCostOpenTransport(t testing.TB, address string, granted bool, grant func(*Transport) error) (*Transport, func() bool, func()) {
+func ordinaryCostOpenTransportWithWait(
+	t testing.TB,
+	address string,
+	granted bool,
+	grant func(*Transport) error,
+	waitStopped func(*Transport, context.Context) error,
+) (*Transport, func() bool, func()) {
 	t.Helper()
 	addr, err := net.ResolveUDPAddr("udp", address)
 	require.NoError(t, err)
 	socket, err := net.ListenUDP("udp", addr)
 	require.NoError(t, err)
 	tr := &Transport{Conn: socket, ConnectionIDLength: 4}
-	var stopOnce sync.Once
-	var joined bool
+	var stopMu sync.Mutex
+	var closed, joined bool
 	stop := func() bool {
-		stopOnce.Do(func() {
+		stopMu.Lock()
+		defer stopMu.Unlock()
+		if !closed {
 			_ = tr.Close()
-			if granted {
-				ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
-				defer cancel()
-				joined = tr.WaitMultipathIOStoppedV1(ctx) == nil
-			}
-		})
+			closed = true
+		}
+		if !granted {
+			return false
+		}
+		if joined {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
+		defer cancel()
+		if waitStopped(tr, ctx) == nil {
+			joined = true
+		}
 		return joined
 	}
 	var closeSocketOnce sync.Once
 	closeAll := func() {
-		// Always close transport and join native write authority before closing the
-		// caller-owned UDP socket.
-		_ = stop()
+		// Always close transport and require a confirmed native write-authority join
+		// before closing the caller-owned UDP socket; a timed-out wait only stops waiting.
+		if granted {
+			if !stop() {
+				t.Errorf("ordinary cost transport did not join native write authority within %s; leaving UDP socket open", ordinaryCostStopTimeout)
+				return
+			}
+		} else {
+			_ = stop()
+		}
 		closeSocketOnce.Do(func() { _ = socket.Close() })
 	}
 	if granted {
@@ -470,6 +492,11 @@ func ordinaryCostOpenTransport(t testing.TB, address string, granted bool, grant
 		}
 	}
 	return tr, stop, closeAll
+}
+
+func ordinaryCostOpenTransport(t testing.TB, address string, granted bool, grant func(*Transport) error) (*Transport, func() bool, func()) {
+	t.Helper()
+	return ordinaryCostOpenTransportWithWait(t, address, granted, grant, (*Transport).WaitMultipathIOStoppedV1)
 }
 
 func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
@@ -687,6 +714,32 @@ func ordinaryCostRunServer(t testing.TB, spec ordinaryCostSpec) *ordinaryCostSer
 	return ordinaryCostRunServerWithGrant(t, spec, ordinaryCostGrant, ordinaryCostHost.grantSeam)
 }
 
+func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, controller string) []ordinaryCostServerConnResult {
+	t.Helper()
+	// Copy entries under the lock and release it before any fatal assertions so
+	// deferred s.workers.Wait() cannot deadlock against a finishing worker calling s.record.
+	s.mutex.Lock()
+	entries := append([]*ordinaryCostServerConn(nil), s.conns...)
+	s.mutex.Unlock()
+	results := make([]ordinaryCostServerConnResult, 0, len(entries))
+	for _, entry := range entries {
+		require.Equal(t, controller, entry.conn.CongestionControlV1())
+		stats := entry.conn.ConnectionStats()
+		cause, timedOut := ordinaryCostCloseCause(entry.conn)
+		label, _ := entry.label.Load().(string)
+		negotiated, err := entry.conn.MultipathNegotiatedV1()
+		require.NoError(t, err)
+		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
+		results = append(results, ordinaryCostServerConnResult{
+			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
+			PacketsSent: stats.PacketsSent, PacketsLost: lost.Value, Lost: lost, BytesSent: stats.BytesSent,
+			CloseCause: cause, TimeoutClose: timedOut,
+		})
+	}
+	require.NotEmpty(t, entries, "no connection reached the server")
+	return results
+}
+
 func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant func(*Transport) error, grantSeam string) *ordinaryCostServerResult {
 	t.Helper()
 	line := spec.timeline()
@@ -760,24 +813,7 @@ func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant f
 	result.HeapInuseEnd = ordinaryCostHeapInuse()
 
 	// The client holds its connections past the end, so any close seen here is the run's.
-	s.mutex.Lock()
-	for _, entry := range s.conns {
-		require.Equal(t, spec.controller(), entry.conn.CongestionControlV1())
-		stats := entry.conn.ConnectionStats()
-		cause, timedOut := ordinaryCostCloseCause(entry.conn)
-		label, _ := entry.label.Load().(string)
-		negotiated, err := entry.conn.MultipathNegotiatedV1()
-		require.NoError(t, err)
-		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
-		result.Connections = append(result.Connections, ordinaryCostServerConnResult{
-			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
-			PacketsSent: stats.PacketsSent, PacketsLost: lost.Value, Lost: lost, BytesSent: stats.BytesSent,
-			CloseCause: cause, TimeoutClose: timedOut,
-		})
-	}
-	conns := len(s.conns)
-	s.mutex.Unlock()
-	require.NotZero(t, conns, "no connection reached the server")
+	result.Connections = ordinaryCostCollectServerConns(t, s, spec.controller())
 	result.GSOCapable = s.gso.Load()
 
 	time.Sleep(ordinaryCostDrain)
@@ -1444,5 +1480,126 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		require.NotZero(t, client.Flood.Resets, "unknown connection IDs draw stateless resets")
 	} else {
 		require.Nil(t, client.Flood)
+	}
+}
+
+type ordinaryCostCaptureTB struct {
+	testing.TB
+	mu       sync.Mutex
+	errors   []string
+	failedCh chan struct{}
+	once     sync.Once
+}
+
+func (c *ordinaryCostCaptureTB) Errorf(format string, args ...any) {
+	c.mu.Lock()
+	c.errors = append(c.errors, fmt.Sprintf(format, args...))
+	c.mu.Unlock()
+}
+
+func (c *ordinaryCostCaptureTB) Fatalf(format string, args ...any) {
+	c.Errorf(format, args...)
+	c.FailNow()
+}
+
+func (c *ordinaryCostCaptureTB) FailNow() {
+	c.once.Do(func() {
+		if c.failedCh != nil {
+			close(c.failedCh)
+		}
+	})
+	runtime.Goexit()
+}
+
+func TestOrdinaryCostOpenTransportWaitBeforeSocketClose(t *testing.T) {
+	var attempts atomic.Int32
+	capTB := &ordinaryCostCaptureTB{TB: t}
+	tr, stop, closeAll := ordinaryCostOpenTransportWithWait(
+		capTB,
+		"127.0.0.1:0",
+		true,
+		func(tr *Transport) error { return tr.configureNativeIO(ordinaryCostWriteBudget) },
+		func(tr *Transport, ctx context.Context) error {
+			if attempts.Add(1) == 1 {
+				return context.DeadlineExceeded
+			}
+			return tr.WaitMultipathIOStoppedV1(ctx)
+		},
+	)
+	udpConn, ok := tr.Conn.(*net.UDPConn)
+	require.True(t, ok)
+
+	// First closeAll sees a timed-out grant wait: it must report an error and leave the
+	// caller-owned UDP socket open rather than closing while a write may still be active.
+	closeAll()
+	require.Equal(t, int32(1), attempts.Load())
+	require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), "socket must stay open after timed-out grant wait")
+	capTB.mu.Lock()
+	require.Len(t, capTB.errors, 1)
+	require.Contains(t, capTB.errors[0], "leaving UDP socket open")
+	capTB.mu.Unlock()
+
+	// Subsequent closeAll retries the uncached wait; once the join succeeds, the socket closes.
+	closeAll()
+	require.Equal(t, int32(2), attempts.Load())
+	require.True(t, stop(), "successful join must be latched")
+	require.ErrorIs(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), net.ErrClosed, "socket must close once grant join succeeds")
+}
+
+func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
+	serverTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = serverTr.Close() })
+	ln, err := serverTr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, false, "reno"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	t.Cleanup(func() { _ = clientTr.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	accepted := make(chan *Conn, 1)
+	go func() {
+		conn, acceptErr := ln.Accept(ctx)
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+	clientConn, err := clientTr.Dial(ctx, ln.Addr(), ordinaryCostClientTLS(), ordinaryCostConfig(t, false, "reno"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
+	serverConn := <-accepted
+	t.Cleanup(func() { _ = serverConn.CloseWithError(0, "done") })
+
+	s := &ordinaryCostServer{
+		histograms: map[string]*ordinaryCostHistogram{},
+		conns:      []*ordinaryCostServerConn{{conn: serverConn}},
+	}
+	releaseWorker := make(chan struct{})
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		<-releaseWorker
+		s.record(ordinaryCostOrdinary, &ordinaryCostHistogram{}, 0)
+	}()
+
+	capTB := &ordinaryCostCaptureTB{TB: t, failedCh: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer s.workers.Wait()
+		ordinaryCostCollectServerConns(capTB, s, "bbrv3")
+	}()
+
+	select {
+	case <-capTB.failedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("controller mismatch assertion did not fail promptly")
+	}
+	close(releaseWorker)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server teardown deadlocked waiting for worker to record after fatal assertion")
 	}
 }

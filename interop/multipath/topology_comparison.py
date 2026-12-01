@@ -17,6 +17,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -678,104 +679,113 @@ def main(argv=None):
             relay_cpus=args.relay_cpus if args.relay_cpus is not None else ARM64_RELAY_CPUS,
         )
     toolchain = venue = arm64_source = None
-    if arm64:
-        go_bin = args.go_bin or c1.default_go_bin(c1.LINUX_ARM64, args.go_version)
-        toolchain = c1.prepared_toolchain_identity(go_bin, c1.LINUX_ARM64, expected_version=args.go_version)
-        verified_go = toolchain["go_bin"]
-        venue = c1.linux_venue_identity(placement["available_cpus"], host_venue=args.host_venue_receipt)
-        source_path = args.source or c1.SOURCE
-        arm64_source = c1.linux_source_identity(source_path, args.candidate)
-        binaries = {
-            "test": c1.binary_identity(args.test_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
-            "relay": c1.binary_identity(args.relay_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+    with contextlib.ExitStack() as run_stack:
+        if arm64:
+            go_bin = args.go_bin or c1.default_go_bin(c1.LINUX_ARM64, args.go_version)
+            toolchain = c1.prepared_toolchain_identity(go_bin, c1.LINUX_ARM64, expected_version=args.go_version)
+            verified_go = toolchain["go_bin"]
+            venue = c1.linux_venue_identity(placement["available_cpus"], host_venue=args.host_venue_receipt)
+            source_path = args.source or c1.SOURCE
+            arm64_source = c1.linux_source_identity(source_path, args.candidate)
+            binaries = {
+                "test": c1.binary_identity(args.test_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+                "relay": c1.binary_identity(args.relay_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+            }
+            bound_root = Path(run_stack.enter_context(tempfile.TemporaryDirectory(prefix="arm64-bound-bin-")))
+            launch_binaries = {}
+            for name, binary in binaries.items():
+                stage_dir = bound_root / name
+                binary["binding"] = c1.bind_linux_arm64_binary(
+                    source_path, args.candidate, binary, toolchain,
+                    source_identity=arm64_source, stage_dir=stage_dir,
+                )
+                launch_binaries[name] = str(stage_dir / Path(binary["path"]).name)
+        else:
+            binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
+            launch_binaries = {name: binary["path"] for name, binary in binaries.items()}
+        if native:
+            # One snapshot binds both binaries, before any output or launch (#1528).
+            bound = candidate_binding.bind(args.source or c1.SOURCE, args.candidate,
+                                           {name: binary["path"] for name, binary in binaries.items()})
+            for name, binary in binaries.items():
+                binary["binding"] = bound["bindings"][name]
+        args.output.mkdir(parents=True, exist_ok=False)
+        identity = {
+            "version": VERSION, "candidate": args.candidate, "binaries": binaries, "platform_profile": args.platform_profile,
+            "topology": args.topology, "arms": args.arm, "controller": args.controller, "mode": args.mode, "seed": args.seed,
+            "warmup_s": warmup, "window_s": window, "per_observation_timeout_s": args.timeout_seconds,
+            "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": args.go_version,
+            "pinning": "none: Q1 selects any CPU placement" if placement is None else placement,
+            "metric_boundaries": METRIC_BOUNDARIES,
+            "evidence_class": EVIDENCE_CLASS[args.platform_profile],
         }
-        for name, binary in binaries.items():
-            binary["binding"] = c1.bind_linux_arm64_binary(source_path, args.candidate, binary, toolchain, source_identity=arm64_source)
-    else:
-        binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
-    if native:
-        # One snapshot binds both binaries, before any output or launch (#1528).
-        bound = candidate_binding.bind(args.source or c1.SOURCE, args.candidate,
-                                       {name: binary["path"] for name, binary in binaries.items()})
-        for name, binary in binaries.items():
-            binary["binding"] = bound["bindings"][name]
-    args.output.mkdir(parents=True, exist_ok=False)
-    identity = {
-        "version": VERSION, "candidate": args.candidate, "binaries": binaries, "platform_profile": args.platform_profile,
-        "topology": args.topology, "arms": args.arm, "controller": args.controller, "mode": args.mode, "seed": args.seed,
-        "warmup_s": warmup, "window_s": window, "per_observation_timeout_s": args.timeout_seconds,
-        "kernel": platform.platform(), "uname": " ".join(platform.uname()), "go": args.go_version,
-        "pinning": "none: Q1 selects any CPU placement" if placement is None else placement,
-        "metric_boundaries": METRIC_BOUNDARIES,
-        "evidence_class": EVIDENCE_CLASS[args.platform_profile],
-    }
-    if native:
-        identity.update(macos=platform.mac_ver()[0], source=bound["source"])
-    elif arm64:
-        identity.update(cpu_placement=placement, toolchain=toolchain, venue=venue, source=arm64_source)
-    elif placement is not None:
-        identity["cpu_placement"] = placement
-    (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+        if native:
+            identity.update(macos=platform.mac_ver()[0], source=bound["source"])
+        elif arm64:
+            identity.update(cpu_placement=placement, toolchain=toolchain, venue=venue, source=arm64_source)
+        elif placement is not None:
+            identity["cpu_placement"] = placement
+        (args.output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
-    def interrupt_on_sigterm(signum, frame):
-        raise KeyboardInterrupt("SIGTERM")
+        def interrupt_on_sigterm(signum, frame):
+            raise KeyboardInterrupt("SIGTERM")
 
-    previous_sigterm = signal.signal(signal.SIGTERM, interrupt_on_sigterm)
-    summary = {"version": VERSION, "passed": False, "judged": False, "judgment": NOT_JUDGED, "mode": args.mode,
-               "platform_profile": args.platform_profile, "evidence_class": EVIDENCE_CLASS[args.platform_profile],
-               "topology": args.topology, "controller": args.controller, "seed": args.seed, "observations": []}
-    try:
-        for arm in args.arm:
-            # The attempt is identifiable before setup, so any failure leaves a terminal row.
-            record = {"status": "started", "topology": args.topology, "arm": arm, "controller": args.controller,
-                      "seed": args.seed, "platform_profile": args.platform_profile}
+        previous_sigterm = signal.signal(signal.SIGTERM, interrupt_on_sigterm)
+        summary = {"version": VERSION, "passed": False, "judged": False, "judgment": NOT_JUDGED, "mode": args.mode,
+                   "platform_profile": args.platform_profile, "evidence_class": EVIDENCE_CLASS[args.platform_profile],
+                   "topology": args.topology, "controller": args.controller, "seed": args.seed, "observations": []}
+        try:
+            for arm in args.arm:
+                # The attempt is identifiable before setup, so any failure leaves a terminal row.
+                record = {"status": "started", "topology": args.topology, "arm": arm, "controller": args.controller,
+                          "seed": args.seed, "platform_profile": args.platform_profile}
 
-            def failed(error):
-                record.update(status="failed", error=f"{type(error).__name__}: {error}")
-                if error.__cause__ is not None:
-                    record["cause"] = f"{type(error.__cause__).__name__}: {error.__cause__}"
-                summary["observations"].append({"topology": args.topology, "arm": arm, "status": "failed",
-                                                "error": record["error"], **({"cause": record["cause"]} if "cause" in record else {})})
-            # Only the observation itself is interruptible: its outcome, summary row and ledger
-            # row are published together before a cancellation stops the run.
-            with c1.DeferredInterrupts() as interrupts:
-                outcome = None
-                try:
-                    with interrupts.interruptible():
-                        if arm64:
-                            run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
-                                            args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
-                                            args.timeout_seconds, record, placement=placement, expected_go=args.go_version)
-                        else:
-                            run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
-                                            args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
-                                            args.timeout_seconds, record)
-                except BaseException as error:
-                    outcome = error
-                if outcome is None:
+                def failed(error):
+                    record.update(status="failed", error=f"{type(error).__name__}: {error}")
+                    if error.__cause__ is not None:
+                        record["cause"] = f"{type(error.__cause__).__name__}: {error.__cause__}"
+                    summary["observations"].append({"topology": args.topology, "arm": arm, "status": "failed",
+                                                    "error": record["error"], **({"cause": record["cause"]} if "cause" in record else {})})
+                # Only the observation itself is interruptible: its outcome, summary row and ledger
+                # row are published together before a cancellation stops the run.
+                with c1.DeferredInterrupts() as interrupts:
+                    outcome = None
                     try:
-                        row = dict(summarize(record), status="succeeded")
-                    except Exception as error:
+                        with interrupts.interruptible():
+                            if arm64:
+                                run_observation(launch_binaries["test"], launch_binaries["relay"], args.output / args.topology / arm,
+                                                args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                                args.timeout_seconds, record, placement=placement, expected_go=args.go_version)
+                            else:
+                                run_observation(launch_binaries["test"], launch_binaries["relay"], args.output / args.topology / arm,
+                                                args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
+                                                args.timeout_seconds, record)
+                    except BaseException as error:
                         outcome = error
-                    else:
-                        record["status"] = "succeeded"
-                        summary["observations"].append(row)
-                if outcome is not None:
-                    failed(outcome)
-                with (args.output / "observations.jsonl").open("a") as file:
-                    file.write(json.dumps(record) + "\n")
-                if not isinstance(outcome, (type(None), Exception)):
-                    raise outcome  # cancellation stops the run: no later arm launches
-        summary["passed"] = (len(summary["observations"]) == len(args.arm)
-                             and all("error" not in o and not o["workload_failures"] for o in summary["observations"]))
-    except KeyboardInterrupt as error:
-        summary.update(passed=False, error=f"KeyboardInterrupt: {error}")
-    finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        with c1.DeferredInterrupts():
-            (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
-    print(f"done: {args.topology} {' '.join(args.arm)}, passed {summary['passed']}", flush=True)
-    return 0 if summary["passed"] else 1
+                    if outcome is None:
+                        try:
+                            row = dict(summarize(record), status="succeeded")
+                        except Exception as error:
+                            outcome = error
+                        else:
+                            record["status"] = "succeeded"
+                            summary["observations"].append(row)
+                    if outcome is not None:
+                        failed(outcome)
+                    with (args.output / "observations.jsonl").open("a") as file:
+                        file.write(json.dumps(record) + "\n")
+                    if not isinstance(outcome, (type(None), Exception)):
+                        raise outcome  # cancellation stops the run: no later arm launches
+            summary["passed"] = (len(summary["observations"]) == len(args.arm)
+                                 and all("error" not in o and not o["workload_failures"] for o in summary["observations"]))
+        except KeyboardInterrupt as error:
+            summary.update(passed=False, error=f"KeyboardInterrupt: {error}")
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            with c1.DeferredInterrupts():
+                (args.output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        print(f"done: {args.topology} {' '.join(args.arm)}, passed {summary['passed']}", flush=True)
+        return 0 if summary["passed"] else 1
 
 
 if __name__ == "__main__":

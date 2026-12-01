@@ -2560,8 +2560,13 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
             subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
-            (repo / "f.txt").write_text("clean\n")
-            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("mockgen_tmp.go\n")
+            (repo / "go.mod").write_text("module github.com/GridCastIO/quicquic-go\n\ngo 1.27\n")
+            (repo / "fixture.go").write_text("package quic\n")
+            (repo / "fixture_test.go").write_text("package quic\n")
+            (repo / "cmd" / "udprelay").mkdir(parents=True)
+            (repo / "cmd" / "udprelay" / "main.go").write_text("package main\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
             src_ident = driver.linux_source_identity(repo, head)
@@ -2569,12 +2574,14 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual(src_ident["commit"], head)
             with self.assertRaisesRegex(ValueError, "not candidate"):
                 driver.linux_source_identity(repo, "0" * 40)
-            (repo / "f.txt").write_text("dirty\n")
+            (repo / "fixture.go").write_text("package quic // dirty\n")
             with self.assertRaisesRegex(ValueError, "not clean"):
                 driver.linux_source_identity(repo, head)
-            (repo / "f.txt").write_text("clean\n")
+            (repo / "fixture.go").write_text("package quic\n")
 
-            # C-002: candidate build binding accepts matching unstamped test rebuild and refuses stale binary.
+            # C-002 / C-010 / C-015: candidate build binding verifies selected sources against
+            # the recorded tree (rejecting gitignored Go files on both test and build forms),
+            # rebuilds byte-identically, and stages the verified executable into stage_dir.
             arm_bin = root / "ordinary.test"
             arm_bin.write_bytes(fake_elf(183))
             build_out = (
@@ -2586,16 +2593,41 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 "\tbuild\tGOOS=linux\n"
                 "\tbuild\tGOARCH=arm64\n"
             )
+            relay_bin = root / "udprelay"
+            relay_bin.write_bytes(fake_elf(183))
+            relay_build_out = (
+                f"{relay_bin}: go1.27.4\n"
+                "\tpath\tgithub.com/GridCastIO/quicquic-go/cmd/udprelay\n"
+                "\tmod\tgithub.com/GridCastIO/quicquic-go\t(devel)\n"
+                "\tbuild\tCGO_ENABLED=0\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+                "\tbuild\tvcs=git\n"
+            )
             real_run = subprocess.run
             rebuilt_bytes = arm_bin.read_bytes()
+            include_ignored = [False]
 
             def fake_bind_run(cmd, **kwargs):
                 if cmd[0] == "git":
                     return real_run(cmd, **kwargs)
                 self.assertEqual(cmd[0], str(go_bin.resolve()), "must reuse verified absolute go_bin")
-                if cmd[1] == "list":
+                if cmd[1] == "list" and "-m" in cmd:
                     return mock.Mock(stdout=f"github.com/GridCastIO/quicquic-go\t{repo.resolve()}\n")
-                if cmd[1] == "test":
+                if cmd[1] == "list" and "-json" in cmd:
+                    cwd_dir = Path(kwargs["cwd"]).resolve()
+                    is_relay = cwd_dir == (repo / "cmd" / "udprelay").resolve()
+                    go_files = ["main.go"] if is_relay else ["fixture.go"]
+                    if include_ignored[0]:
+                        go_files.append("mockgen_tmp.go")
+                    pkg_obj = {
+                        "Dir": str(cwd_dir),
+                        "Module": {"Main": True, "GoMod": str((repo / "go.mod").resolve())},
+                        "GoFiles": go_files,
+                        "TestGoFiles": [] if is_relay else ["fixture_test.go"],
+                    }
+                    return mock.Mock(stdout=json.dumps(pkg_obj) + "\n")
+                if cmd[1] in ("test", "build"):
                     out_idx = cmd.index("-o") + 1
                     Path(cmd[out_idx]).write_bytes(rebuilt_bytes)
                     return mock.Mock(stdout="")
@@ -2603,19 +2635,40 @@ class LinuxArm64ProfileTests(unittest.TestCase):
 
             bin_record = {"path": str(arm_bin.resolve()), "sha256": hashlib.sha256(arm_bin.read_bytes()).hexdigest(),
                           "build_info": build_out, "elf_machine": 183}
+            relay_record = {"path": str(relay_bin.resolve()), "sha256": hashlib.sha256(relay_bin.read_bytes()).hexdigest(),
+                            "build_info": relay_build_out, "elf_machine": 183}
+            stage_dir = root / "staged-bin"
             with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run):
-                bound = driver.bind_linux_arm64_binary(repo, head, bin_record, info)
+                bound = driver.bind_linux_arm64_binary(repo, head, bin_record, info, stage_dir=stage_dir)
             self.assertEqual(bound["method"], driver.ARM64_BIND_METHOD)
             self.assertEqual(bound["form"], "test")
             self.assertEqual(bound["go_bin"], str(go_bin.resolve()))
             self.assertEqual(bound["sha256"], bin_record["sha256"])
+            self.assertEqual((stage_dir / arm_bin.name).read_bytes(), arm_bin.read_bytes())
+
+            # Git-ignored source compiled into either test or build form is refused even when git status is clean.
+            (repo / "mockgen_tmp.go").write_text("package quic\n")
+            (repo / "cmd" / "udprelay" / "mockgen_tmp.go").write_text("package main\n")
+            self.assertEqual(driver.linux_source_identity(repo, head)["clean"], True)
+            include_ignored[0] = True
+            for form_name, rec in (("test", bin_record), ("build", relay_record)):
+                with self.subTest(ignored_form=form_name), \
+                        mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run), \
+                        self.assertRaisesRegex(ValueError, "recorded tree omits"):
+                    driver.bind_linux_arm64_binary(repo, head, rec, info)
+            include_ignored[0] = False
+            (repo / "mockgen_tmp.go").unlink()
+            (repo / "cmd" / "udprelay" / "mockgen_tmp.go").unlink()
 
             rebuilt_bytes = fake_elf(183) + b"different-revision"
+            bad_stage = root / "bad-staged-bin"
             with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run), \
                     self.assertRaisesRegex(ValueError, "does not match a clean candidate rebuild"):
-                driver.bind_linux_arm64_binary(repo, head, bin_record, info)
+                driver.bind_linux_arm64_binary(repo, head, bin_record, info, stage_dir=bad_stage)
+            self.assertFalse((bad_stage / arm_bin.name).exists(), "failed rebuild must not leave staged binary")
 
-            # C-009: venue applicability distinguishes bound, guest-only-unbound-host, and drift.
+            # C-009 / C-017: venue applicability distinguishes bound, guest-only-unbound-host, and
+            # drift across host config digests AND live A0 guest package versions (python3, git, etc.).
             host_ok = {
                 "lima_yaml_sha256": driver.A0_VENUE_IDENTITY["lima_yaml_sha256"],
                 "cloud_config_yaml_sha256": driver.A0_VENUE_IDENTITY["cloud_config_yaml_sha256"],
@@ -2623,17 +2676,11 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             fake_os_release = 'PRETTY_NAME="Ubuntu 24.04.4 LTS"\nVERSION_ID="24.04"\n'
             fake_build_info = "build_name: server\nserial: 20260814\n"
 
-            def fake_path_read(self_path, *args, **kwargs):
-                if str(self_path) == "/etc/os-release":
-                    return fake_os_release
-                if str(self_path) == "/etc/cloud/build.info":
-                    return fake_build_info
-                return Path.read_text.__wrapped__(self_path, *args, **kwargs) if hasattr(Path.read_text, "__wrapped__") else ""
-
             orig_exists, orig_read = Path.exists, Path.read_text
             with mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"), \
                     mock.patch.object(driver.platform, "machine", return_value="aarch64"), \
                     mock.patch.object(driver, "linux_kernel_package", return_value="installed 6.8.0-142.142"), \
+                    mock.patch.object(driver, "linux_package_versions", return_value=dict(driver.A0_VENUE_PACKAGES)), \
                     mock.patch.object(Path, "exists", lambda p: True if str(p) in ("/etc/os-release", "/etc/cloud/build.info") else orig_exists(p)), \
                     mock.patch.object(Path, "read_text", lambda p, *a, **kw: fake_os_release if str(p) == "/etc/os-release" else (fake_build_info if str(p) == "/etc/cloud/build.info" else orig_read(p, *a, **kw))):
                 v_unbound = driver.linux_venue_identity(available_cpus=tuple(range(12)))
@@ -2646,11 +2693,21 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 self.assertTrue(v_bound["a0_guest_match"])
                 self.assertTrue(v_bound["a0_host_match"])
                 self.assertEqual(v_bound["a0_drift"], [])
+                self.assertEqual(v_bound["packages"], driver.A0_VENUE_PACKAGES)
 
                 v_drift = driver.linux_venue_identity(available_cpus=tuple(range(12)),
                                                       host_venue=dict(host_ok, lima_yaml_sha256="0" * 64))
                 self.assertEqual(v_drift["a0_applicability"], "drift")
                 self.assertTrue(any("lima_yaml_sha256" in d for d in v_drift["a0_drift"]))
+
+                for drifted_pkg in ("python3", "git"):
+                    drifted = dict(driver.A0_VENUE_PACKAGES, **{drifted_pkg: "installed 9.9.9-drifted"})
+                    with self.subTest(drifted_pkg=drifted_pkg), \
+                            mock.patch.object(driver, "linux_package_versions", return_value=drifted):
+                        v_pkg_drift = driver.linux_venue_identity(available_cpus=tuple(range(12)), host_venue=host_ok)
+                    self.assertEqual(v_pkg_drift["a0_applicability"], "drift")
+                    self.assertFalse(v_pkg_drift["a0_guest_match"])
+                    self.assertTrue(any(f"package {drifted_pkg}" in d for d in v_pkg_drift["a0_drift"]))
 
             # Wrong GOVERSION (e.g. /usr/local/go go1.27.0) or wrong GOARCH fails.
             for bad_env, pattern in (
@@ -2747,11 +2804,21 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
                         "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.27.4\n", "elf_machine": 183,
                     }))
-                    stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", return_value={
-                        "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
-                        "form": "test", "toolchain": "go1.27.4", "go_bin": "/prepared/go1.27.4/bin/go",
-                        "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
-                    }))
+                    staged_paths = []
+
+                    def fake_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                        if stage_dir is not None:
+                            Path(stage_dir).mkdir(parents=True, exist_ok=True)
+                            dest = Path(stage_dir) / Path(b["path"]).name
+                            dest.write_bytes(Path(b["path"]).read_bytes())
+                            staged_paths.append(str(dest))
+                        return {
+                            "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                            "form": "test", "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                            "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
+                        }
+
+                    stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", side_effect=fake_stage_bind))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
                     stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=launch))
                     stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -2773,6 +2840,10 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertGreater(rec1["foreign_cpu_s"], 10.0)
             self.assertNotIn("contaminated", rec1, "C-006: amd64 contamination threshold must not apply to linux-arm64")
             self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            for cmd in launched_commands:
+                self.assertNotEqual(cmd[3], str(binary), "must launch verified run-owned staged binary, not caller path")
+                self.assertTrue(cmd[3].endswith(f"/{binary.name}"))
+                self.assertFalse(Path(cmd[3]).exists(), "run-owned staged binary directory cleaned up after join")
             self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
             self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]])
             ident = json.loads((out1 / "identity.json").read_text())

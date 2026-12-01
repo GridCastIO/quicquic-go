@@ -780,12 +780,13 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             fixture = Fixture(root, c1.LINUX_ARM64)
-            seen_commands, seen_softirq = [], []
+            seen_commands, seen_binaries, seen_softirq = [], [], []
             real_popen = driver.subprocess.Popen
 
             def recording_popen(command, *args, **kwargs):
                 if command[:2] == ["taskset", "-c"]:
                     seen_commands.append(command[:3])
+                    seen_binaries.append(command[3])
                     # Strip taskset wrapper so the stand-in Python script executes on any host.
                     return real_popen(command[3:], *args, **kwargs)
                 return real_popen(command, *args, **kwargs)
@@ -822,12 +823,19 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(c1, "binary_identity", side_effect=lambda path, **kw: {
                         "path": str(Path(path).resolve()), "sha256": "d" * 64, "elf_machine": 183,
                     }))
-                    stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=lambda src, cand, b, tc, **kw: {
-                        "method": c1.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
-                        "form": "test" if b["path"].endswith(".test") else "build",
-                        "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
-                        "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
-                    }))
+                    def fake_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                        if stage_dir is not None:
+                            Path(stage_dir).mkdir(parents=True, exist_ok=True)
+                            dest = Path(stage_dir) / Path(b["path"]).name
+                            shutil.copy2(b["path"], dest)
+                        return {
+                            "method": c1.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                            "form": "test" if b["path"].endswith(".test") else "build",
+                            "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                            "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
+                        }
+
+                    stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=fake_stage_bind))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
                     stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=recording_popen))
                     stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -843,10 +851,21 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             summary = json.loads((out1 / "summary.json").read_text())
             self.assertTrue(summary["passed"])
             self.assertEqual(summary["evidence_class"], driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
-            # Relay, server, client pinned to disjoint A0 vCPU sets within 0-11.
+            # Relay, server, client pinned to disjoint A0 vCPU sets within 0-11, and launched
+            # from the run-owned verified staged executables rather than reopening caller paths.
             self.assertEqual(seen_commands, [["taskset", "-c", "8-9"], ["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            self.assertEqual(len(seen_binaries), 3)
+            self.assertNotIn(str(fixture.relay.resolve()), seen_binaries)
+            self.assertNotIn(str(fixture.test.resolve()), seen_binaries)
+            self.assertTrue(seen_binaries[0].endswith(f"/{fixture.relay.name}"))
+            self.assertTrue(seen_binaries[1].endswith(f"/{fixture.test.name}"))
+            self.assertTrue(seen_binaries[2].endswith(f"/{fixture.test.name}"))
+            for staged in seen_binaries:
+                self.assertFalse(Path(staged).exists(), "run-owned staged binary dir cleaned up after join")
             self.assertEqual(seen_softirq, [list(range(10)), list(range(10))])
             ident = json.loads((out1 / "identity.json").read_text())
+            self.assertEqual(ident["binaries"]["test"]["path"], str(fixture.test.resolve()))
+            self.assertEqual(ident["binaries"]["relay"]["path"], str(fixture.relay.resolve()))
             self.assertEqual(ident["cpu_placement"]["server_cpus"], "0-3")
             self.assertEqual(ident["cpu_placement"]["client_cpus"], "4-7")
             self.assertEqual(ident["cpu_placement"]["relay_cpus"], "8-9")
