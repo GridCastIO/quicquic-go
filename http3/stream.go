@@ -66,6 +66,8 @@ type Stream struct {
 }
 
 type deferredEOFReader interface {
+	beginFramedRead()
+	endFramedRead()
 	readDeferringEOF([]byte) (int, error)
 	finishReceive(error)
 }
@@ -129,6 +131,10 @@ func (s *Stream) closeFrameError() {
 func (s *Stream) Read(b []byte) (int, error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
+	if r, ok := s.datagramStream.(deferredEOFReader); ok {
+		r.beginFramedRead()
+		defer r.endFramedRead()
+	}
 	if s.bytesRemainingInFrame == 0 {
 	parseLoop:
 		for {
@@ -514,6 +520,10 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	defer work.done()
 	if !s.sentRequest {
 		return nil, errors.New("http3: invalid use of RequestStream.ReadResponse before SendRequestHeader")
+	}
+	if r, ok := s.str.datagramStream.(deferredEOFReader); ok {
+		r.beginFramedRead()
+		defer r.endFramedRead()
 	}
 	frame, err := s.str.frameParser.ParseNext(work.recorder)
 	if err != nil {

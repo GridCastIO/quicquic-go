@@ -639,10 +639,28 @@ func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
 	})
 }
 
+type cancelOnEOFStream struct {
+	*stateTrackingStream
+	once sync.Once
+}
+
+func (s *cancelOnEOFStream) readDeferringEOF(b []byte) (int, error) {
+	n, err := s.stateTrackingStream.readDeferringEOF(b)
+	if err == io.EOF {
+		// Interleave a wrapper CancelRead immediately after QUIC delivers FIN
+		// and before Stream.Read classifies the frame or requests H3_FRAME_ERROR.
+		s.once.Do(func() {
+			s.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		})
+	}
+	return n, err
+}
+
 func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		wire              []byte
+		cancelOnEOF       bool
 		wantBody          string
 		wantErr           error
 		wantPeerCloseCode ErrCode
@@ -650,6 +668,14 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 		{
 			name:              "truncated final frame closes with H3_FRAME_ERROR",
 			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "concurrent CancelRead after EOF delivery still closes with H3_FRAME_ERROR",
+			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			cancelOnEOF:       true,
 			wantBody:          "abc",
 			wantErr:           io.ErrUnexpectedEOF,
 			wantPeerCloseCode: ErrCodeFrameError,
@@ -760,6 +786,11 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 
 			_, peekErr := hijacked.QUICStream().Peek(make([]byte, len(tc.wire)+16))
 			require.ErrorIs(t, peekErr, io.EOF)
+
+			if tc.cancelOnEOF {
+				sts := hijacked.datagramStream.(*stateTrackingStream)
+				hijacked.datagramStream = &cancelOnEOFStream{stateTrackingStream: sts}
+			}
 
 			got, err := io.ReadAll(hijacked)
 			require.Equal(t, tc.wantBody, string(got))
@@ -881,4 +912,63 @@ func TestStreamTruncatedFrameClosesConnEvenWhenParentConnContextCanceled(t *test
 	}
 
 	waitForPeerAppError(t, ctx, clientConn, ErrCodeFrameError)
+}
+
+func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		commitVia   string // "finishReceive", "endFramedRead", "lateCancelRead"
+		wantRecvErr error
+	}{
+		{name: "active framed read defers CancelRead until finishReceive", commitVia: "finishReceive", wantRecvErr: io.ErrUnexpectedEOF},
+		{name: "active framed read commits deferred CancelRead on endFramedRead", commitVia: "endFramedRead", wantRecvErr: io.EOF},
+		{name: "late CancelRead after framed read commits pending EOF", commitVia: "lateCancelRead", wantRecvErr: io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newStreamPair(t)
+			var clearer mockStreamClearer
+			sts := newStateTrackingStream(client, &clearer, func([]byte) error { return nil })
+			sts.observeRawReceiveDone(func(error) {})
+
+			// Close send side so receive completion is the sole remaining clearStream obligation.
+			require.NoError(t, sts.Close())
+			require.Nil(t, clearer.cleared)
+
+			_, err := server.Write([]byte("abc"))
+			require.NoError(t, err)
+			require.NoError(t, server.Close())
+			_, peekErr := client.Peek(make([]byte, 16))
+			require.ErrorIs(t, peekErr, io.EOF)
+
+			sts.beginFramedRead()
+			buf := make([]byte, 16)
+			n, err := sts.readDeferringEOF(buf)
+			require.Equal(t, "abc", string(buf[:n]))
+			require.ErrorIs(t, err, io.EOF)
+			require.Nil(t, clearer.cleared, "FIN must remain deferred while framed read is active")
+
+			switch tc.commitVia {
+			case "finishReceive":
+				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				require.Nil(t, clearer.cleared, "concurrent CancelRead must not release tracking before classification")
+				sts.finishReceive(io.ErrUnexpectedEOF)
+				sts.endFramedRead()
+			case "endFramedRead":
+				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				require.Nil(t, clearer.cleared, "concurrent CancelRead must wait for endFramedRead")
+				sts.endFramedRead()
+			case "lateCancelRead":
+				sts.endFramedRead()
+				require.Nil(t, clearer.cleared)
+				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			}
+
+			id := client.StreamID()
+			require.Equal(t, &id, clearer.cleared)
+			sts.mx.Lock()
+			recvErr := sts.recvErr
+			sts.mx.Unlock()
+			require.ErrorIs(t, recvErr, tc.wantRecvErr)
+		})
+	}
 }
