@@ -48,6 +48,12 @@ NATIVE_CELLS = {
 LINUX, LINUX_ARM64, DARWIN = "linux-amd64", "linux-arm64", "darwin-arm64"
 PREPARED_GO_VERSIONS = ("go1.26.11", "go1.27.4")
 ARM64_TOOLCHAIN_PREFIX = Path("/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains")
+# A0 verified src/internal/poll/fd_unix.go SHA-256 digests for the prepared Linux ARM64 pins
+# (docs/audits/2026-11-30-linux-arm64-a0-venue-receipt.md).
+A0_ARM64_POLL_FD_UNIX_SHA256 = {
+    "go1.26.11": "689fb78bb32b8e810fa1dd2ded475a79574f24a8f40260af2d4a3273392bc2cc",
+    "go1.27.4": "675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162",
+}
 ARM64_SERVER_CPUS, ARM64_CLIENT_CPUS = "0-3", "4-7"
 PROC_ROOT = Path("/proc")
 ELF_MACHINES = {LINUX: 62, LINUX_ARM64: 183}
@@ -1407,6 +1413,13 @@ class AttemptLedger:
             self.save()
 
 
+def check_linux_arm64_kernel(release=None):
+    kernel_release = platform.release() if release is None else release
+    if "linuxkit" in kernel_release.lower():
+        raise RuntimeError(f"LinuxKit kernel {kernel_release!r} is Docker Desktop, not the native Linux ARM64 guest")
+    return kernel_release
+
+
 def check_prerequisites(system, machine, which, platform_profile=LINUX, release=None):
     if platform_profile == DARWIN:
         if (system, machine) != PROFILES[DARWIN]["host"]:
@@ -1415,9 +1428,7 @@ def check_prerequisites(system, machine, which, platform_profile=LINUX, release=
     if platform_profile == LINUX_ARM64:
         if (system, machine) != PROFILES[LINUX_ARM64]["host"]:
             raise RuntimeError(f"needs Linux aarch64, not {system} {machine}")
-        kernel_release = platform.release() if release is None else release
-        if "linuxkit" in kernel_release.lower():
-            raise RuntimeError(f"LinuxKit kernel {kernel_release!r} is Docker Desktop, not the native Linux ARM64 guest")
+        check_linux_arm64_kernel(release)
         if not which("taskset"):
             raise RuntimeError("taskset is required")
         return
@@ -1483,9 +1494,9 @@ def _isolated_go_env():
     return env
 
 
-def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VERSION):
-    """Verify an explicit prepared Go toolchain with GOTOOLCHAIN=local and hash its compiler
-    and internal/poll/fd_unix.go source (A0 consumer interface contract)."""
+def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VERSION, expected_poll_sha256=None):
+    """Verify an explicit prepared Go toolchain with GOTOOLCHAIN=local and verify its
+    internal/poll/fd_unix.go SHA-256 digest against the selected A0 distribution."""
     go_path = Path(go_bin).resolve(strict=True)
     raw = subprocess.run(
         [str(go_path), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH"],
@@ -1514,6 +1525,15 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
         poll_fd = (goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
     except OSError as error:
         raise ValueError(f"prepared toolchain {go_path}: missing required compiler or poller source under {goroot}: {error}") from error
+    poll_sha = hashlib.sha256(poll_fd.read_bytes()).hexdigest()
+    want_poll_sha = expected_poll_sha256
+    if want_poll_sha is None and platform_profile == LINUX_ARM64:
+        want_poll_sha = A0_ARM64_POLL_FD_UNIX_SHA256.get(expected_version)
+    if want_poll_sha is not None and poll_sha != want_poll_sha:
+        raise ValueError(
+            f"prepared toolchain {go_path}: src/internal/poll/fd_unix.go sha256 {poll_sha} "
+            f"does not match A0 {expected_version} digest {want_poll_sha}"
+        )
     return {
         "go_bin": str(go_path),
         "goroot": str(goroot),
@@ -1523,7 +1543,7 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
         "gotoolchain": "local",
         "go_bin_sha256": hashlib.sha256(go_path.read_bytes()).hexdigest(),
         "compile_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
-        "poll_fd_unix_sha256": hashlib.sha256(poll_fd.read_bytes()).hexdigest(),
+        "poll_fd_unix_sha256": poll_sha,
     }
 
 
@@ -1577,9 +1597,7 @@ def binary_identity(binary, go_bin="go", platform_profile=None, expected_version
 
 def linux_venue_identity(available_cpus=None):
     """Capture native Linux guest identity without relabeling Docker Desktop LinuxKit."""
-    release = platform.release()
-    if "linuxkit" in release.lower():
-        raise RuntimeError(f"LinuxKit kernel {release!r} is Docker Desktop, not the native Linux ARM64 guest")
+    release = check_linux_arm64_kernel()
     os_release = {}
     os_release_path = Path("/etc/os-release")
     if os_release_path.exists():
@@ -1609,14 +1627,16 @@ def linux_venue_identity(available_cpus=None):
 
 
 def linux_source_identity(source, candidate):
-    """Read-only git source checkout identity matching the asserted candidate SHA."""
+    """Read-only git source checkout identity requiring a clean checkout at the candidate SHA."""
     source_path = Path(source).resolve(strict=True)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
     if commit != candidate:
         raise ValueError(f"source checkout {source_path} is at {commit}, not candidate {candidate}")
-    tree = subprocess.run(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
     status = subprocess.run(["git", "status", "--porcelain"], cwd=source_path, capture_output=True, text=True, check=True).stdout
-    return {"commit": commit, "tree": tree, "clean": not status.strip()}
+    if status.strip():
+        raise ValueError(f"source checkout {source_path} is not clean: git status --porcelain reports uncommitted changes")
+    tree = subprocess.run(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
+    return {"commit": commit, "tree": tree, "clean": True}
 
 
 # MP-MAC #1569 (protocol D12 A): the Darwin X11 verdict, computed read-only from the
@@ -1809,9 +1829,9 @@ def main(argv=None):
                         help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
     parser.add_argument("--go-version", choices=PREPARED_GO_VERSIONS, default=GO_VERSION,
                         help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
-    parser.add_argument("--server-cpus", help="Linux only: explicit CPU list for the server role (e.g. 0-3)")
-    parser.add_argument("--client-cpus", help="Linux only: explicit CPU list for the client role (e.g. 4-7)")
-    parser.add_argument("--counter-cpus", help="Linux only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
+    parser.add_argument("--server-cpus", help="linux-arm64 only: explicit CPU list for the server role (e.g. 0-3)")
+    parser.add_argument("--client-cpus", help="linux-arm64 only: explicit CPU list for the client role (e.g. 4-7)")
+    parser.add_argument("--counter-cpus", help="linux-arm64 only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
     parser.add_argument("--remaining-instances", required=True, type=int)
     parser.add_argument("--remaining-host-seconds", required=True, type=float)
     parser.add_argument("--timeout-seconds", required=True, type=float, help="maximum reserved duration per observation, including setup/cleanup")
@@ -1847,13 +1867,13 @@ def main(argv=None):
     if args.host_sampler != "none" and not native:
         parser.error("--host-sampler belongs to the native profile")
     if args.source is not None and not (native or arm64):
-        parser.error("--source belongs to the native profile")
+        parser.error("--source belongs to darwin-arm64 or linux-arm64")
     if args.go_bin is not None and not arm64:
         parser.error("--go-bin belongs to the linux-arm64 profile")
     if args.go_version != GO_VERSION and not arm64:
         parser.error("--go-version belongs to the linux-arm64 profile")
-    if (args.server_cpus is not None or args.client_cpus is not None or args.counter_cpus is not None) and not is_linux(args.platform_profile):
-        parser.error("--server-cpus, --client-cpus and --counter-cpus belong to Linux profiles")
+    if (args.server_cpus is not None or args.client_cpus is not None or args.counter_cpus is not None) and not arm64:
+        parser.error("--server-cpus, --client-cpus and --counter-cpus belong to the linux-arm64 profile")
     check_prerequisites(platform.system(), platform.machine(), shutil.which, args.platform_profile)
     if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
         parser.error("--candidate must be a full lowercase commit SHA")

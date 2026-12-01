@@ -2480,13 +2480,38 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 seen_env.update(kwargs.get("env") or {})
                 return mock.Mock(stdout=env_json)
 
-            with mock.patch.object(driver.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.dict(driver.A0_ARM64_POLL_FD_UNIX_SHA256, {"go1.27.4": hashlib.sha256(b"package poll\n").hexdigest()}):
                 info = driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
             self.assertEqual(seen_env.get("GOTOOLCHAIN"), "local")
             self.assertEqual(seen_env.get("GOENV"), "off")
             self.assertEqual(info["goversion"], "go1.27.4")
             self.assertEqual(info["goroot"], str(goroot.resolve()))
             self.assertEqual(info["poll_fd_unix_sha256"], hashlib.sha256(b"package poll\n").hexdigest())
+
+            # Tampered or unexpected src/internal/poll/fd_unix.go fails A0 digest verification.
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
+                    self.assertRaisesRegex(ValueError, "fd_unix.go sha256"):
+                driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # Clean source checkout succeeds; dirty checkout or wrong commit is refused.
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@local"], cwd=repo, check=True)
+            (repo / "f.txt").write_text("clean\n")
+            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            src_ident = driver.linux_source_identity(repo, head)
+            self.assertTrue(src_ident["clean"])
+            self.assertEqual(src_ident["commit"], head)
+            with self.assertRaisesRegex(ValueError, "not candidate"):
+                driver.linux_source_identity(repo, "0" * 40)
+            (repo / "f.txt").write_text("dirty\n")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
 
             # Wrong GOVERSION (e.g. /usr/local/go go1.27.0) or wrong GOARCH fails.
             for bad_env, pattern in (
@@ -2638,9 +2663,6 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 return proc
 
             out_partial = root / "out-partial"
-            with mock.patch.object(driver.subprocess, "Popen", side_effect=partial_launch):
-                # Re-patch Popen inside invoke by overriding launch cleanly via helper below.
-                pass
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
                 stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
@@ -2690,9 +2712,24 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             ):
                 bad_out = root / f"bad-{abs(hash(extra))}"
                 stderr = io.StringIO()
-                with self.subTest(extra=extra), contextlib.redirect_stderr(stderr), self.assertRaises((SystemExit, ValueError)):
-                    invoke(bad_out, *extra)
+                with self.subTest(extra=extra), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises((SystemExit, ValueError)) as raised:
+                        invoke(bad_out, *extra)
+                    detail = stderr.getvalue() if isinstance(raised.exception, SystemExit) else str(raised.exception)
+                    self.assertRegex(detail, pattern)
                 self.assertFalse(bad_out.exists(), "refused before creating output or launching roles")
+
+            # linux-amd64 keeps historical fixed CPU placement and refuses linux-arm64-only CPU override flags.
+            amd64_out = root / "bad-amd64-cpus"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                driver.main([
+                    "--platform-profile", driver.LINUX, "--candidate", "a" * 40, "--binary", str(binary),
+                    "--output", str(amd64_out), "--remaining-instances", "2", "--remaining-host-seconds", "300",
+                    "--timeout-seconds", "135", "--smoke-cell", "stream-gso-on", "--server-cpus", "0-3",
+                ])
+            self.assertIn("linux-arm64", stderr.getvalue())
+            self.assertFalse(amd64_out.exists())
 
     def test_linux_arm64_lifecycle_refusal_and_cpu_propagation(self):
         with tempfile.TemporaryDirectory() as temporary:

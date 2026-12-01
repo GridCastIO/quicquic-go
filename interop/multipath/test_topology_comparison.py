@@ -69,12 +69,12 @@ elif role == "verify":
         "version": 1, "identity": identity, "platform": {"profile": profile, "goos": goos, "goarch": goarch},
         "relay": {"config": relay["config"], "routes": [
             {"name": r["name"], "forward": {"dropped": 0, "overflow": 0}, "reverse": {"overflow": 0}} for r in relay["config"]["routes"]]},
-        "server": {"self_cpu": metric(5, "ns"), "peak_rss_end": metric(9, os.environ["FAKE_RSS_UNIT"]),
+        "server": {"go": os.environ.get("FAKE_GO", "go1.27.4"), "self_cpu": metric(5, "ns"), "peak_rss_end": metric(9, os.environ["FAKE_RSS_UNIT"]),
                    "useful_bytes": metric(1000, "bytes"),
                    "flows": {"focal-1": {"stream_useful_bytes": 800, "datagram_useful_bytes": 200, "max_receive_gap_ns": 7,
                                          "datagram_latency": {"count": 2, "p50_us": 2.0, "p99_us": 3.0, "max_us": 3.0},
                                          "object_completion": {"count": 0, "p50_us": 0, "p99_us": 0, "max_us": 0}}}},
-        "client": {"self_cpu": metric(4, "ns")},
+        "client": {"go": os.environ.get("FAKE_GO", "go1.27.4"), "self_cpu": metric(4, "ns")},
         "workload_failures": [],
     }
     if spec["topology"] == "shared":
@@ -858,6 +858,15 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(seen_commands, [["taskset", "-c", "4-5"], ["taskset", "-c", "0-1"], ["taskset", "-c", "2-3"]])
             self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5]])
+
+            # Observation toolchain mismatch on linux-arm64 is rejected at readback.
+            bad_go_out = root / "bad-go"
+            with mock.patch.dict(os.environ, {"FAKE_GO": "go1.26.11"}):
+                code = invoke(bad_go_out, "--topology", "disjoint", "--arm", "single-a")
+            self.assertEqual(code, 1)
+            bad_go_summary = json.loads((bad_go_out / "summary.json").read_text())
+            self.assertFalse(bad_go_summary["passed"])
+            self.assertIn("toolchain", bad_go_summary["observations"][0]["error"])
 
             # Multipath arms, out-of-range CPUs, and overlapping role CPUs fail before output/launch.
             for extra in (

@@ -166,7 +166,7 @@ def check_ready(ready, topology):
     return fronts
 
 
-def check_observation(observation, expected, platform_profile):
+def check_observation(observation, expected, platform_profile, expected_go=None):
     """The verify role validated the comparison; this checks that the observation is the one
     requested and carries the C1 metrics the summary reads."""
     if not isinstance(observation, dict) or observation.get("version") != VERSION:
@@ -179,6 +179,10 @@ def check_observation(observation, expected, platform_profile):
     if observation.get("platform") != {"profile": platform_profile, "goos": goos, "goarch": goarch}:
         raise ValueError(f"observation platform {observation.get('platform')} is not {platform_profile}")
     server, client = observation.get("server") or {}, observation.get("client") or {}
+    if expected_go is not None:
+        for role, record in (("server", server), ("client", client)):
+            if record.get("go") != expected_go:
+                raise ValueError(f"observation {role} toolchain {record.get('go')!r} is not {expected_go!r}")
     for role, record in (("server", server), ("client", client)):
         if c1.check_metric(f"{role} self_cpu", record.get("self_cpu"), "ns") is None:
             raise ValueError(f"{role} self_cpu is unavailable; the window has no CPU evidence")
@@ -210,7 +214,7 @@ def check_relay_cpu(metric):
 
 
 def run_observation(test_binary, relay_binary, directory, topology, arm, controller, seed,
-                    platform_profile, warmup_s, window_s, timeout_s, record=None, placement=None):
+                    platform_profile, warmup_s, window_s, timeout_s, record=None, placement=None, expected_go=None):
     """One observation. Every launched child (relay, server, client) is terminated and reaped,
     even after a partial launch, a failure or an interrupt; the relay's CPU is its own."""
     record = record if record is not None else {}
@@ -223,7 +227,8 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
     deadline = begun + timeout_s
     try:
         observation = observe(test_binary, relay_binary, directory, env, base, platform_profile,
-                              warmup_s, window_s, timeout_s, deadline, record, launched, placement=placement)
+                              warmup_s, window_s, timeout_s, deadline, record, launched,
+                              placement=placement, expected_go=expected_go)
         if time.monotonic() > deadline:
             raise ValueError("the observation was accepted only after its deadline")
     finally:
@@ -234,7 +239,7 @@ def run_observation(test_binary, relay_binary, directory, topology, arm, control
 
 
 def observe(test_binary, relay_binary, directory, env, base, platform_profile, warmup_s, window_s,
-            timeout_s, deadline, record, launched, placement=None):
+            timeout_s, deadline, record, launched, placement=None, expected_go=None):
     topology, arm = base["topology"], base["arm"]
     processes, usage = {}, {}
     relay_cpu = {"value": None, "unit": "ns", "source": RELAY_CPU_SOURCE, "available": False,
@@ -335,7 +340,10 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     def reject_nonfinite(value):
         raise ValueError(f"nonfinite JSON number {value}")
     observation = json.loads(observation_path.read_text(), parse_constant=reject_nonfinite)
-    check_observation(observation, base, platform_profile)
+    if expected_go is not None:
+        check_observation(observation, base, platform_profile, expected_go=expected_go)
+    else:
+        check_observation(observation, base, platform_profile)
     return observation
 
 
@@ -382,14 +390,11 @@ def summarize(record):
 
 
 def check_host(system, machine, platform_profile, which=shutil.which, release=None):
+    if platform_profile == c1.LINUX_ARM64:
+        c1.check_prerequisites(system, machine, which, platform_profile, release=release)
+        return
     if (system, machine) != c1.PROFILES[platform_profile]["host"]:
         raise RuntimeError(f"the {platform_profile} profile needs {' '.join(c1.PROFILES[platform_profile]['host'])}, not {system} {machine}")
-    if platform_profile == c1.LINUX_ARM64:
-        kernel_release = platform.release() if release is None else release
-        if "linuxkit" in kernel_release.lower():
-            raise RuntimeError(f"LinuxKit kernel {kernel_release!r} is Docker Desktop, not the native Linux ARM64 guest")
-        if not which("taskset"):
-            raise RuntimeError("taskset is required")
 
 
 # MP-MAC #1569 (protocol D12 A): the Darwin X13 verdict, computed read-only from the
@@ -622,10 +627,10 @@ def main(argv=None):
                         help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
     parser.add_argument("--go-version", choices=c1.PREPARED_GO_VERSIONS, default=c1.GO_VERSION,
                         help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
-    parser.add_argument("--server-cpus", help="Linux only: explicit CPU list for the server role (e.g. 0-3)")
-    parser.add_argument("--client-cpus", help="Linux only: explicit CPU list for the client role (e.g. 4-7)")
-    parser.add_argument("--relay-cpus", help="Linux only: explicit CPU list for the udprelay process (e.g. 8-9)")
-    parser.add_argument("--counter-cpus", help="Linux only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
+    parser.add_argument("--server-cpus", help="linux-arm64 only: explicit CPU list for the server role (e.g. 0-3)")
+    parser.add_argument("--client-cpus", help="linux-arm64 only: explicit CPU list for the client role (e.g. 4-7)")
+    parser.add_argument("--relay-cpus", help="linux-arm64 only: explicit CPU list for the udprelay process (e.g. 8-9)")
+    parser.add_argument("--counter-cpus", help="linux-arm64 only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
     parser.add_argument("--topology", required=True, choices=sorted(TOPOLOGIES))
     parser.add_argument("--arm", required=True, action="append", choices=list(ARMS),
                         help="repeatable; the arms run once each, in the order given")
@@ -639,14 +644,14 @@ def main(argv=None):
     native = args.platform_profile == c1.DARWIN
     arm64 = args.platform_profile == c1.LINUX_ARM64
     if args.source is not None and not (native or arm64):
-        parser.error("--source belongs to the darwin-arm64 profile")
+        parser.error("--source belongs to darwin-arm64 or linux-arm64")
     if args.go_bin is not None and not arm64:
         parser.error("--go-bin belongs to the linux-arm64 profile")
     if args.go_version != c1.GO_VERSION and not arm64:
         parser.error("--go-version belongs to the linux-arm64 profile")
     cpu_args = (args.server_cpus, args.client_cpus, args.relay_cpus, args.counter_cpus)
-    if any(value is not None for value in cpu_args) and not c1.is_linux(args.platform_profile):
-        parser.error("--server-cpus, --client-cpus, --relay-cpus and --counter-cpus belong to Linux profiles")
+    if any(value is not None for value in cpu_args) and not arm64:
+        parser.error("--server-cpus, --client-cpus, --relay-cpus and --counter-cpus belong to the linux-arm64 profile")
     if len(set(args.arm)) != len(args.arm):
         parser.error("each arm runs once")
     for arm in args.arm:
@@ -667,16 +672,6 @@ def main(argv=None):
             client_cpus=args.client_cpus,
             counter_cpus=args.counter_cpus,
             relay_cpus=args.relay_cpus if args.relay_cpus is not None else ARM64_RELAY_CPUS,
-        )
-    elif any(value is not None for value in cpu_args):
-        if not shutil.which("taskset"):
-            raise RuntimeError("taskset is required when explicit CPU sets are supplied")
-        placement = c1.validate_linux_placement(
-            args.server_cpus if args.server_cpus is not None else c1.SERVER_CPUS,
-            args.client_cpus if args.client_cpus is not None else c1.CLIENT_CPUS,
-            args.counter_cpus,
-            c1.available_linux_cpus(),
-            relay_cpus=args.relay_cpus,
         )
     toolchain = venue = arm64_source = None
     if arm64:
@@ -739,10 +734,10 @@ def main(argv=None):
                 outcome = None
                 try:
                     with interrupts.interruptible():
-                        if placement is not None:
+                        if arm64:
                             run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
                                             args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
-                                            args.timeout_seconds, record, placement=placement)
+                                            args.timeout_seconds, record, placement=placement, expected_go=args.go_version)
                         else:
                             run_observation(binaries["test"]["path"], binaries["relay"]["path"], args.output / args.topology / arm,
                                             args.topology, arm, args.controller, args.seed, args.platform_profile, warmup, window,
