@@ -251,7 +251,7 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
     sched_before = c1.schedstat_running_ns() if counter_cpus is not None else None
     if counter_cpus is not None:
         c1.schedstat_sum_ns(sched_before, counter_cpus)
-    softirq_before = c1.softirqd_ns(counter_cpus) if counter_cpus is not None else None
+    softirq_before = c1.softirqd_ns(counter_cpus, require_all=True) if counter_cpus is not None else None
 
     def pin(command, role):
         if placement is None:
@@ -324,7 +324,7 @@ def observe(test_binary, relay_binary, directory, env, base, platform_profile, w
         record["scheduler_counters"] = {
             "counter_cpus": list(counter_cpus),
             "running_ns": running_delta,
-            "softirqd_ns": c1.softirqd_ns(counter_cpus) - softirq_before,
+            "softirqd_ns": c1.softirqd_ns(counter_cpus, require_all=True) - softirq_before,
         }
     for role in ("server", "client"):
         check_role_log(role, (directory / f"{role}.log").read_text())
@@ -624,9 +624,11 @@ def main(argv=None):
                              "default: the checkout holding this driver")
     parser.add_argument("--platform-profile", choices=sorted(c1.PROFILES), default=c1.LINUX)
     parser.add_argument("--go-bin",
-                        help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
+                        help="linux-arm64: path to the prepared A0 Go executable invoked with GOTOOLCHAIN=local")
     parser.add_argument("--go-version", choices=c1.PREPARED_GO_VERSIONS, default=c1.GO_VERSION,
                         help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
+    parser.add_argument("--host-venue-receipt", type=Path,
+                        help="linux-arm64: optional JSON file supplying host-side lima_yaml_sha256 and cloud_config_yaml_sha256 for A0 venue binding")
     parser.add_argument("--server-cpus", help="linux-arm64 only: explicit CPU list for the server role (e.g. 0-3)")
     parser.add_argument("--client-cpus", help="linux-arm64 only: explicit CPU list for the client role (e.g. 4-7)")
     parser.add_argument("--relay-cpus", help="linux-arm64 only: explicit CPU list for the udprelay process (e.g. 8-9)")
@@ -649,6 +651,8 @@ def main(argv=None):
         parser.error("--go-bin belongs to the linux-arm64 profile")
     if args.go_version != c1.GO_VERSION and not arm64:
         parser.error("--go-version belongs to the linux-arm64 profile")
+    if args.host_venue_receipt is not None and not arm64:
+        parser.error("--host-venue-receipt belongs to the linux-arm64 profile")
     cpu_args = (args.server_cpus, args.client_cpus, args.relay_cpus, args.counter_cpus)
     if any(value is not None for value in cpu_args) and not arm64:
         parser.error("--server-cpus, --client-cpus, --relay-cpus and --counter-cpus belong to the linux-arm64 profile")
@@ -677,12 +681,16 @@ def main(argv=None):
     if arm64:
         go_bin = args.go_bin or c1.default_go_bin(c1.LINUX_ARM64, args.go_version)
         toolchain = c1.prepared_toolchain_identity(go_bin, c1.LINUX_ARM64, expected_version=args.go_version)
-        venue = c1.linux_venue_identity(placement["available_cpus"])
-        arm64_source = c1.linux_source_identity(args.source or c1.SOURCE, args.candidate)
+        verified_go = toolchain["go_bin"]
+        venue = c1.linux_venue_identity(placement["available_cpus"], host_venue=args.host_venue_receipt)
+        source_path = args.source or c1.SOURCE
+        arm64_source = c1.linux_source_identity(source_path, args.candidate)
         binaries = {
-            "test": c1.binary_identity(args.test_binary, go_bin=go_bin, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
-            "relay": c1.binary_identity(args.relay_binary, go_bin=go_bin, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+            "test": c1.binary_identity(args.test_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
+            "relay": c1.binary_identity(args.relay_binary, go_bin=verified_go, platform_profile=c1.LINUX_ARM64, expected_version=args.go_version),
         }
+        for name, binary in binaries.items():
+            binary["binding"] = c1.bind_linux_arm64_binary(source_path, args.candidate, binary, toolchain, source_identity=arm64_source)
     else:
         binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
     if native:

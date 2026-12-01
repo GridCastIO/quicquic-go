@@ -790,7 +790,8 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                     return real_popen(command[3:], *args, **kwargs)
                 return real_popen(command, *args, **kwargs)
 
-            def softirq_spy(counter_cpus=c1.FIXTURE_CPUS):
+            def softirq_spy(counter_cpus=c1.FIXTURE_CPUS, require_all=False):
+                self.assertTrue(require_all, "linux-arm64 must require complete per-CPU softirq counters")
                 seen_softirq.append(list(counter_cpus))
                 return 0.0
 
@@ -813,12 +814,19 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(c1, "linux_venue_identity", return_value={
                         "uname": "Linux lima-infra-garm-warm-linux-arm64 6.8.0-142-generic aarch64",
                         "kernel_release": "6.8.0-142-generic", "available_cpus": list(range(12)),
+                        "a0_applicability": "guest-only-unbound-host",
                     }))
                     stack.enter_context(mock.patch.object(c1, "linux_source_identity", return_value={
                         "commit": CANDIDATE, "tree": "b" * 40, "clean": True,
                     }))
                     stack.enter_context(mock.patch.object(c1, "binary_identity", side_effect=lambda path, **kw: {
                         "path": str(Path(path).resolve()), "sha256": "d" * 64, "elf_machine": 183,
+                    }))
+                    stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=lambda src, cand, b, tc, **kw: {
+                        "method": c1.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                        "form": "test" if b["path"].endswith(".test") else "build",
+                        "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                        "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
                     }))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
                     stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=recording_popen))
@@ -867,6 +875,39 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             bad_go_summary = json.loads((bad_go_out / "summary.json").read_text())
             self.assertFalse(bad_go_summary["passed"])
             self.assertIn("toolchain", bad_go_summary["observations"][0]["error"])
+
+            # C-002: stale test or relay binary fails binding before output creation or role launch.
+            for failing_name in ("fixture.test", "udprelay"):
+                stale_out = root / f"stale-{failing_name}"
+                with self.subTest(stale=failing_name), contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
+                    stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
+                    stack.enter_context(mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"))
+                    stack.enter_context(mock.patch.object(driver.shutil, "which", return_value="/usr/bin/taskset"))
+                    stack.enter_context(mock.patch.object(c1, "available_linux_cpus", return_value=tuple(range(12))))
+                    stack.enter_context(mock.patch.object(c1, "prepared_toolchain_identity", return_value={
+                        "go_bin": "/prepared/go1.27.4/bin/go", "goroot": "/prepared/go1.27.4",
+                        "goversion": "go1.27.4", "goos": "linux", "goarch": "arm64", "gotoolchain": "local",
+                        "go_bin_sha256": "1" * 64, "compile_sha256": "2" * 64, "poll_fd_unix_sha256": "3" * 64,
+                    }))
+                    stack.enter_context(mock.patch.object(c1, "linux_venue_identity", return_value={"a0_applicability": "bound"}))
+                    stack.enter_context(mock.patch.object(c1, "linux_source_identity", return_value={"commit": CANDIDATE, "tree": "b" * 40, "clean": True}))
+                    stack.enter_context(mock.patch.object(c1, "binary_identity", side_effect=lambda path, **kw: {
+                        "path": str(Path(path).resolve()), "sha256": "d" * 64, "elf_machine": 183,
+                    }))
+                    def fail_one(src, cand, b, tc, **kw):
+                        if Path(b["path"]).name == failing_name:
+                            raise ValueError(f"{failing_name} does not match a clean candidate rebuild")
+                        return {"method": c1.ARM64_BIND_METHOD, "sha256": b["sha256"]}
+                    stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=fail_one))
+                    with self.assertRaisesRegex(ValueError, f"{re.escape(failing_name)} does not match"):
+                        driver.main([
+                            "--test-binary", str(fixture.test), "--relay-binary", str(fixture.relay),
+                            "--candidate", CANDIDATE, "--output", str(stale_out),
+                            "--platform-profile", c1.LINUX_ARM64, "--topology", "disjoint", "--arm", "single-a",
+                            "--timeout-seconds", "30",
+                        ])
+                self.assertFalse(stale_out.exists(), "stale binary refused before creating output")
 
             # Multipath arms, out-of-range CPUs, and overlapping role CPUs fail before output/launch.
             for extra in (

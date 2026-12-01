@@ -2389,6 +2389,19 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             with self.subTest(opted_in=cell), self.assertRaisesRegex(ValueError, "public multipath"):
                 driver.check_observation(opted)
 
+        # C-014: pre-activation ARM64 unregistered records must reject multipath_negotiated=True
+        # on either server connections or client flows independently.
+        control_ok = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
+        driver.check_observation(control_ok)
+        bad_server_mp = copy.deepcopy(control_ok)
+        bad_server_mp["server"]["connections"][0]["multipath_negotiated"] = True
+        with self.assertRaisesRegex(ValueError, "server connections must record multipath_negotiated false"):
+            driver.check_observation(bad_server_mp)
+        bad_client_mp = copy.deepcopy(control_ok)
+        bad_client_mp["client"]["flows"][0]["multipath_negotiated"] = True
+        with self.assertRaisesRegex(ValueError, "client flows must record multipath_negotiated false"):
+            driver.check_observation(bad_client_mp)
+
         # Wrong platform identity, RSS unit, or Linux campaign admission must fail.
         for role in ("server", "client"):
             bad = observation("stream-gso-on", "unregistered", platform=driver.LINUX_ARM64)
@@ -2454,14 +2467,30 @@ class LinuxArm64ProfileTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             proc = Path(temporary)
-            # Fake /proc/<pid>/stat entries for ksoftirqd/0 (10 ticks) and ksoftirqd/8 (999 ticks).
-            for pid, cpu, ticks in ((10, 0, 10), (11, 8, 999)):
+            # C-003: empty /proc or missing ksoftirqd/N must fail when require_all=True.
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                with self.assertRaisesRegex(ValueError, r"missing or unreadable.*\[0, 1, 2, 3\]"):
+                    driver.softirqd_ns([0, 1, 2, 3], require_all=True)
+
+            # Complete zero-tick counters for 0..3 are valid, and extraneous ksoftirqd/8 is ignored.
+            for pid, cpu, ticks in ((10, 0, 0), (11, 1, 0), (12, 2, 0), (13, 3, 0), (14, 8, 999)):
                 (proc / str(pid)).mkdir()
                 fields = ["S"] + ["0"] * 10 + [str(ticks), "0"]
                 (proc / str(pid) / "stat").write_text(f"{pid} (ksoftirqd/{cpu}) " + " ".join(fields) + "\n")
             with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
-                ns = driver.softirqd_ns([0, 1, 2, 3])
-            self.assertAlmostEqual(ns, 10 * 1e9 / 100)
+                self.assertEqual(driver.softirqd_ns([0, 1, 2, 3], require_all=True), 0.0)
+
+            # Nonzero ticks on CPU 0 with complete coverage across 0..3.
+            fields = ["S"] + ["0"] * 10 + ["10", "0"]
+            (proc / "10" / "stat").write_text("10 (ksoftirqd/0) " + " ".join(fields) + "\n")
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                self.assertAlmostEqual(driver.softirqd_ns([0, 1, 2, 3], require_all=True), 10 * 1e9 / 100)
+
+            # Removing ksoftirqd/2 fails naming [2].
+            (proc / "12" / "stat").unlink()
+            with mock.patch.object(driver, "PROC_ROOT", proc), mock.patch.object(driver.os, "sysconf", return_value=100):
+                with self.assertRaisesRegex(ValueError, r"missing or unreadable.*\[2\]"):
+                    driver.softirqd_ns([0, 1, 2, 3], require_all=True)
 
     def test_prepared_toolchain_and_arm64_binary_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2473,6 +2502,13 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             for path, content in ((go_bin, b"fake-go"), (compiler, b"fake-compile"), (poll, b"package poll\n")):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
+            pin = {
+                "goroot": str(goroot.resolve()),
+                "go_bin": str(go_bin.resolve()),
+                "go_bin_sha256": hashlib.sha256(b"fake-go").hexdigest(),
+                "compile_sha256": hashlib.sha256(b"fake-compile").hexdigest(),
+                "poll_fd_unix_sha256": hashlib.sha256(b"package poll\n").hexdigest(),
+            }
             env_json = json.dumps({"GOVERSION": "go1.27.4", "GOROOT": str(goroot.resolve()), "GOOS": "linux", "GOARCH": "arm64"})
             seen_env = {}
 
@@ -2480,19 +2516,43 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 seen_env.update(kwargs.get("env") or {})
                 return mock.Mock(stdout=env_json)
 
-            with mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.dict(driver.A0_ARM64_POLL_FD_UNIX_SHA256, {"go1.27.4": hashlib.sha256(b"package poll\n").hexdigest()}):
+            # C-005: conflicting ambient GOROOT/GOOS/GOARCH/GOFLAGS are cleared by _isolated_go_env.
+            ambient = {"GOROOT": "/wrong/root", "GOOS": "darwin", "GOARCH": "amd64", "GOFLAGS": "-mod=readonly"}
+            with mock.patch.dict(os.environ, ambient), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
+                    mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}):
                 info = driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
             self.assertEqual(seen_env.get("GOTOOLCHAIN"), "local")
             self.assertEqual(seen_env.get("GOENV"), "off")
+            self.assertEqual(seen_env.get("GOWORK"), "off")
+            for forbidden in ("GOROOT", "GOOS", "GOARCH", "GOFLAGS"):
+                self.assertNotIn(forbidden, seen_env)
             self.assertEqual(info["goversion"], "go1.27.4")
             self.assertEqual(info["goroot"], str(goroot.resolve()))
-            self.assertEqual(info["poll_fd_unix_sha256"], hashlib.sha256(b"package poll\n").hexdigest())
+            self.assertEqual(info["go_bin"], str(go_bin.resolve()))
+            self.assertEqual(info["poll_fd_unix_sha256"], pin["poll_fd_unix_sha256"])
 
-            # Tampered or unexpected src/internal/poll/fd_unix.go fails A0 digest verification.
-            with mock.patch.object(driver.subprocess, "run", side_effect=fake_run), \
-                    self.assertRaisesRegex(ValueError, "fd_unix.go sha256"):
-                driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+            # C-004: alternate installation path is refused BEFORE executing it.
+            alt_go = root / "alt" / "bin" / "go"
+            alt_go.parent.mkdir(parents=True)
+            alt_go.write_bytes(b"fake-go")
+            with mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse before exec")), \
+                    self.assertRaisesRegex(ValueError, "refusing alternate installation"):
+                driver.prepared_toolchain_identity(alt_go, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # C-004: tampered bin/go, compile, or fd_unix.go digest fails BEFORE execution.
+            for field in ("go_bin_sha256", "compile_sha256", "poll_fd_unix_sha256"):
+                bad_pin = dict(pin, **{field: "0" * 64})
+                with self.subTest(bad_digest=field), \
+                        mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": bad_pin}), \
+                        mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse before exec")), \
+                        self.assertRaisesRegex(ValueError, "does not match A0"):
+                    driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            # Unknown Go pin is refused.
+            with self.assertRaisesRegex(ValueError, "unsupported prepared Go pin"):
+                driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.0")
 
             # Clean source checkout succeeds; dirty checkout or wrong commit is refused.
             repo = root / "repo"
@@ -2512,6 +2572,85 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             (repo / "f.txt").write_text("dirty\n")
             with self.assertRaisesRegex(ValueError, "not clean"):
                 driver.linux_source_identity(repo, head)
+            (repo / "f.txt").write_text("clean\n")
+
+            # C-002: candidate build binding accepts matching unstamped test rebuild and refuses stale binary.
+            arm_bin = root / "ordinary.test"
+            arm_bin.write_bytes(fake_elf(183))
+            build_out = (
+                f"{arm_bin}: go1.27.4\n"
+                "\tpath\tgithub.com/GridCastIO/quicquic-go.test\n"
+                "\tmod\tgithub.com/GridCastIO/quicquic-go\t(devel)\n"
+                "\tbuild\t-tags=ordinarycost\n"
+                "\tbuild\tCGO_ENABLED=0\n"
+                "\tbuild\tGOOS=linux\n"
+                "\tbuild\tGOARCH=arm64\n"
+            )
+            real_run = subprocess.run
+            rebuilt_bytes = arm_bin.read_bytes()
+
+            def fake_bind_run(cmd, **kwargs):
+                if cmd[0] == "git":
+                    return real_run(cmd, **kwargs)
+                self.assertEqual(cmd[0], str(go_bin.resolve()), "must reuse verified absolute go_bin")
+                if cmd[1] == "list":
+                    return mock.Mock(stdout=f"github.com/GridCastIO/quicquic-go\t{repo.resolve()}\n")
+                if cmd[1] == "test":
+                    out_idx = cmd.index("-o") + 1
+                    Path(cmd[out_idx]).write_bytes(rebuilt_bytes)
+                    return mock.Mock(stdout="")
+                raise AssertionError(f"unexpected command {cmd}")
+
+            bin_record = {"path": str(arm_bin.resolve()), "sha256": hashlib.sha256(arm_bin.read_bytes()).hexdigest(),
+                          "build_info": build_out, "elf_machine": 183}
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run):
+                bound = driver.bind_linux_arm64_binary(repo, head, bin_record, info)
+            self.assertEqual(bound["method"], driver.ARM64_BIND_METHOD)
+            self.assertEqual(bound["form"], "test")
+            self.assertEqual(bound["go_bin"], str(go_bin.resolve()))
+            self.assertEqual(bound["sha256"], bin_record["sha256"])
+
+            rebuilt_bytes = fake_elf(183) + b"different-revision"
+            with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run), \
+                    self.assertRaisesRegex(ValueError, "does not match a clean candidate rebuild"):
+                driver.bind_linux_arm64_binary(repo, head, bin_record, info)
+
+            # C-009: venue applicability distinguishes bound, guest-only-unbound-host, and drift.
+            host_ok = {
+                "lima_yaml_sha256": driver.A0_VENUE_IDENTITY["lima_yaml_sha256"],
+                "cloud_config_yaml_sha256": driver.A0_VENUE_IDENTITY["cloud_config_yaml_sha256"],
+            }
+            fake_os_release = 'PRETTY_NAME="Ubuntu 24.04.4 LTS"\nVERSION_ID="24.04"\n'
+            fake_build_info = "build_name: server\nserial: 20260814\n"
+
+            def fake_path_read(self_path, *args, **kwargs):
+                if str(self_path) == "/etc/os-release":
+                    return fake_os_release
+                if str(self_path) == "/etc/cloud/build.info":
+                    return fake_build_info
+                return Path.read_text.__wrapped__(self_path, *args, **kwargs) if hasattr(Path.read_text, "__wrapped__") else ""
+
+            orig_exists, orig_read = Path.exists, Path.read_text
+            with mock.patch.object(driver.platform, "release", return_value="6.8.0-142-generic"), \
+                    mock.patch.object(driver.platform, "machine", return_value="aarch64"), \
+                    mock.patch.object(driver, "linux_kernel_package", return_value="installed 6.8.0-142.142"), \
+                    mock.patch.object(Path, "exists", lambda p: True if str(p) in ("/etc/os-release", "/etc/cloud/build.info") else orig_exists(p)), \
+                    mock.patch.object(Path, "read_text", lambda p, *a, **kw: fake_os_release if str(p) == "/etc/os-release" else (fake_build_info if str(p) == "/etc/cloud/build.info" else orig_read(p, *a, **kw))):
+                v_unbound = driver.linux_venue_identity(available_cpus=tuple(range(12)))
+                self.assertEqual(v_unbound["a0_applicability"], "guest-only-unbound-host")
+                self.assertTrue(v_unbound["a0_guest_match"])
+                self.assertFalse(v_unbound["a0_host_match"])
+
+                v_bound = driver.linux_venue_identity(available_cpus=tuple(range(12)), host_venue=host_ok)
+                self.assertEqual(v_bound["a0_applicability"], "bound")
+                self.assertTrue(v_bound["a0_guest_match"])
+                self.assertTrue(v_bound["a0_host_match"])
+                self.assertEqual(v_bound["a0_drift"], [])
+
+                v_drift = driver.linux_venue_identity(available_cpus=tuple(range(12)),
+                                                      host_venue=dict(host_ok, lima_yaml_sha256="0" * 64))
+                self.assertEqual(v_drift["a0_applicability"], "drift")
+                self.assertTrue(any("lima_yaml_sha256" in d for d in v_drift["a0_drift"]))
 
             # Wrong GOVERSION (e.g. /usr/local/go go1.27.0) or wrong GOARCH fails.
             for bad_env, pattern in (
@@ -2520,16 +2659,14 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 ({"GOVERSION": "go1.27.4", "GOROOT": str(root / "other"), "GOOS": "linux", "GOARCH": "arm64"}, "GOROOT"),
             ):
                 with self.subTest(bad_env=bad_env), \
+                        mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": pin}), \
                         mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(bad_env))), \
                         self.assertRaisesRegex(ValueError, pattern):
                     driver.prepared_toolchain_identity(go_bin, driver.LINUX_ARM64, expected_version="go1.27.4")
 
             # Binary ELF + go version -m checks on linux-arm64.
-            arm_bin = root / "ordinary.test"
-            arm_bin.write_bytes(fake_elf(183))
             amd_bin = root / "ordinary-amd64.test"
             amd_bin.write_bytes(fake_elf(62))
-            build_out = f"{arm_bin}: go1.27.4\n\tpath\tgithub.com/GridCastIO/quicquic-go.test\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=arm64\n"
             with mock.patch.object(driver.subprocess, "run", return_value=mock.Mock(stdout=build_out)):
                 ident = driver.binary_identity(arm_bin, go_bin=go_bin, platform_profile=driver.LINUX_ARM64, expected_version="go1.27.4")
             self.assertEqual(ident["elf_machine"], 183)
@@ -2570,9 +2707,18 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 Path(spec["output"]).write_text(json.dumps(record[spec["role"]]))
                 return Process()
 
-            def softirq_spy(counter_cpus=driver.FIXTURE_CPUS):
+            def softirq_spy(counter_cpus=driver.FIXTURE_CPUS, require_all=False):
+                self.assertTrue(require_all, "linux-arm64 must require complete per-CPU softirq counters")
                 seen_softirq.append(list(counter_cpus))
                 return 0.0
+
+            sched_calls = [0]
+
+            def high_schedstat():
+                sched_calls[0] += 1
+                # Above-threshold guest CPU delta (20s across CPUs 0..7) to verify C-006.
+                base = 0 if sched_calls[0] % 2 == 1 else 20 * 10**9
+                return {cpu: base if cpu == 0 else 0 for cpu in range(12)}
 
             def invoke(output, *extra):
                 with contextlib.ExitStack() as stack:
@@ -2583,7 +2729,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(driver.shutil, "which", return_value="/usr/bin/taskset"))
                     stack.enter_context(mock.patch.object(driver, "available_linux_cpus", return_value=tuple(range(12))))
                     stack.enter_context(mock.patch.object(driver, "wait_quiet", side_effect=AssertionError("historical quiet wait must not run on linux-arm64")))
-                    stack.enter_context(mock.patch.object(driver, "schedstat_running_ns", return_value=dict.fromkeys(range(12), 0)))
+                    stack.enter_context(mock.patch.object(driver, "schedstat_running_ns", side_effect=high_schedstat))
                     stack.enter_context(mock.patch.object(driver, "softirqd_ns", side_effect=softirq_spy))
                     stack.enter_context(mock.patch.object(driver, "prepared_toolchain_identity", return_value={
                         "go_bin": "/prepared/go1.27.4/bin/go", "goroot": "/prepared/go1.27.4",
@@ -2593,13 +2739,18 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(driver, "linux_venue_identity", return_value={
                         "uname": "Linux lima-infra-garm-warm-linux-arm64 6.8.0-142-generic aarch64",
                         "kernel_release": "6.8.0-142-generic", "os_pretty_name": "Ubuntu 24.04.4 LTS",
-                        "available_cpus": list(range(12)),
+                        "available_cpus": list(range(12)), "a0_applicability": "guest-only-unbound-host",
                     }))
                     stack.enter_context(mock.patch.object(driver, "linux_source_identity", return_value={
                         "commit": "a" * 40, "tree": "b" * 40, "clean": True,
                     }))
                     stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
                         "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.27.4\n", "elf_machine": 183,
+                    }))
+                    stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", return_value={
+                        "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                        "form": "test", "toolchain": "go1.27.4", "go_bin": "/prepared/go1.27.4/bin/go",
+                        "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
                     }))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
                     stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=launch))
@@ -2618,6 +2769,9 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertFalse(summary["judged"])
             self.assertEqual(summary["observations"], 1, "only unregistered arm runs before Q2")
             self.assertIn("opted-in", summary["not_run"])
+            rec1 = json.loads((out1 / "smoke.jsonl").read_text().splitlines()[0])
+            self.assertGreater(rec1["foreign_cpu_s"], 10.0)
+            self.assertNotIn("contaminated", rec1, "C-006: amd64 contamination threshold must not apply to linux-arm64")
             self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
             self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
             self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 6, 7]])
@@ -2628,6 +2782,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertIn("toolchain", ident)
             self.assertIn("venue", ident)
             self.assertIn("source", ident)
+            self.assertEqual(ident["binary"]["binding"]["method"], driver.ARM64_BIND_METHOD)
             self.assertIn("host_core_attribution", ident["cpu_placement"])
 
             # Custom valid CPU sets and alternate prepared pin (go1.26.11) propagate cleanly.
@@ -2686,6 +2841,11 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 }))
                 stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
                     "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.26.11\n", "elf_machine": 183,
+                }))
+                stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", return_value={
+                    "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                    "form": "test", "toolchain": "go1.26.11", "go_bin": "/prepared/go1.26.11/bin/go",
+                    "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
                 }))
                 stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=partial_launch))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

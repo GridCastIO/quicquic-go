@@ -436,23 +436,47 @@ func ordinaryCostClientTLS() *tls.Config {
 	return &tls.Config{RootCAs: testdata.GetRootCA(), ServerName: "localhost", NextProtos: []string{ordinaryCostALPN}}
 }
 
-func ordinaryCostTransportWithGrant(t testing.TB, address string, granted bool, grant func(*Transport) error) *Transport {
+func ordinaryCostOpenTransport(t testing.TB, address string, granted bool, grant func(*Transport) error) (*Transport, func() bool, func()) {
 	t.Helper()
 	addr, err := net.ResolveUDPAddr("udp", address)
 	require.NoError(t, err)
 	socket, err := net.ListenUDP("udp", addr)
 	require.NoError(t, err)
-	t.Cleanup(func() { socket.Close() })
 	tr := &Transport{Conn: socket, ConnectionIDLength: 4}
-	if granted {
-		require.NoError(t, grant(tr))
+	var stopOnce sync.Once
+	var joined bool
+	stop := func() bool {
+		stopOnce.Do(func() {
+			_ = tr.Close()
+			if granted {
+				ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
+				defer cancel()
+				joined = tr.WaitMultipathIOStoppedV1(ctx) == nil
+			}
+		})
+		return joined
 	}
-	return tr
+	var closeSocketOnce sync.Once
+	closeAll := func() {
+		// Always close transport and join native write authority before closing the
+		// caller-owned UDP socket.
+		_ = stop()
+		closeSocketOnce.Do(func() { _ = socket.Close() })
+	}
+	if granted {
+		if err := grant(tr); err != nil {
+			_ = socket.Close()
+			require.NoError(t, err)
+		}
+	}
+	return tr, stop, closeAll
 }
 
 func ordinaryCostTransport(t testing.TB, address string, granted bool) *Transport {
 	t.Helper()
-	return ordinaryCostTransportWithGrant(t, address, granted, ordinaryCostGrant)
+	tr, _, closeAll := ordinaryCostOpenTransport(t, address, granted, ordinaryCostGrant)
+	t.Cleanup(closeAll)
+	return tr
 }
 
 // ordinaryCostRequest is what a client asks of a server stream.
@@ -668,13 +692,29 @@ func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant f
 	line := spec.timeline()
 	var key StatelessResetKey
 	binary.BigEndian.PutUint64(key[:], spec.Seed)
-	tr := ordinaryCostTransportWithGrant(t, spec.Address, spec.granted(), grant)
+	tr, stopTransport, closeTransportAndSocket := ordinaryCostOpenTransport(t, spec.Address, spec.granted(), grant)
+	// Runs last even on fatal assertions: transport close + WaitMultipathIOStoppedV1
+	// precede caller-owned socket close.
+	defer closeTransportAndSocket()
 	tr.StatelessResetKey = &key
 	// Both controllers advertise where public admission exists, so their workloads match.
 	advertised := spec.granted() && ordinaryCostHost.negotiatedMultipath
 	listener, err := tr.Listen(ordinaryCostServerTLS(), ordinaryCostConfig(t, advertised, spec.controller()))
 	require.NoError(t, err)
+	var listenerOnce sync.Once
+	closeListener := func() error {
+		var closeErr error
+		listenerOnce.Do(func() { closeErr = listener.Close() })
+		return closeErr
+	}
 	s := &ordinaryCostServer{line: line, histograms: map[string]*ordinaryCostHistogram{}}
+	// Failure-safe LIFO teardown inside the server goroutine: close listener, stop
+	// transport (joining native grant), and wait for all workers before closeTransportAndSocket.
+	defer func() {
+		_ = closeListener()
+		_ = stopTransport()
+		s.workers.Wait()
+	}()
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
@@ -741,12 +781,11 @@ func ordinaryCostRunServerWithGrant(t testing.TB, spec ordinaryCostSpec, grant f
 	result.GSOCapable = s.gso.Load()
 
 	time.Sleep(ordinaryCostDrain)
-	require.NoError(t, listener.Close())
-	require.NoError(t, tr.Close())
+	require.NoError(t, closeListener())
 	if spec.granted() {
-		ctx, cancel := context.WithTimeout(context.Background(), ordinaryCostStopTimeout)
-		defer cancel()
-		result.Joined = tr.WaitMultipathIOStoppedV1(ctx) == nil
+		result.Joined = stopTransport()
+	} else {
+		require.NoError(t, tr.Close())
 	}
 	s.workers.Wait()
 	s.mutex.Lock()
@@ -1310,8 +1349,11 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 		defer close(servers)
 		servers <- ordinaryCostRunServer(t, spec)
 	}()
+	// Ensure a failed client still waits for the server goroutine before cleanup finishes.
+	joinServer := sync.OnceValue(func() *ordinaryCostServerResult { return <-servers })
+	t.Cleanup(func() { joinServer() })
 	client := ordinaryCostRunClient(t, spec)
-	server := <-servers
+	server := joinServer()
 	require.NotNil(t, server)
 	for _, result := range []struct {
 		cpu      float64

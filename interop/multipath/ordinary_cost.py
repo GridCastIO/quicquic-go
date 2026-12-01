@@ -18,6 +18,7 @@ import shutil
 import statistics
 import struct
 import subprocess
+import tempfile
 import time
 
 import candidate_binding
@@ -46,14 +47,36 @@ NATIVE_CELLS = {
     "stateless-pressure": {"env": {}},
 }
 LINUX, LINUX_ARM64, DARWIN = "linux-amd64", "linux-arm64", "darwin-arm64"
-PREPARED_GO_VERSIONS = ("go1.26.11", "go1.27.4")
 ARM64_TOOLCHAIN_PREFIX = Path("/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains")
-# A0 verified src/internal/poll/fd_unix.go SHA-256 digests for the prepared Linux ARM64 pins
+# Exact A0 prepared Linux ARM64 toolchain pins and digests
 # (docs/audits/2026-11-30-linux-arm64-a0-venue-receipt.md).
-A0_ARM64_POLL_FD_UNIX_SHA256 = {
-    "go1.26.11": "689fb78bb32b8e810fa1dd2ded475a79574f24a8f40260af2d4a3273392bc2cc",
-    "go1.27.4": "675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162",
+A0_ARM64_TOOLCHAINS = {
+    "go1.26.11": {
+        "goroot": str(ARM64_TOOLCHAIN_PREFIX / "go1.26.11"),
+        "go_bin": str(ARM64_TOOLCHAIN_PREFIX / "go1.26.11" / "bin" / "go"),
+        "go_bin_sha256": "2c77b9243b17c9d5ecd5983acbdeaee36d470a9b62a2952f1279c319cc9b97fb",
+        "compile_sha256": "fcd8ab38428db95acaa3e732570798c354ccbf8521394396acc29549c3e69d68",
+        "poll_fd_unix_sha256": "689fb78bb32b8e810fa1dd2ded475a79574f24a8f40260af2d4a3273392bc2cc",
+    },
+    "go1.27.4": {
+        "goroot": str(ARM64_TOOLCHAIN_PREFIX / "go1.27.4"),
+        "go_bin": str(ARM64_TOOLCHAIN_PREFIX / "go1.27.4" / "bin" / "go"),
+        "go_bin_sha256": "59c65090beeda377c09007eb8fae1c6aadf0a7b551e65ee13d461092d29e8005",
+        "compile_sha256": "4070e0e743ba23672219a3687a1f9bfb489fa5c95bfb6584b4f33932339f92ef",
+        "poll_fd_unix_sha256": "675f74e8cbfc73170e08b43947c131706cd59e498d722555fe3b793618f5f162",
+    },
 }
+PREPARED_GO_VERSIONS = tuple(A0_ARM64_TOOLCHAINS)
+A0_VENUE_IDENTITY = {
+    "kernel_release": "6.8.0-142-generic",
+    "kernel_package": "installed 6.8.0-142.142",
+    "os_pretty_name": "Ubuntu 24.04.4 LTS",
+    "cloud_image_serial": "20260814",
+    "available_cpus": list(range(12)),
+    "lima_yaml_sha256": "dc617e1e1f46434aaffade7c55637a1a3e65aafd8bebd3319942441c055755ad",
+    "cloud_config_yaml_sha256": "0f9a1499399b1a362533944e66a8799492a4039736808ce2869d86feee8a6cf0",
+}
+ARM64_BIND_METHOD = "a0-rebuild-from-candidate/v1"
 ARM64_SERVER_CPUS, ARM64_CLIENT_CPUS = "0-3", "4-7"
 PROC_ROOT = Path("/proc")
 ELF_MACHINES = {LINUX: 62, LINUX_ARM64: 183}
@@ -300,6 +323,11 @@ def check_observation(record, expected_go=GO_VERSION):
         raise ValueError(f"{cell}/{profile}: {platform_profile} does not admit public multipath grants or negotiation")
     if server.get("multipath_advertised") != (negotiated and profile == OPTED_IN):
         raise ValueError(f"{cell}/{profile}: multipath advertisement does not match the platform profile")
+    if not negotiated:
+        if any(conn.get("multipath_negotiated") is not False for conn in server["connections"]):
+            raise ValueError(f"{cell}/{profile}: {platform_profile} server connections must record multipath_negotiated false")
+        if any(flow.get("multipath_negotiated") is not False for flow in client["flows"]):
+            raise ValueError(f"{cell}/{profile}: {platform_profile} client flows must record multipath_negotiated false")
     closes = client["flows"] + server["connections"]
     if profile == CONTROL and (server["write_errors"] or any(
             item["timeout_close"] or item["close_cause"] for item in closes)):
@@ -808,8 +836,9 @@ def schedstat_sum_ns(running, counter_cpus):
     return sum(running[cpu] for cpu in counter_cpus)
 
 
-def softirqd_ns(counter_cpus=FIXTURE_CPUS):
+def softirqd_ns(counter_cpus=FIXTURE_CPUS, require_all=False):
     counter_set = set(counter_cpus)
+    seen = set()
     ticks = 0
     for entry in PROC_ROOT.iterdir():
         if not entry.name.isdigit():
@@ -818,10 +847,24 @@ def softirqd_ns(counter_cpus=FIXTURE_CPUS):
             stat = (entry / "stat").read_text()
         except OSError:
             continue
+        if "(" not in stat or ")" not in stat:
+            continue
         name = stat[stat.index("(") + 1:stat.rindex(")")]
-        if name.startswith("ksoftirqd/") and int(name.split("/")[1]) in counter_set:
-            fields = stat[stat.rindex(")") + 2:].split()
-            ticks += int(fields[11]) + int(fields[12])
+        if name.startswith("ksoftirqd/"):
+            suffix = name.split("/", 1)[1]
+            if not suffix.isdigit():
+                continue
+            cpu = int(suffix)
+            if cpu in counter_set:
+                fields = stat[stat.rindex(")") + 2:].split()
+                if len(fields) < 13:
+                    continue
+                ticks += int(fields[11]) + int(fields[12])
+                seen.add(cpu)
+    if require_all:
+        missing = sorted(counter_set - seen)
+        if missing:
+            raise ValueError(f"ksoftirqd counter(s) missing or unreadable for CPU(s) {missing}")
     return ticks * 1e9 / os.sysconf("SC_CLK_TCK")
 
 
@@ -1186,7 +1229,14 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
     before = schedstat_running_ns() if linux else None
     if linux:
         schedstat_sum_ns(before, counter_cpus)
-    softirq_before = (softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)) if linux else None
+    require_softirq = platform_profile == LINUX_ARM64
+    if linux:
+        if require_softirq:
+            softirq_before = softirqd_ns(counter_cpus, require_all=True)
+        else:
+            softirq_before = softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)
+    else:
+        softirq_before = None
     begun = time.monotonic()
     deadline = begun + timeout_s
     # The window in this process's monotonic clock, for the sampler's coverage.
@@ -1256,9 +1306,16 @@ def run_observation(binary, directory, cell, round_, profile, seed, warmup_s=WAR
     if linux:
         running = schedstat_running_ns()
         running_delta = schedstat_sum_ns(running, counter_cpus) - schedstat_sum_ns(before, counter_cpus)
-        softirq_after = softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)
+        if require_softirq:
+            softirq_after = softirqd_ns(counter_cpus, require_all=True)
+        else:
+            softirq_after = softirqd_ns() if counter_cpus == FIXTURE_CPUS else softirqd_ns(counter_cpus)
         foreign = (running_delta - (softirq_after - softirq_before)) / 1e9 - sum(usage.values())
-        record.update(foreign_cpu_s=foreign, contaminated=foreign > foreign_limit_s(occupied))
+        if platform_profile == LINUX:
+            record.update(foreign_cpu_s=foreign, contaminated=foreign > foreign_limit_s(occupied))
+        else:
+            # Keep measured guest CPU estimate without applying amd64's historical 5% threshold.
+            record["foreign_cpu_s"] = foreign
     else:
         record["host_activity"] = host
     for role in processes:
@@ -1482,22 +1539,70 @@ def run_campaign(binary, output, candidate, log, ledger, cells=None):
 SOURCE = Path(__file__).resolve().parents[2]
 
 
+_GO_STRIPPED_ENV = ("GOROOT", "GOOS", "GOARCH", "GOARM64", "GOFLAGS", "GOEXPERIMENT", "GOTOOLCHAIN")
+
+
 def default_go_bin(platform_profile, go_version=GO_VERSION):
     if platform_profile == LINUX_ARM64:
-        return str(ARM64_TOOLCHAIN_PREFIX / go_version / "bin" / "go")
+        pin = A0_ARM64_TOOLCHAINS.get(go_version)
+        if pin is None:
+            raise ValueError(f"unsupported prepared Go pin {go_version!r}")
+        return pin["go_bin"]
     return "go"
 
 
-def _isolated_go_env():
-    env = dict(os.environ)
+def _isolated_go_env(extra=None):
+    env = {key: value for key, value in os.environ.items() if key not in _GO_STRIPPED_ENV}
     env.update(GOTOOLCHAIN="local", GOENV="off", GOWORK="off")
+    if extra:
+        env.update(extra)
     return env
 
 
-def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VERSION, expected_poll_sha256=None):
-    """Verify an explicit prepared Go toolchain with GOTOOLCHAIN=local and verify its
-    internal/poll/fd_unix.go SHA-256 digest against the selected A0 distribution."""
-    go_path = Path(go_bin).resolve(strict=True)
+def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VERSION, expected_pin=None):
+    """Verify the exact A0 prepared Go executable, GOROOT, compiler and poller digests BEFORE
+    invoking it with an isolated GOTOOLCHAIN=local environment (A0 consumer interface contract)."""
+    pin = expected_pin
+    if pin is None and platform_profile == LINUX_ARM64:
+        pin = A0_ARM64_TOOLCHAINS.get(expected_version)
+        if pin is None:
+            raise ValueError(f"unsupported prepared Go pin {expected_version!r}")
+    try:
+        go_path = Path(go_bin).resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"prepared toolchain {go_bin!r} is missing: {error}") from error
+    expected_identity = PROFILES[platform_profile]["identity"]
+    if pin is not None:
+        expected_go_bin = Path(pin["go_bin"]).resolve(strict=False)
+        if go_path != expected_go_bin:
+            raise ValueError(
+                f"prepared toolchain {go_path} is not the A0 {expected_version} executable {expected_go_bin}; "
+                "refusing alternate installation before execution"
+            )
+        try:
+            expected_goroot = Path(pin["goroot"]).resolve(strict=True)
+            compiler = (expected_goroot / "pkg" / "tool" / f"{expected_identity[0]}_{expected_identity[1]}" / "compile").resolve(strict=True)
+            poll_fd = (expected_goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
+        except OSError as error:
+            raise ValueError(f"prepared toolchain {go_path}: missing required A0 distribution files: {error}") from error
+        go_bin_sha = hashlib.sha256(go_path.read_bytes()).hexdigest()
+        compile_sha = hashlib.sha256(compiler.read_bytes()).hexdigest()
+        poll_sha = hashlib.sha256(poll_fd.read_bytes()).hexdigest()
+        for label, actual, want in (
+            ("bin/go", go_bin_sha, pin["go_bin_sha256"]),
+            ("pkg/tool/compile", compile_sha, pin["compile_sha256"]),
+            ("src/internal/poll/fd_unix.go", poll_sha, pin["poll_fd_unix_sha256"]),
+        ):
+            if actual != want:
+                raise ValueError(
+                    f"prepared toolchain {go_path}: {label} sha256 {actual} "
+                    f"does not match A0 {expected_version} digest {want}"
+                )
+    else:
+        expected_goroot = None
+        go_bin_sha = hashlib.sha256(go_path.read_bytes()).hexdigest()
+        compile_sha = poll_sha = None
+
     raw = subprocess.run(
         [str(go_path), "env", "-json", "GOVERSION", "GOROOT", "GOOS", "GOARCH"],
         capture_output=True, text=True, check=True, env=_isolated_go_env(),
@@ -1508,32 +1613,25 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
     goos, goarch = info.get("GOOS"), info.get("GOARCH")
     if goversion != expected_version:
         raise ValueError(f"prepared toolchain {go_path} reports GOVERSION {goversion!r}, want {expected_version!r}")
-    expected_identity = PROFILES[platform_profile]["identity"]
     if (goos, goarch) != expected_identity:
         raise ValueError(f"prepared toolchain {go_path} targets {goos}/{goarch}, want {expected_identity[0]}/{expected_identity[1]}")
     if not goroot_str:
         raise ValueError(f"prepared toolchain {go_path} reported empty GOROOT")
     try:
         goroot = Path(goroot_str).resolve(strict=True)
-        expected_go = (goroot / "bin" / "go").resolve(strict=True)
+        reported_go = (goroot / "bin" / "go").resolve(strict=True)
     except OSError as error:
         raise ValueError(f"prepared toolchain {go_path}: invalid GOROOT {goroot_str!r}: {error}") from error
-    if expected_go != go_path:
-        raise ValueError(f"prepared toolchain {go_path} does not match reported GOROOT {goroot}")
-    try:
-        compiler = (goroot / "pkg" / "tool" / f"{goos}_{goarch}" / "compile").resolve(strict=True)
-        poll_fd = (goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
-    except OSError as error:
-        raise ValueError(f"prepared toolchain {go_path}: missing required compiler or poller source under {goroot}: {error}") from error
-    poll_sha = hashlib.sha256(poll_fd.read_bytes()).hexdigest()
-    want_poll_sha = expected_poll_sha256
-    if want_poll_sha is None and platform_profile == LINUX_ARM64:
-        want_poll_sha = A0_ARM64_POLL_FD_UNIX_SHA256.get(expected_version)
-    if want_poll_sha is not None and poll_sha != want_poll_sha:
-        raise ValueError(
-            f"prepared toolchain {go_path}: src/internal/poll/fd_unix.go sha256 {poll_sha} "
-            f"does not match A0 {expected_version} digest {want_poll_sha}"
-        )
+    if reported_go != go_path or (expected_goroot is not None and goroot != expected_goroot):
+        raise ValueError(f"prepared toolchain {go_path} does not match expected GOROOT {expected_goroot or goroot}")
+    if compile_sha is None or poll_sha is None:
+        try:
+            compiler = (goroot / "pkg" / "tool" / f"{goos}_{goarch}" / "compile").resolve(strict=True)
+            poll_fd = (goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
+        except OSError as error:
+            raise ValueError(f"prepared toolchain {go_path}: missing required compiler or poller source under {goroot}: {error}") from error
+        compile_sha = hashlib.sha256(compiler.read_bytes()).hexdigest()
+        poll_sha = hashlib.sha256(poll_fd.read_bytes()).hexdigest()
     return {
         "go_bin": str(go_path),
         "goroot": str(goroot),
@@ -1541,9 +1639,87 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
         "goos": goos,
         "goarch": goarch,
         "gotoolchain": "local",
-        "go_bin_sha256": hashlib.sha256(go_path.read_bytes()).hexdigest(),
-        "compile_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
+        "go_bin_sha256": go_bin_sha,
+        "compile_sha256": compile_sha,
         "poll_fd_unix_sha256": poll_sha,
+    }
+
+
+def _parse_go_build_info(binary, build_output):
+    lines = build_output.splitlines()
+    if not lines or ": " not in lines[0]:
+        raise ValueError(f"{binary} carries no Go build information")
+    info = {"toolchain": lines[0].rpartition(": ")[2].strip(), "path": None, "module": None, "settings": {}}
+    for line in lines[1:]:
+        fields = line.strip("\n").split("\t")
+        if len(fields) < 3 or fields[0] != "":
+            continue
+        kind, value = fields[1], fields[2]
+        if kind == "path":
+            info["path"] = value
+        elif kind == "mod":
+            info["module"] = value
+        elif kind == "build":
+            key, separator, setting = value.partition("=")
+            if not separator or key.startswith('"') or setting.startswith('"'):
+                raise ValueError(f"{binary}: build setting {value!r} cannot be reproduced")
+            info["settings"][key] = setting
+    if not info["path"] or not info["module"]:
+        raise ValueError(f"{binary} does not name its package and main module")
+    return info
+
+
+def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identity=None):
+    """Bind a prebuilt Linux ARM64 binary (test or build) to the clean candidate checkout by
+    rebuilding its recorded package with the verified absolute A0 Go executable and requiring
+    a byte-identical SHA-256 digest before output creation or role launch."""
+    source_path = Path(source).resolve(strict=True)
+    before = source_identity if source_identity is not None else linux_source_identity(source_path, candidate)
+    go_bin = toolchain["go_bin"]
+    binary_path = Path(binary["path"]).resolve(strict=True)
+    digest = binary["sha256"]
+    info = _parse_go_build_info(binary_path, binary["build_info"])
+    if info["toolchain"] != toolchain["goversion"]:
+        raise ValueError(f"{binary_path}: built with {info['toolchain']}, want {toolchain['goversion']}")
+
+    listed = subprocess.run(
+        [go_bin, "list", "-m", "-f", "{{.Path}}\t{{.Dir}}"],
+        cwd=source_path, env=_isolated_go_env(), capture_output=True, text=True, check=True,
+    ).stdout.strip().split("\t")
+    if len(listed) != 2 or Path(listed[1]).resolve() != source_path:
+        raise ValueError(f"source checkout {source_path} is not the root of its main module")
+    module = listed[0]
+    package, form, flags, environment = candidate_binding.rebuild_plan(binary_path, info, module)
+    if environment.get("GOOS") != "linux" or environment.get("GOARCH") != "arm64":
+        raise ValueError(f"{binary_path}: recorded target {environment.get('GOOS')}/{environment.get('GOARCH')} is not linux/arm64")
+
+    with tempfile.TemporaryDirectory(prefix="arm64-candidate-bind-") as temporary:
+        rebuilt_path = Path(temporary) / binary_path.name
+        command = ([go_bin, "test", "-c", *flags, "-o", str(rebuilt_path), package] if form == "test"
+                   else [go_bin, "build", *flags, "-o", str(rebuilt_path), package])
+        try:
+            subprocess.run(command, cwd=source_path, env=_isolated_go_env(environment), capture_output=True, text=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            detail = getattr(error, "stderr", "") or ""
+            raise ValueError(f"{binary_path}: candidate rebuild of {package} failed: {error}\n{detail[-2000:]}") from error
+        rebuilt_sha = hashlib.sha256(rebuilt_path.read_bytes()).hexdigest()
+    if rebuilt_sha != digest:
+        raise ValueError(
+            f"{binary_path} (sha256 {digest}) does not match a clean candidate rebuild of {package} "
+            f"at {candidate} with {toolchain['goversion']} (rebuilt sha256 {rebuilt_sha})"
+        )
+    after = linux_source_identity(source_path, candidate)
+    if after != before:
+        raise ValueError(f"source checkout {source_path} changed while binding {binary_path}")
+    return {
+        "method": ARM64_BIND_METHOD,
+        "package": package,
+        "form": form,
+        "toolchain": toolchain["goversion"],
+        "go_bin": go_bin,
+        "settings": dict(info["settings"]),
+        "sha256": digest,
+        "rebuild": candidate_binding.REBUILD,
     }
 
 
@@ -1595,8 +1771,24 @@ def binary_identity(binary, go_bin="go", platform_profile=None, expected_version
     return result
 
 
-def linux_venue_identity(available_cpus=None):
-    """Capture native Linux guest identity without relabeling Docker Desktop LinuxKit."""
+def linux_kernel_package(release):
+    """Query the installed Ubuntu/Debian kernel package state and version, or None if unavailable."""
+    dpkg = shutil.which("dpkg-query")
+    if not dpkg:
+        return None
+    proc = subprocess.run(
+        [dpkg, "-W", "-f=${db:Status-Status} ${Version}", f"linux-image-{release}"],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout.strip()
+
+
+def linux_venue_identity(available_cpus=None, host_venue=None):
+    """Capture native Linux guest identity, compare against A0's bound guest fields, and
+    optionally link host-side lima.yaml / cloud-config.yaml digests. Missing guest or host
+    evidence is reported explicitly as unbound/drift rather than claiming A0 applicability."""
     release = check_linux_arm64_kernel()
     os_release = {}
     os_release_path = Path("/etc/os-release")
@@ -1612,17 +1804,60 @@ def linux_venue_identity(available_cpus=None):
             if line.startswith("serial:"):
                 cloud_serial = line.split(":", 1)[1].strip()
                 break
+    kernel_pkg = linux_kernel_package(release)
     cpus = list(available_linux_cpus() if available_cpus is None else available_cpus)
+    observed_guest = {
+        "kernel_release": release,
+        "kernel_package": kernel_pkg,
+        "os_pretty_name": os_release.get("PRETTY_NAME"),
+        "cloud_image_serial": cloud_serial,
+        "available_cpus": cpus,
+    }
+    guest_drift = []
+    for field, actual in observed_guest.items():
+        expected = A0_VENUE_IDENTITY[field]
+        if actual != expected:
+            guest_drift.append(f"{field}: observed {actual!r}, A0 {expected!r}")
+
+    host_record = None
+    host_drift = []
+    if host_venue is not None:
+        if isinstance(host_venue, (str, Path)):
+            host_record = read_json(host_venue, f"host venue receipt {host_venue}")
+        elif isinstance(host_venue, dict):
+            host_record = dict(host_venue)
+        else:
+            raise ValueError("host venue receipt must be a JSON file path or dict")
+        for field in ("lima_yaml_sha256", "cloud_config_yaml_sha256"):
+            actual = host_record.get(field)
+            expected = A0_VENUE_IDENTITY[field]
+            if actual != expected:
+                host_drift.append(f"{field}: observed {actual!r}, A0 {expected!r}")
+
+    a0_guest_match = not guest_drift
+    a0_host_match = host_record is not None and not host_drift
+    if a0_guest_match and a0_host_match:
+        applicability = "bound"
+    elif a0_guest_match and host_record is None:
+        applicability = "guest-only-unbound-host"
+    else:
+        applicability = "drift"
+
     venue = {
         "uname": " ".join(platform.uname()),
         "kernel_release": release,
+        "kernel_package": kernel_pkg,
         "machine": platform.machine(),
         "os_pretty_name": os_release.get("PRETTY_NAME"),
         "os_version_id": os_release.get("VERSION_ID"),
+        "cloud_image_serial": cloud_serial,
         "available_cpus": cpus,
+        "host_venue": host_record,
+        "a0_guest_match": a0_guest_match,
+        "a0_host_match": a0_host_match,
+        "a0_applicability": applicability,
+        "a0_drift": guest_drift + host_drift,
     }
-    if cloud_serial is not None:
-        venue["cloud_image_serial"] = cloud_serial
     return venue
 
 
@@ -1826,9 +2061,11 @@ def main(argv=None):
                         help="darwin-arm64 / linux-arm64: clean candidate checkout for source attribution; "
                              "default: the checkout holding this driver")
     parser.add_argument("--go-bin",
-                        help="linux-arm64: path to the prepared Go executable invoked with GOTOOLCHAIN=local")
+                        help="linux-arm64: path to the prepared A0 Go executable invoked with GOTOOLCHAIN=local")
     parser.add_argument("--go-version", choices=PREPARED_GO_VERSIONS, default=GO_VERSION,
                         help="linux-arm64: expected prepared Go toolchain pin (default: go1.27.4)")
+    parser.add_argument("--host-venue-receipt", type=Path,
+                        help="linux-arm64: optional JSON file supplying host-side lima_yaml_sha256 and cloud_config_yaml_sha256 for A0 venue binding")
     parser.add_argument("--server-cpus", help="linux-arm64 only: explicit CPU list for the server role (e.g. 0-3)")
     parser.add_argument("--client-cpus", help="linux-arm64 only: explicit CPU list for the client role (e.g. 4-7)")
     parser.add_argument("--counter-cpus", help="linux-arm64 only: explicit CPU list for /proc/schedstat and ksoftirqd counters")
@@ -1872,6 +2109,8 @@ def main(argv=None):
         parser.error("--go-bin belongs to the linux-arm64 profile")
     if args.go_version != GO_VERSION and not arm64:
         parser.error("--go-version belongs to the linux-arm64 profile")
+    if args.host_venue_receipt is not None and not arm64:
+        parser.error("--host-venue-receipt belongs to the linux-arm64 profile")
     if (args.server_cpus is not None or args.client_cpus is not None or args.counter_cpus is not None) and not arm64:
         parser.error("--server-cpus, --client-cpus and --counter-cpus belong to the linux-arm64 profile")
     check_prerequisites(platform.system(), platform.machine(), shutil.which, args.platform_profile)
@@ -1892,9 +2131,12 @@ def main(argv=None):
     if arm64:
         go_bin = args.go_bin or default_go_bin(LINUX_ARM64, args.go_version)
         toolchain = prepared_toolchain_identity(go_bin, LINUX_ARM64, expected_version=args.go_version)
-        venue = linux_venue_identity(placement["available_cpus"])
-        arm64_source = linux_source_identity(args.source or SOURCE, args.candidate)
-        binary = binary_identity(args.binary, go_bin=go_bin, platform_profile=LINUX_ARM64, expected_version=args.go_version)
+        verified_go = toolchain["go_bin"]
+        venue = linux_venue_identity(placement["available_cpus"], host_venue=args.host_venue_receipt)
+        source_path = args.source or SOURCE
+        arm64_source = linux_source_identity(source_path, args.candidate)
+        binary = binary_identity(args.binary, go_bin=verified_go, platform_profile=LINUX_ARM64, expected_version=args.go_version)
+        binary["binding"] = bind_linux_arm64_binary(source_path, args.candidate, binary, toolchain, source_identity=arm64_source)
     else:
         binary = binary_identity(args.binary)
     if native:
