@@ -1587,18 +1587,26 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
         raise ValueError(f"prepared toolchain {go_bin!r} is missing: {error}") from error
     expected_identity = PROFILES[platform_profile]["identity"]
     if pin is not None:
-        expected_go_bin = Path(pin["go_bin"]).resolve(strict=False)
+        expected_go_bin = Path(pin["go_bin"])
+        expected_goroot = Path(pin["goroot"])
         if go_path != expected_go_bin:
             raise ValueError(
                 f"prepared toolchain {go_path} is not the A0 {expected_version} executable {expected_go_bin}; "
                 "refusing alternate installation before execution"
             )
         try:
-            expected_goroot = Path(pin["goroot"]).resolve(strict=True)
+            resolved_root = expected_goroot.resolve(strict=True)
             compiler = (expected_goroot / "pkg" / "tool" / f"{expected_identity[0]}_{expected_identity[1]}" / "compile").resolve(strict=True)
             poll_fd = (expected_goroot / "src" / "internal" / "poll" / "fd_unix.go").resolve(strict=True)
         except OSError as error:
             raise ValueError(f"prepared toolchain {go_path}: missing required A0 distribution files: {error}") from error
+        if resolved_root != expected_goroot:
+            raise ValueError(
+                f"prepared toolchain root {expected_goroot} resolves to {resolved_root}; "
+                "refusing relocated A0 installation"
+            )
+        if not compiler.is_relative_to(expected_goroot) or not poll_fd.is_relative_to(expected_goroot):
+            raise ValueError(f"prepared toolchain {go_path}: compiler or poller source resolves outside {expected_goroot}")
         go_bin_sha = hashlib.sha256(go_path.read_bytes()).hexdigest()
         compile_sha = hashlib.sha256(compiler.read_bytes()).hexdigest()
         poll_sha = hashlib.sha256(poll_fd.read_bytes()).hexdigest()
@@ -1631,6 +1639,8 @@ def prepared_toolchain_identity(go_bin, platform_profile, expected_version=GO_VE
         raise ValueError(f"prepared toolchain {go_path} targets {goos}/{goarch}, want {expected_identity[0]}/{expected_identity[1]}")
     if not goroot_str:
         raise ValueError(f"prepared toolchain {go_path} reported empty GOROOT")
+    if expected_goroot is not None and goroot_str != str(expected_goroot):
+        raise ValueError(f"prepared toolchain {go_path} reported GOROOT {goroot_str!r}, want {str(expected_goroot)!r}")
     try:
         goroot = Path(goroot_str).resolve(strict=True)
         reported_go = (goroot / "bin" / "go").resolve(strict=True)
@@ -1951,16 +1961,16 @@ def linux_venue_identity(available_cpus=None, host_venue=None):
 
 
 def linux_source_identity(source, candidate):
-    """Read-only git source checkout identity requiring a clean checkout at the candidate SHA."""
+    """Read-only git source checkout identity requiring a clean working tree (via private
+    index snapshot, catching assume-unchanged edits as well as porcelain status) at the
+    candidate SHA."""
     source_path = Path(source).resolve(strict=True)
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
-    if commit != candidate:
-        raise ValueError(f"source checkout {source_path} is at {commit}, not candidate {candidate}")
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=source_path, capture_output=True, text=True, check=True).stdout
-    if status.strip():
-        raise ValueError(f"source checkout {source_path} is not clean: git status --porcelain reports uncommitted changes")
-    tree = subprocess.run(["git", "rev-parse", f"{commit}^{{tree}}"], cwd=source_path, capture_output=True, text=True, check=True).stdout.strip()
-    return {"commit": commit, "tree": tree, "clean": True}
+    snap = candidate_binding.snapshot(source_path)
+    if snap["commit"] != candidate:
+        raise ValueError(f"source checkout {source_path} is at {snap['commit']}, not candidate {candidate}")
+    if not snap["clean"] or snap["tree"] != snap["head_tree"]:
+        raise ValueError(f"source checkout {source_path} is not clean: working tree differs from HEAD")
+    return {"commit": snap["commit"], "tree": snap["tree"], "head_tree": snap["head_tree"], "clean": True}
 
 
 # MP-MAC #1569 (protocol D12 A): the Darwin X11 verdict, computed read-only from the

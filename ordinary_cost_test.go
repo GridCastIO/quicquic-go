@@ -475,10 +475,17 @@ func ordinaryCostOpenTransportWithWait(
 	closeAll := func() {
 		// Always close transport and require a confirmed native write-authority join
 		// before closing the caller-owned UDP socket; a timed-out wait only stops waiting.
+		// If the bounded wait expires, report the timeout and retain cleanup ownership
+		// through the eventual grant return before closing the socket.
 		if granted {
 			if !stop() {
-				t.Errorf("ordinary cost transport did not join native write authority within %s; leaving UDP socket open", ordinaryCostStopTimeout)
-				return
+				t.Errorf("ordinary cost transport did not join native write authority within %s; waiting for eventual grant return before closing UDP socket", ordinaryCostStopTimeout)
+				if waitStopped(tr, context.Background()) != nil {
+					return
+				}
+				stopMu.Lock()
+				joined = true
+				stopMu.Unlock()
 			}
 		} else {
 			_ = stop()
@@ -1513,6 +1520,8 @@ func (c *ordinaryCostCaptureTB) FailNow() {
 
 func TestOrdinaryCostOpenTransportWaitBeforeSocketClose(t *testing.T) {
 	var attempts atomic.Int32
+	timedOut := make(chan struct{})
+	releaseGrant := make(chan struct{})
 	capTB := &ordinaryCostCaptureTB{TB: t}
 	tr, stop, closeAll := ordinaryCostOpenTransportWithWait(
 		capTB,
@@ -1523,27 +1532,42 @@ func TestOrdinaryCostOpenTransportWaitBeforeSocketClose(t *testing.T) {
 			if attempts.Add(1) == 1 {
 				return context.DeadlineExceeded
 			}
+			close(timedOut)
+			<-releaseGrant
 			return tr.WaitMultipathIOStoppedV1(ctx)
 		},
 	)
 	udpConn, ok := tr.Conn.(*net.UDPConn)
 	require.True(t, ok)
 
-	// First closeAll sees a timed-out grant wait: it must report an error and leave the
-	// caller-owned UDP socket open rather than closing while a write may still be active.
-	closeAll()
-	require.Equal(t, int32(1), attempts.Load())
-	require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), "socket must stay open after timed-out grant wait")
+	// A single registered cleanup invocation handles a timed-out first wait by
+	// reporting the timeout and retaining ownership through the eventual grant return
+	// before closing the caller-owned UDP socket.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		closeAll()
+	}()
+	select {
+	case <-timedOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not enter eventual-join wait after timeout")
+	}
+	require.NoError(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), "socket must stay open while eventual grant join is still pending")
 	capTB.mu.Lock()
 	require.Len(t, capTB.errors, 1)
-	require.Contains(t, capTB.errors[0], "leaving UDP socket open")
+	require.Contains(t, capTB.errors[0], "waiting for eventual grant return")
 	capTB.mu.Unlock()
 
-	// Subsequent closeAll retries the uncached wait; once the join succeeds, the socket closes.
-	closeAll()
+	close(releaseGrant)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not finish after eventual grant join")
+	}
 	require.Equal(t, int32(2), attempts.Load())
-	require.True(t, stop(), "successful join must be latched")
-	require.ErrorIs(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), net.ErrClosed, "socket must close once grant join succeeds")
+	require.True(t, stop(), "successful eventual join must be latched")
+	require.ErrorIs(t, udpConn.SetReadDeadline(time.Now().Add(time.Second)), net.ErrClosed, "socket must close once eventual grant join succeeds")
 }
 
 func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
@@ -1558,17 +1582,21 @@ func TestOrdinaryCostServerAssertionDoesNotDeadlockWorkers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	accepted := make(chan *Conn, 1)
+	type acceptResult struct {
+		conn *Conn
+		err  error
+	}
+	accepted := make(chan acceptResult, 1)
 	go func() {
 		conn, acceptErr := ln.Accept(ctx)
-		if acceptErr == nil {
-			accepted <- conn
-		}
+		accepted <- acceptResult{conn: conn, err: acceptErr}
 	}()
 	clientConn, err := clientTr.Dial(ctx, ln.Addr(), ordinaryCostClientTLS(), ordinaryCostConfig(t, false, "reno"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
-	serverConn := <-accepted
+	res := <-accepted
+	require.NoError(t, res.err)
+	serverConn := res.conn
 	t.Cleanup(func() { _ = serverConn.CloseWithError(0, "done") })
 
 	s := &ordinaryCostServer{

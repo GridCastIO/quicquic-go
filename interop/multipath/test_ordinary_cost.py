@@ -2532,7 +2532,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual(info["go_bin"], str(go_bin.resolve()))
             self.assertEqual(info["poll_fd_unix_sha256"], pin["poll_fd_unix_sha256"])
 
-            # C-004: alternate installation path is refused BEFORE executing it.
+            # C-004: alternate installation path and symlink-relocated A0 pin are refused BEFORE executing.
             alt_go = root / "alt" / "bin" / "go"
             alt_go.parent.mkdir(parents=True)
             alt_go.write_bytes(b"fake-go")
@@ -2540,6 +2540,14 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse before exec")), \
                     self.assertRaisesRegex(ValueError, "refusing alternate installation"):
                 driver.prepared_toolchain_identity(alt_go, driver.LINUX_ARM64, expected_version="go1.27.4")
+
+            linked_root = root / "linked-go1.27.4"
+            linked_root.symlink_to(goroot.resolve())
+            linked_pin = dict(pin, goroot=str(linked_root), go_bin=str(linked_root / "bin" / "go"))
+            with mock.patch.dict(driver.A0_ARM64_TOOLCHAINS, {"go1.27.4": linked_pin}), \
+                    mock.patch.object(driver.subprocess, "run", side_effect=AssertionError("must refuse relocated pin before exec")), \
+                    self.assertRaisesRegex(ValueError, "refusing alternate installation"):
+                driver.prepared_toolchain_identity(linked_root / "bin" / "go", driver.LINUX_ARM64, expected_version="go1.27.4")
 
             # C-004: tampered bin/go, compile, or fd_unix.go digest fails BEFORE execution.
             for field in ("go_bin_sha256", "compile_sha256", "poll_fd_unix_sha256"):
@@ -2577,6 +2585,12 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             (repo / "fixture.go").write_text("package quic // dirty\n")
             with self.assertRaisesRegex(ValueError, "not clean"):
                 driver.linux_source_identity(repo, head)
+            # Even when hidden from git status via assume-unchanged, private-index snapshot catches it.
+            subprocess.run(["git", "update-index", "--assume-unchanged", "fixture.go"], cwd=repo, check=True)
+            self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True).stdout, "")
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(repo, head)
+            subprocess.run(["git", "update-index", "--no-assume-unchanged", "fixture.go"], cwd=repo, check=True)
             (repo / "fixture.go").write_text("package quic\n")
 
             # C-002 / C-010 / C-015: candidate build binding verifies selected sources against
