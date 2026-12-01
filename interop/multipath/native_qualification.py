@@ -60,6 +60,13 @@ CLASSES = {
         "witness": ("marked_group_datagrams", "marked_witnessed", "pressure_marked_group_datagrams", "pressure_marked_witnessed"),
     },
 }
+WITNESS_FACT_SPECS = {
+    "marked_group_datagrams": ("int", 1),
+    "marked_witnessed": ("int", 0),
+    "pressure_marked_group_datagrams": ("int", 1),
+    "pressure_marked_witnessed": ("int", 0),
+    "active_close_return_after_close_ms": ("number", 0),
+}
 # Only the full profile is native qualification. A named partial profile reports
 # its own exact inventory and never claims the full one.
 PROFILES = {"full": tuple(CLASSES), "writer-yield": ("shutdown-join", "request-contention")}
@@ -138,9 +145,13 @@ def check_evidence(name, go, evidence, arch="amd64"):
         raise ValueError(f"{name}: facts must be a JSON object")
     for key in CLASSES[name].get("witness", ()):
         value = facts.get(key)
-        floor = 1 if key.endswith("marked_group_datagrams") else 0
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= floor:
-            raise ValueError(f"{name}: witness fact {key} must be a finite number greater than {floor}, got {value!r}")
+        kind, floor = WITNESS_FACT_SPECS[key]
+        if kind == "int":
+            if type(value) is not int or value <= floor:
+                raise ValueError(f"{name}: witness fact {key} must be an integer greater than {floor}, got {value!r}")
+        else:
+            if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)) or value <= floor:
+                raise ValueError(f"{name}: witness fact {key} must be a finite number greater than {floor}, got {value!r}")
     timing = evidence.get("timing_ms")
     if timing is None:
         timing = {}

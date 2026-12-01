@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import struct
 import subprocess
@@ -149,10 +151,73 @@ class EvidenceTests(unittest.TestCase):
                         driver.check_evidence(name, "go1.27.4", evidence)
 
     def test_a_single_datagram_is_not_a_marked_group(self):
-        evidence = self.evidence("shutdown-join")
-        evidence["facts"]["marked_group_datagrams"] = 1
-        with self.assertRaisesRegex(ValueError, "marked_group_datagrams"):
-            driver.check_evidence("shutdown-join", "go1.27.4", evidence)
+        for name, key in (
+            ("shutdown-join", "marked_group_datagrams"),
+            ("request-contention", "marked_group_datagrams"),
+            ("request-contention", "pressure_marked_group_datagrams"),
+        ):
+            evidence = self.evidence(name)
+            evidence["facts"][key] = 1
+            with self.subTest(name=name, key=key), self.assertRaisesRegex(ValueError, key):
+                driver.check_evidence(name, "go1.27.4", evidence)
+
+    def test_witness_fact_specs_cover_every_declared_witness_key(self):
+        declared = {key for spec in driver.CLASSES.values() for key in spec.get("witness", ())}
+        self.assertEqual(set(driver.WITNESS_FACT_SPECS), declared)
+
+    def test_integer_witness_counts_reject_floats_and_invalid_values(self):
+        cases = (
+            ("shutdown-join", "marked_group_datagrams", 1),
+            ("shutdown-join", "marked_witnessed", 0),
+            ("request-contention", "marked_group_datagrams", 1),
+            ("request-contention", "marked_witnessed", 0),
+            ("request-contention", "pressure_marked_group_datagrams", 1),
+            ("request-contention", "pressure_marked_witnessed", 0),
+        )
+        for name, key, floor in cases:
+            valid = self.evidence(name)
+            valid["facts"][key] = floor + 1
+            driver.check_evidence(name, "go1.27.4", valid)
+            bad_values = (
+                1.5,
+                0.5,
+                2.5,
+                2.0,
+                1.0,
+                float(floor + 1),
+                True,
+                False,
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                "2",
+                None,
+                floor,
+                floor - 1,
+            )
+            for bad in bad_values:
+                evidence = self.evidence(name)
+                if bad is None:
+                    del evidence["facts"][key]
+                else:
+                    evidence["facts"][key] = bad
+                with self.subTest(name=name, key=key, bad=bad), self.assertRaisesRegex(ValueError, key):
+                    driver.check_evidence(name, "go1.27.4", evidence)
+
+    def test_active_close_duration_accepts_positive_int_and_float_and_rejects_invalid(self):
+        for good in (1, 2, 0.5, 1.5, 2.0):
+            evidence = self.evidence("shutdown-join")
+            evidence["facts"]["active_close_return_after_close_ms"] = good
+            with self.subTest(good=good):
+                driver.check_evidence("shutdown-join", "go1.27.4", evidence)
+        for bad in (0, 0.0, -0.5, -1, True, False, float("nan"), float("inf"), float("-inf"), "3", None):
+            evidence = self.evidence("shutdown-join")
+            if bad is None:
+                del evidence["facts"]["active_close_return_after_close_ms"]
+            else:
+                evidence["facts"]["active_close_return_after_close_ms"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "active_close_return_after_close_ms"):
+                driver.check_evidence("shutdown-join", "go1.27.4", evidence)
 
     def test_unchanged_classes_need_no_witness(self):
         for name in ("expired-before-dispatch", "eagain-to-deadline", "retry-fallback", "queued-expiry"):
@@ -2667,6 +2732,246 @@ with driver.DeferredInterrupts():
                 os.kill(os.getpid(), signal.SIGINT)
                 raise OSError("launch failed")
         self.assertIsInstance(ctx.exception.__cause__, OSError)
+
+
+class ReadmeArm64RecipeTests(unittest.TestCase):
+    README_PATH = Path(__file__).with_name("README.md")
+
+    def extract_recipe(self):
+        text = self.README_PATH.read_text(encoding="utf-8")
+        section_match = re.search(
+            r"^## Native deadline qualification\s*$(.*?)(?=^## |\Z)",
+            text,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(section_match, "missing ## Native deadline qualification section in README.md")
+        section = section_match.group(1)
+        blocks = re.findall(r"```bash\n(.*?)```", section, flags=re.DOTALL)
+        self.assertEqual(len(blocks), 1, f"expected exactly 1 bash recipe block, found {len(blocks)}")
+        return blocks[0]
+
+    def extract_recipe_definitions(self):
+        recipe = self.extract_recipe()
+        marker = "\nrun_pin go1.26.11"
+        idx = recipe.find(marker)
+        self.assertNotEqual(idx, -1, "recipe must invoke run_pin go1.26.11 after defining helpers")
+        return recipe[:idx] + "\n"
+
+    def run_bash(self, script, *, env=None):
+        run_env = os.environ.copy()
+        if env is not None:
+            run_env.update(env)
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    def make_stub_pin(self, prefix, ver, *, env_overrides=None):
+        goroot = prefix / ver
+        go_bin = goroot / "bin" / "go"
+        compile_bin = goroot / "pkg" / "tool" / "linux_arm64" / "compile"
+        poll_src = goroot / "src" / "internal" / "poll" / "fd_unix.go"
+        trace_log = prefix / f"{ver}.trace.log"
+        overrides = dict(env_overrides or {})
+        smoke_pass_lines = "\n".join(
+            f"--- PASS: {name} (0.01s)"
+            for name in self.parse_bash_array("SMOKE_REQUIRED")
+        )
+        race_pass_lines = "\n".join(
+            f"--- PASS: {name} (0.01s)"
+            for name in self.parse_bash_array("RACE_REQUIRED")
+        )
+        stub = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"TRACE={shlex.quote(str(trace_log))}\n"
+            'printf "ARGS=%s|GOROOT_SET=%s|GOROOT=%s|GOTOOLCHAIN=%s\\n" '
+            '"$*" "${GOROOT+yes}" "${GOROOT-}" "${GOTOOLCHAIN-}" >> "$TRACE"\n'
+            'if [ "$1" = "env" ]; then\n'
+            '  case "$2" in\n'
+            f'    GOVERSION) printf "%s\\n" {shlex.quote(overrides.get("GOVERSION", ver))} ;;\n'
+            f'    GOROOT) printf "%s\\n" {shlex.quote(overrides["GOROOT"]) if "GOROOT" in overrides else "${GOROOT:-" + str(goroot) + "}"} ;;\n'
+            f'    GOOS) printf "%s\\n" {shlex.quote(overrides.get("GOOS", "linux"))} ;;\n'
+            f'    GOARCH) printf "%s\\n" {shlex.quote(overrides.get("GOARCH", "arm64"))} ;;\n'
+            f'    GOTOOLCHAIN) printf "%s\\n" {shlex.quote(overrides["GOTOOLCHAIN"]) if "GOTOOLCHAIN" in overrides else "${GOTOOLCHAIN:-auto}"} ;;\n'
+            '    *) exit 2 ;;\n'
+            '  esac\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "test" ]; then\n'
+            '  if [ "${2-}" = "-race" ]; then\n'
+            f'    cat <<\'EOF\'\n{race_pass_lines}\nPASS\nEOF\n'
+            '  else\n'
+            f'    cat <<\'EOF\'\n{smoke_pass_lines}\nPASS\nEOF\n'
+            '  fi\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 3\n'
+        )
+        for path, body in (
+            (go_bin, stub.encode("utf-8")),
+            (compile_bin, f"stub-compile-{ver}\n".encode("utf-8")),
+            (poll_src, f"package poll // stub {ver}\n".encode("utf-8")),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        go_bin.chmod(0o755)
+        digests = {
+            "go_bin_sha256": hashlib.sha256(go_bin.read_bytes()).hexdigest(),
+            "compile_sha256": hashlib.sha256(compile_bin.read_bytes()).hexdigest(),
+            "internal/poll/fd_unix.go": hashlib.sha256(poll_src.read_bytes()).hexdigest(),
+        }
+        return goroot, trace_log, digests
+
+    def parse_bash_array(self, array_name):
+        recipe = self.extract_recipe()
+        match = re.search(rf"^{array_name}=\((.*?)\n\)", recipe, flags=re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, f"missing {array_name} array in README recipe")
+        return match.group(1).split()
+
+    def test_recipe_matches_a0_prefix_and_digests_and_unsets_goroot(self):
+        recipe = self.extract_recipe()
+        self.assertIn("unset GOROOT\n", recipe)
+        self.assertIn(f"PREFIX={driver.A0_ARM64_TOOLCHAIN_PREFIX}\n", recipe)
+        self.assertGreaterEqual(recipe.count("env -u GOROOT GOTOOLCHAIN=local"), 3)
+        joined = recipe.replace("\\\n", " ")
+        for ver, expected in driver.A0_ARM64_TOOLCHAIN_DIGESTS.items():
+            pattern = (
+                rf"^run_pin\s+{re.escape(ver)}\s+"
+                rf"([0-9a-f]{{64}})\s+([0-9a-f]{{64}})\s+([0-9a-f]{{64}})\s*$"
+            )
+            match = re.search(pattern, joined, flags=re.MULTILINE)
+            self.assertIsNotNone(match, f"missing run_pin invocation with 3 SHA-256 digests for {ver}")
+            self.assertEqual(match.group(1), expected["go_bin_sha256"])
+            self.assertEqual(match.group(2), expected["compile_sha256"])
+            self.assertEqual(match.group(3), expected["internal/poll/fd_unix.go"])
+
+    def test_run_required_enforces_exact_once_pass_skip_and_exit(self):
+        defs = self.extract_recipe_definitions()
+        positive = self.run_bash(
+            defs
+            + 'REQ=(TestAlpha TestBeta)\n'
+            + 'run_required REQ printf -- "--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\nPASS\\n"\n'
+        )
+        self.assertEqual(positive.returncode, 0, positive.stderr)
+
+        cases = (
+            (
+                "missing_pass",
+                'printf -- "--- PASS: TestAlpha (0.01s)\\nPASS\\n"',
+                "TestBeta",
+            ),
+            (
+                "duplicate_pass",
+                'printf -- "--- PASS: TestAlpha (0.01s)\\n--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\nPASS\\n"',
+                "TestAlpha",
+            ),
+            (
+                "top_level_skip",
+                'printf -- "--- SKIP: TestAlpha (0.00s)\\n--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\n"',
+                "skipped",
+            ),
+            (
+                "indented_subtest_skip",
+                'printf -- "    --- SKIP: TestAlpha/sub (0.00s)\\n--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\n"',
+                "skipped",
+            ),
+            (
+                "nonzero_exit_with_pass_lines",
+                'sh -c \'printf -- "--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\n"; exit 1\'',
+                "",
+            ),
+        )
+        for label, cmd, expected_stderr in cases:
+            with self.subTest(label=label):
+                proc = self.run_bash(defs + f"REQ=(TestAlpha TestBeta)\nrun_required REQ {cmd}\n")
+                self.assertNotEqual(proc.returncode, 0, f"{label} unexpectedly succeeded")
+                if expected_stderr:
+                    self.assertIn(expected_stderr, proc.stderr)
+
+    def test_run_pin_unsets_polluted_goroot_and_runs_both_suites_under_same_env(self):
+        defs = self.extract_recipe_definitions()
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp).resolve() / "toolchains"
+            _, trace_log, digests = self.make_stub_pin(prefix, "go1.26.11")
+            script = (
+                defs
+                + f"PREFIX={shlex.quote(str(prefix))}\n"
+                + f"run_pin go1.26.11 {digests['go_bin_sha256']} {digests['compile_sha256']} {digests['internal/poll/fd_unix.go']}\n"
+            )
+            proc = self.run_bash(script, env={"GOROOT": "/usr/local/go", "GOTOOLCHAIN": "auto"})
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            lines = trace_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 7, f"expected 5 go env + 2 go test calls, got: {lines}")
+            for line in lines[:5]:
+                self.assertIn("ARGS=env ", line)
+            self.assertIn("ARGS=test -count=1", lines[5])
+            self.assertIn("ARGS=test -race -count=1", lines[6])
+            for line in lines:
+                self.assertIn("|GOROOT_SET=|", line)
+                self.assertIn("|GOTOOLCHAIN=local", line)
+
+    def test_run_pin_rejects_polluted_go_env_before_launching_suites(self):
+        defs = self.extract_recipe_definitions()
+        bad_envs = (
+            ("GOROOT", "/usr/local/go"),
+            ("GOVERSION", "go1.27.0"),
+            ("GOOS", "darwin"),
+            ("GOARCH", "amd64"),
+            ("GOTOOLCHAIN", "auto"),
+        )
+        for key, bad_val in bad_envs:
+            with self.subTest(key=key, bad_val=bad_val):
+                with tempfile.TemporaryDirectory() as tmp:
+                    prefix = Path(tmp).resolve() / "toolchains"
+                    _, trace_log, digests = self.make_stub_pin(prefix, "go1.26.11", env_overrides={key: bad_val})
+                    script = (
+                        defs
+                        + f"PREFIX={shlex.quote(str(prefix))}\n"
+                        + f"run_pin go1.26.11 {digests['go_bin_sha256']} {digests['compile_sha256']} {digests['internal/poll/fd_unix.go']}\n"
+                    )
+                    proc = self.run_bash(script, env={"GOROOT": "/usr/local/go"})
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(key, proc.stderr)
+                    lines = trace_log.read_text(encoding="utf-8").splitlines()
+                    self.assertFalse(any("ARGS=test " in line for line in lines), f"go test ran after {key} mismatch: {lines}")
+
+    def test_run_pin_rejects_digest_mismatch_or_symlink_before_executing_go(self):
+        defs = self.extract_recipe_definitions()
+        for bad_field in ("go_bin_sha256", "compile_sha256", "internal/poll/fd_unix.go"):
+            with self.subTest(bad_field=bad_field):
+                with tempfile.TemporaryDirectory() as tmp:
+                    prefix = Path(tmp).resolve() / "toolchains"
+                    _, trace_log, digests = self.make_stub_pin(prefix, "go1.27.4")
+                    bad_digests = dict(digests)
+                    bad_digests[bad_field] = "0" * 64
+                    script = (
+                        defs
+                        + f"PREFIX={shlex.quote(str(prefix))}\n"
+                        + f"run_pin go1.27.4 {bad_digests['go_bin_sha256']} {bad_digests['compile_sha256']} {bad_digests['internal/poll/fd_unix.go']}\n"
+                    )
+                    proc = self.run_bash(script)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertFalse(trace_log.exists(), f"bin/go executed despite {bad_field} digest mismatch")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real_prefix = root / "real"
+            real_goroot, trace_log, digests = self.make_stub_pin(real_prefix, "go1.27.4")
+            sym_prefix = root / "sym"
+            sym_prefix.mkdir()
+            (sym_prefix / "go1.27.4").symlink_to(real_goroot)
+            script = (
+                defs
+                + f"PREFIX={shlex.quote(str(sym_prefix))}\n"
+                + f"run_pin go1.27.4 {digests['go_bin_sha256']} {digests['compile_sha256']} {digests['internal/poll/fd_unix.go']}\n"
+            )
+            proc = self.run_bash(script)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(trace_log.exists(), "bin/go executed despite symlinked pin directory")
 
 
 if __name__ == "__main__":
