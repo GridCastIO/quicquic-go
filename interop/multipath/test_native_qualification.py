@@ -2793,10 +2793,10 @@ class ReadmeArm64RecipeTests(unittest.TestCase):
             'if [ "$1" = "env" ]; then\n'
             '  case "$2" in\n'
             f'    GOVERSION) printf "%s\\n" {shlex.quote(overrides.get("GOVERSION", ver))} ;;\n'
-            f'    GOROOT) printf "%s\\n" {shlex.quote(overrides["GOROOT"]) if "GOROOT" in overrides else "${GOROOT:-" + str(goroot) + "}"} ;;\n'
+            f'    GOROOT) printf "%s\\n" {shlex.quote(overrides["GOROOT"]) if "GOROOT" in overrides else chr(34) + "${GOROOT:-" + str(goroot) + "}" + chr(34)} ;;\n'
             f'    GOOS) printf "%s\\n" {shlex.quote(overrides.get("GOOS", "linux"))} ;;\n'
             f'    GOARCH) printf "%s\\n" {shlex.quote(overrides.get("GOARCH", "arm64"))} ;;\n'
-            f'    GOTOOLCHAIN) printf "%s\\n" {shlex.quote(overrides["GOTOOLCHAIN"]) if "GOTOOLCHAIN" in overrides else "${GOTOOLCHAIN:-auto}"} ;;\n'
+            f'    GOTOOLCHAIN) printf "%s\\n" {shlex.quote(overrides["GOTOOLCHAIN"]) if "GOTOOLCHAIN" in overrides else chr(34) + "${GOTOOLCHAIN:-auto}" + chr(34)} ;;\n'
             '    *) exit 2 ;;\n'
             '  esac\n'
             '  exit 0\n'
@@ -2865,6 +2865,16 @@ class ReadmeArm64RecipeTests(unittest.TestCase):
                 "TestBeta",
             ),
             (
+                "prefix_collision_not_counted",
+                'printf -- "--- PASS: TestAlphaExtra (0.01s)\\n--- PASS: TestBeta (0.02s)\\nPASS\\n"',
+                "TestAlpha",
+            ),
+            (
+                "indented_subtest_pass_not_counted",
+                'printf -- "    --- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\nPASS\\n"',
+                "TestAlpha",
+            ),
+            (
                 "duplicate_pass",
                 'printf -- "--- PASS: TestAlpha (0.01s)\\n--- PASS: TestAlpha (0.01s)\\n--- PASS: TestBeta (0.02s)\\nPASS\\n"',
                 "TestAlpha",
@@ -2900,6 +2910,7 @@ class ReadmeArm64RecipeTests(unittest.TestCase):
             script = (
                 defs
                 + f"PREFIX={shlex.quote(str(prefix))}\n"
+                + 'export GOROOT=/usr/local/go GOTOOLCHAIN=auto\n'
                 + f"run_pin go1.26.11 {digests['go_bin_sha256']} {digests['compile_sha256']} {digests['internal/poll/fd_unix.go']}\n"
             )
             proc = self.run_bash(script, env={"GOROOT": "/usr/local/go", "GOTOOLCHAIN": "auto"})
