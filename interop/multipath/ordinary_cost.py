@@ -738,17 +738,22 @@ def parse_cpu_list(spec, *, max_cpu=MAX_CPU_ID, available=None):
             if available_set is not None:
                 if start < min_avail or end > max_avail or (end - start + 1) > len(available_set):
                     raise ValueError(
-                        f"CPU range {part!r} in {spec!r} is outside available CPUs {format_cpu_list(available_set)}"
+                        f"CPU range {part!r} in {_summarize_cpu_spec(spec)} is outside available CPUs "
+                        f"{_summarize_cpu_set(available_set)}"
                     )
             elif max_cpu is not None and end > max_cpu:
-                raise ValueError(f"CPU range {part!r} in {spec!r} exceeds maximum supported CPU ID {max_cpu}")
+                raise ValueError(
+                    f"CPU range {part!r} in {_summarize_cpu_spec(spec)} exceeds maximum supported CPU ID {max_cpu}"
+                )
             ids = range(start, end + 1)
         else:
             if not (part.isascii() and part.isdigit()):
-                raise ValueError(f"malformed CPU ID {part!r} in {spec!r}")
+                raise ValueError(f"malformed CPU ID {part!r} in {_summarize_cpu_spec(spec)}")
             cpu_id = int(part)
             if available_set is None and max_cpu is not None and cpu_id > max_cpu:
-                raise ValueError(f"CPU ID {cpu_id} in {spec!r} exceeds maximum supported CPU ID {max_cpu}")
+                raise ValueError(
+                    f"CPU ID {cpu_id} in {_summarize_cpu_spec(spec)} exceeds maximum supported CPU ID {max_cpu}"
+                )
             ids = (cpu_id,)
         for cpu in ids:
             if cpu in seen:
@@ -773,6 +778,21 @@ def format_cpu_list(cpus):
             start = prev = cpu
     ranges.append(f"{start}-{prev}" if start != prev else str(start))
     return ",".join(ranges)
+
+
+def _summarize_cpu_set(cpus, *, max_chars=80):
+    """Format a CPU set concisely for diagnostics while preserving exact small sets."""
+    ordered = sorted(set(cpus))
+    formatted = format_cpu_list(ordered)
+    if len(formatted) <= max_chars:
+        return formatted
+    return f"{len(ordered)} CPUs ({ordered[0]}..{ordered[-1]})"
+
+
+def _summarize_cpu_spec(spec, *, max_chars=80):
+    if len(spec) <= max_chars:
+        return repr(spec)
+    return repr(spec[:max_chars - 3] + "...")
 
 
 def available_linux_cpus():
@@ -817,7 +837,7 @@ def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, 
         lo, hi = min(counter_cpus[0], counter_cpus[-1]), max(counter_cpus[0], counter_cpus[-1])
         if lo < min(available_set) or hi > max(available_set) or len(counter_cpus) > len(available_set):
             raise ValueError(
-                f"counter CPU range {lo}-{hi} is outside available CPUs {format_cpu_list(available_set)}"
+                f"counter CPU range {lo}-{hi} is outside available CPUs {_summarize_cpu_set(available_set)}"
             )
         counter_ids = tuple(sorted(set(counter_cpus)))
     else:
@@ -828,7 +848,7 @@ def validate_linux_placement(server_cpus, client_cpus, counter_cpus, available, 
     unavailable = sorted((role_union | counter_set) - available_set)
     if unavailable:
         raise ValueError(
-            f"CPU(s) {format_cpu_list(unavailable)} are not in available CPUs {format_cpu_list(available_set)}"
+            f"CPU(s) {_summarize_cpu_set(unavailable)} are not in available CPUs {_summarize_cpu_set(available_set)}"
         )
     uncovered = sorted(role_union - counter_set)
     if uncovered:

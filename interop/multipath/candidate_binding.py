@@ -17,7 +17,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from native_darwin import (GO_LIST_FILE_FIELDS, Profile, build_env, check_build_sources,
+from native_darwin import (GO_LIST_FILE_FIELDS, Profile, build_env, check_build_sources, isolated_object_env,
                            read_only_source_identity as source_identity, selected_sources, tree_paths)
 
 METHOD = "rebuild-from-candidate/v1"
@@ -104,7 +104,10 @@ def snapshot(source):
     file was restored is clean to the snapshot but not to candidate rule 1."""
     try:
         identity = source_identity(source)
-        status = run(["git", "status", "--porcelain"], cwd=source)
+        with tempfile.TemporaryDirectory() as directory:
+            env = isolated_object_env(source, Path(directory) / "objects")
+            env["GIT_OPTIONAL_LOCKS"] = "0"
+            status = run(["git", "status", "--porcelain"], cwd=source, env=env)
     except (OSError, subprocess.CalledProcessError) as error:
         raise ValueError(f"cannot snapshot the source checkout {source}: {error}") from error
     if status.strip():

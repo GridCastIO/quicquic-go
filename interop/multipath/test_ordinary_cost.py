@@ -3154,6 +3154,23 @@ class LinuxArm64ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "available"):
             driver.validate_linux_placement("0-2", "4,6", None, sparse)
 
+        # C-005: large sparse available sets (4,096 even CPUs) still emit concise <256-char errors
+        # across parse_cpu_list, role validation, counter range, and unavailable singleton checks.
+        large_sparse = tuple(range(0, 8192, 2))
+        with self.assertRaisesRegex(ValueError, "available") as raised:
+            driver.parse_cpu_list("0-150000", available=large_sparse)
+        self.assertLess(len(str(raised.exception)), 256)
+        self.assertIn("0-150000", str(raised.exception))
+        for label, server, client, counters in (
+            ("role-range", "0-150000", "4,6", None),
+            ("counter-range", "0,2", "4,6", range(0, 150000)),
+            ("unavailable-singleton", "0,2", "4,6", "0,2,4,6,1"),
+        ):
+            with self.subTest(large_sparse_case=label):
+                with self.assertRaisesRegex(ValueError, "available") as raised:
+                    driver.validate_linux_placement(server, client, counters, large_sparse)
+                self.assertLess(len(str(raised.exception)), 256)
+
     def test_softirqd_ns_tolerates_non_utf8_proc_stat_entries(self):
         with tempfile.TemporaryDirectory() as temporary:
             proc = Path(temporary)
@@ -3231,6 +3248,20 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 driver.linux_source_identity(worktree, head)
             self.assertEqual(object_files(worktree), wt_baseline)
             self.assertEqual(object_files(repo), wt_baseline)
+
+            # C-001: treeless partial clone refusal must not trigger promisor fetches into real .git/objects.
+            bare = root / "upstream.git"
+            subprocess.run(["git", "clone", "--bare", "-q", str(repo), str(bare)], check=True)
+            subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True)
+            treeless = root / "treeless-clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=tree:0", "--no-checkout", f"file://{bare}", str(treeless)],
+                check=True,
+            )
+            treeless_baseline = object_files(treeless)
+            with self.assertRaisesRegex(ValueError, "not clean"):
+                driver.linux_source_identity(treeless, head)
+            self.assertEqual(object_files(treeless), treeless_baseline)
 
 
 if __name__ == "__main__":

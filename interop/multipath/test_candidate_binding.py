@@ -324,6 +324,30 @@ class BindTests(unittest.TestCase):
         self.assertEqual(object_files(worktree), wt_baseline)
         self.assertEqual(object_files(self.repo.root), wt_baseline)
 
+    def test_partial_clone_snapshot_triggers_no_object_store_writes(self):
+        def object_files(repo_path):
+            raw = subprocess.run(["git", "rev-parse", "--git-path", "objects"], cwd=repo_path, check=True,
+                                 capture_output=True, text=True).stdout.strip()
+            obj_dir = Path(raw)
+            if not obj_dir.is_absolute():
+                obj_dir = Path(repo_path) / obj_dir
+            obj_dir = obj_dir.resolve()
+            return sorted(str(p.relative_to(obj_dir)) for p in obj_dir.rglob("*") if p.is_file())
+
+        # Create a bare upstream with uploadpack.allowFilter so --filter=tree:0 produces a real partial clone.
+        bare = self.repo.root.parent / "upstream.git"
+        subprocess.run(["git", "clone", "--bare", "-q", str(self.repo.root), str(bare)], check=True)
+        subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowFilter", "true"], check=True)
+        clone = self.repo.root.parent / "treeless-clone"
+        subprocess.run(
+            ["git", "clone", "-q", "--filter=tree:0", "--no-checkout", f"file://{bare}", str(clone)],
+            check=True,
+        )
+        baseline = object_files(clone)
+        snap = binding.snapshot(clone)
+        self.assertFalse(snap["clean"])
+        self.assertEqual(object_files(clone), baseline)
+
 
 class CheckBindingTests(unittest.TestCase):
     """MP-MAC #1576: one validator of the binding record, shared by every reader."""
