@@ -142,3 +142,29 @@ func TestPacketDuplicateDetection(t *testing.T) {
 	require.NoError(t, handler.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, sendTime, true))
 	require.True(t, handler.IsPotentiallyDuplicate(4, protocol.Encryption1RTT))
 }
+
+func TestPacketDuplicateDetectionAfterEvictionIsPathLocal(t *testing.T) {
+	handler := NewReceivedPacketHandler(utils.DefaultLogger)
+	const pathID protocol.PathID = 1
+	require.NoError(t, handler.AddPath(pathID))
+	now := monotime.Now()
+
+	// Fill the ordinary application packet number space while the added path is empty.
+	for i := range protocol.MaxNumAckRanges + 1 {
+		pn := protocol.PacketNumber(2 * i)
+		require.NoError(t, handler.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	}
+	require.True(t, handler.IsPotentiallyDuplicate(0, protocol.Encryption1RTT))
+	require.False(t, handler.IsPotentiallyDuplicateOnPath(pathID, 0))
+	require.NoError(t, handler.ReceivedPacketOnPath(pathID, 0, protocol.ECNNon, now, true))
+
+	// Use numbers beyond those seen on the ordinary path for the reverse check.
+	const firstOnAddedPath = protocol.PacketNumber(2 * (protocol.MaxNumAckRanges + 1))
+	for i := range protocol.MaxNumAckRanges + 1 {
+		pn := firstOnAddedPath + protocol.PacketNumber(2*i)
+		require.NoError(t, handler.ReceivedPacketOnPath(pathID, pn, protocol.ECNNon, now, true))
+	}
+	require.True(t, handler.IsPotentiallyDuplicateOnPath(pathID, firstOnAddedPath))
+	require.False(t, handler.IsPotentiallyDuplicate(firstOnAddedPath, protocol.Encryption1RTT))
+	require.NoError(t, handler.ReceivedPacket(firstOnAddedPath, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+}
