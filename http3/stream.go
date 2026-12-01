@@ -67,7 +67,7 @@ type Stream struct {
 
 type deferredEOFReader interface {
 	beginFramedRead()
-	endFramedRead()
+	endFramedRead(error)
 	readDeferringEOF([]byte) (int, error)
 	finishReceive(error)
 }
@@ -128,12 +128,12 @@ func (s *Stream) closeFrameError() {
 	}
 }
 
-func (s *Stream) Read(b []byte) (int, error) {
+func (s *Stream) Read(b []byte) (_ int, retErr error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
 	if r, ok := s.datagramStream.(deferredEOFReader); ok {
 		r.beginFramedRead()
-		defer r.endFramedRead()
+		defer func() { r.endFramedRead(retErr) }()
 	}
 	if s.bytesRemainingInFrame == 0 {
 	parseLoop:
@@ -515,7 +515,7 @@ func (s *RequestStream) sendRequestTrailer(req *http.Request) error {
 // It must be called after sending the request using [RequestStream.SendRequestHeader].
 // It is invalid to call it more than once.
 // It doesn't set [http.Response.Request] or [http.Response.TLS].
-func (s *RequestStream) ReadResponse() (*http.Response, error) {
+func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 	work := s.str.conn.startQlogWork(s.str.qlogger, s.str.qlogParent)
 	defer work.done()
 	if !s.sentRequest {
@@ -523,7 +523,7 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	}
 	if r, ok := s.str.datagramStream.(deferredEOFReader); ok {
 		r.beginFramedRead()
-		defer r.endFramedRead()
+		defer func() { r.endFramedRead(retErr) }()
 	}
 	frame, err := s.str.frameParser.ParseNext(work.recorder)
 	if err != nil {

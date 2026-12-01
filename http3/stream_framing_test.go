@@ -2,6 +2,7 @@ package http3
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -663,6 +664,7 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 		cancelOnEOF       bool
 		wantBody          string
 		wantErr           error
+		wantErrContains   string
 		wantPeerCloseCode ErrCode
 	}{
 		{
@@ -684,6 +686,12 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 			name:              "complete final frame closes with H3_NO_ERROR",
 			wire:              getDataFrame([]byte("abc")),
 			wantBody:          "abc",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+		{
+			name:              "oversized trailer header with FIN releases shutdown drain",
+			wire:              (&headersFrame{Length: http.DefaultMaxHeaderBytes + 1}).Append(nil),
+			wantErrContains:   "HEADERS frame too large",
 			wantPeerCloseCode: ErrCodeNoError,
 		},
 	} {
@@ -802,15 +810,18 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 
 			got, err := io.ReadAll(hijacked)
 			require.Equal(t, tc.wantBody, string(got))
-			if tc.wantErr != nil {
+			switch {
+			case tc.wantErr != nil:
 				require.ErrorIs(t, err, tc.wantErr)
-			} else {
+			case tc.wantErrContains != "":
+				require.ErrorContains(t, err, tc.wantErrContains)
+			default:
 				require.NoError(t, err)
 			}
 
 			select {
 			case decision := <-drainDecision:
-				if tc.wantErr != nil {
+				if tc.wantPeerCloseCode == ErrCodeFrameError {
 					// Even if context.AfterFunc has not yet propagated conn.Context()
 					// cancellation into waitCtx, closeFrameError must already have closed
 					// serverConn with H3_FRAME_ERROR before drain was released.
@@ -934,13 +945,15 @@ func TestStreamTruncatedFrameClosesConnEvenWhenParentConnContextCanceled(t *test
 }
 
 func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
+	parserErr := errors.New("http3: parser failed")
 	for _, tc := range []struct {
 		name        string
-		commitVia   string // "finishReceive", "endFramedRead", "lateCancelRead", "replayAfterFinishReceive"
+		commitVia   string // "finishReceive", "endFramedRead", "endFramedReadErr", "lateCancelRead", "replayAfterFinishReceive"
 		wantRecvErr error
 	}{
 		{name: "active framed read defers CancelRead until finishReceive", commitVia: "finishReceive", wantRecvErr: io.ErrUnexpectedEOF},
 		{name: "active framed read commits deferred CancelRead on endFramedRead", commitVia: "endFramedRead", wantRecvErr: io.EOF},
+		{name: "active framed read settles pending EOF on terminal parser error", commitVia: "endFramedReadErr", wantRecvErr: parserErr},
 		{name: "late CancelRead after framed read commits pending EOF", commitVia: "lateCancelRead", wantRecvErr: io.EOF},
 		{name: "takeover callback replay between finishReceive and endFramedRead commits clean EOF", commitVia: "replayAfterFinishReceive", wantRecvErr: io.EOF},
 	} {
@@ -974,13 +987,15 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 				require.Nil(t, clearer.cleared, "concurrent CancelRead must not release tracking before classification")
 				sts.finishReceive(io.ErrUnexpectedEOF)
-				sts.endFramedRead()
+				sts.endFramedRead(io.ErrUnexpectedEOF)
 			case "endFramedRead":
 				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 				require.Nil(t, clearer.cleared, "concurrent CancelRead must wait for endFramedRead")
-				sts.endFramedRead()
+				sts.endFramedRead(nil)
+			case "endFramedReadErr":
+				sts.endFramedRead(parserErr)
 			case "lateCancelRead":
-				sts.endFramedRead()
+				sts.endFramedRead(nil)
 				require.Nil(t, clearer.cleared)
 				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			case "replayAfterFinishReceive":
@@ -997,7 +1012,7 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 				sts.rawReceiveObserved = false
 				sts.mx.Unlock()
 				sts.observeRawReceiveDone(func(error) {})
-				sts.endFramedRead()
+				sts.endFramedRead(io.EOF)
 			}
 
 			id := client.StreamID()

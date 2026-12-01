@@ -156,20 +156,30 @@ func (s *stateTrackingStream) beginFramedRead() {
 	s.mx.Unlock()
 }
 
-func (s *stateTrackingStream) endFramedRead() {
+func (s *stateTrackingStream) endFramedRead(readErr error) {
 	s.mx.Lock()
 	s.framedReads--
-	commitEOF := s.framedReads == 0 && s.rawEOFArrived && s.cancelWhileFramed
-	if commitEOF {
-		s.rawEOFArrived = false
-		s.classifiedEOF = io.EOF
-	}
+	var commitErr error
 	if s.framedReads == 0 {
+		if s.rawEOFArrived {
+			switch {
+			case readErr != nil && !errors.Is(readErr, os.ErrDeadlineExceeded):
+				commitErr = readErr
+			case s.cancelWhileFramed:
+				commitErr = io.EOF
+			}
+			if commitErr != nil {
+				s.rawEOFArrived = false
+				if s.classifiedEOF == nil {
+					s.classifiedEOF = commitErr
+				}
+			}
+		}
 		s.cancelWhileFramed = false
 	}
 	s.mx.Unlock()
-	if commitEOF {
-		s.closeReceive(io.EOF)
+	if commitErr != nil {
+		s.closeReceive(commitErr)
 	}
 }
 
