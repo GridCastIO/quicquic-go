@@ -143,6 +143,12 @@ func (s *Stream) Read(b []byte) (int, error) {
 		n, err = s.datagramStream.Read(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
+	if err == io.EOF && s.bytesRemainingInFrame > 0 {
+		if s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() == nil {
+			s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "truncated DATA frame")
+		}
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, maybeReplaceError(err)
 }
 
@@ -335,14 +341,6 @@ func (s *RequestStream) Close() error {
 // See [quic.Stream.CancelRead] for more details.
 func (s *RequestStream) CancelRead(errorCode quic.StreamErrorCode) {
 	s.str.CancelRead(errorCode)
-}
-
-// finishReceiveTracking releases connection-level receive stream tracking
-// (including qlog obligations) without canceling the underlying QUIC receive half.
-func (s *RequestStream) finishReceiveTracking(err error) {
-	if ts, ok := s.str.datagramStream.(*stateTrackingStream); ok {
-		ts.closeReceive(err)
-	}
 }
 
 // CancelWrite aborts sending on this stream.

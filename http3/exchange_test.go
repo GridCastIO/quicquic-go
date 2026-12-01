@@ -605,8 +605,8 @@ func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
 
 		// Before resuming body reads, tracking, qlog shutdown, upload termination,
 		// and pooled usage release must all be complete.
-		require.False(t, rawConn.hasActiveStreams())
 		waitQlogBoundary(t, rec.closed)
+		require.False(t, rawConn.hasActiveStreams())
 		require.EqualValues(t, 1, body.closes.Load())
 		require.Zero(t, entry.useCount.Load())
 
@@ -652,8 +652,8 @@ func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
 		receiveExchange(t, rsp.Body.(*exchangeBody).lifetime.stopped)
 
 		// Tracking and qlog must finish even before rsp.Body.Close() is called.
-		require.False(t, rawConn.hasActiveStreams())
 		waitQlogBoundary(t, rec.closed)
+		require.False(t, rawConn.hasActiveStreams())
 		require.EqualValues(t, 1, body.closes.Load())
 		require.Zero(t, entry.useCount.Load())
 
@@ -666,4 +666,173 @@ func TestExchangeRemoteCloseDrainsCompleteResponse(t *testing.T) {
 		require.Zero(t, rec.overlap)
 		require.Zero(t, rec.late)
 	})
+}
+
+func TestStreamShortDataFrameOnRemoteCloseAndLiveConn(t *testing.T) {
+	t.Run("short DATA frame after remote H3_NO_ERROR returns ErrUnexpectedEOF and preserves cause", func(t *testing.T) {
+		tr, client, server := exchangeTransport(t)
+		payload := []byte("abc")
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 8}).Append(nil)...)
+		respWire = append(respWire, payload...)
+
+		rsp, str := exchangeResponse(t, tr, server, httptest.NewRequest(http.MethodGet, "https://example.com", nil), respWire)
+		defer rsp.Body.Close()
+		require.Equal(t, int64(-1), rsp.ContentLength)
+		require.NoError(t, str.Close())
+
+		// Synchronize on receipt of QUIC FIN without consuming buffered DATA bytes.
+		qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.QUICStream()
+		n, err := qstr.Peek(make([]byte, 32))
+		require.ErrorIs(t, err, io.EOF)
+		require.Greater(t, n, len(payload))
+
+		require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+		receiveExchange(t, client.Context().Done())
+
+		got, err := io.ReadAll(rsp.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, payload, got)
+
+		// Subsequent read stays ErrUnexpectedEOF rather than degrading to EOF.
+		more, err := rsp.Body.Read(make([]byte, 4))
+		require.Zero(t, more)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError),
+			Remote:    true,
+		})
+	})
+
+	t.Run("exact DATA frame after remote H3_NO_ERROR completes cleanly and preserves cause", func(t *testing.T) {
+		tr, client, server := exchangeTransport(t)
+		payload := []byte("abc")
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
+		respWire = append(respWire, payload...)
+
+		rsp, str := exchangeResponse(t, tr, server, httptest.NewRequest(http.MethodGet, "https://example.com", nil), respWire)
+		defer rsp.Body.Close()
+		require.Equal(t, int64(-1), rsp.ContentLength)
+		require.NoError(t, str.Close())
+
+		qstr := rsp.Body.(*exchangeBody).lifetime.stream.str.QUICStream()
+		n, err := qstr.Peek(make([]byte, 32))
+		require.ErrorIs(t, err, io.EOF)
+		require.Greater(t, n, len(payload))
+
+		require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+		receiveExchange(t, client.Context().Done())
+
+		got, err := io.ReadAll(rsp.Body)
+		require.NoError(t, err)
+		require.Equal(t, payload, got)
+
+		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError),
+			Remote:    true,
+		})
+	})
+
+	t.Run("short DATA frame on live connection returns ErrUnexpectedEOF and closes with H3_FRAME_ERROR", func(t *testing.T) {
+		tr, client, server := exchangeTransport(t)
+		payload := []byte("abc")
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 8}).Append(nil)...)
+		respWire = append(respWire, payload...)
+
+		rsp, str := exchangeResponse(t, tr, server, httptest.NewRequest(http.MethodGet, "https://example.com", nil), respWire)
+		defer rsp.Body.Close()
+		require.Equal(t, int64(-1), rsp.ContentLength)
+		require.NoError(t, str.Close())
+
+		got, err := io.ReadAll(rsp.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, payload, got)
+
+		receiveExchange(t, client.Context().Done())
+		receiveExchange(t, server.Context().Done())
+		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			Remote:    false,
+		})
+		require.ErrorIs(t, context.Cause(server.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			Remote:    true,
+		})
+	})
+}
+
+func TestClientConnOpenRequestStreamRemoteCloseRetiresTrackingAndDrains(t *testing.T) {
+	for _, readHeadersBeforeClose := range []bool{true, false} {
+		name := "headers before close"
+		if !readHeadersBeforeClose {
+			name = "headers after close"
+		}
+		t.Run(name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			rec := &streamLifetimeRecorder{closed: make(chan struct{})}
+			client.QlogTrace().(*qlogTrace).recorder = rec
+			tr := &Transport{}
+			t.Cleanup(func() { tr.Close() })
+			cc := tr.NewClientConn(client)
+
+			reqStr, err := cc.OpenRequestStream(t.Context())
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+			require.NoError(t, reqStr.Close())
+
+			serverStr, err := server.AcceptStream(t.Context())
+			require.NoError(t, err)
+			payload := []byte("direct stream buffered response")
+			respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: uint64(len(payload))}).Append(nil)...)
+			respWire = append(respWire, payload...)
+			_, err = serverStr.Write(respWire)
+			require.NoError(t, err)
+			require.NoError(t, serverStr.Close())
+
+			var rsp *http.Response
+			if readHeadersBeforeClose {
+				rsp, err = reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+			}
+
+			// Synchronize on receipt of QUIC FIN without consuming buffered bytes.
+			qstr := reqStr.str.QUICStream()
+			n, err := qstr.Peek(make([]byte, len(respWire)+16))
+			require.ErrorIs(t, err, io.EOF)
+			require.Positive(t, n)
+
+			require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), ""))
+			receiveExchange(t, client.Context().Done())
+
+			// Before reading or closing the body, stream map and qlog recorder must be retired.
+			waitQlogBoundary(t, rec.closed)
+			require.False(t, cc.rawConn.hasActiveStreams())
+
+			if !readHeadersBeforeClose {
+				rsp, err = reqStr.ReadResponse()
+				require.NoError(t, err)
+				defer rsp.Body.Close()
+			}
+
+			got, err := io.ReadAll(rsp.Body)
+			require.NoError(t, err)
+			require.Equal(t, payload, got)
+
+			// Sticky EOF after draining.
+			more, err := rsp.Body.Read(make([]byte, 4))
+			require.Zero(t, more)
+			require.ErrorIs(t, err, io.EOF)
+
+			require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError),
+				Remote:    true,
+			})
+
+			rec.mx.Lock()
+			defer rec.mx.Unlock()
+			require.Zero(t, rec.overlap)
+			require.Zero(t, rec.late)
+		})
+	}
 }
