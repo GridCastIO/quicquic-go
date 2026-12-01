@@ -759,6 +759,60 @@ func TestStreamShortDataFrameOnRemoteCloseAndLiveConn(t *testing.T) {
 			Remote:    true,
 		})
 	})
+
+	t.Run("short DATA frame on last request after GOAWAY closes with H3_FRAME_ERROR", func(t *testing.T) {
+		client, server := newConnPair(t)
+		tr := &Transport{}
+		t.Cleanup(func() { tr.Close() })
+		cc := tr.NewClientConn(client)
+
+		ctrlStr, err := server.OpenUniStream()
+		require.NoError(t, err)
+		b := quicvarint.Append(nil, streamTypeControlStream)
+		b = (&settingsFrame{}).Append(b)
+		_, err = ctrlStr.Write(b)
+		require.NoError(t, err)
+		receiveExchange(t, cc.ReceivedSettings())
+
+		reqStr, err := cc.OpenRequestStream(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		require.NoError(t, reqStr.Close())
+
+		serverStr, err := server.AcceptStream(t.Context())
+		require.NoError(t, err)
+
+		// Send GOAWAY while this is the only active request on the connection.
+		_, err = ctrlStr.Write((&goAwayFrame{StreamID: reqStr.StreamID() + 4}).Append(nil))
+		require.NoError(t, err)
+		receiveExchange(t, cc.goAwayCtx.Done())
+
+		payload := []byte("abc")
+		respWire := append(encodeResponse(t, http.StatusOK), (&dataFrame{Length: 8}).Append(nil)...)
+		respWire = append(respWire, payload...)
+		_, err = serverStr.Write(respWire)
+		require.NoError(t, err)
+		require.NoError(t, serverStr.Close())
+
+		rsp, err := reqStr.ReadResponse()
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+
+		got, err := io.ReadAll(rsp.Body)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, payload, got)
+
+		receiveExchange(t, client.Context().Done())
+		receiveExchange(t, server.Context().Done())
+		require.ErrorIs(t, context.Cause(client.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			Remote:    false,
+		})
+		require.ErrorIs(t, context.Cause(server.Context()), &quic.ApplicationError{
+			ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
+			Remote:    true,
+		})
+	})
 }
 
 func TestClientConnOpenRequestStreamRemoteCloseRetiresTrackingAndDrains(t *testing.T) {

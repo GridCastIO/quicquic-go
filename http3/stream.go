@@ -135,19 +135,32 @@ func (s *Stream) Read(b []byte) (int, error) {
 		}
 	}
 
-	var n int
-	var err error
+	p := b
 	if s.bytesRemainingInFrame < uint64(len(b)) {
-		n, err = s.datagramStream.Read(b[:s.bytesRemainingInFrame])
+		p = b[:s.bytesRemainingInFrame]
+	}
+	var (
+		n   int
+		err error
+	)
+	ts, tracked := s.datagramStream.(*stateTrackingStream)
+	if tracked {
+		n, err = ts.Stream.Read(p)
 	} else {
-		n, err = s.datagramStream.Read(b)
+		n, err = s.datagramStream.Read(p)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
 	if err == io.EOF && s.bytesRemainingInFrame > 0 {
 		if s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() == nil {
 			s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "truncated DATA frame")
 		}
+		if tracked {
+			ts.observeReadError(io.ErrUnexpectedEOF)
+		}
 		return n, io.ErrUnexpectedEOF
+	}
+	if tracked {
+		ts.observeReadError(err)
 	}
 	return n, maybeReplaceError(err)
 }

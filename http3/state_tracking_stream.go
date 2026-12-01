@@ -128,6 +128,11 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
 	n, err := s.Stream.Read(b)
+	s.observeReadError(err)
+	return n, err
+}
+
+func (s *stateTrackingStream) observeReadError(err error) {
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 		s.mx.Lock()
 		observed := s.rawReceiveObserved
@@ -136,7 +141,6 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
 			s.closeReceive(err)
 		}
 	}
-	return n, err
 }
 
 func (s *stateTrackingStream) SendDatagram(b []byte) error {
