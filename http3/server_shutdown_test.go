@@ -2086,7 +2086,11 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 				if call == 1 {
 					close(acceptPaused)
 					<-releaseAccept
-					<-ctx.Done()
+					select {
+					case <-ctx.Done():
+					case <-conn.Context().Done():
+						return nil, context.Cause(conn.Context())
+					}
 					// Exercise the real incomingStreamsMap.AcceptStream with an already-canceled
 					// context while the client's request stream is queued.
 					str, err := conn.AcceptStream(ctx)
@@ -2192,7 +2196,11 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 					// cancels closeCtx, then call AcceptStream with that canceled context.
 					close(acceptPaused)
 					<-releaseAccept
-					<-ctx.Done()
+					select {
+					case <-ctx.Done():
+					case <-conn.Context().Done():
+						return nil, context.Cause(conn.Context())
+					}
 					str, err := conn.AcceptStream(ctx)
 					acceptErrCh <- err
 					if err == nil {

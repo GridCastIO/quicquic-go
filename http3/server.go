@@ -992,8 +992,8 @@ func (s *Server) Close() error {
 }
 
 // Shutdown gracefully shuts down the server without interrupting any active connections.
-// The server sends a GOAWAY frame on each serving admitted connection that has an
-// established control stream, then waits for admitted connections to finish. By default,
+// The server attempts to send a GOAWAY frame on each serving admitted connection that has
+// an established control stream, then waits for admitted connections to finish. By default,
 // it waits for peers to close their connections (or for [Server.IdleTimeout] to fire); set
 // [Server.CloseDrainedConnectionsOnShutdown] to close drained admitted connections
 // with H3_NO_ERROR once GOAWAY and all accepted responses are transport-acknowledged.
