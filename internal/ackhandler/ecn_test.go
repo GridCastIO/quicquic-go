@@ -15,7 +15,7 @@ import (
 func getAckedPackets(pns ...protocol.PacketNumber) []packetWithPacketNumber {
 	var packets []packetWithPacketNumber
 	for _, p := range pns {
-		packets = append(packets, packetWithPacketNumber{PacketNumber: p})
+		packets = append(packets, packetWithPacketNumber{PacketNumber: p, packet: &packet{}})
 	}
 	return packets
 }

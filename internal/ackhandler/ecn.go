@@ -201,7 +201,12 @@ func (e *ecnTracker) LostPacket(pn protocol.PacketNumber) {
 func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) (congested bool) {
 	// Count ECT0 and ECT1 marks that we used when sending the packets that are now being acknowledged.
 	var ackedECT0, ackedECT1 int64
+	var testing bool
 	for _, p := range packets {
+		// Path probes are sent without ECN, even inside the testing or capable packet-number range.
+		if p.isPathProbePacket {
+			continue
+		}
 		//nolint:exhaustive // We only ever send ECT(0) and ECT(1).
 		switch e.ecnMarking(p.PacketNumber) {
 		case protocol.ECT0:
@@ -209,10 +214,6 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 		case protocol.ECT1:
 			ackedECT1++
 		}
-	}
-
-	var testing bool
-	for _, p := range packets {
 		testing = testing || e.isTestingPacket(p.PacketNumber)
 	}
 	return e.handleCounts(ackedECT0, ackedECT1, testing, ect0, ect1, ecnce)
