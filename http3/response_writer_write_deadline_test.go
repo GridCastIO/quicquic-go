@@ -1,0 +1,465 @@
+package http3
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+)
+
+func TestResponseWriterWriteDeadlineResetsIncompleteDataFrame(t *testing.T) {
+	smallBody := []byte("body")
+	buffered := []byte("pre")
+	largeBody := bytes.Repeat([]byte("b"), maxSmallResponseSize)
+	// For 3 + 4096 = 4099 bytes, DATA frame header is 3 bytes (1-byte type 0x0 + 2-byte length 4099).
+	const largeHeaderLen = 3
+
+	for _, tc := range []struct {
+		name                  string
+		buffered              []byte
+		payload               []byte
+		useFlush              bool
+		acceptedBytes         int
+		wantPayloadCount      int
+		writeCalls            int
+		deadlineWithFullWrite bool
+	}{
+		{
+			name:             "partial header without buffered data",
+			payload:          smallBody,
+			acceptedBytes:    1,
+			wantPayloadCount: 0,
+			writeCalls:       1,
+		},
+		{
+			name:             "complete header before payload deadline",
+			payload:          smallBody,
+			acceptedBytes:    2,
+			wantPayloadCount: 0,
+			writeCalls:       2,
+		},
+		{
+			name:                  "complete header with deadline",
+			payload:               smallBody,
+			acceptedBytes:         2,
+			wantPayloadCount:      0,
+			writeCalls:            1,
+			deadlineWithFullWrite: true,
+		},
+		{
+			name:             "partial payload without buffered data",
+			payload:          smallBody,
+			acceptedBytes:    3,
+			wantPayloadCount: 1,
+			writeCalls:       2,
+		},
+		{
+			name:             "partial header with buffered data",
+			buffered:         buffered,
+			payload:          largeBody,
+			acceptedBytes:    1,
+			wantPayloadCount: 0,
+			writeCalls:       1,
+		},
+		{
+			name:             "partial buffered data",
+			buffered:         buffered,
+			payload:          largeBody,
+			acceptedBytes:    largeHeaderLen + 1,
+			wantPayloadCount: 0,
+			writeCalls:       2,
+		},
+		{
+			name:                  "complete buffered data with deadline while payload pending",
+			buffered:              buffered,
+			payload:               largeBody,
+			acceptedBytes:         largeHeaderLen + len(buffered),
+			wantPayloadCount:      0,
+			writeCalls:            2,
+			deadlineWithFullWrite: true,
+		},
+		{
+			name:             "partial payload after buffered data",
+			buffered:         buffered,
+			payload:          largeBody,
+			acceptedBytes:    largeHeaderLen + len(buffered) + 7,
+			wantPayloadCount: 7,
+			writeCalls:       3,
+		},
+		{
+			name:             "flush partial buffered data",
+			buffered:         buffered,
+			useFlush:         true,
+			acceptedBytes:    4, // 2-byte header + 2 bytes of buffered prefix
+			wantPayloadCount: 0,
+			writeCalls:       2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+
+			// Accept the initial HEADERS frame completely.
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+				return len(p), nil
+			})
+
+			remaining := tc.acceptedBytes
+			reset := &quic.StreamError{ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled)}
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+				n := min(len(p), remaining)
+				remaining -= n
+				if n < len(p) || (tc.deadlineWithFullWrite && remaining == 0) {
+					return n, os.ErrDeadlineExceeded
+				}
+				return n, nil
+			}).Times(tc.writeCalls)
+
+			resetSent := false
+			raw.EXPECT().CancelWrite(reset.ErrorCode).Do(func(quic.StreamErrorCode) {
+				resetSent = true
+			})
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-After")
+			rw.Header().Set("X-After", "ignored")
+			if len(tc.buffered) > 0 {
+				n, err := rw.Write(tc.buffered)
+				require.NoError(t, err)
+				require.Equal(t, len(tc.buffered), n)
+			} else {
+				// Write response headers first so the tested small Write emits a DATA frame directly.
+				rw.WriteHeader(http.StatusOK)
+				require.NoError(t, rw.FlushError())
+			}
+
+			var n int
+			var err error
+			if tc.useFlush {
+				err = rw.FlushError()
+			} else {
+				n, err = rw.Write(tc.payload)
+			}
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equal(t, tc.wantPayloadCount, n)
+			require.True(t, resetSent, "incomplete DATA deadline must cancel send direction before returning")
+
+			// Handler finalization must preserve the reset and must not emit trailers or Close.
+			rw.finishResponse()
+			require.Error(t, str.Close())
+
+			// A subsequent write observes the stream cancellation error.
+			raw.EXPECT().Write(gomock.Any()).Return(0, reset)
+			n, err = rw.Write([]byte("retry"))
+			require.Zero(t, n)
+			require.ErrorIs(t, err, &Error{ErrorCode: ErrCodeRequestCanceled})
+		})
+	}
+}
+
+func TestResponseWriterWriteDeadlineKeepsFrameBoundary(t *testing.T) {
+	t.Run("before first DATA byte with Content-Length permits retry", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+
+		payload := bytes.Repeat([]byte("a"), maxSmallResponseSize)
+		// 1. HEADERS write succeeds.
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)
+		// 2. First DATA header write times out before accepting any byte.
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Content-Length", "4099")
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+
+		n, err = rw.Write(payload)
+		require.Zero(t, n)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+		// Clear deadline and retry: buffered prefix and Content-Length accounting must remain intact.
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write).Times(3) // DATA header, "pre", payload
+		n, err = rw.Write(payload)
+		require.NoError(t, err)
+		require.Equal(t, len(payload), n)
+
+		raw.EXPECT().Close().Return(nil)
+		rw.finishResponse()
+		require.NoError(t, str.Close())
+
+		// Verify wire has HEADERS followed by one complete DATA frame with "pre" + payload.
+		fp := &frameParser{r: &wire}
+		f, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		hf, ok := f.(*headersFrame)
+		require.True(t, ok)
+		_, err = io.CopyN(io.Discard, &wire, int64(hf.Length))
+		require.NoError(t, err)
+
+		f, err = fp.ParseNext(nil)
+		require.NoError(t, err)
+		df, ok := f.(*dataFrame)
+		require.True(t, ok)
+		require.Equal(t, uint64(3+len(payload)), df.Length)
+		got := make([]byte, df.Length)
+		_, err = io.ReadFull(&wire, got)
+		require.NoError(t, err)
+		require.Equal(t, append([]byte("pre"), payload...), got)
+	})
+
+	t.Run("before first DATA byte on FlushError permits retry", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)           // HEADERS
+		raw.EXPECT().Write([]byte{0, 3}).Return(0, os.ErrDeadlineExceeded) // DATA header byte 0
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+
+		err = rw.FlushError()
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+		raw.EXPECT().Write([]byte{0, 3}).DoAndReturn(wire.Write)
+		raw.EXPECT().Write([]byte("pre")).DoAndReturn(wire.Write)
+		require.NoError(t, rw.FlushError())
+
+		raw.EXPECT().Close().Return(nil)
+		rw.finishResponse()
+		require.NoError(t, str.Close())
+	})
+
+	t.Run("deadline accompanying fully accepted Write leaves frame complete", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+
+		payload := bytes.Repeat([]byte("b"), maxSmallResponseSize)
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // DATA header ("pre"+payload)
+		raw.EXPECT().Write([]byte("pre")).DoAndReturn(wire.Write)
+		raw.EXPECT().Write(payload).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+
+		n, err = rw.Write(payload)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, len(payload), n)
+
+		// Clear deadline and write another frame; buffered "pre" must not be duplicated.
+		raw.EXPECT().Write([]byte{0, 1}).DoAndReturn(wire.Write)
+		raw.EXPECT().Write([]byte("!")).DoAndReturn(wire.Write)
+		n, err = rw.Write([]byte("!"))
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+
+		raw.EXPECT().Close().Return(nil)
+		rw.finishResponse()
+		require.NoError(t, str.Close())
+
+		fp := &frameParser{r: &wire}
+		f, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		_, err = io.CopyN(io.Discard, &wire, int64(f.(*headersFrame).Length))
+		require.NoError(t, err)
+
+		var got []byte
+		for {
+			f, err := fp.ParseNext(nil)
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			chunk := make([]byte, f.(*dataFrame).Length)
+			_, err = io.ReadFull(&wire, chunk)
+			require.NoError(t, err)
+			got = append(got, chunk...)
+		}
+		want := append(append([]byte("pre"), payload...), '!')
+		require.Equal(t, want, got)
+	})
+
+	t.Run("deadline accompanying fully accepted FlushError leaves frame complete", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write([]byte{0, 3}).DoAndReturn(wire.Write) // DATA header
+		raw.EXPECT().Write([]byte("pre")).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+
+		err = rw.FlushError()
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+		// Next write must not duplicate "pre".
+		raw.EXPECT().Write([]byte{0, 1}).DoAndReturn(wire.Write)
+		raw.EXPECT().Write([]byte("!")).DoAndReturn(wire.Write)
+		n, err = rw.Write([]byte("!"))
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+
+		raw.EXPECT().Close().Return(nil)
+		rw.finishResponse()
+		require.NoError(t, str.Close())
+
+		fp := &frameParser{r: &wire}
+		f, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		_, err = io.CopyN(io.Discard, &wire, int64(f.(*headersFrame).Length))
+		require.NoError(t, err)
+
+		var got []byte
+		for {
+			f, err := fp.ParseNext(nil)
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			chunk := make([]byte, f.(*dataFrame).Length)
+			_, err = io.ReadFull(&wire, chunk)
+			require.NoError(t, err)
+			got = append(got, chunk...)
+		}
+		require.Equal(t, "pre!", string(got))
+	})
+}
+
+func TestResponseWriterWriteDeadlineRealStreamPreservesResetAndReceive(t *testing.T) {
+	client, server := newConnPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+
+	// Send request headers, leaving request body open until after handler hits write deadline.
+	reqStr, err := client.OpenStream()
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "https://example.com", nil)
+	_, err = reqStr.Write(encodeRequest(t, req))
+	require.NoError(t, err)
+
+	writeTimedOut := make(chan struct{})
+	handlerResult := make(chan struct {
+		writeN   int
+		writeErr error
+		reqBody  string
+		bodyErr  error
+	}, 1)
+
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			w.WriteHeader(http.StatusOK)
+			require.NoError(t, rc.Flush())
+
+			// Write a payload larger than the client's unread stream window so the DATA
+			// header and partial payload are accepted before the write deadline fires.
+			require.NoError(t, rc.SetWriteDeadline(time.Now().Add(scaleDuration(20*time.Millisecond))))
+			n, writeErr := w.Write(bytes.Repeat([]byte("a"), 2<<20))
+			close(writeTimedOut)
+
+			// Receive direction must stay open after send-side reset.
+			body, bodyErr := io.ReadAll(r.Body)
+			handlerResult <- struct {
+				writeN   int
+				writeErr error
+				reqBody  string
+				bodyErr  error
+			}{writeN: n, writeErr: writeErr, reqBody: string(body), bodyErr: bodyErr}
+		}),
+	}
+	hconn, err := s.NewRawServerConn(server)
+	require.NoError(t, err)
+	incoming, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		hconn.HandleRequestStream(incoming)
+	}()
+
+	// Wait until the handler's response write has timed out and reset the send direction,
+	// without reading from reqStr yet so QUIC flow control stalls mid-DATA frame.
+	select {
+	case <-writeTimedOut:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for handler write deadline")
+	}
+
+	// Send request body in the reverse direction after the server's send reset.
+	_, err = reqStr.Write(getDataFrame([]byte("reverse")))
+	require.NoError(t, err)
+	require.NoError(t, reqStr.Close())
+
+	select {
+	case res := <-handlerResult:
+		require.ErrorIs(t, res.writeErr, os.ErrDeadlineExceeded)
+		require.Less(t, res.writeN, 2<<20)
+		require.NoError(t, res.bodyErr)
+		require.Equal(t, "reverse", res.reqBody)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for handler result")
+	}
+
+	select {
+	case <-handled:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for HandleRequestStream")
+	}
+
+	// Client observes remote H3_REQUEST_CANCELLED rather than a truncated FIN.
+	require.NoError(t, reqStr.SetReadDeadline(time.Now().Add(scaleDuration(time.Second))))
+	_, err = io.ReadAll(reqStr)
+	require.ErrorIs(t, err, &quic.StreamError{
+		StreamID:  reqStr.StreamID(),
+		ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled),
+		Remote:    true,
+	})
+	require.NoError(t, client.Context().Err())
+	require.NoError(t, server.Context().Err())
+}
+
+func TestResponseWriterContentLengthOverrunIsSticky(t *testing.T) {
+	rw := newTestResponseWriter(t)
+	rw.Header().Set("Content-Length", "3")
+
+	n, err := rw.Write([]byte("four"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, http.ErrContentLength)
+
+	// A later write that would fit in Content-Length must remain rejected.
+	n, err = rw.Write([]byte("abc"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, http.ErrContentLength)
+}

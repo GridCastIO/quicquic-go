@@ -218,13 +218,20 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 	connCtx := c.serverContext
 	maxHeaderBytes := c.requestMaxHeaderBytes()
 
-	fp := &frameParser{closeConn: conn.CloseWithError, r: str, streamID: str.StreamID()}
+	fp := &frameParser{closeConn: conn.CloseWithError, r: unclassifiedReader{r: str}, streamID: str.StreamID()}
 	frame, err := fp.ParseNext(qlogger)
 	if err != nil {
 		if errors.Is(err, errPriorityUpdateForPush) {
 			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 			str.closeReceive(&quic.ApplicationError{
 				ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected),
+			})
+			return
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+			str.closeReceive(&quic.ApplicationError{
+				ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameError),
 			})
 			return
 		}
@@ -356,7 +363,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
-	str.Close()
+	hstr.Close()
 }
 
 // handleRequestHeaders owns the initial HEADERS role through decoding and

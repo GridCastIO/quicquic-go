@@ -27,7 +27,14 @@ func testFrameParserEOF(t *testing.T, data []byte) {
 		fp := frameParser{r: bytes.NewReader(b)}
 		_, err := fp.ParseNext(nil)
 		require.Error(t, err)
-		require.ErrorIs(t, err, io.EOF)
+		if i == 0 {
+			require.ErrorIs(t, err, io.EOF)
+		} else {
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			// Repeated ParseNext after truncation stays io.ErrUnexpectedEOF.
+			_, err = fp.ParseNext(nil)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		}
 	}
 }
 
@@ -98,6 +105,36 @@ func TestParserUnknownFrameType(t *testing.T) {
 	require.Equal(t, []byte("foo"), payload)
 }
 
+func TestParserTruncatedUnknownAndVarintType(t *testing.T) {
+	t.Run("truncated multi-byte frame type", func(t *testing.T) {
+		fp := frameParser{r: bytes.NewReader([]byte{0x40})}
+		_, err := fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		_, err = fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("truncated unknown frame payload", func(t *testing.T) {
+		data := quicvarint.Append(nil, 0xdead)
+		data = quicvarint.Append(data, 6)
+		data = append(data, []byte("foo")...)
+		fp := frameParser{r: bytes.NewReader(data)}
+		_, err := fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		_, err = fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
+
+	t.Run("complete unknown frame followed by clean EOF", func(t *testing.T) {
+		data := quicvarint.Append(nil, 0xdead)
+		data = quicvarint.Append(data, 3)
+		data = append(data, []byte("foo")...)
+		fp := frameParser{r: bytes.NewReader(data)}
+		_, err := fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
 func TestParserUnsupportedFrameTypes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -157,7 +194,7 @@ func TestParserHeadersFrame(t *testing.T) {
 	data = quicvarint.Append(data, 0x1337)
 	fp := frameParser{r: bytes.NewReader(data)}
 
-	// incomplete data results in an io.EOF
+	// empty input returns io.EOF; truncated headers return io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	// parse
@@ -178,7 +215,7 @@ func TestDataFrame(t *testing.T) {
 	data = quicvarint.Append(data, 0x1337)
 	fp := frameParser{r: bytes.NewReader(data)}
 
-	// incomplete data results in an io.EOF
+	// empty input returns io.EOF; truncated headers return io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	// parse
@@ -207,7 +244,7 @@ func TestParserSettingsFrame(t *testing.T) {
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
 
-	// incomplete data results in an io.EOF
+	// empty input returns io.EOF; truncated frame data returns io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}
@@ -401,7 +438,7 @@ func TestParserGoAwayFrame(t *testing.T) {
 	data = quicvarint.Append(data, uint64(quicvarint.Len(100)))
 	data = quicvarint.Append(data, 100)
 
-	// incomplete data results in an io.EOF
+	// empty input returns io.EOF; truncated frame data returns io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}

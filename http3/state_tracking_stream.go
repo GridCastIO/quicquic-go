@@ -27,10 +27,14 @@ type stateTrackingStream struct {
 	hasData      chan struct{}
 	queue        [][]byte // TODO: use a ring buffer
 
-	mx                 sync.Mutex
-	sendErr            error
-	recvErr            error
-	rawReceiveObserved bool
+	mx                   sync.Mutex
+	sendErr              error
+	recvErr              error
+	rawReceiveObserved   bool
+	framedReads          int
+	rawEOFArrived        bool
+	classifiedEOF        error
+	cancelWhileFramedErr error
 
 	clearer streamClearer
 }
@@ -112,31 +116,139 @@ func (s *stateTrackingStream) TryWriteAll(b []byte) error {
 }
 
 func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
+	cancelErr := &quic.StreamError{StreamID: s.StreamID(), ErrorCode: e}
 	s.mx.Lock()
+	if s.framedReads > 0 {
+		// Keep an active framed read responsible for classifying any
+		// deferred FIN before releasing stream tracking; still unblock the
+		// underlying QUIC read immediately.
+		if s.cancelWhileFramedErr == nil {
+			s.cancelWhileFramedErr = cancelErr
+		}
+		s.mx.Unlock()
+		s.Stream.CancelRead(e)
+		return
+	}
 	observed := s.rawReceiveObserved
+	pending := s.rawEOFArrived
+	if pending {
+		s.rawEOFArrived = false
+		if s.classifiedEOF == nil {
+			s.classifiedEOF = io.EOF
+		}
+	}
 	s.mx.Unlock()
 	if observed {
 		// For observed opt-in takeovers, ReceiveStream owns the authoritative
 		// receive disposition (local CancelRead vs. abrupt closeForShutdown)
-		// and invokes closeReceive via the registered callback.
+		// and invokes closeReceive via the registered callback. If an earlier
+		// framed read returned without committing that one-shot EOF callback,
+		// commit it now.
+		if pending {
+			s.closeReceive(io.EOF)
+		}
 		s.Stream.CancelRead(e)
 		return
 	}
-	s.closeReceive(&quic.StreamError{StreamID: s.StreamID(), ErrorCode: e})
+	if pending {
+		s.closeReceive(io.EOF)
+	} else {
+		s.closeReceive(cancelErr)
+	}
 	s.Stream.CancelRead(e)
+}
+
+func (s *stateTrackingStream) beginFramedRead() {
+	s.mx.Lock()
+	s.framedReads++
+	s.mx.Unlock()
+}
+
+func (s *stateTrackingStream) endFramedRead(readErr error) {
+	s.mx.Lock()
+	s.framedReads--
+	var commitErr error
+	if s.framedReads == 0 {
+		cancelErr := s.cancelWhileFramedErr
+		s.cancelWhileFramedErr = nil
+		if s.rawEOFArrived {
+			switch {
+			case readErr != nil && !errors.Is(readErr, os.ErrDeadlineExceeded):
+				if errors.Is(readErr, io.EOF) {
+					commitErr = io.EOF
+				} else {
+					commitErr = readErr
+				}
+			case cancelErr != nil:
+				commitErr = io.EOF
+			}
+			if commitErr != nil {
+				s.rawEOFArrived = false
+				if s.classifiedEOF == nil {
+					s.classifiedEOF = commitErr
+				}
+			}
+		} else if cancelErr != nil && !s.rawReceiveObserved && s.recvErr == nil {
+			// Ordinary stream was cancelled during a framed read that exited
+			// without consuming FIN. Retire receive tracking now.
+			commitErr = cancelErr
+		}
+	}
+	s.mx.Unlock()
+	if commitErr != nil {
+		s.closeReceive(commitErr)
+	}
 }
 
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
 	n, err := s.Stream.Read(b)
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-		s.mx.Lock()
-		observed := s.rawReceiveObserved
-		s.mx.Unlock()
-		if !observed {
-			s.closeReceive(err)
-		}
+		s.finishReceive(err)
 	}
 	return n, err
+}
+
+// readDeferringEOF reads from the underlying stream without retiring receive
+// tracking on io.EOF, allowing the HTTP/3 framing layer to classify a truncated
+// frame (and close the connection with H3_FRAME_ERROR) before clearStream can
+// trigger graceful GOAWAY shutdown or opt-in server drain with H3_NO_ERROR.
+func (s *stateTrackingStream) readDeferringEOF(b []byte) (int, error) {
+	n, err := s.Stream.Read(b)
+	if err == io.EOF {
+		s.mx.Lock()
+		if !s.rawReceiveObserved && s.recvErr == nil {
+			s.rawEOFArrived = true
+		}
+		s.mx.Unlock()
+	} else if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		s.finishReceive(err)
+	}
+	return n, err
+}
+
+func (s *stateTrackingStream) finishReceive(err error) {
+	s.mx.Lock()
+	if !s.rawReceiveObserved {
+		s.rawEOFArrived = false
+		if s.classifiedEOF == nil {
+			s.classifiedEOF = err
+		}
+		s.mx.Unlock()
+		s.closeReceive(err)
+		return
+	}
+	if s.classifiedEOF == nil {
+		s.classifiedEOF = err
+	}
+	arrived := s.rawEOFArrived
+	if arrived {
+		s.rawEOFArrived = false
+		err = s.classifiedEOF
+	}
+	s.mx.Unlock()
+	if arrived {
+		s.closeReceive(err)
+	}
 }
 
 func (s *stateTrackingStream) SendDatagram(b []byte) error {
@@ -225,6 +337,17 @@ func (s *stateTrackingStream) observeRawReceiveDone(onAbrupt func(error)) {
 		}
 		if err == nil {
 			err = io.EOF
+		}
+		if !abrupt && err == io.EOF {
+			s.mx.Lock()
+			if s.classifiedEOF != nil {
+				err = s.classifiedEOF
+			} else if s.framedReads > 0 {
+				s.rawEOFArrived = true
+				s.mx.Unlock()
+				return
+			}
+			s.mx.Unlock()
 		}
 		s.closeReceive(err)
 	})

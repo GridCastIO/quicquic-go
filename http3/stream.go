@@ -65,6 +65,21 @@ type Stream struct {
 	trailerState trailerState
 }
 
+type deferredEOFReader interface {
+	beginFramedRead()
+	endFramedRead(error)
+	readDeferringEOF([]byte) (int, error)
+	finishReceive(error)
+}
+
+type unclassifiedReader struct {
+	r deferredEOFReader
+}
+
+func (r unclassifiedReader) Read(b []byte) (int, error) {
+	return r.r.readDeferringEOF(b)
+}
+
 func newStream(
 	str datagramStream,
 	conn *rawConn,
@@ -72,6 +87,14 @@ func newStream(
 	parseTrailer func(io.Reader, *headersFrame, qlogwriter.Recorder) error,
 	qlogger qlogwriter.Recorder,
 ) *Stream {
+	var frameReader io.Reader = str
+	if r, ok := str.(deferredEOFReader); ok {
+		frameReader = unclassifiedReader{r: r}
+	}
+	var closeConn func(quic.ApplicationErrorCode, string) error
+	if conn != nil && conn.conn != nil {
+		closeConn = conn.CloseWithError
+	}
 	return &Stream{
 		datagramStream: str,
 		conn:           conn,
@@ -79,26 +102,59 @@ func newStream(
 		qlogger:        qlogger,
 		parseTrailer:   parseTrailer,
 		frameParser: &frameParser{
-			r:         &tracingReader{Reader: str, trace: trace},
+			r:         &tracingReader{Reader: frameReader, trace: trace},
 			streamID:  str.StreamID(),
-			closeConn: conn.CloseWithError,
+			closeConn: closeConn,
 		},
 	}
 }
 
-func (s *Stream) Read(b []byte) (int, error) {
+func (s *Stream) readUnclassified(b []byte) (int, error) {
+	if r, ok := s.datagramStream.(deferredEOFReader); ok {
+		return r.readDeferringEOF(b)
+	}
+	return s.datagramStream.Read(b)
+}
+
+func (s *Stream) finishReceive(err error) {
+	if r, ok := s.datagramStream.(deferredEOFReader); ok {
+		r.finishReceive(err)
+	}
+}
+
+func (s *Stream) closeFrameError() {
+	if s.conn != nil && s.conn.conn != nil {
+		s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+	}
+}
+
+func (s *Stream) Read(b []byte) (_ int, retErr error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
+	if r, ok := s.datagramStream.(deferredEOFReader); ok {
+		r.beginFramedRead()
+		defer func() { r.endFramedRead(retErr) }()
+	}
 	if s.bytesRemainingInFrame == 0 {
 	parseLoop:
 		for {
 			frame, err := s.frameParser.ParseNext(work.recorder)
 			if err != nil {
 				if errors.Is(err, errPriorityUpdateForPush) {
-					s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+					if s.conn != nil && s.conn.conn != nil {
+						s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+					}
+					s.finishReceive(err)
+					return 0, err
 				}
-				if err == io.EOF && s.frameParser.truncatedFrame && s.isConnClosed() {
+				if errors.Is(err, io.ErrUnexpectedEOF) {
+					s.closeFrameError()
+					s.finishReceive(io.ErrUnexpectedEOF)
 					return 0, io.ErrUnexpectedEOF
+				}
+				if err == io.EOF {
+					s.finishReceive(io.EOF)
+					return 0, io.EOF
 				}
 				return 0, maybeReplaceError(err)
 			}
@@ -106,7 +162,10 @@ func (s *Stream) Read(b []byte) (int, error) {
 			case *dataFrame:
 				if s.trailerState != trailerNotSeen {
 					if s.trailerState == trailerParsed {
-						s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+						if s.conn != nil && s.conn.conn != nil {
+							s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+						}
+						s.finishReceive(&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)})
 					}
 					return 0, errors.New("DATA frame received after trailers")
 				}
@@ -116,7 +175,10 @@ func (s *Stream) Read(b []byte) (int, error) {
 				if s.trailerState != trailerNotSeen {
 					maybeQlogInvalidHeadersFrame(work.recorder, s.StreamID(), f.Length)
 					if s.trailerState == trailerParsed {
-						s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+						if s.conn != nil && s.conn.conn != nil {
+							s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+						}
+						s.finishReceive(&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)})
 					}
 					return 0, errors.New("additional HEADERS frame received after trailers")
 				}
@@ -130,7 +192,10 @@ func (s *Stream) Read(b []byte) (int, error) {
 				}
 				return 0, maybeReplaceError(err)
 			default:
-				s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+				if s.conn != nil && s.conn.conn != nil {
+					s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+				}
+				s.finishReceive(&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)})
 				// parseNextFrame skips over unknown frame types
 				// Therefore, this condition is only entered when we parsed another known frame type.
 				return 0, fmt.Errorf("peer sent an unexpected frame: %T", f)
@@ -141,19 +206,21 @@ func (s *Stream) Read(b []byte) (int, error) {
 	var n int
 	var err error
 	if s.bytesRemainingInFrame < uint64(len(b)) {
-		n, err = s.datagramStream.Read(b[:s.bytesRemainingInFrame])
+		n, err = s.readUnclassified(b[:s.bytesRemainingInFrame])
 	} else {
-		n, err = s.datagramStream.Read(b)
+		n, err = s.readUnclassified(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
-	if err == io.EOF && s.bytesRemainingInFrame > 0 && s.isConnClosed() {
-		return n, io.ErrUnexpectedEOF
+	if err == io.EOF {
+		if s.bytesRemainingInFrame > 0 {
+			s.closeFrameError()
+			s.finishReceive(io.ErrUnexpectedEOF)
+			return n, io.ErrUnexpectedEOF
+		}
+		s.finishReceive(io.EOF)
+		return n, io.EOF
 	}
 	return n, maybeReplaceError(err)
-}
-
-func (s *Stream) isConnClosed() bool {
-	return s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() != nil
 }
 
 func (s *Stream) hasMoreData() bool {
@@ -171,26 +238,43 @@ func (s *Stream) hasMoreData() bool {
 func (s *Stream) Write(b []byte) (int, error) {
 	work := s.conn.startQlogWork(s.qlogger, s.qlogParent)
 	defer work.done()
+	n, _, err := s.writeDataFrame(work.recorder, nil, b, true)
+	return n, err
+}
+
+func (s *Stream) writeDataFrame(recorder qlogwriter.Recorder, prefix, payload []byte, writeEmptyPayload bool) (int, bool, error) {
+	totalLen := len(prefix) + len(payload)
 	s.buf = s.buf[:0]
-	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
-	if work.recorder != nil {
-		work.recorder.RecordEvent(qlog.FrameCreated{
+	s.buf = (&dataFrame{Length: uint64(totalLen)}).Append(s.buf)
+	if recorder != nil {
+		recorder.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
 			Raw: qlog.RawInfo{
-				Length:        len(s.buf) + len(b),
-				PayloadLength: len(b),
+				Length:        len(s.buf) + totalLen,
+				PayloadLength: totalLen,
 			},
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
 	headerBytes, err := s.writeUnframed(s.buf)
 	if err != nil {
-		s.abortTimedOutFrame(err, headerBytes > 0 && (headerBytes < len(s.buf) || len(b) > 0))
-		return 0, err
+		s.abortTimedOutFrame(err, headerBytes > 0 && (headerBytes < len(s.buf) || totalLen > 0))
+		return 0, false, err
 	}
-	n, err := s.writeUnframed(b)
-	s.abortTimedOutFrame(err, n < len(b))
-	return n, err
+	if len(prefix) > 0 {
+		prefixBytes, err := s.writeUnframed(prefix)
+		prefixDone := prefixBytes == len(prefix)
+		if err != nil {
+			s.abortTimedOutFrame(err, !prefixDone || len(payload) > 0)
+			return 0, prefixDone, err
+		}
+	}
+	if len(payload) > 0 || writeEmptyPayload {
+		n, err := s.writeUnframed(payload)
+		s.abortTimedOutFrame(err, n < len(payload))
+		return n, true, err
+	}
+	return 0, true, nil
 }
 
 func (s *Stream) abortTimedOutFrame(err error, incomplete bool) {
@@ -431,17 +515,29 @@ func (s *RequestStream) sendRequestTrailer(req *http.Request) error {
 // It must be called after sending the request using [RequestStream.SendRequestHeader].
 // It is invalid to call it more than once.
 // It doesn't set [http.Response.Request] or [http.Response.TLS].
-func (s *RequestStream) ReadResponse() (*http.Response, error) {
+func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 	work := s.str.conn.startQlogWork(s.str.qlogger, s.str.qlogParent)
 	defer work.done()
 	if !s.sentRequest {
 		return nil, errors.New("http3: invalid use of RequestStream.ReadResponse before SendRequestHeader")
 	}
+	if r, ok := s.str.datagramStream.(deferredEOFReader); ok {
+		r.beginFramedRead()
+		defer func() { r.endFramedRead(retErr) }()
+	}
 	frame, err := s.str.frameParser.ParseNext(work.recorder)
 	if err != nil {
 		if errors.Is(err, errPriorityUpdateForPush) {
-			s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+			if s.str.conn != nil && s.str.conn.conn != nil {
+				s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
+			}
+			s.str.finishReceive(err)
 			return nil, err
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			s.str.closeFrameError()
+			s.str.finishReceive(io.ErrUnexpectedEOF)
+			return nil, fmt.Errorf("http3: parsing frame failed: %w", err)
 		}
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
@@ -449,7 +545,10 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	}
 	hf, ok := frame.(*headersFrame)
 	if !ok {
-		s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "expected first frame to be a HEADERS frame")
+		if s.str.conn != nil && s.str.conn.conn != nil {
+			s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "expected first frame to be a HEADERS frame")
+		}
+		s.str.finishReceive(&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)})
 		return nil, errors.New("http3: expected first frame to be a HEADERS frame")
 	}
 	if hf.Length > uint64(s.maxHeaderBytes) {

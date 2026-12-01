@@ -993,68 +993,262 @@ func TestHTTPDeadlines(t *testing.T) {
 	})
 
 	t.Run("write deadline", func(t *testing.T) {
-		requestCtx, cancelRequest := context.WithCancel(context.Background())
-		defer cancelRequest()
-		var result struct {
-			copyErr  error
-			canceled bool
-			err      error
-		}
-		handlerDone := make(chan struct{})
-		mux := http.NewServeMux()
-		mux.HandleFunc("/write-deadline", func(w http.ResponseWriter, r *http.Request) {
-			defer func() {
-				if result.err != nil {
-					cancelRequest()
+		t.Run("frame boundary", func(t *testing.T) {
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			var result struct {
+				timeoutN   int
+				timeoutErr error
+				retryErr   error
+				err        error
+			}
+			handlerDone := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("/write-deadline-boundary", func(w http.ResponseWriter, r *http.Request) {
+				defer func() {
+					if result.err != nil {
+						cancelRequest()
+					}
+					close(handlerDone)
+				}()
+				rc := http.NewResponseController(w)
+				if _, err := io.WriteString(w, "prefix"); err != nil {
+					result.err = fmt.Errorf("write prefix: %w", err)
+					return
 				}
-				close(handlerDone)
-			}()
-			rc := http.NewResponseController(w)
-			if err := rc.SetWriteDeadline(time.Now().Add(deadlineDelay)); err != nil {
-				result.err = fmt.Errorf("set write deadline: %w", err)
-				return
-			}
-			_, result.copyErr = io.Copy(w, neverEnding('a'))
-			result.canceled = requestCtx.Err() != nil
-		})
-		var server *http3.Server
-		port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
-		cl := newHTTP3Client(t)
-		var resp *http.Response
-		t.Cleanup(func() {
-			cancelRequest()
-			if resp != nil {
-				assert.NoError(t, resp.Body.Close(), "close write-deadline response body")
-			}
-			assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close write-deadline client")
-			closeHTTPFixtureServer(t, server)
+				if err := rc.Flush(); err != nil {
+					result.err = fmt.Errorf("flush prefix: %w", err)
+					return
+				}
+				// Expire the deadline before the next DATA frame begins so no frame byte is accepted.
+				if err := rc.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+					result.err = fmt.Errorf("set past write deadline: %w", err)
+					return
+				}
+				result.timeoutN, result.timeoutErr = io.WriteString(w, "blocked")
+				if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+					result.err = fmt.Errorf("clear write deadline: %w", err)
+					return
+				}
+				_, result.retryErr = io.WriteString(w, "after")
+			})
+			var server *http3.Server
+			port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
+			cl := newHTTP3Client(t)
+			var resp *http.Response
+			t.Cleanup(func() {
+				cancelRequest()
+				if resp != nil {
+					assert.NoError(t, resp.Body.Close(), "close frame-boundary response body")
+				}
+				assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close frame-boundary client")
+				closeHTTPFixtureServer(t, server)
+			})
+
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/write-deadline-boundary", port), nil)
+			require.NoError(t, err)
+			resp, err = cl.Do(req)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			body, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+			require.NoError(t, err)
+			require.Equal(t, "prefixafter", string(body))
+
 			select {
 			case <-handlerDone:
-				assert.NoError(t, result.err)
-				reportHTTPDeadlineOutcome(t, "write deadline response copy", result.copyErr, result.canceled)
-			default: // handler admission is sealed, including setup failure
+				require.NoError(t, result.err)
+				require.Zero(t, result.timeoutN)
+				require.ErrorIs(t, result.timeoutErr, os.ErrDeadlineExceeded)
+				require.NoError(t, result.retryErr)
+			case <-time.After(scaleDuration(time.Second)):
+				t.Fatal("frame-boundary handler did not finish")
 			}
 		})
 
-		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/write-deadline", port), nil)
-		require.NoError(t, err)
-		expectedEnd := time.Now().Add(deadlineDelay)
-		resp, err = cl.Do(req)
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, resp.StatusCode)
+		t.Run("mid-frame", func(t *testing.T) {
+			const payloadSize = 64 << 10
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			headersReceived := make(chan struct{})
+			var result struct {
+				written  int
+				writeErr error
+				canceled bool
+				err      error
+			}
+			handlerDone := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("/write-deadline-mid-frame", func(w http.ResponseWriter, r *http.Request) {
+				defer func() {
+					if result.err != nil {
+						cancelRequest()
+					}
+					close(handlerDone)
+				}()
+				rc := http.NewResponseController(w)
+				w.WriteHeader(http.StatusOK)
+				if err := rc.Flush(); err != nil {
+					result.err = fmt.Errorf("flush headers: %w", err)
+					return
+				}
+				select {
+				case <-headersReceived:
+				case <-r.Context().Done():
+					result.err = r.Context().Err()
+					return
+				}
+				// Client keeps its 16 KiB stream receive window unread until handlerDone,
+				// so writing a 64 KiB DATA frame accepts the header and prefix then blocks
+				// deterministically mid-frame until the deadline expires.
+				if err := rc.SetWriteDeadline(time.Now().Add(deadlineDelay)); err != nil {
+					result.err = fmt.Errorf("set write deadline: %w", err)
+					return
+				}
+				result.written, result.writeErr = w.Write(bytes.Repeat([]byte("a"), payloadSize))
+				result.canceled = requestCtx.Err() != nil
+			})
+			mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "ok")
+			})
+			var server *http3.Server
+			port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
+			cl := newHTTP3Client(t, func(tr *http3.Transport) {
+				tr.QUICConfig = getQuicConfig(&quic.Config{
+					MaxIdleTimeout:             10 * time.Second,
+					InitialStreamReceiveWindow: 16 << 10,
+					MaxStreamReceiveWindow:     16 << 10,
+				})
+			})
+			var resp *http.Response
+			t.Cleanup(func() {
+				cancelRequest()
+				if resp != nil {
+					assert.NoError(t, resp.Body.Close(), "close mid-frame response body")
+				}
+				assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close mid-frame client")
+				closeHTTPFixtureServer(t, server)
+				select {
+				case <-handlerDone:
+					assert.NoError(t, result.err)
+					reportHTTPDeadlineOutcome(t, "write deadline mid-frame response", result.writeErr, result.canceled)
+				default: // handler admission is sealed, including setup failure
+				}
+			})
 
-		body, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: 2 * deadlineDelay})
-		require.NoError(t, err)
-		require.True(t, time.Now().After(expectedEnd))
-		require.Contains(t, string(body), "aa")
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/write-deadline-mid-frame", port), nil)
+			require.NoError(t, err)
+			resp, err = cl.Do(req)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
 
-		select {
-		case <-handlerDone:
-			require.NoError(t, result.err)
-			require.ErrorIs(t, result.copyErr, os.ErrDeadlineExceeded)
-		case <-time.After(2 * deadlineDelay):
-			t.Fatal("write-deadline handler did not finish")
-		}
+			expectedEnd := time.Now().Add(deadlineDelay)
+			close(headersReceived)
+
+			select {
+			case <-handlerDone:
+				require.NoError(t, result.err)
+				require.ErrorIs(t, result.writeErr, os.ErrDeadlineExceeded)
+				require.Less(t, result.written, payloadSize)
+				require.True(t, time.Now().After(expectedEnd))
+			case <-time.After(scaleDuration(2 * time.Second)):
+				t.Fatal("mid-frame handler did not finish")
+			}
+
+			_, err = io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+			require.ErrorIs(t, err, &http3.Error{
+				Remote:    true,
+				ErrorCode: http3.ErrCodeRequestCanceled,
+			})
+
+			// The stream reset must leave the HTTP/3 connection usable for subsequent requests.
+			followResp, err := cl.Get(fmt.Sprintf("https://localhost:%d/ok", port))
+			require.NoError(t, err)
+			defer followResp.Body.Close()
+			followBody, err := io.ReadAll(&readerWithTimeout{Reader: followResp.Body, Timeout: scaleDuration(time.Second)})
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(followBody))
+		})
+
+		t.Run("truncated frame FIN", func(t *testing.T) {
+			ln, err := quic.Listen(newUDPConnLocalhost(t), http3.ConfigureTLSConfig(getTLSConfig()), getQuicConfig(nil))
+			require.NoError(t, err)
+
+			serverCtx, cancelServer := context.WithTimeout(t.Context(), scaleDuration(5*time.Second))
+			serverDone := make(chan struct{})
+			serverErr := make(chan error, 1)
+			serverCloseCause := make(chan error, 1)
+			go func() {
+				defer close(serverDone)
+				conn, err := ln.Accept(serverCtx)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				// Open HTTP/3 control stream with empty SETTINGS frame: type 0x00, SETTINGS type 0x04, len 0x00.
+				ctrl, err := conn.OpenUniStream()
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if _, err := ctrl.Write([]byte{0x00, 0x04, 0x00}); err != nil {
+					serverErr <- err
+					return
+				}
+				str, err := conn.AcceptStream(serverCtx)
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				if _, err := io.ReadAll(str); err != nil {
+					serverErr <- err
+					return
+				}
+				// Send valid :status 200 HEADERS (RFC 9204 static index 25: 0x00, 0x00, 0xd9)
+				// followed by a truncated DATA frame declaring 8 bytes with only "abc" before FIN.
+				wire := []byte{
+					0x01, 0x03, 0x00, 0x00, 0xd9,
+					0x00, 0x08, 'a', 'b', 'c',
+				}
+				if _, err := str.Write(wire); err != nil {
+					serverErr <- err
+					return
+				}
+				if err := str.Close(); err != nil {
+					serverErr <- err
+					return
+				}
+				serverErr <- nil
+				select {
+				case <-conn.Context().Done():
+					serverCloseCause <- context.Cause(conn.Context())
+				case <-serverCtx.Done():
+					serverCloseCause <- serverCtx.Err()
+				}
+			}()
+			t.Cleanup(func() {
+				cancelServer()
+				assert.NoError(t, ln.Close(), "close raw QUIC listener")
+				<-serverDone
+			})
+
+			cl := newHTTP3Client(t)
+			port := ln.Addr().(*net.UDPAddr).Port
+			resp, err := cl.Get(fmt.Sprintf("https://localhost:%d/truncated", port))
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			got, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+			require.Equal(t, "abc", string(got))
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+			require.NoError(t, <-serverErr)
+			require.ErrorIs(t, <-serverCloseCause, &quic.ApplicationError{
+				Remote:    true,
+				ErrorCode: quic.ApplicationErrorCode(http3.ErrCodeFrameError),
+			})
+		})
 	})
 }
 
