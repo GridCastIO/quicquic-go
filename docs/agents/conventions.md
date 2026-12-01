@@ -18,37 +18,44 @@ Keep raw capture commits out of the history of all ordinary branches (`refs/head
 
 For a new Git record, make the capture commit on a detached HEAD. Set `record` to a new record name, `tip` to the full commit SHA, and `bundle` to the absolute path of a new file in durable archive storage. Create and test the full Git bundle before publishing the record. Keep the record ref and bundle available while citations depend on them. Give each later publication a new record name.
 
+Set `ref` to `refs/records/$record`. The publication command uses an absent-ref lease and runs only after the restore and integrity checks succeed.
+
 ```sh
-ref="refs/records/$record"
-git update-ref "$ref" "$tip" ""
-git bundle create "$bundle" "$ref"
-bundle_check=$(mktemp -d)
-git init --bare "$bundle_check"
-git -C "$bundle_check" fetch --no-tags "$bundle" "$ref:$ref"
-test "$(git -C "$bundle_check" rev-parse "$ref")" = "$tip"
-git -C "$bundle_check" fsck --full --no-dangling
+(
+  set -eu
+  ref="refs/records/$record"
+  git update-ref "$ref" "$tip" ""
+  git bundle create "$bundle" "$ref"
+  bundle_check=$(mktemp -d)
+  git init --bare "$bundle_check"
+  git -C "$bundle_check" fetch --no-tags "$bundle" "$ref:$ref"
+  test "$(git -C "$bundle_check" rev-parse "$ref")" = "$tip"
+  git -C "$bundle_check" fsck --full --no-dangling
+  git push --force-with-lease="$ref:" origin "$tip:$ref"
+)
 ```
 
-Once the restore and integrity checks pass, publish the record.
+Cite the full commit SHA in GitHub links. Record the exact ref, artifact path, and expected SHA-256 for readers, along with the bundle location or the durable storage locator. Verify public retrieval in a fresh repository. Set `ref` to the recorded ref, `tip` to the recorded SHA, and `artifact` to the file's repository-relative path. Compare the resulting digest with the recorded value.
 
 ```sh
-git push --force-with-lease="$ref:" origin "$tip:$ref"
+(
+  set -eu
+  record_check=$(mktemp -d)
+  git init --bare "$record_check"
+  git -C "$record_check" fetch --no-tags https://github.com/GridCastIO/quicquic-go.git "$ref"
+  test "$(git -C "$record_check" rev-parse 'FETCH_HEAD^{commit}')" = "$tip"
+  git -C "$record_check" show "FETCH_HEAD:$artifact" > "$record_check/evidence-artifact"
+  shasum -a 256 "$record_check/evidence-artifact"
+)
 ```
 
-Cite the full commit SHA in GitHub links. Record the exact ref, artifact path, and expected SHA-256 for readers, along with the bundle location or the durable storage locator. Verify public retrieval in a fresh repository, with `artifact` set to the cited file's repository-relative path, and compare the reported digest:
+Check reachability in a fresh full clone that fetches all ordinary branches and tags. Explicitly fetch the record with `--no-tags`. Set `capture_sha` to each capture-bearing commit's full SHA and check containment. A successful command with empty output confirms that the clone's ordinary remote heads and tags exclude that commit. See the [pilot receipt on issue #1629](https://github.com/GridCastIO/quicquic-go/issues/1629#issuecomment-7300721295).
 
 ```sh
-record_check=$(mktemp -d)
-git init --bare "$record_check"
-git -C "$record_check" fetch --no-tags https://github.com/GridCastIO/quicquic-go.git "$ref"
-test "$(git -C "$record_check" rev-parse 'FETCH_HEAD^{commit}')" = "$tip"
-git -C "$record_check" show "FETCH_HEAD:$artifact" | shasum -a 256
-```
-
-Check reachability in a fresh ordinary clone. Explicitly fetch the record with `--no-tags` and run this for each capture-bearing commit, using its full SHA as `capture_sha`. A successful command with empty output confirms that none of the clone's ordinary remote heads or tags contain that commit. See the [pilot receipt on issue #1629](https://github.com/GridCastIO/quicquic-go/issues/1629#issuecomment-7300721295).
-
-```sh
-git for-each-ref --contains="$capture_sha" --format='%(refname)' refs/remotes/origin refs/tags
+reachability_check=$(mktemp -d) &&
+  git clone --no-checkout --no-single-branch --tags --origin origin https://github.com/GridCastIO/quicquic-go.git "$reachability_check" &&
+  git -C "$reachability_check" fetch --no-tags origin "$ref" &&
+  git -C "$reachability_check" for-each-ref --contains="$capture_sha" --format='%(refname)' refs/remotes/origin refs/tags
 ```
 
 ## Existing enforcement
