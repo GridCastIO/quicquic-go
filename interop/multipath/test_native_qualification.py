@@ -444,12 +444,13 @@ class CleanupAndReadbackTests(unittest.TestCase):
                 "profile": profile,
                 "goos": "linux",
                 "arch": arch,
+                "toolchain_prefix": "/opt/toolchains",
                 "toolchains": toolchains,
                 "instances": [],
                 "status": driver.build_only_status(profile, arch=arch),
             }
         instances = [
-            {"go": go, "class": name, "exit": 0, "failure": None}
+            {"go": go, "class": name, "arch": arch, "exit": 0, "failure": None}
             for go in driver.GO_VERSIONS
             for name in driver.PROFILES[profile]
         ]
@@ -459,6 +460,7 @@ class CleanupAndReadbackTests(unittest.TestCase):
             "profile": profile,
             "goos": "linux",
             "arch": arch,
+            "toolchain_prefix": "/opt/toolchains",
             "toolchains": toolchains,
             "instances": instances,
             "status": driver.status_for(profile, arch=arch),
@@ -557,6 +559,58 @@ class CleanupAndReadbackTests(unittest.TestCase):
         del missing_tc["toolchains"]["go1.27.4"]
         with self.assertRaisesRegex(ValueError, "toolchains"):
             driver.check_results(missing_tc)
+
+        # mismatched goroot or gotoolchain against toolchain_prefix fails readback
+        bad_goroot = self.sample_results("full", "arm64", "build-only")
+        bad_goroot["toolchains"]["go1.26.11"]["goroot"] = "/usr/local/go"
+        with self.assertRaisesRegex(ValueError, "goroot"):
+            driver.check_results(bad_goroot)
+
+        bad_gtc = self.sample_results("full", "arm64", "build-only")
+        bad_gtc["toolchains"]["go1.26.11"]["gotoolchain"] = "auto"
+        with self.assertRaisesRegex(ValueError, "gotoolchain"):
+            driver.check_results(bad_gtc)
+
+        # mismatched or missing instance arch/keys raises ValueError (never KeyError)
+        bad_inst_arch = self.sample_results("writer-yield", "arm64", "run")
+        bad_inst_arch["instances"][0]["arch"] = "amd64"
+        with self.assertRaisesRegex(ValueError, "arch"):
+            driver.check_results(bad_inst_arch)
+
+        missing_inst_key = self.sample_results("writer-yield", "arm64", "run")
+        del missing_inst_key["instances"][0]["class"]
+        with self.assertRaisesRegex(ValueError, "instance"):
+            driver.check_results(missing_inst_key)
+
+    def test_sudo_timeout_permission_error_is_recorded_as_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 424242
+            fake_proc.returncode = -9
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                ("", ""),
+            ]
+            fake_proc.kill.side_effect = PermissionError("sudo child owned by root")
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver.os, "killpg", side_effect=PermissionError("not permitted")),
+                mock.patch.object(driver, "capture", side_effect=subprocess.CalledProcessError(1, ["sudo", "-n", "kill"])) as mock_capture,
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+            self.assertIsNotNone(failure)
+            self.assertIn("timeout", failure)
+            self.assertIn("cleanup", failure)
+            self.assertIn("cleanup_error", record)
+            # Confirm sudo kill fallback was attempted before falling back to recording cleanup_error
+            kill_calls = [c for c in mock_capture.call_args_list if c.args[:3] == ("sudo", "-n", "kill")]
+            self.assertEqual(len(kill_calls), 1)
 
 
 if __name__ == "__main__":

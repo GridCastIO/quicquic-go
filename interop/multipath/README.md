@@ -212,7 +212,19 @@ Run accounting regressions with the discovery command above. Full execution need
 python3 interop/multipath/native_qualification.py --candidate "$(git rev-parse HEAD)" --output /path/to/new/results
 ```
 
-On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata smoke (`TestReadECNFlags*`, `TestSendPacketsWithECNOn*`, `TestSysConnPacketInfo*`, `TestSysConnSendGSO`, `TestSysConnSendShortSegmentLimit`, `TestGRO*`, `TestNativeEndpointUDP`, `TestNativeRouteLoopback`, `TestMultipathPlatform*`, `TestMultipathPublicRefusal`) and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run directly with `GOTOOLCHAIN=local <prefix>/<pin>/bin/go test`. Public Linux ARM64 multipath admission stays closed until Q2.
+On the A0 Linux ARM64 guest (`infra-garm-warm-linux-arm64`), use `--arch arm64 --toolchain-prefix /home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains` (add `--build-only` for build/attribution verification without executing the six-class or privileged fault-injection campaign, which belongs to Q2; `--build-only` never claims qualification pass). Bound native ARM64 family/metadata/private-endpoint smoke, public refusal, and focused `-race` endpoint/shutdown/software-protection/BBR-credit/member suites run on each prepared A0 pin (`go1.26.11`, `go1.27.4`) with `GOTOOLCHAIN=local`:
+
+```sh
+PREFIX=/home/josh.guest/.local/share/quicquic-go-mp-arm-a0/toolchains
+for ver in go1.26.11 go1.27.4; do
+  GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -count=1 -v -run \
+    '^(TestReadECNFlags(IPv4|IPv6|DualStack)|TestSendPacketsWithECNOn(IPv4|IPv6)|TestSysConnPacketInfo(IPv4|IPv6|DualStack)|TestSysConnSend(GSO|ShortSegmentLimit)|TestGRO(ProbeOnTransportOwnedSocket|NotEnabledOnCallerSuppliedSocket|DisabledByEnv|EndToEndLoopback)|TestNativeEndpointUDP|TestNativeRouteLoopback|TestMultipathPlatform.*|TestMultipathPublicRefusal)$' .
+  GOTOOLCHAIN=local "$PREFIX/$ver/bin/go" test -race -count=1 -run \
+    '^(TestNativeIOGrantValidation|TestNativeIOStopAndJoin|TestNativeEndpoint.*|TestNativeGroup.*|TestNativeLiveCloseDuringCurrentWrite|TestNativeClose.*|TestNativeTransportClose.*|TestNativeAbortReleasesParticipant|TestNativeRouteExclusions|TestNativePathSwitch.*|TestNativeSharedWakeSurvivesOtherEndpoint|TestNativeSealStopsCapturedProducers|TestNativeParticipantLimit|TestE24SoftwareCiphertextBeforeNativeAndFinalFence|TestBBRNative.*|TestNativeProtectionCoalesced.*|TestNativeSoftware.*|TestE23HardwareFallback.*|TestNativeSegmentedRegistrationMismatchSettles|TestE07WriterOOBScratch|TestE17SharedOOBNativeRetries)$' .
+done
+```
+
+Public Linux ARM64 multipath admission stays closed until Q2.
 
 `EAGAIN-to-deadline`, `retry-fallback` and `queued-expiry` run under strace. Their timing is attributed separately and never compared to the 20 ms tolerance. The other three classes are uninstrumented and are compared to it. The GSO `EIO` in `retry-fallback` is simulated by a test wrapper, because this kernel gave no real trigger. Everything after it is native. See the [re-audit](../../docs/audits/2026-11-03-e6-native-qualification-reaudit.md) for the method and the receipt for the executed identities.
 

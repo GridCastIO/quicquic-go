@@ -195,6 +195,9 @@ def check_results(results):
     toolchains = results.get("toolchains")
     if not isinstance(toolchains, dict) or set(toolchains.keys()) != set(GO_VERSIONS):
         raise ValueError(f"results toolchains must match {GO_VERSIONS}, got {sorted(toolchains) if isinstance(toolchains, dict) else type(toolchains).__name__}")
+    toolchain_prefix = results.get("toolchain_prefix")
+    if toolchain_prefix is not None and (not isinstance(toolchain_prefix, str) or not toolchain_prefix):
+        raise ValueError(f"invalid toolchain_prefix: {toolchain_prefix!r}")
     expected_machine = SUPPORTED_ARCHES[arch]["elf_machine"]
     for go in GO_VERSIONS:
         meta = toolchains[go]
@@ -208,6 +211,16 @@ def check_results(results):
             raise ValueError(f"toolchain {go}: goarch mismatch {meta.get('goarch')!r}")
         if meta.get("elf_machine") != expected_machine:
             raise ValueError(f"toolchain {go}: elf_machine mismatch {meta.get('elf_machine')!r}")
+        goroot = meta.get("goroot")
+        if not isinstance(goroot, str) or not goroot:
+            raise ValueError(f"toolchain {go}: missing goroot")
+        expected_gotoolchain = "local" if toolchain_prefix is not None else go
+        if meta.get("gotoolchain") != expected_gotoolchain:
+            raise ValueError(f"toolchain {go}: gotoolchain mismatch {meta.get('gotoolchain')!r} (expected {expected_gotoolchain!r})")
+        if toolchain_prefix is not None and Path(goroot) != Path(toolchain_prefix) / go:
+            raise ValueError(f"toolchain {go}: goroot {goroot!r} does not match toolchain_prefix {toolchain_prefix!r}")
+        if meta.get("go_bin") != str(Path(goroot) / "bin" / "go"):
+            raise ValueError(f"toolchain {go}: go_bin {meta.get('go_bin')!r} does not match goroot {goroot!r}")
         for digest_key in ("go_bin_sha256", "compile_sha256", "internal/poll/fd_unix.go", "test_binary_sha256"):
             if not is_sha256(meta.get(digest_key)):
                 raise ValueError(f"toolchain {go}: invalid SHA-256 for {digest_key}")
@@ -221,10 +234,19 @@ def check_results(results):
         if status != build_only_status(profile, arch=arch):
             raise ValueError(f"invalid build-only status: {status!r}")
         return
+    pairs = []
     for record in instances:
-        if not isinstance(record, dict) or record.get("failure") is not None or record.get("exit") != 0:
+        if not isinstance(record, dict):
+            raise ValueError(f"malformed instance record: {record!r}")
+        if record.get("failure") is not None or record.get("exit") != 0:
             raise ValueError(f"results contain failed instance: {record!r}")
-    check_accounting([(record["go"], record["class"]) for record in instances], profile)
+        if record.get("arch") != arch:
+            raise ValueError(f"instance arch {record.get('arch')!r} does not match results arch {arch!r}")
+        rec_go, rec_class = record.get("go"), record.get("class")
+        if not isinstance(rec_go, str) or not isinstance(rec_class, str):
+            raise ValueError(f"instance missing go/class identity: {record!r}")
+        pairs.append((rec_go, rec_class))
+    check_accounting(pairs, profile)
     if status != status_for(profile, arch=arch):
         raise ValueError(f"invalid run status: {status!r}")
 
@@ -357,16 +379,26 @@ def read_loadavg():
     return Path("/proc/loadavg").read_text().strip()
 
 
-def terminate_process_group(proc):
+def terminate_process_group(proc, *, privileged=False):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
+        return None
     except ProcessLookupError:
-        return
-    except PermissionError:
+        return None
+    except PermissionError as pg_error:
+        if privileged:
+            try:
+                capture("sudo", "-n", "kill", "-KILL", "--", f"-{proc.pid}")
+                return None
+            except (subprocess.CalledProcessError, OSError) as sudo_error:
+                return f"process-group cleanup error: {sudo_error}"
         try:
             proc.kill()
+            return None
         except ProcessLookupError:
-            return
+            return None
+        except (PermissionError, OSError) as kill_error:
+            return f"process cleanup error: {kill_error} (after {pg_error})"
 
 
 def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
@@ -382,31 +414,34 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
     stdout = ""
     stderr = ""
     returncode = None
+    cleanup_errors = []
+    privileged = bool(CLASSES[name].get("drop_udp"))
     proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         returncode = proc.returncode
     except subprocess.TimeoutExpired:
         timed_out = True
-        terminate_process_group(proc)
+        kill_error = terminate_process_group(proc, privileged=privileged)
+        if kill_error is not None:
+            cleanup_errors.append(kill_error)
         try:
             stdout, stderr = proc.communicate(timeout=10)
+            returncode = proc.returncode
         except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
-        returncode = proc.returncode
+            cleanup_errors.append("cleanup error: timed-out child did not exit after kill")
+            returncode = proc.poll()
     elapsed = time.monotonic() - started
-    cleanup_error = None
-    if CLASSES[name].get("drop_udp"):
+    if privileged:
         try:
             capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
         except (subprocess.CalledProcessError, OSError) as error:
-            cleanup_error = f"cleanup error: {error}"
+            cleanup_errors.append(f"cleanup error: {error}")
     try:
         (directory / "test.log").write_text((stdout or "") + (stderr or ""))
     except OSError as error:
-        if cleanup_error is None:
-            cleanup_error = f"log write error: {error}"
+        cleanup_errors.append(f"log write error: {error}")
+    cleanup_error = "; ".join(cleanup_errors) if cleanup_errors else None
     record = {
         "go": go,
         "class": name,
