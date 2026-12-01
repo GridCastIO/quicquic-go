@@ -46,9 +46,9 @@ func (s *pathMTUSettled) settle() {
 // lengths of 0..13 bytes share the same single-path DATAGRAM ceiling, while
 // each additional byte from 14 through 20 lowers that ceiling by 1 byte (up to
 // 7 bytes total), so rotating active destination connection IDs across the
-// 13-byte threshold or within 14..20 bytes republishes SendDatagram's limit
-// accordingly. Settled means that the search is over, not that the path will
-// keep that size.
+// 13-byte threshold or within 14..20 bytes can change the maximum payload size
+// SendDatagram reports when the MTU-based ceiling constrains admission. Settled
+// means that the search is over, not that the path will keep that size.
 //
 // A path change resets the DATAGRAM limit to the initial packet size, and
 // discovery then runs again on the new path. This includes a path change the
