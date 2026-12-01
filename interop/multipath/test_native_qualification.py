@@ -4,10 +4,12 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -853,12 +855,13 @@ class CleanupAndReadbackTests(unittest.TestCase):
             fake_proc.pid = 515151
             fake_proc.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
 
-            def record_killpg(pid, sig):
-                events.append(("killpg", pid, sig))
-
             def record_capture(*cmd, **kwargs):
-                events.append(("capture", cmd[:3]))
-                raise subprocess.CalledProcessError(1, list(cmd))
+                events.append(("capture", cmd[:4], kwargs.get("timeout")))
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return "515151 1 515151 515151 Z\n"
+                if cmd[:3] == ("sudo", "-n", "chown"):
+                    raise subprocess.CalledProcessError(1, list(cmd))
+                return ""
 
             stderr_buf = io.StringIO()
             with (
@@ -866,14 +869,15 @@ class CleanupAndReadbackTests(unittest.TestCase):
                 mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
                 mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
                 mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
-                mock.patch.object(driver.os, "killpg", side_effect=record_killpg),
+                mock.patch.object(driver.os, "killpg") as mock_killpg,
                 mock.patch.object(driver, "capture", side_effect=record_capture),
                 mock.patch.object(driver.sys, "stderr", stderr_buf),
             ):
                 with self.assertRaises(KeyboardInterrupt):
                     driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64")
-            self.assertEqual(events[0][0], "killpg")
-            self.assertEqual(events[1], ("capture", ("sudo", "-n", "chown")))
+            mock_killpg.assert_not_called()
+            self.assertEqual(events[0][1], ("sudo", "-n", "kill", "-STOP"))
+            self.assertEqual(events[-1][1], ("sudo", "-n", "chown", "-R"))
             self.assertIn("cleanup error", stderr_buf.getvalue())
 
     def test_main_rejects_blank_candidate_before_creating_output_or_building(self):
@@ -902,23 +906,734 @@ class CleanupAndReadbackTests(unittest.TestCase):
                 subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
                 ("", ""),
             ]
-            fake_proc.kill.side_effect = PermissionError("sudo child owned by root")
             with (
                 mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
                 mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
                 mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
                 mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
-                mock.patch.object(driver.os, "killpg", side_effect=PermissionError("not permitted")),
-                mock.patch.object(driver, "capture", side_effect=subprocess.CalledProcessError(1, ["sudo", "-n", "kill"])) as mock_capture,
+                mock.patch.object(driver.os, "killpg") as mock_killpg,
+                mock.patch.object(
+                    driver,
+                    "capture",
+                    side_effect=subprocess.CalledProcessError(1, ["sudo", "-n", "kill"], stderr="sudo: a password is required\n"),
+                ) as mock_capture,
             ):
                 record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
             self.assertIsNotNone(failure)
             self.assertIn("timeout", failure)
             self.assertIn("cleanup", failure)
             self.assertIn("cleanup_error", record)
-            # Confirm sudo kill fallback was attempted before falling back to recording cleanup_error
+            mock_killpg.assert_not_called()
             kill_calls = [c for c in mock_capture.call_args_list if c.args[:3] == ("sudo", "-n", "kill")]
-            self.assertEqual(len(kill_calls), 1)
+            chown_calls = [c for c in mock_capture.call_args_list if c.args[:3] == ("sudo", "-n", "chown")]
+            self.assertGreaterEqual(len(kill_calls), 1)
+            self.assertEqual(chown_calls, [], "chown must be withheld when privileged termination fails")
+
+
+class SignalHandlingTests(unittest.TestCase):
+    def test_sigterm_to_supervisor_terminates_child_and_grandchild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ready_file = root / "pids.json"
+            done_marker = root / "returned_normally"
+            driver_path = Path(__file__).with_name("native_qualification.py").resolve()
+            supervisor_code = f"""
+import importlib.util, json, os, pathlib, subprocess, sys, time
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("native_qualification", {str(driver_path)!r})
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+
+child_code = '''
+import json, os, pathlib, subprocess, sys, time
+ready = pathlib.Path(sys.argv[1])
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+tmp_file = ready.with_suffix(".tmp")
+tmp_file.write_text(json.dumps({{"child": os.getpid(), "grandchild": grandchild.pid}}))
+os.replace(tmp_file, ready)
+time.sleep(60)
+'''
+
+out = pathlib.Path({str(root / "out")!r})
+out.mkdir()
+fake_bin = out / "go1.26.11.test"
+fake_bin.write_text("")
+cmd = [sys.executable, "-c", child_code, {str(ready_file)!r}]
+with (
+    mock.patch.object(driver, "command_for", return_value=cmd),
+    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+):
+    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=30)
+pathlib.Path({str(done_marker)!r}).write_text("returned")
+"""
+            supervisor = subprocess.Popen(
+                [sys.executable, "-c", supervisor_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            pids = None
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if ready_file.exists():
+                        pids = json.loads(ready_file.read_text())
+                        break
+                    if supervisor.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(pids, f"child did not become ready; supervisor={supervisor.poll()}")
+                os.kill(pids["child"], 0)
+                os.kill(pids["grandchild"], 0)
+
+                os.kill(supervisor.pid, signal.SIGTERM)
+                _, stderr = supervisor.communicate(timeout=10)
+                self.assertNotEqual(supervisor.returncode, 0)
+                self.assertIn("KeyboardInterrupt", stderr)
+                self.assertFalse(done_marker.exists(), "driver must not return normally after SIGTERM")
+
+                for label in ("child", "grandchild"):
+                    pid = pids[label]
+                    with self.assertRaises(ProcessLookupError, msg=f"{label} pid {pid} survived SIGTERM"):
+                        os.kill(pid, 0)
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.kill()
+                    supervisor.communicate(timeout=5)
+                if pids is not None:
+                    for label in ("grandchild", "child"):
+                        try:
+                            os.kill(pids[label], signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+    def test_sigterm_during_launch_window_does_not_strand_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            real_popen = subprocess.Popen
+            spawned = []
+            prev_term = signal.getsignal(signal.SIGTERM)
+
+            def popen_with_sigterm(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                # Signal arrives during the launch/registration window before Popen returns.
+                os.kill(os.getpid(), signal.SIGTERM)
+                return proc
+
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with (
+                mock.patch.object(driver, "command_for", return_value=sleep_cmd),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", side_effect=popen_with_sigterm),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=30)
+            self.assertEqual(len(spawned), 1)
+            child = spawned[0]
+            self.assertIsNotNone(child.poll(), "child must be reaped after launch-window SIGTERM")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child.pid, 0)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
+
+    def test_sigterm_during_timeout_teardown_completes_cleanup_before_propagating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            real_terminate = driver.terminate_process_group
+            real_popen = subprocess.Popen
+            spawned = []
+            events = []
+            prev_term = signal.getsignal(signal.SIGTERM)
+
+            def tracking_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                return proc
+
+            def signaling_terminate(proc, *, privileged=False):
+                events.append("terminate_start")
+                os.kill(os.getpid(), signal.SIGTERM)
+                result = real_terminate(proc, privileged=privileged)
+                events.append("terminate_done")
+                return result
+
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with (
+                mock.patch.object(driver, "command_for", return_value=sleep_cmd),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", side_effect=tracking_popen),
+                mock.patch.object(driver, "terminate_process_group", side_effect=signaling_terminate),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=0.1)
+            self.assertEqual(events, ["terminate_start", "terminate_done"])
+            child = spawned[0]
+            self.assertIsNotNone(child.poll(), "child must be reaped even when SIGTERM arrives during teardown")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child.pid, 0)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
+
+    def test_second_signal_during_interrupt_teardown_does_not_abort_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            real_terminate = driver.terminate_process_group
+            real_popen = subprocess.Popen
+            spawned = []
+            events = []
+
+            def interrupting_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                spawned.append(proc)
+                orig_communicate = proc.communicate
+
+                def fake_communicate(timeout=None):
+                    if len(events) == 0:
+                        events.append("first_signal")
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return orig_communicate(timeout=timeout)
+
+                proc.communicate = fake_communicate
+                return proc
+
+            def second_signal_terminate(proc, *, privileged=False):
+                events.append("terminate_start")
+                os.kill(os.getpid(), signal.SIGINT)
+                result = real_terminate(proc, privileged=privileged)
+                events.append("terminate_done")
+                return result
+
+            sleep_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with (
+                mock.patch.object(driver, "command_for", return_value=sleep_cmd),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", side_effect=interrupting_popen),
+                mock.patch.object(driver, "terminate_process_group", side_effect=second_signal_terminate),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=30)
+            self.assertEqual(events, ["first_signal", "terminate_start", "terminate_done"])
+            child = spawned[0]
+            self.assertIsNotNone(child.poll())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child.pid, 0)
+
+    def test_inherited_sigterm_dispositions_restored_and_sig_ign_preserved_for_child(self):
+        orig_term = signal.getsignal(signal.SIGTERM)
+        custom_calls = []
+
+        def custom_handler(signum, frame):
+            custom_calls.append(signum)
+
+        try:
+            for label, disp in (("SIG_DFL", signal.SIG_DFL), ("custom", custom_handler), ("SIG_IGN", signal.SIG_IGN)):
+                for mode in ("normal", "timeout", "interrupt"):
+                    if disp is signal.SIG_IGN and mode == "interrupt":
+                        continue  # SIG_IGN ignores SIGTERM; tested separately below
+                    with self.subTest(disposition=label, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                        out = Path(tmp)
+                        fake_bin = out / "go1.26.11.test"
+                        fake_bin.write_text("")
+                        signal.signal(signal.SIGTERM, disp)
+                        if mode == "normal":
+                            cmd = [sys.executable, "-c", "print('done')"]
+                            with (
+                                mock.patch.object(driver, "command_for", return_value=cmd),
+                                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                            ):
+                                driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=10)
+                        elif mode == "timeout":
+                            cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+                            with (
+                                mock.patch.object(driver, "command_for", return_value=cmd),
+                                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                            ):
+                                _, failure = driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=0.1)
+                            self.assertIn("timeout", failure)
+                        else:
+                            real_popen = subprocess.Popen
+
+                            def sigterm_popen(*args, **kwargs):
+                                proc = real_popen(*args, **kwargs)
+                                orig_comm = proc.communicate
+                                fired = []
+
+                                def comm(timeout=None):
+                                    if not fired:
+                                        fired.append(True)
+                                        os.kill(os.getpid(), signal.SIGTERM)
+                                    return orig_comm(timeout=timeout)
+
+                                proc.communicate = comm
+                                return proc
+
+                            cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+                            with (
+                                mock.patch.object(driver, "command_for", return_value=cmd),
+                                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                                mock.patch.object(driver.subprocess, "Popen", side_effect=sigterm_popen),
+                            ):
+                                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                                    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=30)
+                        self.assertEqual(signal.getsignal(signal.SIGTERM), disp)
+
+            # Inherited SIG_IGN must remain ignored for both driver and child process.
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                fake_bin = out / "go1.26.11.test"
+                fake_bin.write_text("")
+                marker = out / "child_sig_ign.txt"
+                child_script = (
+                    "import pathlib, signal, sys; "
+                    "pathlib.Path(sys.argv[1]).write_text(str(signal.getsignal(signal.SIGTERM) is signal.SIG_IGN))"
+                )
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                real_popen = subprocess.Popen
+
+                def send_ignored_sigterm(*args, **kwargs):
+                    self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return real_popen(*args, **kwargs)
+
+                with (
+                    mock.patch.object(driver, "command_for", return_value=[sys.executable, "-c", child_script, str(marker)]),
+                    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                    mock.patch.object(driver.subprocess, "Popen", side_effect=send_ignored_sigterm),
+                ):
+                    driver.run_instance("go1.26.11", "expired-before-dispatch", fake_bin, out, arch="arm64", timeout=10)
+                self.assertEqual(marker.read_text(), "True")
+                self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGTERM, orig_term)
+
+
+class PrivilegedProcessDiscoveryTests(unittest.TestCase):
+    def test_parse_process_table_parses_valid_rows_and_rejects_malformed(self):
+        rows = driver.parse_process_table(
+            "  100   50  100  100 Ss\n"
+            "  101  100  101  101 Ss\n"
+            "  102  101  102  101 Sl+\n"
+            "\n"
+        )
+        self.assertEqual(
+            rows,
+            {
+                100: (50, 100, 100, "Ss"),
+                101: (100, 101, 101, "Ss"),
+                102: (101, 102, 101, "Sl+"),
+            },
+        )
+        self.assertEqual(driver.parse_process_table(""), {})
+        for bad in ("100 50 100", "abc 50 100 100 S", "100 50 100 100"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                driver.parse_process_table(bad)
+
+    def test_collect_owned_processes_discovers_use_pty_sessions_deepest_first(self):
+        # Models Ubuntu sudo Defaults use_pty:
+        # driver(50, pgid=50, sid=50) -> sudo(100, pgid=100, sid=100)
+        # -> monitor(101, pgid=101, sid=101) -> strace(102, pgid=102, sid=101) -> test(103, pgid=102, sid=101)
+        # plus unrelated process(200, pgid=50, sid=50) and zombie descendant(104, stat=Z+).
+        rows = {
+            1: (0, 1, 1, "Ss"),
+            50: (1, 50, 50, "Ss"),
+            200: (50, 50, 50, "R+"),
+            100: (50, 100, 100, "Ss"),
+            101: (100, 101, 101, "Ss"),
+            102: (101, 102, 101, "S+"),
+            103: (102, 102, 101, "Sl+"),
+            104: (102, 102, 101, "Z+"),
+            999: (1, 999, 999, "Ss"),
+        }
+        live_desc, desc_pgids, unscoped, root_alive, owned_pgids, owned_sids = driver.collect_owned_processes(
+            100, rows, exclude_pids={50}, exclude_pgids={50}, exclude_sids={50}
+        )
+        self.assertEqual(live_desc, [101, 102, 103])
+        self.assertEqual(desc_pgids, [102, 101])  # deepest child workload PGID before monitor PGID
+        self.assertEqual(unscoped, [])
+        self.assertTrue(root_alive)
+        self.assertEqual(owned_pgids, {100, 101, 102})
+        self.assertEqual(owned_sids, {100, 101})
+
+    def test_collect_owned_processes_tracks_reparented_descendants_after_sudo_exits(self):
+        # After sudo(100) becomes zombie and monitor(101) exits, reparented strace(102)
+        # has ppid=1 but remains in tracked sid=101 / pgid=102.
+        rows = {
+            100: (50, 100, 100, "Z"),
+            102: (1, 102, 101, "D"),
+            999: (1, 999, 999, "Ss"),
+        }
+        live_desc, desc_pgids, unscoped, root_alive, owned_pgids, owned_sids = driver.collect_owned_processes(
+            100,
+            rows,
+            tracked_pgids={100, 101, 102},
+            tracked_sids={100, 101},
+            exclude_pids={50},
+            exclude_pgids={50},
+            exclude_sids={50},
+        )
+        self.assertEqual(live_desc, [102])
+        self.assertEqual(desc_pgids, [102])
+        self.assertEqual(unscoped, [])
+        self.assertFalse(root_alive)
+        self.assertIn(102, owned_pgids)
+        self.assertIn(101, owned_sids)
+
+    def test_collect_owned_processes_never_targets_driver_pgid_or_pid1(self):
+        # If a descendant somehow shares excluded pgid=50, it is targeted via unscoped PID list, never -50.
+        rows = {
+            50: (1, 50, 50, "Ss"),
+            100: (50, 100, 100, "Ss"),
+            101: (100, 50, 100, "S"),
+        }
+        live_desc, desc_pgids, unscoped, root_alive, owned_pgids, owned_sids = driver.collect_owned_processes(
+            100, rows, exclude_pids={50}, exclude_pgids={50}, exclude_sids={50}
+        )
+        self.assertEqual(live_desc, [101])
+        self.assertEqual(desc_pgids, [])
+        self.assertEqual(unscoped, [101])
+        self.assertNotIn(50, owned_pgids)
+        self.assertNotIn(50, owned_sids)
+        self.assertTrue(root_alive)
+
+
+class PrivilegedTeardownAndChownGatingTests(unittest.TestCase):
+    USE_PTY_PS_ALIVE = (
+        "4000 1 4000 4000 Ss\n"
+        "4001 4000 4001 4001 Ss\n"
+        "4002 4001 4002 4001 S+\n"
+        "4003 4002 4002 4001 Sl+\n"
+    )
+    USE_PTY_PS_GONE = "4000 1 4000 4000 Z\n"
+
+    def test_privileged_timeout_use_pty_targets_descendants_before_sudo_and_chown_after_reap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            events = []
+            ps_snapshots = [self.USE_PTY_PS_ALIVE, self.USE_PTY_PS_GONE]
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4000
+            fake_proc.returncode = -9
+
+            def fake_communicate(timeout=None):
+                if timeout == 0.1:
+                    raise subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1)
+                events.append(("reap", timeout))
+                return ("", "")
+
+            fake_proc.communicate.side_effect = fake_communicate
+
+            def fake_capture(*cmd, **kwargs):
+                self.assertIsNotNone(kwargs.get("timeout"), f"cleanup command missing timeout: {cmd}")
+                events.append(("cmd", cmd))
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return ps_snapshots.pop(0)
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver.os, "killpg") as mock_killpg,
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+                mock.patch.object(driver.time, "sleep"),
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+            mock_killpg.assert_not_called()
+            self.assertEqual(failure, "timeout after 0.1s")
+            self.assertNotIn("cleanup_error", record)
+            expected_dir = str(out / "go1.26.11" / "retry-fallback")
+            self.assertEqual(
+                events,
+                [
+                    ("cmd", ("sudo", "-n", "kill", "-STOP", "--", "-4000")),
+                    ("cmd", ("sudo", "-n", "ps", "-eo", "pid=,ppid=,pgid=,sid=,stat=")),
+                    ("cmd", ("sudo", "-n", "kill", "-KILL", "--", "-4002")),
+                    ("cmd", ("sudo", "-n", "kill", "-KILL", "--", "-4001")),
+                    ("cmd", ("sudo", "-n", "kill", "-KILL", "--", "-4000")),
+                    ("cmd", ("sudo", "-n", "ps", "-eo", "pid=,ppid=,pgid=,sid=,stat=")),
+                    ("reap", driver.REAP_TIMEOUT_S),
+                    ("cmd", ("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", expected_dir)),
+                ],
+            )
+
+    def test_privileged_interrupt_use_pty_runs_chown_only_after_confirmed_termination_and_reap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            events = []
+            ps_snapshots = [self.USE_PTY_PS_ALIVE, self.USE_PTY_PS_GONE]
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4000
+            first_call = [True]
+
+            def fake_communicate(timeout=None):
+                if first_call[0]:
+                    first_call[0] = False
+                    os.kill(os.getpid(), signal.SIGTERM)
+                events.append(("reap", timeout))
+                return ("", "")
+
+            fake_proc.communicate.side_effect = fake_communicate
+
+            def fake_capture(*cmd, **kwargs):
+                self.assertIsNotNone(kwargs.get("timeout"))
+                events.append(("cmd", cmd[:6]))
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return ps_snapshots.pop(0)
+                return ""
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver.os, "killpg") as mock_killpg,
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+                mock.patch.object(driver.time, "sleep"),
+                mock.patch.object(driver.sys, "stderr", stderr_buf),
+            ):
+                with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                    driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=30)
+
+            mock_killpg.assert_not_called()
+            self.assertEqual(stderr_buf.getvalue(), "")
+            reap_idx = next(i for i, e in enumerate(events) if e[0] == "reap")
+            chown_idx = next(i for i, e in enumerate(events) if e[0] == "cmd" and e[1][:3] == ("sudo", "-n", "chown"))
+            kill_4002_idx = next(i for i, e in enumerate(events) if e == ("cmd", ("sudo", "-n", "kill", "-KILL", "--", "-4002")))
+            kill_4000_idx = next(i for i, e in enumerate(events) if e == ("cmd", ("sudo", "-n", "kill", "-KILL", "--", "-4000")))
+            self.assertLess(kill_4002_idx, kill_4000_idx)
+            self.assertLess(kill_4000_idx, reap_idx)
+            self.assertLess(reap_idx, chown_idx)
+
+    def test_privileged_esrch_on_already_exited_targets_produces_no_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            ps_snapshots = [self.USE_PTY_PS_ALIVE, self.USE_PTY_PS_GONE]
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 4000
+            fake_proc.returncode = -9
+            fake_proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                ("", ""),
+            ]
+
+            esrch_targets = []
+
+            def fake_capture(*cmd, **kwargs):
+                if cmd[:3] == ("sudo", "-n", "ps"):
+                    return ps_snapshots.pop(0)
+                if cmd[:3] == ("sudo", "-n", "kill") and cmd[-1] in ("-4002", "-4000"):
+                    esrch_targets.append((cmd[3], cmd[-1]))
+                    raise subprocess.CalledProcessError(
+                        1, list(cmd), stderr=f"kill: sending signal to {cmd[-1]} failed: No such process\n"
+                    )
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(driver, "capture", side_effect=fake_capture) as mock_capture,
+                mock.patch.object(driver.time, "sleep"),
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+            self.assertEqual(failure, "timeout after 0.1s")
+            self.assertNotIn("cleanup_error", record)
+            self.assertIn(("-STOP", "-4000"), esrch_targets)
+            self.assertIn(("-KILL", "-4002"), esrch_targets)
+            self.assertIn(("-KILL", "-4000"), esrch_targets)
+            chown_calls = [c for c in mock_capture.call_args_list if c.args[:3] == ("sudo", "-n", "chown")]
+            self.assertEqual(len(chown_calls), 1)
+
+    def test_privileged_timeout_withholds_chown_on_unconfirmed_termination_or_reap(self):
+        cases = (
+            "kill_auth_error",
+            "kill_timeout",
+            "ps_malformed",
+            "descendant_stuck_alive",
+            "reap_timeout",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                fake_bin = out / "go1.26.11.test"
+                fake_bin.write_text("")
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4000
+                fake_proc.returncode = None
+                fake_proc.poll.return_value = None
+                if case == "reap_timeout":
+                    fake_proc.communicate.side_effect = [
+                        subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                        subprocess.TimeoutExpired(cmd=["sudo"], timeout=10),
+                    ]
+                else:
+                    fake_proc.communicate.side_effect = [
+                        subprocess.TimeoutExpired(cmd=["sudo"], timeout=0.1),
+                        ("", ""),
+                    ]
+
+                calls = []
+                clock = [100.0]
+
+                def fake_monotonic():
+                    val = clock[0]
+                    if case == "descendant_stuck_alive":
+                        clock[0] += 3.0
+                    return val
+
+                ps_count = [0]
+
+                def fake_capture(*cmd, **kwargs):
+                    calls.append(cmd)
+                    if case == "kill_auth_error" and cmd[:3] == ("sudo", "-n", "kill"):
+                        raise subprocess.CalledProcessError(1, list(cmd), stderr="sudo: a password is required\n")
+                    if case == "kill_timeout" and cmd[:3] == ("sudo", "-n", "kill"):
+                        raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=10)
+                    if case == "ps_malformed" and cmd[:3] == ("sudo", "-n", "ps"):
+                        return "not-valid-ps-output\n"
+                    if case == "descendant_stuck_alive" and cmd[:3] == ("sudo", "-n", "ps"):
+                        ps_count[0] += 1
+                        return self.USE_PTY_PS_ALIVE if ps_count[0] == 1 else "4000 1 4000 4000 Z\n4003 1 4002 4001 D\n"
+                    if case == "reap_timeout" and cmd[:3] == ("sudo", "-n", "ps"):
+                        ps_count[0] += 1
+                        return self.USE_PTY_PS_ALIVE if ps_count[0] == 1 else self.USE_PTY_PS_GONE
+                    return ""
+
+                with (
+                    mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                    mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                    mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(driver, "capture", side_effect=fake_capture),
+                    mock.patch.object(driver.time, "sleep"),
+                    mock.patch.object(driver.time, "monotonic", side_effect=fake_monotonic),
+                ):
+                    record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=0.1)
+
+                chown_calls = [c for c in calls if c[:3] == ("sudo", "-n", "chown")]
+                self.assertEqual(chown_calls, [], f"chown must be withheld for case={case}")
+                self.assertIn("cleanup_error", record)
+                self.assertIn("timeout", failure)
+                self.assertIn("cleanup", failure)
+                if case == "ps_malformed":
+                    self.assertIn(("sudo", "-n", "kill", "-KILL", "--", "-4000"), calls)
+
+    def test_privileged_interrupt_withholds_chown_and_logs_stderr_when_unconfirmed(self):
+        for case in ("kill_error", "descendant_stuck_alive", "reap_timeout"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                fake_bin = out / "go1.26.11.test"
+                fake_bin.write_text("")
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 4000
+                if case == "reap_timeout":
+                    fake_proc.communicate.side_effect = [
+                        KeyboardInterrupt("SIGTERM"),
+                        subprocess.TimeoutExpired(cmd=["sudo"], timeout=10),
+                    ]
+                else:
+                    fake_proc.communicate.side_effect = [
+                        KeyboardInterrupt("SIGTERM"),
+                        ("", ""),
+                    ]
+
+                calls = []
+                clock = [100.0]
+
+                def fake_monotonic():
+                    val = clock[0]
+                    if case == "descendant_stuck_alive":
+                        clock[0] += 3.0
+                    return val
+
+                ps_count = [0]
+
+                def fake_capture(*cmd, **kwargs):
+                    calls.append(cmd)
+                    if case == "kill_error" and cmd[:3] == ("sudo", "-n", "kill"):
+                        raise subprocess.CalledProcessError(1, list(cmd), stderr="sudo: not allowed\n")
+                    if case == "descendant_stuck_alive" and cmd[:3] == ("sudo", "-n", "ps"):
+                        ps_count[0] += 1
+                        return self.USE_PTY_PS_ALIVE if ps_count[0] == 1 else "4000 1 4000 4000 Z\n4003 1 4002 4001 D\n"
+                    if case == "reap_timeout" and cmd[:3] == ("sudo", "-n", "ps"):
+                        ps_count[0] += 1
+                        return self.USE_PTY_PS_ALIVE if ps_count[0] == 1 else self.USE_PTY_PS_GONE
+                    return ""
+
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(driver, "command_for", return_value=["sudo", "-n", "unshare", "-n", "sh", "-c", "sleep 30"]),
+                    mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                    mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                    mock.patch.object(driver.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(driver, "capture", side_effect=fake_capture),
+                    mock.patch.object(driver.time, "sleep"),
+                    mock.patch.object(driver.time, "monotonic", side_effect=fake_monotonic),
+                    mock.patch.object(driver.sys, "stderr", stderr_buf),
+                ):
+                    with self.assertRaisesRegex(KeyboardInterrupt, "SIGTERM"):
+                        driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64", timeout=30)
+
+                chown_calls = [c for c in calls if c[:3] == ("sudo", "-n", "chown")]
+                self.assertEqual(chown_calls, [], f"chown must be withheld on interrupt for case={case}")
+                self.assertIn("cleanup error", stderr_buf.getvalue())
+
+    def test_privileged_normal_exit_runs_bounded_chown_and_passes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fake_bin = out / "go1.26.11.test"
+            fake_bin.write_text("")
+            pass_script = (
+                "import json, os, pathlib, sys; "
+                "pathlib.Path(os.environ['NATIVE_QUAL_EVIDENCE']).write_text(json.dumps({"
+                "'class': 'retry-fallback', 'go': 'go1.26.11', 'goos': 'linux', 'goarch': 'arm64', "
+                "'traversal': True, 'timing_ms': {'injected_retry_return': 1.0, 'injected_fallback_return': 1.0}, 'facts': {}})); "
+                "pathlib.Path(sys.argv[1]).write_text("
+                "'100 sendmsg(7, {}, 0) = -1 EPERM (Operation not permitted)\\n"
+                "100 sendmsg(7, {}, 0) = -1 EAGAIN (Resource temporarily unavailable) (INJECTED)\\n"
+                "100 sendmsg(7, {}, 0) = -1 EAGAIN (Resource temporarily unavailable) (INJECTED)\\n'); "
+                "print('--- PASS: TestNativeQualification/retry-fallback (0.01s)')"
+            )
+            trace_file = out / "go1.26.11" / "retry-fallback" / "strace.log"
+            cmd = [sys.executable, "-c", pass_script, str(trace_file)]
+            seen = []
+
+            def fake_capture(*args, **kwargs):
+                seen.append((args, kwargs.get("timeout")))
+                return ""
+
+            with (
+                mock.patch.object(driver, "command_for", return_value=cmd),
+                mock.patch.object(driver, "with_evidence", side_effect=lambda c, _: c),
+                mock.patch.object(driver, "read_loadavg", return_value="0.00 0.00 0.00"),
+                mock.patch.object(driver, "capture", side_effect=fake_capture),
+            ):
+                record, failure = driver.run_instance("go1.26.11", "retry-fallback", fake_bin, out, arch="arm64")
+
+            self.assertIsNone(failure)
+            self.assertNotIn("cleanup_error", record)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0][:3], ("sudo", "-n", "chown"))
+            self.assertIsNotNone(seen[0][1])
 
 
 if __name__ == "__main__":

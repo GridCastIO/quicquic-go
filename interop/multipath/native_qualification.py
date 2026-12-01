@@ -2,6 +2,7 @@
 """E6 native qualification: a missing, skipped or unobserved class is a failed claim."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -39,6 +40,10 @@ A0_ARM64_TOOLCHAIN_DIGESTS = {
 }
 RUNTIME_TOOLS = ("strace", "sudo", "unshare", "ip", "nft")
 TOLERANCE_MS = 20.0
+REAP_TIMEOUT_S = 10
+CLEANUP_CMD_TIMEOUT_S = 10
+PRIVILEGED_TEARDOWN_TIMEOUT_S = 5.0
+PRIVILEGED_TEARDOWN_POLL_S = 0.05
 EAGAIN_RULE = "inject=sendmsg:error=EAGAIN"
 # Injected classes run under strace, so their timing is attributed, never qualified.
 CLASSES = {
@@ -351,8 +356,8 @@ def check_prerequisites(system, machine, which, *, arch=None, toolchain_prefix=N
     return host_arch
 
 
-def capture(*command, env=None, cwd=None):
-    return subprocess.run(command, env=env, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+def capture(*command, env=None, cwd=None, timeout=None):
+    return subprocess.run(command, env=env, cwd=cwd, timeout=timeout, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def sha256_file(path):
@@ -452,19 +457,257 @@ def read_loadavg():
     return Path("/proc/loadavg").read_text().strip()
 
 
+class DeferredInterrupts:
+    """SIGINT and SIGTERM guard for one qualification instance.
+
+    Signals raise KeyboardInterrupt only inside interruptible(); during child
+    launch/registration and teardown they are recorded and honored once teardown
+    completes and previous dispositions are restored. Inherited SIG_IGN stays
+    installed so neither the driver nor its children override an ignored signal.
+    """
+
+    SIGNALS = (signal.SIGINT, signal.SIGTERM)
+
+    def __enter__(self):
+        self.pending, self.armed, self.installed = [], False, []
+        self.previous = {number: signal.getsignal(number) for number in self.SIGNALS}
+        try:
+            for number in self.SIGNALS:
+                if self.previous[number] is not signal.SIG_IGN:
+                    signal.signal(number, self.handle)
+                    self.installed.append(number)
+        except BaseException:
+            self.restore()
+            raise
+        return self
+
+    def restore(self):
+        for number in self.installed:
+            previous = self.previous[number]
+            signal.signal(number, signal.SIG_DFL if previous is None else previous)
+        self.installed = []
+
+    def handle(self, number, frame):
+        self.pending.append(number)
+        if self.armed:
+            self.armed = False
+            raise KeyboardInterrupt(signal.Signals(number).name)
+
+    def raise_if_pending(self):
+        if self.pending:
+            raise KeyboardInterrupt(signal.Signals(self.pending[0]).name)
+
+    @contextlib.contextmanager
+    def interruptible(self):
+        self.armed = True  # armed first: a signal after this raises; one before is pending
+        try:
+            if self.pending:
+                self.armed = False
+                raise KeyboardInterrupt(signal.Signals(self.pending[0]).name)
+            yield
+        finally:
+            self.armed = False
+
+    def __exit__(self, kind, error, traceback):
+        self.restore()
+        if self.pending and (error is None or isinstance(error, Exception)):
+            number = self.pending[0]
+            handler = self.previous[number]
+            if callable(handler):
+                handler(number, None)
+            if error is None:
+                raise KeyboardInterrupt(signal.Signals(number).name)
+            raise KeyboardInterrupt(signal.Signals(number).name) from error
+        return False
+
+
+def parse_process_table(output):
+    rows = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            raise ValueError(f"malformed ps output line: {raw_line!r}")
+        try:
+            pid, ppid, pgid, sid = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError as error:
+            raise ValueError(f"malformed ps output line: {raw_line!r}") from error
+        rows[pid] = (ppid, pgid, sid, parts[4])
+    return rows
+
+
+def collect_owned_processes(
+    root_pid,
+    rows,
+    *,
+    tracked_pgids=(),
+    tracked_sids=(),
+    exclude_pids=(),
+    exclude_pgids=(),
+    exclude_sids=(),
+):
+    excluded_pids = {0, 1, *exclude_pids}
+    excluded_pgids = {0, 1, *exclude_pgids}
+    excluded_sids = {0, 1, *exclude_sids}
+    owned_pids = {root_pid} if root_pid in rows and root_pid not in excluded_pids else set()
+    owned_pgids = (set(tracked_pgids) | {root_pid}) - excluded_pgids
+    owned_sids = (set(tracked_sids) | {root_pid}) - excluded_sids
+
+    changed = True
+    while changed:
+        changed = False
+        for pid, (ppid, pgid, sid, _) in rows.items():
+            if pid in excluded_pids:
+                continue
+            if pid in owned_pids or ppid in owned_pids or pgid in owned_pgids or sid in owned_sids:
+                if pid not in owned_pids:
+                    owned_pids.add(pid)
+                    changed = True
+                if pgid not in excluded_pgids and pgid not in owned_pgids:
+                    owned_pgids.add(pgid)
+                    changed = True
+                if sid not in excluded_sids and sid not in owned_sids:
+                    owned_sids.add(sid)
+                    changed = True
+
+    def depth_of(pid):
+        depth = 0
+        seen = set()
+        current = pid
+        while current != root_pid and current in rows and current not in seen:
+            seen.add(current)
+            current = rows[current][0]
+            depth += 1
+        return depth
+
+    live_descendants = sorted(
+        pid for pid in owned_pids if pid != root_pid and not rows[pid][3].startswith("Z")
+    )
+    pgid_depths = {}
+    unscoped_live_descendants = []
+    for pid in live_descendants:
+        pgid = rows[pid][1]
+        if pgid in excluded_pgids:
+            unscoped_live_descendants.append(pid)
+        elif pgid != root_pid:
+            pgid_depths[pgid] = max(pgid_depths.get(pgid, -1), depth_of(pid))
+    live_descendant_pgids = [
+        pgid for pgid, _ in sorted(pgid_depths.items(), key=lambda item: (item[1], item[0]), reverse=True)
+    ]
+    root_alive = root_pid in rows and not rows[root_pid][3].startswith("Z")
+    return live_descendants, live_descendant_pgids, unscoped_live_descendants, root_alive, owned_pgids, owned_sids
+
+
+def _chown_directory(directory):
+    try:
+        capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory), timeout=CLEANUP_CMD_TIMEOUT_S)
+        return None
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+        return f"cleanup error: {error}"
+
+
+def _is_esrch_error(error):
+    detail = f"{error.stderr or ''}\n{error.stdout or ''}".lower()
+    if "no such process" not in detail:
+        return False
+    return not any(
+        marker in detail
+        for marker in ("operation not permitted", "password is required", "not allowed")
+    )
+
+
+def _sudo_kill(sig_name, target):
+    try:
+        capture("sudo", "-n", "kill", f"-{sig_name}", "--", target, timeout=CLEANUP_CMD_TIMEOUT_S)
+        return None
+    except subprocess.CalledProcessError as error:
+        if _is_esrch_error(error):
+            return None
+        return f"process-group cleanup error: {error}"
+    except (subprocess.TimeoutExpired, OSError) as error:
+        return f"process-group cleanup error: {error}"
+
+
+def _terminate_privileged_tree(proc):
+    root_pid = proc.pid
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 1 or root_pid == os.getpid():
+        return f"process-group cleanup error: invalid child pid {root_pid!r}"
+    exclude_pids = {os.getpid()}
+    exclude_pgids = {os.getpgrp()}
+    exclude_sids = {os.getsid(0)}
+
+    # Freeze sudo's own group before snapshotting so sudo cannot spawn a new
+    # Defaults use_pty session between ps inspection and SIGKILL.
+    stop_error = _sudo_kill("STOP", f"-{root_pid}")
+    if stop_error is not None:
+        return stop_error
+
+    tracked_pgids = {root_pid} - exclude_pgids
+    tracked_sids = {root_pid} - exclude_sids
+    root_killed = False
+    deadline = time.monotonic() + PRIVILEGED_TEARDOWN_TIMEOUT_S
+
+    while True:
+        try:
+            ps_output = capture("sudo", "-n", "ps", "-eo", "pid=,ppid=,pgid=,sid=,stat=", timeout=CLEANUP_CMD_TIMEOUT_S)
+            rows = parse_process_table(ps_output)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as error:
+            if not root_killed:
+                _sudo_kill("KILL", f"-{root_pid}")
+            return f"process-group cleanup error: failed to inspect privileged descendants: {error}"
+
+        live_descendants, live_descendant_pgids, unscoped_live_descendants, root_alive, owned_pgids, owned_sids = (
+            collect_owned_processes(
+                root_pid,
+                rows,
+                tracked_pgids=tracked_pgids,
+                tracked_sids=tracked_sids,
+                exclude_pids=exclude_pids,
+                exclude_pgids=exclude_pgids,
+                exclude_sids=exclude_sids,
+            )
+        )
+        tracked_pgids.update(owned_pgids)
+        tracked_sids.update(owned_sids)
+
+        if root_killed and not live_descendants and not root_alive:
+            return None
+
+        if root_killed and time.monotonic() >= deadline:
+            remaining = list(live_descendants) + ([root_pid] if root_alive else [])
+            return f"process-group cleanup error: privileged descendants still alive after kill: {sorted(remaining)}"
+
+        for pgid in live_descendant_pgids:
+            kill_error = _sudo_kill("KILL", f"-{pgid}")
+            if kill_error is not None:
+                if not root_killed:
+                    _sudo_kill("KILL", f"-{root_pid}")
+                return kill_error
+        for pid in unscoped_live_descendants:
+            kill_error = _sudo_kill("KILL", str(pid))
+            if kill_error is not None:
+                if not root_killed:
+                    _sudo_kill("KILL", f"-{root_pid}")
+                return kill_error
+        kill_error = _sudo_kill("KILL", f"-{root_pid}")
+        if kill_error is not None:
+            return kill_error
+        root_killed = True
+
+        time.sleep(min(PRIVILEGED_TEARDOWN_POLL_S, max(0.0, deadline - time.monotonic())))
+
+
 def terminate_process_group(proc, *, privileged=False):
+    if privileged:
+        return _terminate_privileged_tree(proc)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
         return None
     except ProcessLookupError:
         return None
     except PermissionError as pg_error:
-        if privileged:
-            try:
-                capture("sudo", "-n", "kill", "-KILL", "--", f"-{proc.pid}")
-                return None
-            except (subprocess.CalledProcessError, OSError) as sudo_error:
-                return f"process-group cleanup error: {sudo_error}"
         try:
             proc.kill()
             return None
@@ -489,44 +732,68 @@ def run_instance(go, name, binary, output, *, arch="amd64", timeout=60):
     returncode = None
     cleanup_errors = []
     privileged = bool(CLASSES[name].get("drop_udp"))
-    proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        returncode = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        kill_error = terminate_process_group(proc, privileged=privileged)
-        if kill_error is not None:
-            cleanup_errors.append(kill_error)
+    proc = None
+    reaped = False
+    with DeferredInterrupts() as interrupts:
         try:
-            stdout, stderr = proc.communicate(timeout=10)
+            interrupts.raise_if_pending()
+            proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            with interrupts.interruptible():
+                stdout, stderr = proc.communicate(timeout=timeout)
             returncode = proc.returncode
+            reaped = True
         except subprocess.TimeoutExpired:
-            cleanup_errors.append("cleanup error: timed-out child did not exit after kill")
-            returncode = proc.poll()
-    except BaseException:
-        interrupt_errors = []
-        kill_error = terminate_process_group(proc, privileged=privileged)
-        if kill_error is not None:
-            interrupt_errors.append(kill_error)
-        try:
-            proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            interrupt_errors.append("cleanup error: interrupted child did not exit after kill")
-        if privileged:
+            timed_out = True
+            kill_error = terminate_process_group(proc, privileged=privileged)
+            if kill_error is not None:
+                cleanup_errors.append(kill_error)
             try:
-                capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
-            except (subprocess.CalledProcessError, OSError) as error:
-                interrupt_errors.append(f"cleanup error: {error}")
-        if interrupt_errors:
-            print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}", file=sys.stderr)
-        raise
+                stdout, stderr = proc.communicate(timeout=REAP_TIMEOUT_S)
+                returncode = proc.returncode
+                reaped = True
+            except subprocess.TimeoutExpired:
+                cleanup_errors.append("cleanup error: timed-out child did not exit after kill")
+                returncode = proc.poll()
+                reaped = False
+            if privileged:
+                if kill_error is None and reaped:
+                    chown_error = _chown_directory(directory)
+                    if chown_error is not None:
+                        cleanup_errors.append(chown_error)
+                else:
+                    cleanup_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
+            if interrupts.pending and cleanup_errors:
+                print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}", file=sys.stderr)
+        except BaseException:
+            interrupt_errors = []
+            if proc is not None and not reaped:
+                kill_error = terminate_process_group(proc, privileged=privileged)
+                if kill_error is not None:
+                    interrupt_errors.append(kill_error)
+                try:
+                    proc.communicate(timeout=REAP_TIMEOUT_S)
+                    reaped = True
+                except subprocess.TimeoutExpired:
+                    interrupt_errors.append("cleanup error: interrupted child did not exit after kill")
+                    reaped = False
+                if privileged:
+                    if kill_error is None and reaped:
+                        chown_error = _chown_directory(directory)
+                        if chown_error is not None:
+                            interrupt_errors.append(chown_error)
+                    else:
+                        interrupt_errors.append("cleanup error: withheld chown because privileged termination/reap was not confirmed")
+            if interrupt_errors:
+                print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(interrupt_errors)}", file=sys.stderr)
+            raise
+        else:
+            if privileged:
+                chown_error = _chown_directory(directory)
+                if chown_error is not None:
+                    cleanup_errors.append(chown_error)
+            if interrupts.pending and cleanup_errors:
+                print(f"native_qualification interrupt cleanup ({go}/{name}): {'; '.join(cleanup_errors)}", file=sys.stderr)
     elapsed = time.monotonic() - started
-    if privileged:
-        try:
-            capture("sudo", "-n", "chown", "-R", f"{os.getuid()}:{os.getgid()}", str(directory))
-        except (subprocess.CalledProcessError, OSError) as error:
-            cleanup_errors.append(f"cleanup error: {error}")
     try:
         (directory / "test.log").write_text((stdout or "") + (stderr or ""))
     except OSError as error:
