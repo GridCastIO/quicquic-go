@@ -31,6 +31,8 @@ type stateTrackingStream struct {
 	sendErr            error
 	recvErr            error
 	rawReceiveObserved bool
+	deferringEOF       bool
+	pendingEOF         bool
 
 	clearer streamClearer
 }
@@ -114,11 +116,19 @@ func (s *stateTrackingStream) TryWriteAll(b []byte) error {
 func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 	s.mx.Lock()
 	observed := s.rawReceiveObserved
+	pending := s.pendingEOF
+	if pending {
+		s.pendingEOF = false
+	}
 	s.mx.Unlock()
 	if observed {
 		// For observed opt-in takeovers, ReceiveStream owns the authoritative
 		// receive disposition (local CancelRead vs. abrupt closeForShutdown)
-		// and invokes closeReceive via the registered callback.
+		// and invokes closeReceive via the registered callback. If a framed
+		// read already deferred that one-shot EOF callback, commit it now.
+		if pending {
+			s.closeReceive(io.EOF)
+		}
 		s.Stream.CancelRead(e)
 		return
 	}
@@ -137,8 +147,16 @@ func (s *stateTrackingStream) Read(b []byte) (int, error) {
 // readDeferringEOF reads from the underlying stream without retiring receive
 // tracking on io.EOF, allowing the HTTP/3 framing layer to classify a truncated
 // frame (and close the connection with H3_FRAME_ERROR) before clearStream can
-// trigger graceful GOAWAY shutdown with H3_NO_ERROR.
+// trigger graceful GOAWAY shutdown or opt-in server drain with H3_NO_ERROR.
 func (s *stateTrackingStream) readDeferringEOF(b []byte) (int, error) {
+	s.mx.Lock()
+	s.deferringEOF = true
+	s.mx.Unlock()
+	defer func() {
+		s.mx.Lock()
+		s.deferringEOF = false
+		s.mx.Unlock()
+	}()
 	n, err := s.Stream.Read(b)
 	if err != nil && err != io.EOF && !errors.Is(err, os.ErrDeadlineExceeded) {
 		s.finishReceive(err)
@@ -149,8 +167,12 @@ func (s *stateTrackingStream) readDeferringEOF(b []byte) (int, error) {
 func (s *stateTrackingStream) finishReceive(err error) {
 	s.mx.Lock()
 	observed := s.rawReceiveObserved
+	pending := s.pendingEOF
+	if pending {
+		s.pendingEOF = false
+	}
 	s.mx.Unlock()
-	if !observed {
+	if !observed || pending {
 		s.closeReceive(err)
 	}
 }
@@ -241,6 +263,15 @@ func (s *stateTrackingStream) observeRawReceiveDone(onAbrupt func(error)) {
 		}
 		if err == nil {
 			err = io.EOF
+		}
+		if !abrupt && err == io.EOF {
+			s.mx.Lock()
+			if s.deferringEOF {
+				s.pendingEOF = true
+				s.mx.Unlock()
+				return
+			}
+			s.mx.Unlock()
 		}
 		s.closeReceive(err)
 	})

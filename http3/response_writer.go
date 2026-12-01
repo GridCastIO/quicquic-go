@@ -39,12 +39,13 @@ type responseWriter struct {
 	// and automatically add the Content-Length header
 	smallResponseBuf []byte
 
-	contentLen     int64 // if handler set valid Content-Length header
-	numWritten     int64 // bytes written
-	headerComplete bool  // set once WriteHeader is called with a status code >= 200
-	headerWritten  bool  // set once the response header has been serialized to the stream
-	isHead         bool
-	trailerWritten bool // set once the response trailers has been serialized to the stream
+	contentLen         int64 // if handler set valid Content-Length header
+	numWritten         int64 // bytes written
+	contentLenExceeded bool  // sticky once a Write exceeds declared Content-Length
+	headerComplete     bool  // set once WriteHeader is called with a status code >= 200
+	headerWritten      bool  // set once the response header has been serialized to the stream
+	isHead             bool
+	trailerWritten     bool // set once the response trailers has been serialized to the stream
 
 	hijacked bool // set on HTTPStream is called
 
@@ -144,7 +145,8 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, http.ErrBodyNotAllowed
 	}
 
-	if w.contentLen != 0 && int64(len(p)) > w.contentLen-w.numWritten {
+	if w.contentLenExceeded || (w.contentLen != 0 && int64(len(p)) > w.contentLen-w.numWritten) {
+		w.contentLenExceeded = true
 		return 0, http.ErrContentLength
 	}
 

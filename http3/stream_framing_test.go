@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
 	"github.com/GridCastIO/quicquic-go/quicvarint"
+	"github.com/quic-go/qpack"
 	"github.com/stretchr/testify/require"
 )
 
@@ -549,4 +551,334 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
+	t.Run("same-read FIN returns ErrUnexpectedEOF and H3_FRAME_ERROR", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		cc := (&Transport{}).NewClientConn(client)
+		reqStr, err := cc.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		require.NoError(t, reqStr.Close())
+
+		srvStr, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+
+		headers := encodeHeaderFields(t, []qpack.HeaderField{
+			{Name: ":status", Value: "200"},
+			{Name: "content-length", Value: "3"},
+		})
+		wire := append(headers, (&dataFrame{Length: 8}).Append(nil)...)
+		wire = append(wire, []byte("abc")...)
+		_, err = srvStr.Write(wire)
+		require.NoError(t, err)
+		require.NoError(t, srvStr.Close())
+
+		rsp, err := reqStr.ReadResponse()
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+		require.Equal(t, int64(3), rsp.ContentLength)
+
+		// Synchronize so the truncated payload and FIN arrive together.
+		_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, 32))
+		require.ErrorIs(t, peekErr, io.EOF)
+
+		buf := make([]byte, 16)
+		n, err := rsp.Body.Read(buf)
+		require.Equal(t, "abc", string(buf[:n]))
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.NotErrorIs(t, err, errTooMuchData)
+
+		// Sticky io.ErrUnexpectedEOF on repeat read rather than flipping to errTooMuchData.
+		n, err = rsp.Body.Read(buf)
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.NotErrorIs(t, err, errTooMuchData)
+
+		waitForPeerAppError(t, ctx, server, ErrCodeFrameError)
+	})
+
+	t.Run("FIN withheld preserves immediate errTooMuchData and H3_MESSAGE_ERROR", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		cc := (&Transport{}).NewClientConn(client)
+		reqStr, err := cc.OpenRequestStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SendRequestHeader(httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		require.NoError(t, reqStr.Close())
+
+		srvStr, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+
+		headers := encodeHeaderFields(t, []qpack.HeaderField{
+			{Name: ":status", Value: "200"},
+			{Name: "content-length", Value: "3"},
+		})
+		wire := append(headers, (&dataFrame{Length: 8}).Append(nil)...)
+		wire = append(wire, []byte("abc")...)
+		_, err = srvStr.Write(wire)
+		require.NoError(t, err)
+
+		rsp, err := reqStr.ReadResponse()
+		require.NoError(t, err)
+		defer rsp.Body.Close()
+
+		buf := make([]byte, 16)
+		n, err := rsp.Body.Read(buf)
+		require.Equal(t, "abc", string(buf[:n]))
+		require.ErrorIs(t, err, errTooMuchData)
+
+		expectStreamWriteReset(t, srvStr, quic.StreamErrorCode(ErrCodeMessageError))
+		assertSiblingStreamUsable(t, ctx, client, server)
+	})
+}
+
+func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		wire              []byte
+		wantBody          string
+		wantErr           error
+		wantPeerCloseCode ErrCode
+	}{
+		{
+			name:              "truncated final frame closes with H3_FRAME_ERROR",
+			wire:              append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...),
+			wantBody:          "abc",
+			wantErr:           io.ErrUnexpectedEOF,
+			wantPeerCloseCode: ErrCodeFrameError,
+		},
+		{
+			name:              "complete final frame closes with H3_NO_ERROR",
+			wire:              getDataFrame([]byte("abc")),
+			wantBody:          "abc",
+			wantPeerCloseCode: ErrCodeNoError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hijackedCh := make(chan *Stream, 1)
+			workerDone := make(chan struct{})
+			goAwayAcked := make(chan struct{})
+			drainBlocked := make(chan int, 1)
+			drainDecision := make(chan bool, 1)
+			termAcked := make(chan struct{})
+			var goAwayAckOnce sync.Once
+
+			s := &Server{
+				CloseDrainedConnectionsOnShutdown: true,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					hijackedCh <- w.(HTTPStreamer).HTTPStream()
+				}),
+				testAfterWorkerDone: func() {
+					close(workerDone)
+				},
+				testAfterGoAwayAcked: func() {
+					goAwayAckOnce.Do(func() { close(goAwayAcked) })
+				},
+				testOnDrainBlocked: func(pending int) {
+					drainBlocked <- pending
+				},
+				testOnDrainDecision: func(authorized bool) {
+					drainDecision <- authorized
+				},
+				testWrapTerminalAckCallback: func(_ *quic.Stream, cb func(error)) func(error) {
+					return func(err error) {
+						cb(err)
+						close(termAcked)
+					}
+				},
+			}
+
+			clientConn, serverConn := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(3*time.Second))
+			defer cancel()
+
+			served := make(chan error, 1)
+			go func() { served <- s.ServeQUICConn(serverConn) }()
+
+			ctrlStr := acceptServerControlStreamAndSettings(t, clientConn)
+
+			reqStr, err := clientConn.OpenStream()
+			require.NoError(t, err)
+			_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com", nil)))
+			require.NoError(t, err)
+
+			var hijacked *Stream
+			select {
+			case hijacked = <-hijackedCh:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for hijacked stream")
+			}
+			select {
+			case <-workerDone:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for handler worker return")
+			}
+
+			// Complete the server's send half so receive completion is the sole remaining drain obligation.
+			require.NoError(t, hijacked.Close())
+			_, err = io.ReadAll(reqStr)
+			require.NoError(t, err)
+			select {
+			case <-termAcked:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for response terminal ACK")
+			}
+
+			shutdownErr := make(chan error, 1)
+			go func() { shutdownErr <- s.Shutdown(ctx) }()
+
+			// Drain GOAWAY on client control stream so GOAWAY is acknowledged.
+			fp := &frameParser{r: ctrlStr}
+			f, err := fp.ParseNext(nil)
+			require.NoError(t, err)
+			require.IsType(t, &goAwayFrame{}, f)
+
+			select {
+			case <-goAwayAcked:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for GOAWAY ACK")
+			}
+			select {
+			case pending := <-drainBlocked:
+				require.Equal(t, 1, pending, "only receive-side clearStream obligation should remain")
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for drainBlocked")
+			}
+
+			// Deliver final request body bytes + FIN, then read through the framed *http3.Stream.
+			_, err = reqStr.Write(tc.wire)
+			require.NoError(t, err)
+			require.NoError(t, reqStr.Close())
+
+			_, peekErr := hijacked.QUICStream().Peek(make([]byte, len(tc.wire)+16))
+			require.ErrorIs(t, peekErr, io.EOF)
+
+			got, err := io.ReadAll(hijacked)
+			require.Equal(t, tc.wantBody, string(got))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			select {
+			case authorized := <-drainDecision:
+				require.Equal(t, tc.wantErr == nil, authorized)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for drainDecision")
+			}
+
+			waitForPeerAppError(t, ctx, clientConn, tc.wantPeerCloseCode)
+			select {
+			case err := <-shutdownErr:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for Server.Shutdown")
+			}
+			select {
+			case <-served:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for ServeQUICConn")
+			}
+		})
+	}
+}
+
+func TestStreamTruncatedFrameClosesConnEvenWhenParentConnContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(3*time.Second))
+	defer cancel()
+
+	parentCtx, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+
+	serverTr := &quic.Transport{
+		Conn: newUDPConnLocalhost(t),
+		ConnContext: func(context.Context, *quic.ClientInfo) (context.Context, error) {
+			return parentCtx, nil
+		},
+	}
+	t.Cleanup(func() { serverTr.Close() })
+	ln, err := serverTr.Listen(getTLSConfig(), &quic.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	clientTr := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+	t.Cleanup(func() { clientTr.Close() })
+	clientConn, err := clientTr.Dial(ctx, ln.Addr(), getTLSClientConfig(), &quic.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() { clientConn.CloseWithError(0, "") })
+
+	serverConn, err := ln.Accept(ctx)
+	require.NoError(t, err)
+
+	entered := make(chan struct{})
+	parentCanceled := make(chan struct{})
+	bodyRes := make(chan struct {
+		data string
+		err  error
+	}, 1)
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			<-parentCanceled
+			data, err := io.ReadAll(r.Body)
+			bodyRes <- struct {
+				data string
+				err  error
+			}{data: string(data), err: err}
+		}),
+	}
+	hconn, err := s.NewRawServerConn(serverConn)
+	require.NoError(t, err)
+
+	reqStr, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com", nil)))
+	require.NoError(t, err)
+
+	incoming, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		hconn.HandleRequestStream(incoming)
+	}()
+	t.Cleanup(func() {
+		serverConn.CloseWithError(0, "")
+		<-handled
+	})
+
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for handler entry")
+	}
+
+	// Cancel the Transport.ConnContext parent while the QUIC connection is still live.
+	cancelParent()
+	require.ErrorIs(t, serverConn.Context().Err(), context.Canceled)
+	close(parentCanceled)
+
+	wire := append((&dataFrame{Length: 8}).Append(nil), []byte("abc")...)
+	_, err = reqStr.Write(wire)
+	require.NoError(t, err)
+	require.NoError(t, reqStr.Close())
+
+	select {
+	case res := <-bodyRes:
+		require.Equal(t, "abc", res.data)
+		require.ErrorIs(t, res.err, io.ErrUnexpectedEOF)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for handler body read")
+	}
+
+	waitForPeerAppError(t, ctx, clientConn, ErrCodeFrameError)
 }

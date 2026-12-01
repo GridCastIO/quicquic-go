@@ -121,7 +121,7 @@ func (s *Stream) finishReceive(err error) {
 }
 
 func (s *Stream) closeFrameError() {
-	if s.conn != nil && s.conn.conn != nil && !s.isConnClosed() {
+	if s.conn != nil && s.conn.conn != nil {
 		s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameError), "")
 	}
 }
@@ -215,10 +215,6 @@ func (s *Stream) Read(b []byte) (int, error) {
 		return n, io.EOF
 	}
 	return n, maybeReplaceError(err)
-}
-
-func (s *Stream) isConnClosed() bool {
-	return s.conn != nil && s.conn.conn != nil && s.conn.conn.Context().Err() != nil
 }
 
 func (s *Stream) hasMoreData() bool {

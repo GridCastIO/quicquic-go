@@ -45,6 +45,10 @@ func (r *body) checkContentLengthViolation(readErr error) error {
 	if r.contentLengthErr != nil {
 		return r.contentLengthErr
 	}
+	if errors.Is(readErr, io.ErrUnexpectedEOF) {
+		r.contentLengthErr = readErr
+		return readErr
+	}
 	if !r.hasContentLength {
 		return readErr
 	}

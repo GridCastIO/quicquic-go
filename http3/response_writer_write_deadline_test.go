@@ -449,3 +449,17 @@ func TestResponseWriterWriteDeadlineRealStreamPreservesResetAndReceive(t *testin
 	require.NoError(t, client.Context().Err())
 	require.NoError(t, server.Context().Err())
 }
+
+func TestResponseWriterContentLengthOverrunIsSticky(t *testing.T) {
+	rw := newTestResponseWriter(t)
+	rw.Header().Set("Content-Length", "3")
+
+	n, err := rw.Write([]byte("four"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, http.ErrContentLength)
+
+	// A later write that would fit in Content-Length must remain rejected.
+	n, err = rw.Write([]byte("abc"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, http.ErrContentLength)
+}
