@@ -10,6 +10,14 @@ Preserve the public contract and wire interoperability under the version-aware c
 
 Closed experiment scripts, captures, profiles, receipts and historical prose are frozen evidence, including experiment helpers outside `docs/audits/`. Preserve their bytes, paths and hashes; use the [archive index](../audit-evidence.md) and each experiment's contract to identify them. Do not format, regenerate or modernize them in a maintenance sweep. Generated output and frozen evidence are different classes. Issue [#18](https://github.com/the-sarge/quic-go-fast/issues/18) governs cleanup before separately authorized collector reuse; the finite evidence scopes of [#44](https://github.com/the-sarge/quic-go-fast/issues/44) and [#46](https://github.com/the-sarge/quic-go-fast/issues/46) remain intact. A new maintained tool needs its own scope rather than silently converting historical evidence into a validation dependency. As a one-time exception for the module rename, commit `7d7c10d6b` updated only the imports in seven tag-gated root measurement and experiment harnesses, preserving their logic and keeping them compilable under their tags ([maintainer decision on issue #1109](https://github.com/GridCastIO/quicquic-go/issues/1109#issuecomment-6942678343)).
 
+## Storage for new raw evidence
+
+Keep the findings, reproduction commands, artifact sizes, SHA-256 digests, and retrieval instructions on the working branch. Store large raw captures such as `.pcap*`, `*.bin.gz`, and large tarballs in durable off-repository artifact storage or in separate Git commits held under `refs/records/<branch>`.
+
+Keep raw capture commits out of the history of every `refs/heads/*` branch and release tag, including temporary working branches. A record ref points to a commit and its ancestry. If an ordinary branch or release tag also reaches a capture commit, ordinary clones still download its objects.
+
+For Git records, preserve and test a durable bundle, then verify the exact record tip and a referenced artifact by fetching the full ref over public HTTPS in a fresh repository. Cite the full commit SHA in GitHub links and record the ref, artifact path, and digest so readers can verify what they retrieve. See the [archival pilot and verification steps (#1629)](https://github.com/GridCastIO/quicquic-go/issues/1629).
+
 ## Existing enforcement
 
 [`.golangci.yml`](../../.golangci.yml) is authoritative for enabled linters, formatters and exclusions. It configures `gofmt`, `gofumpt` and `goimports`; dependency rules reject Ginkgo/Gomega in favor of standard Go tests, restrict random-number and RSA imports, and apply package-specific HTTP/3 and `quicvarint` restrictions. Generated-file handling, `internal/qtls`, test-file and path exclusions are intentional; do not describe the rules as exception-free.
