@@ -223,6 +223,7 @@ All 12 decisions (`D1`–`D12`) were approved as option **A** by the human owner
 - **Date:** `2026-11-30` (`2026-11-30T21:39:50-05:00` / `2026-12-01T02:39:50Z`).
 - **Decision package:** [#1509 comment 7298473482](https://github.com/GridCastIO/quicquic-go/issues/1509#issuecomment-7298473482).
 - **Recorded human owner approval:** [#1509 comment 7298868507](https://github.com/GridCastIO/quicquic-go/issues/1509#issuecomment-7298868507) (`D1`–`D12`: all `A`).
+- **Publishing PR:** [PR #1625](https://github.com/GridCastIO/quicquic-go/pull/1625)
 - **Audited baseline source:** `6e56cd42d9c3d10c525b7e7754c1e033fc9d54d2`.
 
 | Decision | Outcome | Summary of approved authority |
