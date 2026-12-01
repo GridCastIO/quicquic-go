@@ -1695,7 +1695,12 @@ func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) []*Conn {
 	t.Cleanup(func() { _ = clientTr.Close() })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	var acceptWG sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		acceptWG.Wait()
+	})
 
 	type acceptResult struct {
 		conn *Conn
@@ -1704,7 +1709,9 @@ func ordinaryCostAcceptServerConns(t *testing.T, count int, gso bool) []*Conn {
 	serverConns := make([]*Conn, 0, count)
 	for range count {
 		accepted := make(chan acceptResult, 1)
+		acceptWG.Add(1)
 		go func() {
+			defer acceptWG.Done()
 			conn, acceptErr := ln.Accept(ctx)
 			accepted <- acceptResult{conn: conn, err: acceptErr}
 		}()
@@ -1856,13 +1863,22 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 		t.Cleanup(func() { _ = ln.Close() })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		accepted := make(chan *Conn, 1)
+		var acceptWG sync.WaitGroup
+		t.Cleanup(func() {
+			cancel()
+			_ = ln.Close()
+			acceptWG.Wait()
+		})
+		type acceptResult struct {
+			conn *Conn
+			err  error
+		}
+		accepted := make(chan acceptResult, 1)
+		acceptWG.Add(1)
 		go func() {
+			defer acceptWG.Done()
 			conn, acceptErr := ln.Accept(ctx)
-			if acceptErr == nil {
-				accepted <- conn
-			}
+			accepted <- acceptResult{conn: conn, err: acceptErr}
 		}()
 
 		clientTr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
@@ -1871,8 +1887,9 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 		require.True(t, ok)
 		clientConn := ordinaryCostDial(t, clientTr, clientAddr, false, "reno")
 		t.Cleanup(func() { _ = clientConn.CloseWithError(0, "done") })
-		serverConn := <-accepted
-		t.Cleanup(func() { _ = serverConn.CloseWithError(0, "done") })
+		res := <-accepted
+		require.NoError(t, res.err)
+		t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
 
 		flow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: clientConn}
 		results, delivered := ordinaryCostCollectClientFlows(t, []*ordinaryCostFlow{flow}, [][]uint64{{10, 25}}, nil, nil)
@@ -1893,7 +1910,10 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 			pathSurface:   surface,
 		}
 		flow := &ordinaryCostFlow{label: ordinaryCostOrdinary, conn: conn}
-		results, delivered := ordinaryCostCollectClientFlows(t, []*ordinaryCostFlow{flow}, [][]uint64{{0, 42}}, nil, nil)
+		// Pass a distinct non-nil multipathConn and non-empty paths so any leakage of
+		// Paths enumeration onto non-multipathConn flows would invoke Path.StateV1 and fail.
+		otherMPConn := &Conn{}
+		results, delivered := ordinaryCostCollectClientFlows(t, []*ordinaryCostFlow{flow}, [][]uint64{{0, 42}}, otherMPConn, []*Path{{}})
 		require.Len(t, results, 1)
 		require.Equal(t, uint64(42), delivered)
 		require.True(t, results[0].Negotiated, "non-multipathConn flow must populate Negotiated from MultipathNegotiatedV1()")
@@ -1937,15 +1957,26 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 			t.Cleanup(func() { _ = ln.Close() })
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			accepted := make(chan *Conn, 2)
+			var acceptWG sync.WaitGroup
+			t.Cleanup(func() {
+				cancel()
+				_ = ln.Close()
+				acceptWG.Wait()
+			})
+			type acceptResult struct {
+				conn *Conn
+				err  error
+			}
+			accepted := make(chan acceptResult, 2)
+			acceptWG.Add(1)
 			go func() {
+				defer acceptWG.Done()
 				for range 2 {
 					conn, acceptErr := ln.Accept(ctx)
+					accepted <- acceptResult{conn: conn, err: acceptErr}
 					if acceptErr != nil {
 						return
 					}
-					accepted <- conn
 				}
 			}()
 
@@ -1955,14 +1986,16 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 			ordinaryTr := ordinaryCostTransport(t, "127.0.0.1:0", false)
 			ordinaryConn := ordinaryCostDial(t, ordinaryTr, serverAddr, false, "reno")
 			t.Cleanup(func() { _ = ordinaryConn.CloseWithError(0, "done") })
-			serverOrdinary := <-accepted
-			t.Cleanup(func() { _ = serverOrdinary.CloseWithError(0, "done") })
+			res := <-accepted
+			require.NoError(t, res.err)
+			t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
 
 			mpTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
 			mpConn := ordinaryCostDial(t, mpTr, serverAddr, true, "reno")
 			t.Cleanup(func() { _ = mpConn.CloseWithError(0, "done") })
-			serverMP := <-accepted
-			t.Cleanup(func() { _ = serverMP.CloseWithError(0, "done") })
+			res = <-accepted
+			require.NoError(t, res.err)
+			t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
 
 			secondTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
 			_, err = mpConn.OpenPathV1(ctx, secondTr, serverAddr)
