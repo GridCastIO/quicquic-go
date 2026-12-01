@@ -2059,6 +2059,111 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 	})
 }
 
+func TestServerOptInShutdownCloseInitiation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		drainedFirst bool
+		cancelParent bool
+	}{
+		{name: "escalation_first"},
+		{name: "drained_close_first", drainedFirst: true},
+		{name: "escalation_first_with_canceled_connection_parent", cancelParent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			awaitSignal := func(signal <-chan struct{}, event string) {
+				t.Helper()
+				select {
+				case <-signal:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("timed out waiting for %s", event)
+				}
+			}
+			var opts []connPairOpt
+			var cancelParent context.CancelFunc
+			if tc.cancelParent {
+				var parent context.Context
+				parent, cancelParent = context.WithCancel(t.Context())
+				defer cancelParent()
+				opts = append(opts, withServerConnContext(func(context.Context, *quic.ClientInfo) (context.Context, error) {
+					return parent, nil
+				}))
+			}
+			client, server := newConnPair(t, opts...)
+			acceptPaused, allowAccept := make(chan struct{}), make(chan struct{})
+			authorized, allowClose := make(chan struct{}), make(chan struct{})
+			workerDone := make(chan struct{})
+			releaseAccept := sync.OnceFunc(func() { close(allowAccept) })
+			releaseClose := sync.OnceFunc(func() { close(allowClose) })
+			defer releaseAccept()
+			defer releaseClose()
+
+			s := &Server{
+				CloseDrainedConnectionsOnShutdown: true,
+				testAfterDrainWorkerDone:          func() { close(workerDone) },
+			}
+			s.testAcceptStream = func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+				if ctx == s.closeCtx {
+					close(acceptPaused)
+					<-allowAccept
+				}
+				return conn.AcceptStream(ctx)
+			}
+			s.testOnDrainDecision = func(ok bool) {
+				if ok {
+					close(authorized)
+					<-allowClose
+				}
+			}
+			served, shutdown := make(chan error, 1), make(chan error, 1)
+			go func() { served <- s.ServeQUICConn(server) }()
+			control := acceptServerControlStreamAndSettings(t, client)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { shutdown <- s.Shutdown(ctx) }()
+			require.Equal(t, &goAwayFrame{StreamID: 0}, readControlStreamFrame(t, control))
+			awaitSignal(acceptPaused, "accept loop after GOAWAY")
+			awaitSignal(authorized, "drain authorization")
+
+			if tc.cancelParent {
+				cancelParent()
+				awaitSignal(server.Context().Done(), "connection context cancellation")
+			} else {
+				req, err := client.OpenStream()
+				require.NoError(t, err)
+				acked := make(chan error, 1)
+				streamack.NotifyTerminalAck(req, func(err error) { acked <- err })
+				_, err = req.Write([]byte("queued"))
+				require.NoError(t, err)
+				require.NoError(t, req.Close())
+				require.NoError(t, waitServerResult(t, acked))
+			}
+			if !tc.drainedFirst {
+				cancel()
+				awaitSignal(s.closeCtx.Done(), "server escalation")
+				if !tc.cancelParent {
+					require.NoError(t, server.Context().Err(), "connection must still be open at escalation")
+				}
+			}
+			releaseClose()
+			awaitSignal(workerDone, "drain worker completion")
+			if tc.drainedFirst {
+				requireRemoteH3NoError(t, client)
+				cancel()
+				awaitSignal(s.closeCtx.Done(), "server escalation")
+			}
+			releaseAccept()
+			shutdownErr, serveErr := waitServerResult(t, shutdown), waitServerResult(t, served)
+			requireRemoteH3NoError(t, client)
+			require.ErrorIs(t, shutdownErr, context.Canceled)
+			if !tc.drainedFirst {
+				require.ErrorIs(t, serveErr, http.ErrServerClosed)
+			} else {
+				require.NoError(t, serveErr)
+			}
+		})
+	}
+}
+
 func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 	t.Run("pre-graceful Close exits without dispatching queued stream", func(t *testing.T) {
 		var acceptCalls atomic.Int32
@@ -2169,7 +2274,7 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 	})
 
 	t.Run("graceful escalation exits without rejecting queued stream", func(t *testing.T) {
-		var acceptCalls atomic.Int32
+		var acceptCalls, handlerCalls atomic.Int32
 		handlerStarted := make(chan struct{})
 		acceptPaused := make(chan struct{})
 		releaseAccept := make(chan struct{})
@@ -2182,7 +2287,9 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				close(handlerStarted)
+				if handlerCalls.Add(1) == 1 {
+					close(handlerStarted)
+				}
 				<-r.Context().Done()
 			}),
 			testAcceptStream: func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
@@ -2264,6 +2371,7 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 
 		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
 		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+		require.Equal(t, int32(1), handlerCalls.Load(), "only the initial handler may run")
 		requireRemoteH3NoError(t, clientConn)
 		require.Equal(t, int32(3), acceptCalls.Load(), "accept loop must exit immediately on canceled closeCtx")
 

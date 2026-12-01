@@ -146,6 +146,7 @@ func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 type connPairOpts struct {
 	clientRecorder        qlogwriter.Recorder
 	serverRecorder        qlogwriter.Recorder
+	serverConnContext     func(context.Context, *quic.ClientInfo) (context.Context, error)
 	serverBidiStreamLimit int64
 	enableDatagrams       bool
 }
@@ -168,6 +169,10 @@ func withServerBidiStreamLimit(limit int64) connPairOpt {
 	return func(o *connPairOpts) { o.serverBidiStreamLimit = limit }
 }
 
+func withServerConnContext(f func(context.Context, *quic.ClientInfo) (context.Context, error)) connPairOpt {
+	return func(o *connPairOpts) { o.serverConnContext = f }
+}
+
 func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) {
 	t.Helper()
 
@@ -176,19 +181,25 @@ func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) 
 		opt(&o)
 	}
 
-	ln, err := quic.ListenEarly(
-		newUDPConnLocalhost(t),
-		getTLSConfig(),
-		&quic.Config{
-			InitialStreamReceiveWindow:     maxByteCount,
-			InitialConnectionReceiveWindow: maxByteCount,
-			MaxIncomingStreams:             o.serverBidiStreamLimit,
-			EnableDatagrams:                o.enableDatagrams,
-			Tracer: func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
-				return &qlogTrace{recorder: o.serverRecorder}
-			},
+	packetConn := newUDPConnLocalhost(t)
+	conf := &quic.Config{
+		InitialStreamReceiveWindow:     maxByteCount,
+		InitialConnectionReceiveWindow: maxByteCount,
+		MaxIncomingStreams:             o.serverBidiStreamLimit,
+		EnableDatagrams:                o.enableDatagrams,
+		Tracer: func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
+			return &qlogTrace{recorder: o.serverRecorder}
 		},
-	)
+	}
+	var ln *quic.EarlyListener
+	var err error
+	if o.serverConnContext != nil {
+		transport := &quic.Transport{Conn: packetConn, ConnContext: o.serverConnContext}
+		t.Cleanup(func() { transport.Close() })
+		ln, err = transport.ListenEarly(getTLSConfig(), conf)
+	} else {
+		ln, err = quic.ListenEarly(packetConn, getTLSConfig(), conf)
+	}
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
