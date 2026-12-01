@@ -474,8 +474,11 @@ func TestRenoECNMixedPathProbeACKAfterTupleRestart(t *testing.T) {
 	target := h.path(pathID)
 	carrierECN, targetECN := h.ecnTracker.(*ecnTracker), target.ecnTracker.(*ecnTracker)
 
-	carrierPN := sendMarkedPathPacket(h, 0, now, pingFrame)
-	ecnPathAck(t, h, 0, 0, now.Add(time.Millisecond), 1, 0, carrierPN)
+	var carrierPNs [3]protocol.PacketNumber
+	for i := range carrierPNs {
+		carrierPNs[i] = sendMarkedPathPacket(h, 0, now, pingFrame)
+	}
+	ecnPathAck(t, h, 0, 0, now.Add(time.Millisecond), 3, 0, carrierPNs[:]...)
 	oldPN := sendMarkedPathPacket(h, pathID, now, pingFrame)
 	ecnPathAck(t, h, pathID, pathID, now.Add(time.Millisecond), 1, 0, oldPN)
 	require.Equal(t, ecnStateCapable, targetECN.state)
@@ -483,6 +486,7 @@ func TestRenoECNMixedPathProbeACKAfterTupleRestart(t *testing.T) {
 	now = now.Add(2 * time.Millisecond)
 	target.MigratedPath(now, 1200)
 	target.RestartTupleECN()
+	require.EqualValues(t, 1, targetECN.numAckedECT0)
 	const level = protocol.Encryption1RTT
 	newTuple := PacketContext{PathID: pathID, TupleGeneration: 1}
 	data := target.PopPacketNumber(level)
@@ -496,7 +500,7 @@ func TestRenoECNMixedPathProbeACKAfterTupleRestart(t *testing.T) {
 	require.EqualValues(t, 2, targetECN.numAckedECT0)
 	require.Equal(t, protocol.ECT0, target.ECNMode(true))
 	require.Equal(t, ecnStateCapable, carrierECN.state)
-	require.EqualValues(t, 1, carrierECN.numAckedECT0)
+	require.EqualValues(t, 3, carrierECN.numAckedECT0)
 }
 
 // A turn may take a path's span to exactly its strict share, not past it, and no
