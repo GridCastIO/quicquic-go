@@ -20,8 +20,7 @@ const disableClientHelloScramblingEnv = "QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING"
 type baseCryptoStream struct {
 	queue frameSorter
 
-	highestOffset protocol.ByteCount
-	finished      bool
+	finished bool
 
 	writeOffset protocol.ByteCount
 	writeBuf    []byte
@@ -41,18 +40,16 @@ func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 		}
 	}
 	if s.finished {
-		if highestOffset > s.highestOffset {
+		if highestOffset > s.queue.ReadPos() {
 			// reject crypto data received after this stream was already finished
 			return &qerr.TransportError{
 				ErrorCode:    qerr.ProtocolViolation,
 				ErrorMessage: "received crypto data after change of encryption level",
 			}
 		}
-		// ignore data with a smaller offset than the highest received
-		// could e.g. be a retransmission
+		// ignore data that was already consumed, e.g. a retransmission
 		return nil
 	}
-	s.highestOffset = max(s.highestOffset, highestOffset)
 	return s.queue.Push(f.Data, f.Offset, nil)
 }
 

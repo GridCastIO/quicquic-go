@@ -80,6 +80,21 @@ func TestCryptoStreamOverlapAfterReceiveWindowAdvances(t *testing.T) {
 	require.Nil(t, stream.GetCryptoData())
 }
 
+func TestCryptoStreamAtMaximumOffset(t *testing.T) {
+	stream := newCryptoStream()
+	stream.queue.readPos = protocol.MaxByteCount - 3
+	stream.queue.gaps[0][0].Start = protocol.MaxByteCount - 3
+	frame := &wire.CryptoFrame{
+		Offset: protocol.MaxByteCount - 3,
+		Data:   []byte("end"),
+	}
+
+	require.NoError(t, stream.HandleCryptoFrame(frame))
+	require.Equal(t, []byte("end"), stream.GetCryptoData())
+	require.NoError(t, stream.HandleCryptoFrame(frame))
+	require.Nil(t, stream.GetCryptoData())
+}
+
 func TestCryptoStreamFinishWithQueuedData(t *testing.T) {
 	t.Run("with data at current offset", func(t *testing.T) {
 		str := newCryptoStream()
@@ -100,12 +115,13 @@ func TestCryptoStreamReceiveDataAfterFinish(t *testing.T) {
 	str := newCryptoStream()
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
 	require.Equal(t, []byte("foobar"), str.GetCryptoData())
+	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Offset: 16*1024 + 1}))
 	require.NoError(t, str.Finish())
 	// receiving a retransmission is ok
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("bar"), Offset: 3}))
 	// but receiving new data is not
 	require.ErrorIs(t,
-		str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("baz"), Offset: 4}),
+		str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("new"), Offset: 100}),
 		&qerr.TransportError{ErrorCode: qerr.ProtocolViolation},
 	)
 }

@@ -81,6 +81,9 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 	if len(data) == 0 {
 		return errDuplicateStreamData
 	}
+	if len(s.gaps) == 0 {
+		return errDuplicateStreamData
+	}
 
 	start := offset
 	end := offset + protocol.ByteCount(len(data))
@@ -375,7 +378,7 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 	delete(s.queue, s.readPos)
 	offset := s.readPos
 	s.readPos += protocol.ByteCount(len(entry.Data))
-	if s.gaps[0][0].End <= s.readPos {
+	if len(s.gaps) > 0 && s.gaps[0][0].End <= s.readPos {
 		panic("frame sorter BUG: read position higher than a gap")
 	}
 	return offset, entry.Data, entry.DoneCb
