@@ -688,13 +688,19 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			type drainDecisionResult struct {
+				authorized bool
+				connCause  error
+			}
 			hijackedCh := make(chan *Stream, 1)
 			workerDone := make(chan struct{})
 			goAwayAcked := make(chan struct{})
 			drainBlocked := make(chan int, 1)
-			drainDecision := make(chan bool, 1)
+			drainDecision := make(chan drainDecisionResult, 1)
 			termAcked := make(chan struct{})
 			var goAwayAckOnce sync.Once
+
+			clientConn, serverConn := newConnPair(t)
 
 			s := &Server{
 				CloseDrainedConnectionsOnShutdown: true,
@@ -712,7 +718,10 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 					drainBlocked <- pending
 				},
 				testOnDrainDecision: func(authorized bool) {
-					drainDecision <- authorized
+					drainDecision <- drainDecisionResult{
+						authorized: authorized,
+						connCause:  context.Cause(serverConn.Context()),
+					}
 				},
 				testWrapTerminalAckCallback: func(_ *quic.Stream, cb func(error)) func(error) {
 					return func(err error) {
@@ -722,7 +731,6 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 				},
 			}
 
-			clientConn, serverConn := newConnPair(t)
 			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(3*time.Second))
 			defer cancel()
 
@@ -801,8 +809,19 @@ func TestServerOptInShutdownTakenOverFramedReadOrdering(t *testing.T) {
 			}
 
 			select {
-			case authorized := <-drainDecision:
-				require.Equal(t, tc.wantErr == nil, authorized)
+			case decision := <-drainDecision:
+				if tc.wantErr != nil {
+					// Even if context.AfterFunc has not yet propagated conn.Context()
+					// cancellation into waitCtx, closeFrameError must already have closed
+					// serverConn with H3_FRAME_ERROR before drain was released.
+					var appErr *quic.ApplicationError
+					require.ErrorAs(t, decision.connCause, &appErr)
+					require.False(t, appErr.Remote)
+					require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameError), appErr.ErrorCode)
+				} else {
+					require.True(t, decision.authorized)
+					require.NoError(t, decision.connCause)
+				}
 			case <-ctx.Done():
 				t.Fatal("timed out waiting for drainDecision")
 			}
@@ -917,18 +936,21 @@ func TestStreamTruncatedFrameClosesConnEvenWhenParentConnContextCanceled(t *test
 func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		commitVia   string // "finishReceive", "endFramedRead", "lateCancelRead"
+		commitVia   string // "finishReceive", "endFramedRead", "lateCancelRead", "replayAfterFinishReceive"
 		wantRecvErr error
 	}{
 		{name: "active framed read defers CancelRead until finishReceive", commitVia: "finishReceive", wantRecvErr: io.ErrUnexpectedEOF},
 		{name: "active framed read commits deferred CancelRead on endFramedRead", commitVia: "endFramedRead", wantRecvErr: io.EOF},
 		{name: "late CancelRead after framed read commits pending EOF", commitVia: "lateCancelRead", wantRecvErr: io.EOF},
+		{name: "takeover callback replay between finishReceive and endFramedRead commits clean EOF", commitVia: "replayAfterFinishReceive", wantRecvErr: io.EOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, server := newStreamPair(t)
 			var clearer mockStreamClearer
 			sts := newStateTrackingStream(client, &clearer, func([]byte) error { return nil })
-			sts.observeRawReceiveDone(func(error) {})
+			if tc.commitVia != "replayAfterFinishReceive" {
+				sts.observeRawReceiveDone(func(error) {})
+			}
 
 			// Close send side so receive completion is the sole remaining clearStream obligation.
 			require.NoError(t, sts.Close())
@@ -961,6 +983,21 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 				sts.endFramedRead()
 				require.Nil(t, clearer.cleared)
 				sts.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			case "replayAfterFinishReceive":
+				// Simulate observeRawReceiveDone setting rawReceiveObserved before
+				// finishReceive runs, then NotifyReceiveDone replaying the already-consumed
+				// FIN synchronously before endFramedRead runs (no subsequent read or CancelRead).
+				sts.mx.Lock()
+				sts.rawReceiveObserved = true
+				sts.mx.Unlock()
+				sts.finishReceive(io.EOF)
+				require.Nil(t, clearer.cleared)
+				// Registering the callback now replays the already-consumed clean EOF while framedReads > 0.
+				sts.mx.Lock()
+				sts.rawReceiveObserved = false
+				sts.mx.Unlock()
+				sts.observeRawReceiveDone(func(error) {})
+				sts.endFramedRead()
 			}
 
 			id := client.StreamID()

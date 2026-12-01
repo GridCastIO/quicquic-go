@@ -32,7 +32,8 @@ type stateTrackingStream struct {
 	recvErr            error
 	rawReceiveObserved bool
 	framedReads        int
-	pendingEOF         bool
+	rawEOFArrived      bool
+	classifiedEOF      error
 	cancelWhileFramed  bool
 
 	clearer streamClearer
@@ -127,9 +128,10 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 			s.Stream.CancelRead(e)
 			return
 		}
-		pending := s.pendingEOF
+		pending := s.rawEOFArrived
 		if pending {
-			s.pendingEOF = false
+			s.rawEOFArrived = false
+			s.classifiedEOF = io.EOF
 		}
 		s.mx.Unlock()
 		// For observed opt-in takeovers, ReceiveStream owns the authoritative
@@ -157,9 +159,10 @@ func (s *stateTrackingStream) beginFramedRead() {
 func (s *stateTrackingStream) endFramedRead() {
 	s.mx.Lock()
 	s.framedReads--
-	commitEOF := s.framedReads == 0 && s.pendingEOF && s.cancelWhileFramed
+	commitEOF := s.framedReads == 0 && s.rawEOFArrived && s.cancelWhileFramed
 	if commitEOF {
-		s.pendingEOF = false
+		s.rawEOFArrived = false
+		s.classifiedEOF = io.EOF
 	}
 	if s.framedReads == 0 {
 		s.cancelWhileFramed = false
@@ -192,13 +195,21 @@ func (s *stateTrackingStream) readDeferringEOF(b []byte) (int, error) {
 
 func (s *stateTrackingStream) finishReceive(err error) {
 	s.mx.Lock()
-	observed := s.rawReceiveObserved
-	pending := s.pendingEOF
-	if pending {
-		s.pendingEOF = false
+	if !s.rawReceiveObserved {
+		s.mx.Unlock()
+		s.closeReceive(err)
+		return
+	}
+	if s.classifiedEOF == nil {
+		s.classifiedEOF = err
+	}
+	arrived := s.rawEOFArrived
+	if arrived {
+		s.rawEOFArrived = false
+		err = s.classifiedEOF
 	}
 	s.mx.Unlock()
-	if !observed || pending {
+	if arrived {
 		s.closeReceive(err)
 	}
 }
@@ -292,8 +303,10 @@ func (s *stateTrackingStream) observeRawReceiveDone(onAbrupt func(error)) {
 		}
 		if !abrupt && err == io.EOF {
 			s.mx.Lock()
-			if s.framedReads > 0 {
-				s.pendingEOF = true
+			if s.classifiedEOF != nil {
+				err = s.classifiedEOF
+			} else if s.framedReads > 0 {
+				s.rawEOFArrived = true
 				s.mx.Unlock()
 				return
 			}
