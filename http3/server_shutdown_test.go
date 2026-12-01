@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -390,12 +391,13 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	// plus FIN stay buffered in SendStream.nextFrame so the worker exits and
 	// clearStream runs while FIN is still unacknowledged.
 	payload := bytes.Repeat([]byte("a"), 1024+256)
+	writeErrCh := make(chan error, 1)
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, err := w.Write(payload)
-			require.NoError(t, err)
+			writeErrCh <- err
 		}),
 		testBeforeTrackStream: func(str *quic.Stream) {
 			serverStrCh <- str
@@ -452,6 +454,12 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	case <-workerDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not complete")
+	}
+	select {
+	case err := <-writeErrCh:
+		require.NoError(t, err)
+	default:
+		t.Fatal("handler did not report response write result")
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1836,7 +1844,7 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 		releaseAbrupt := make(chan struct{})
 		var abruptOnce, releaseAbruptOnce, goAwayAckOnce sync.Once
 		unblockAbrupt := func() { releaseAbruptOnce.Do(func() { close(releaseAbrupt) }) }
-		t.Cleanup(unblockAbrupt)
+		defer unblockAbrupt()
 
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
@@ -1912,6 +1920,12 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 		// Because stateTrackingStream delegates observed takeovers to ReceiveStream,
 		// CancelRead must NOT clear the stream early and authorize drained close.
 		hijacked.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
+		sts, ok := hijacked.datagramStream.(*stateTrackingStream)
+		require.True(t, ok)
+		sts.mx.Lock()
+		recvErr := sts.recvErr
+		sts.mx.Unlock()
+		require.NoError(t, recvErr, "wrapper CancelRead must leave stateTrackingStream.recvErr nil while abrupt teardown is paused")
 		select {
 		case auth := <-drainDecision:
 			t.Fatalf("wrapper CancelRead must not publish a drain decision (got %v) while abrupt teardown is in flight", auth)
@@ -2043,6 +2057,387 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 		cancel()
 		require.False(t, d3.waitDrained(ctx, nil))
 	})
+}
+
+func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
+	t.Run("pre-graceful Close exits without dispatching queued stream", func(t *testing.T) {
+		var acceptCalls atomic.Int32
+		var handlerCalls atomic.Int32
+		var trackCalls atomic.Int32
+		acceptPaused := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockAccept := func() { releaseOnce.Do(func() { close(releaseAccept) }) }
+		defer unblockAccept()
+		acceptedCh := make(chan *quic.Stream, 1)
+		acceptErrCh := make(chan error, 1)
+
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerCalls.Add(1)
+				_, _ = w.Write([]byte("ok"))
+			}),
+			testBeforeTrackStream: func(*quic.Stream) {
+				trackCalls.Add(1)
+			},
+			testAcceptStream: func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+				call := acceptCalls.Add(1)
+				if call == 1 {
+					close(acceptPaused)
+					<-releaseAccept
+					select {
+					case <-ctx.Done():
+					case <-conn.Context().Done():
+						return nil, context.Cause(conn.Context())
+					}
+					// Exercise the real incomingStreamsMap.AcceptStream with an already-canceled
+					// context while the client's request stream is queued.
+					str, err := conn.AcceptStream(ctx)
+					acceptErrCh <- err
+					if err == nil {
+						acceptedCh <- str
+					}
+					return str, err
+				}
+				return conn.AcceptStream(ctx)
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		acceptServerControlStreamAndSettings(t, clientConn)
+
+		select {
+		case <-acceptPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server accept loop did not pause before first AcceptStream")
+		}
+
+		reqStr, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		reqAcked := make(chan error, 1)
+		streamack.NotifyTerminalAck(reqStr, func(err error) { reqAcked <- err })
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+
+		// Wait for the server to transport-ACK the client's request FIN so the
+		// stream is genuinely queued in serverConn's incomingStreamsMap before Close.
+		select {
+		case err := <-reqAcked:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("client request FIN was not transport-acknowledged before Close")
+		}
+
+		closeErr := make(chan error, 1)
+		go func() { closeErr <- s.Close() }()
+		unblockAccept()
+
+		require.NoError(t, waitServerResult(t, closeErr))
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+		requireRemoteH3NoError(t, clientConn)
+
+		select {
+		case err := <-acceptErrCh:
+			require.NoError(t, err, "real queued AcceptStream must succeed after closeCtx cancellation")
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued AcceptStream did not return")
+		}
+		var acceptedStr *quic.Stream
+		select {
+		case acceptedStr = <-acceptedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued AcceptStream did not capture accepted stream")
+		}
+		require.Equal(t, reqStr.StreamID(), acceptedStr.StreamID())
+		require.Zero(t, handlerCalls.Load(), "queued stream must not dispatch handler after closeCtx cancellation")
+		require.Zero(t, trackCalls.Load(), "queued stream must not launch request worker after closeCtx cancellation")
+		require.Equal(t, int32(1), acceptCalls.Load(), "accept loop must exit immediately after observing canceled closeCtx")
+
+		var streamErr *quic.StreamError
+		require.False(t, errors.As(context.Cause(acceptedStr.Context()), &streamErr),
+			"queued stream send side must not be rejected with a stream error; got %v",
+			context.Cause(acceptedStr.Context()))
+		_, readErr := acceptedStr.Read(make([]byte, 1))
+		require.Error(t, readErr)
+		require.False(t, errors.As(readErr, &streamErr),
+			"queued stream receive side must not be canceled with a stream error; got %v", readErr)
+	})
+
+	t.Run("graceful escalation exits without rejecting queued stream", func(t *testing.T) {
+		var acceptCalls atomic.Int32
+		handlerStarted := make(chan struct{})
+		acceptPaused := make(chan struct{})
+		releaseAccept := make(chan struct{})
+		var releaseOnce sync.Once
+		unblockAccept := func() { releaseOnce.Do(func() { close(releaseAccept) }) }
+		defer unblockAccept()
+		queuedStreamCh := make(chan *quic.Stream, 1)
+		acceptErrCh := make(chan error, 1)
+
+		s := &Server{
+			CloseDrainedConnectionsOnShutdown: true,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(handlerStarted)
+				<-r.Context().Done()
+			}),
+			testAcceptStream: func(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+				call := acceptCalls.Add(1)
+				if call <= 2 {
+					return conn.AcceptStream(ctx)
+				}
+				if call == 3 {
+					// In graceful shutdown (ctx == s.closeCtx): pause before calling the
+					// real AcceptStream so the post-GOAWAY stream is queued when escalation
+					// cancels closeCtx, then call AcceptStream with that canceled context.
+					close(acceptPaused)
+					<-releaseAccept
+					select {
+					case <-ctx.Done():
+					case <-conn.Context().Done():
+						return nil, context.Cause(conn.Context())
+					}
+					str, err := conn.AcceptStream(ctx)
+					acceptErrCh <- err
+					if err == nil {
+						queuedStreamCh <- str
+					}
+					return str, err
+				}
+				return conn.AcceptStream(ctx)
+			},
+		}
+
+		clientConn, serverConn := newConnPair(t)
+		served := make(chan error, 1)
+		go func() { served <- s.ServeQUICConn(serverConn) }()
+
+		controlStr := acceptServerControlStreamAndSettings(t, clientConn)
+
+		// Open one active request to keep graceful shutdown open until escalation.
+		reqStr1, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		_, err = reqStr1.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com/hold", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr1.Close())
+		select {
+		case <-handlerStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial request handler did not start")
+		}
+
+		shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+		defer cancelShutdown()
+		shutdownErr := make(chan error, 1)
+		go func() { shutdownErr <- s.Shutdown(shutdownCtx) }()
+
+		require.Equal(t, &goAwayFrame{StreamID: 4}, readControlStreamFrame(t, controlStr))
+		select {
+		case <-acceptPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server accept loop did not pause before post-GOAWAY AcceptStream")
+		}
+
+		// Open a post-GOAWAY stream and wait for its FIN to be transport-ACKed so it
+		// is queued in serverConn's incomingStreamsMap before escalation cancels closeCtx.
+		reqStr2, err := clientConn.OpenStream()
+		require.NoError(t, err)
+		req2Acked := make(chan error, 1)
+		streamack.NotifyTerminalAck(reqStr2, func(err error) { req2Acked <- err })
+		_, err = reqStr2.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com/queued", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr2.Close())
+
+		select {
+		case err := <-req2Acked:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("post-GOAWAY request FIN was not transport-acknowledged before escalation")
+		}
+
+		cancelShutdown()
+		unblockAccept()
+
+		require.ErrorIs(t, waitServerResult(t, shutdownErr), context.Canceled)
+		require.ErrorIs(t, waitServerResult(t, served), http.ErrServerClosed)
+		requireRemoteH3NoError(t, clientConn)
+		require.Equal(t, int32(3), acceptCalls.Load(), "accept loop must exit immediately on canceled closeCtx")
+
+		select {
+		case err := <-acceptErrCh:
+			require.NoError(t, err, "real queued post-GOAWAY AcceptStream must succeed after closeCtx cancellation")
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued post-GOAWAY AcceptStream did not return")
+		}
+		var queuedServerStr *quic.Stream
+		select {
+		case queuedServerStr = <-queuedStreamCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued post-GOAWAY AcceptStream did not capture accepted stream")
+		}
+		require.Equal(t, reqStr2.StreamID(), queuedServerStr.StreamID())
+
+		var streamErr *quic.StreamError
+		require.False(t, errors.As(context.Cause(queuedServerStr.Context()), &streamErr),
+			"queued stream must not be rejected with CancelWrite(H3_REQUEST_REJECTED) after closeCtx cancellation; got %v",
+			context.Cause(queuedServerStr.Context()))
+		_, readErr := queuedServerStr.Read(make([]byte, 1))
+		require.Error(t, readErr)
+		require.False(t, errors.As(readErr, &streamErr),
+			"queued stream must not be rejected with CancelRead(H3_REQUEST_REJECTED) after closeCtx cancellation; got %v",
+			readErr)
+	})
+}
+
+type idleTimerLogHandler struct {
+	mx      sync.Mutex
+	actions []string
+}
+
+func (h *idleTimerLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *idleTimerLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "HTTP idle timer" {
+		return nil
+	}
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "action" {
+			h.mx.Lock()
+			h.actions = append(h.actions, a.Value.String())
+			h.mx.Unlock()
+			return false
+		}
+		return true
+	})
+	return nil
+}
+
+func (h *idleTimerLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *idleTimerLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *idleTimerLogHandler) snapshot() []string {
+	h.mx.Lock()
+	defer h.mx.Unlock()
+	out := make([]string, len(h.actions))
+	copy(out, h.actions)
+	return out
+}
+
+func TestServerOptInAbruptTakeoverSkipsIdleTimerResetAndLog(t *testing.T) {
+	logHandler := &idleTimerLogHandler{}
+	hijackedCh := make(chan *Stream, 1)
+	workerDone := make(chan struct{})
+	respAcked := make(chan error, 1)
+	drainCh := make(chan *connDrainTracker, 1)
+	type clearSnapshot struct {
+		drainFailed         bool
+		idleTimerClosed     bool
+		idleTimerWasRunning bool
+		logActionsAtClear   []string
+	}
+	clearSnapCh := make(chan clearSnapshot, 1)
+	var abruptLogCountBefore atomic.Int32
+	var abruptLogCountAfterClear atomic.Int32
+
+	s := &Server{
+		CloseDrainedConnectionsOnShutdown: true,
+		IdleTimeout:                       time.Hour,
+		Logger:                            slog.New(logHandler),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hijackedCh <- w.(HTTPStreamer).HTTPStream()
+		}),
+		testOnDrainTracker: func(d *connDrainTracker) {
+			drainCh <- d
+		},
+		testOnRawServerConn: func(c *RawServerConn) {
+			origAbrupt := c.rawConn.onAbruptTakeoverReceive
+			c.rawConn.onAbruptTakeoverReceive = func(err error) {
+				abruptLogCountBefore.Store(int32(len(logHandler.snapshot())))
+				origAbrupt(err)
+			}
+			origClosed := c.onTrackedStreamClosed
+			c.onTrackedStreamClosed = func(id quic.StreamID) {
+				drain := <-drainCh
+				drain.mx.Lock()
+				failed := drain.failed
+				drain.mx.Unlock()
+				actions := logHandler.snapshot()
+				abruptLogCountAfterClear.Store(int32(len(actions)))
+				clearSnapCh <- clearSnapshot{
+					drainFailed:         failed,
+					idleTimerClosed:     c.idleTimerClosed,
+					idleTimerWasRunning: c.idleTimer.Stop(),
+					logActionsAtClear:   actions,
+				}
+				origClosed(id)
+			}
+		},
+		testBeforeTrackStream: func(str *quic.Stream) {
+			streamack.NotifyTerminalAck(str, func(err error) { respAcked <- err })
+		},
+		testAfterWorkerDone: func() {
+			close(workerDone)
+		},
+	}
+
+	clientConn, serverConn := newConnPair(t)
+	served := make(chan error, 1)
+	go func() { served <- s.ServeQUICConn(serverConn) }()
+
+	acceptServerControlStreamAndSettings(t, clientConn)
+
+	reqStr, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://www.example.com", bytes.NewBufferString("unread"))))
+	require.NoError(t, err)
+	require.NoError(t, reqStr.Close())
+
+	var hijacked *Stream
+	select {
+	case hijacked = <-hijackedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not hijack request stream")
+	}
+	select {
+	case <-workerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request worker did not return after stream takeover")
+	}
+	// Close through the HTTP/3 stream wrapper so stateTrackingStream.sendErr is
+	// settled synchronously while the receive side remains unread; abrupt peer
+	// teardown then invokes clearStream directly from ReceiveStream.closeForShutdown
+	// before handleConn exits and runs defer hconn.stopIdleTimer().
+	require.NoError(t, hijacked.Close())
+	select {
+	case err := <-respAcked:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("hijacked response FIN was not transport-acknowledged")
+	}
+
+	// Trigger abrupt peer teardown while the hijacked stream's receive side is still unread.
+	require.NoError(t, clientConn.CloseWithError(0x42, "abrupt peer close"))
+
+	var snap clearSnapshot
+	select {
+	case snap = <-clearSnapCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abrupt takeover cleanup did not release stream tracking")
+	}
+
+	_ = waitServerResult(t, served)
+
+	require.True(t, snap.drainFailed, "drain tracker must be marked failed before stream tracking is released")
+	require.True(t, snap.idleTimerClosed, "idleTimerClosed must be set before clearStream finishes during abrupt takeover")
+	require.False(t, snap.idleTimerWasRunning, "idleTimer must not be rearmed during abrupt takeover cleanup")
+	require.NotContains(t, snap.logActionsAtClear, "reset", "abrupt takeover cleanup must not emit an idle-timer reset log")
+	require.Equal(t, abruptLogCountBefore.Load(), abruptLogCountAfterClear.Load(),
+		"abrupt takeover cleanup must not invoke logger while holding QUIC stream-map mutex")
+	require.NotContains(t, logHandler.snapshot(), "reset", "no idle-timer reset log may be emitted after abrupt peer teardown")
 }
 
 var _ qlogwriter.Recorder = (*events.Recorder)(nil)

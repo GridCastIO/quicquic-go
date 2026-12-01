@@ -800,6 +800,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		}
 		hconn.rawConn.onAbruptTakeoverReceive = func(error) {
 			drain.markFailed()
+			hconn.stopIdleTimerQuietly()
 		}
 	}
 	if s.testOnRawServerConn != nil {
@@ -909,6 +910,11 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			ctx = s.closeCtx
 			continue
 		}
+		if closeDrained && s.closeCtx.Err() != nil {
+			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			handleErr = http.ErrServerClosed
+			break
+		}
 		if inGracefulShutdown {
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
@@ -965,10 +971,16 @@ func (s *Server) maxHeaderBytes() int {
 // Close closes the server immediately, aborting requests and sending CONNECTION_CLOSE frames to connected clients.
 // Calling Close concurrently with [Server.ListenAndServe] may race with UDP socket creation;
 // use [Server.Serve] to avoid this.
-// Close closes all admitted connections, including those admitted via [Server.ServeQUICConn]
-// (except in default mode when [Server.ServeQUICConn] already returned a setup error while the
-// connection remained live). Connections rejected by [Server.ServeQUICConn] with [http.ErrServerClosed]
-// remain the caller's responsibility to close.
+// Close closes all admitted connections that have started serving, including those admitted via
+// [Server.ServeQUICConn]. When [Server.CloseDrainedConnectionsOnShutdown] is true, control-stream
+// setup is guarded so Close also closes admitted connections during setup. In default mode,
+// control-stream setup writes SETTINGS synchronously without close-context cancellation: if setup
+// is currently blocked (for example, on zero flow-control window), Close waits until setup finishes
+// or the connection closes (a [Server.ServeQUICConn] caller can interrupt it by closing the supplied
+// connection), and if [Server.ServeQUICConn] already returned a setup error while the connection
+// remained live, that connection remains the caller's responsibility to close. Connections rejected
+// by [Server.ServeQUICConn] with [http.ErrServerClosed] before admission also remain the caller's
+// responsibility to close.
 func (s *Server) Close() error {
 	work, done := s.seal(true)
 	errs := s.closeListeners(work)
@@ -980,14 +992,19 @@ func (s *Server) Close() error {
 }
 
 // Shutdown gracefully shuts down the server without interrupting any active connections.
-// The server sends a GOAWAY frame on each admitted connection first, then waits for
-// admitted connections to finish. By default, it waits for peers to close their
-// connections (or for [Server.IdleTimeout] to fire); set
+// The server attempts to send a GOAWAY frame on each serving admitted connection that has
+// an established control stream, then waits for admitted connections to finish. By default,
+// it waits for peers to close their connections (or for [Server.IdleTimeout] to fire); set
 // [Server.CloseDrainedConnectionsOnShutdown] to close drained admitted connections
 // with H3_NO_ERROR once GOAWAY and all accepted responses are transport-acknowledged.
 // If ctx expires before all admitted connections finish, Shutdown escalates to
-// [Server.Close] (closing all admitted connections, including those admitted via
-// [Server.ServeQUICConn]); handlers that ignore cancellation can still outlive the deadline.
+// [Server.Close] (closing serving admitted connections, including those admitted via
+// [Server.ServeQUICConn], and opt-in connections still in guarded setup; in default mode,
+// blocked in-progress control-stream setup still waits for setup or connection closure and
+// can be interrupted by a [Server.ServeQUICConn] caller closing the supplied connection,
+// while a supplied connection that remains live after [Server.ServeQUICConn] already
+// returned a setup error remains the caller's responsibility to close); handlers that
+// ignore cancellation can still outlive the deadline.
 // Calling Shutdown concurrently with [Server.ListenAndServe] may race with UDP socket creation;
 // use [Server.Serve] to avoid this.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -1015,8 +1032,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// ... however, clients handling long-lived requests (or peers that leave
 		// idle connections open without CloseDrainedConnectionsOnShutdown)
 		// might not close before the context is canceled.
-		// In this case, escalate to Close, which closes all admitted connections
-		// (including those admitted via ServeQUICConn).
+		// In this case, escalate to Close, which closes serving admitted connections
+		// (including ServeQUICConn connections) and opt-in connections in guarded setup,
+		// while waiting on any blocked default-mode control-stream setup; a supplied
+		// connection that remains live after default-mode ServeQUICConn already returned
+		// a setup error remains the caller's responsibility to close.
 		_ = s.Close()
 		return ctx.Err()
 	}
