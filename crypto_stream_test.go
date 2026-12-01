@@ -55,6 +55,31 @@ func TestCryptoStreamReceiveWindow(t *testing.T) {
 	}), bufferExceeded)
 }
 
+func TestCryptoStreamOverlapAfterReceiveWindowAdvances(t *testing.T) {
+	const oldOffsetLimit = 16 * 1024
+	stream := newCryptoStream()
+
+	prefix := make([]byte, oldOffsetLimit)
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: prefix}))
+	require.Len(t, stream.GetCryptoData(), oldOffsetLimit)
+
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit + 3,
+		Data:   []byte("def"),
+	}))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit,
+		Data:   []byte("abcdef"),
+	}))
+	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+		Offset: oldOffsetLimit,
+		Data:   []byte("abcdef"),
+	}))
+
+	require.Equal(t, []byte("abcdef"), stream.GetCryptoData())
+	require.Nil(t, stream.GetCryptoData())
+}
+
 func TestCryptoStreamFinishWithQueuedData(t *testing.T) {
 	t.Run("with data at current offset", func(t *testing.T) {
 		str := newCryptoStream()

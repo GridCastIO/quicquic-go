@@ -2,11 +2,15 @@ package self_test
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/fips140"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"runtime"
 	"strings"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
+	integrationtools "github.com/GridCastIO/quicquic-go/integrationtests/tools"
 	quicproxy "github.com/GridCastIO/quicquic-go/integrationtests/tools/proxy"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
@@ -119,6 +124,65 @@ func TestHandshake(t *testing.T) {
 			require.Equal(t, version, serverConn.ConnectionState().Version)
 		})
 	}
+}
+
+func TestHandshakeWithCryptoStreamLargerThanReceiveWindow(t *testing.T) {
+	ca, caPrivateKey, err := integrationtools.GenerateCA()
+	require.NoError(t, err)
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	dnsNames := []string{"localhost"}
+	for i := range 700 {
+		dnsNames = append(dnsNames, fmt.Sprintf("host-%04d.example.test", i))
+	}
+	certificateTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     dnsNames,
+		NotBefore:    time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	certificateDER, err := x509.CreateCertificate(
+		rand.Reader,
+		certificateTemplate,
+		ca,
+		publicKey,
+		caPrivateKey,
+	)
+	require.NoError(t, err)
+	require.Greater(t, len(certificateDER), 16*1024)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	serverTLS := &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{certificateDER},
+			PrivateKey:  privateKey,
+		}},
+		NextProtos: []string{alpn},
+	}
+	clientTLS := &tls.Config{
+		ServerName: "localhost",
+		RootCAs:    roots,
+		NextProtos: []string{alpn},
+	}
+
+	server, err := quic.Listen(newUDPConnLocalhost(t), serverTLS, getQuicConfig(nil))
+	require.NoError(t, err)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := quic.Dial(ctx, newUDPConnLocalhost(t), server.Addr(), clientTLS, getQuicConfig(nil))
+	require.NoError(t, err)
+	defer client.CloseWithError(0, "")
+	require.NotEmpty(t, client.ConnectionState().TLS.VerifiedChains)
+
+	serverConn, err := server.Accept(ctx)
+	require.NoError(t, err)
+	defer serverConn.CloseWithError(0, "")
 }
 
 func TestHandshakeExplicitVersions(t *testing.T) {
