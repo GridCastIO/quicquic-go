@@ -1803,12 +1803,28 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	})
 
 	t.Run("earlier_falls_back_and_closes_early", func(t *testing.T) {
+		closeErr := make(chan error, 1)
+		closePending := false
+		// Register before ordinaryCostAcceptServerConns so LIFO cleanup tears down
+		// transports first before joining any in-flight close goroutine.
+		t.Cleanup(func() {
+			if closePending {
+				<-closeErr
+			}
+		})
 		conns := ordinaryCostAcceptServerConns(t, 2, true)
 		ordinaryCostLatchGSOFallback(t, conns[0])
-		require.NoError(t, conns[0].CloseWithError(0, "early"))
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		closePending = true
+		go func() {
+			closeErr <- conns[0].CloseWithError(0, "early")
+		}()
 		select {
-		case <-conns[0].Context().Done():
-		case <-time.After(2 * time.Second):
+		case err := <-closeErr:
+			closePending = false
+			require.NoError(t, err)
+		case <-timer.C:
 			t.Fatal("earlier connection did not close promptly")
 		}
 		require.False(t, conns[0].ConnectionState().GSO)
@@ -1830,11 +1846,12 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 	t.Run("empty_conns_fails_and_false", func(t *testing.T) {
 		s := &ordinaryCostServer{histograms: map[string]*ordinaryCostHistogram{}}
 		capTB := &ordinaryCostCaptureTB{TB: t, failedCh: make(chan struct{})}
-		var gsoCapable bool
+		returned := false
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			_, gsoCapable = ordinaryCostCollectServerConns(capTB, s, "reno")
+			_, _ = ordinaryCostCollectServerConns(capTB, s, "reno")
+			returned = true
 		}()
 		select {
 		case <-capTB.failedCh:
@@ -1846,7 +1863,7 @@ func TestOrdinaryCostServerGSOCapableEndOfWindow(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("empty connection list check did not finish promptly")
 		}
-		require.False(t, gsoCapable)
+		require.False(t, returned, "empty connection collection must halt before returning a GSO result")
 		capTB.mu.Lock()
 		require.NotEmpty(t, capTB.errors)
 		require.Contains(t, capTB.errors[0], "no connection reached the server")
@@ -1986,16 +2003,18 @@ func TestOrdinaryCostClientFlowNegotiation(t *testing.T) {
 			ordinaryTr := ordinaryCostTransport(t, "127.0.0.1:0", false)
 			ordinaryConn := ordinaryCostDial(t, ordinaryTr, serverAddr, false, "reno")
 			t.Cleanup(func() { _ = ordinaryConn.CloseWithError(0, "done") })
-			res := <-accepted
-			require.NoError(t, res.err)
-			t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
+			ordinaryAccepted := <-accepted
+			require.NoError(t, ordinaryAccepted.err)
+			ordinaryServerConn := ordinaryAccepted.conn
+			t.Cleanup(func() { _ = ordinaryServerConn.CloseWithError(0, "done") })
 
 			mpTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
 			mpConn := ordinaryCostDial(t, mpTr, serverAddr, true, "reno")
 			t.Cleanup(func() { _ = mpConn.CloseWithError(0, "done") })
-			res = <-accepted
-			require.NoError(t, res.err)
-			t.Cleanup(func() { _ = res.conn.CloseWithError(0, "done") })
+			multipathAccepted := <-accepted
+			require.NoError(t, multipathAccepted.err)
+			mpServerConn := multipathAccepted.conn
+			t.Cleanup(func() { _ = mpServerConn.CloseWithError(0, "done") })
 
 			secondTr := ordinaryCostTransport(t, "127.0.0.1:0", true)
 			_, err = mpConn.OpenPathV1(ctx, secondTr, serverAddr)
