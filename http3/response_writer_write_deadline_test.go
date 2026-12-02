@@ -154,7 +154,7 @@ func TestResponseWriterWriteDeadlineResetsIncompleteDataFrame(t *testing.T) {
 			require.True(t, resetSent, "incomplete DATA deadline must cancel send direction before returning")
 
 			// Handler finalization must preserve the reset and must not emit trailers or Close.
-			rw.finishResponse()
+			require.Equal(t, responseFinishAborted, rw.finishResponse())
 			require.Error(t, str.Close())
 
 			// A subsequent write observes the stream cancellation error.
@@ -196,7 +196,7 @@ func TestResponseWriterWriteDeadlineKeepsFrameBoundary(t *testing.T) {
 		require.Equal(t, len(payload), n)
 
 		raw.EXPECT().Close().Return(nil)
-		rw.finishResponse()
+		require.Equal(t, responseFinishClose, rw.finishResponse())
 		require.NoError(t, str.Close())
 
 		// Verify wire has HEADERS followed by one complete DATA frame with "pre" + payload.
@@ -241,7 +241,7 @@ func TestResponseWriterWriteDeadlineKeepsFrameBoundary(t *testing.T) {
 		require.NoError(t, rw.FlushError())
 
 		raw.EXPECT().Close().Return(nil)
-		rw.finishResponse()
+		require.Equal(t, responseFinishClose, rw.finishResponse())
 		require.NoError(t, str.Close())
 	})
 
@@ -277,7 +277,7 @@ func TestResponseWriterWriteDeadlineKeepsFrameBoundary(t *testing.T) {
 		require.Equal(t, 1, n)
 
 		raw.EXPECT().Close().Return(nil)
-		rw.finishResponse()
+		require.Equal(t, responseFinishClose, rw.finishResponse())
 		require.NoError(t, str.Close())
 
 		fp := &frameParser{r: &wire}
@@ -331,7 +331,7 @@ func TestResponseWriterWriteDeadlineKeepsFrameBoundary(t *testing.T) {
 		require.Equal(t, 1, n)
 
 		raw.EXPECT().Close().Return(nil)
-		rw.finishResponse()
+		require.Equal(t, responseFinishClose, rw.finishResponse())
 		require.NoError(t, str.Close())
 
 		fp := &frameParser{r: &wire}
@@ -462,4 +462,682 @@ func TestResponseWriterContentLengthOverrunIsSticky(t *testing.T) {
 	n, err = rw.Write([]byte("abc"))
 	require.Zero(t, n)
 	require.ErrorIs(t, err, http.ErrContentLength)
+}
+
+func decodeWireFrames(t *testing.T, wire *bytes.Buffer) (headers []map[string][]string, body []byte) {
+	t.Helper()
+	fp := &frameParser{r: wire}
+	for {
+		f, err := fp.ParseNext(nil)
+		if err == io.EOF {
+			return headers, body
+		}
+		require.NoError(t, err)
+		switch frame := f.(type) {
+		case *headersFrame:
+			data := make([]byte, frame.Length)
+			_, err := io.ReadFull(wire, data)
+			require.NoError(t, err)
+			fields := make(map[string][]string)
+			for _, hf := range decodeQpackHeaderFields(t, data) {
+				fields[hf.Name] = append(fields[hf.Name], hf.Value)
+			}
+			headers = append(headers, fields)
+		case *dataFrame:
+			chunk := make([]byte, frame.Length)
+			_, err := io.ReadFull(wire, chunk)
+			require.NoError(t, err)
+			body = append(body, chunk...)
+		default:
+			t.Fatalf("unexpected frame type %T", frame)
+		}
+	}
+}
+
+func TestResponseWriterWriteDeadlineHeadersFrame(t *testing.T) {
+	t.Run("before first final HEADERS byte permits retry", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write([]byte{0, 3}).DoAndReturn(wire.Write) // DATA header
+		raw.EXPECT().Write([]byte("pre")).DoAndReturn(wire.Write)
+		require.NoError(t, rw.FlushError())
+
+		raw.EXPECT().Close().Return(nil)
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 1)
+		require.Equal(t, []string{"200"}, hdrs[0][":status"])
+		require.Equal(t, "pre", string(body))
+	})
+
+	t.Run("full final HEADERS with deadline while body buffered permits retry without duplicate headers", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+		// Retry must send only the DATA frame and must not duplicate HEADERS.
+		raw.EXPECT().Write([]byte{0, 3}).DoAndReturn(wire.Write)
+		raw.EXPECT().Write([]byte("pre")).DoAndReturn(wire.Write)
+		require.NoError(t, rw.FlushError())
+
+		raw.EXPECT().Close().Return(nil)
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 1)
+		require.Equal(t, []string{"200"}, hdrs[0][":status"])
+		require.Equal(t, "pre", string(body))
+	})
+
+	t.Run("full final HEADERS with deadline while body buffered resets at finishResponse", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		rw.Header().Set("X-After", "ignored")
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+		// Handler returns without clearing deadline: finalizer retries DATA at byte 0 and must reset without trailers.
+		raw.EXPECT().Write([]byte{0, 3}).Return(0, os.ErrDeadlineExceeded)
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("partial final HEADERS resets immediately and rejects subsequent small write", func(t *testing.T) {
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		reset := &quic.StreamError{ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled)}
+		raw.EXPECT().Write(gomock.Any()).Return(1, os.ErrDeadlineExceeded)
+		resetSent := false
+		raw.EXPECT().CancelWrite(reset.ErrorCode).Do(func(quic.StreamErrorCode) {
+			resetSent = true
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		rw.Header().Set("X-After", "ignored")
+		n, err := rw.Write([]byte("pre"))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+		require.True(t, resetSent)
+
+		// Subsequent small write must not silently buffer after abort.
+		raw.EXPECT().Write(gomock.Any()).Return(0, reset)
+		n, err = rw.Write([]byte("small"))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, &Error{ErrorCode: ErrCodeRequestCanceled})
+
+		// Finalization must preserve the reset without sending trailers or Close.
+		require.Equal(t, responseFinishAborted, rw.finishResponse())
+		require.Error(t, str.Close())
+	})
+
+	t.Run("partial informational HEADERS resets immediately and rejects subsequent small write", func(t *testing.T) {
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		reset := &quic.StreamError{ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled)}
+		raw.EXPECT().Write(gomock.Any()).Return(1, os.ErrDeadlineExceeded)
+		resetSent := false
+		raw.EXPECT().CancelWrite(reset.ErrorCode).Do(func(quic.StreamErrorCode) {
+			resetSent = true
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Add("Link", "</style.css>; rel=preload; as=style")
+		rw.WriteHeader(http.StatusEarlyHints)
+		require.True(t, resetSent)
+
+		raw.EXPECT().Write(gomock.Any()).Return(0, reset)
+		n, err := rw.Write([]byte("small"))
+		require.Zero(t, n)
+		require.ErrorIs(t, err, &Error{ErrorCode: ErrCodeRequestCanceled})
+
+		require.Equal(t, responseFinishAborted, rw.finishResponse())
+		require.Error(t, str.Close())
+	})
+}
+
+func TestResponseWriterFinishResponseDeadlineDisposition(t *testing.T) {
+	t.Run("final headers unsent at byte 0 resets without trailer attempt", func(t *testing.T) {
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		rw.Header().Set("X-After", "done")
+
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("smallResponseBuf unsent at byte 0 after headers sent resets without trailer attempt", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)           // HEADERS without Content-Length
+		raw.EXPECT().Write([]byte{0, 6}).Return(0, os.ErrDeadlineExceeded) // handler FlushError
+		raw.EXPECT().Write([]byte{0, 6}).Return(0, os.ErrDeadlineExceeded) // finishResponse FlushError
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+		rw.Header().Set("X-After", "done")
+
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("full final HEADERS with deadline during finishResponse while body buffered resets", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		rw.Header().Set("X-After", "done")
+
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("pending announced trailer unsent at byte 0 resets", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+		raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // trailer HEADERS
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		rw.Header().Set("X-After", "done")
+
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("pending prefixed trailer partially written resets", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+		raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+		raw.EXPECT().Write(gomock.Any()).Return(2, os.ErrDeadlineExceeded) // partial trailer HEADERS
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		rw.Header().Set(http.TrailerPrefix+"X-After", "done")
+
+		require.Equal(t, responseFinishReset, rw.finishResponse())
+	})
+
+	t.Run("announced nil trailer with prefixed value resets on deadline", func(t *testing.T) {
+		// Repeat to catch map-iteration-order nondeterminism if both entries collide.
+		for range 32 {
+			var wire bytes.Buffer
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+			raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+			raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+			raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // trailer HEADERS
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-Result")
+			rw.Header()["X-Result"] = nil
+			n, err := rw.Write([]byte("foobar"))
+			require.NoError(t, err)
+			require.Equal(t, 6, n)
+			require.NoError(t, rw.FlushError())
+			rw.Header().Set(http.TrailerPrefix+"X-Result", "done")
+
+			require.Equal(t, responseFinishReset, rw.finishResponse())
+		}
+	})
+
+	t.Run("announced value with nil prefixed entry resets on deadline", func(t *testing.T) {
+		for range 32 {
+			var wire bytes.Buffer
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+			raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+			raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+			raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // trailer HEADERS
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-Result")
+			n, err := rw.Write([]byte("foobar"))
+			require.NoError(t, err)
+			require.Equal(t, 6, n)
+			require.NoError(t, rw.FlushError())
+			rw.Header().Set("X-Result", "announced")
+			rw.Header()[http.TrailerPrefix+"X-Result"] = nil
+
+			require.Equal(t, responseFinishReset, rw.finishResponse())
+		}
+	})
+
+	t.Run("announced and prefixed trailers merge deterministically without loss", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			prefixedKey string
+		}{
+			{name: "canonical prefixed key", prefixedKey: http.TrailerPrefix + "X-Result"},
+			{name: "lowercase prefixed key", prefixedKey: http.TrailerPrefix + "x-result"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for range 16 {
+					var wire bytes.Buffer
+					raw := NewMockDatagramStream(gomock.NewController(t))
+					raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+					raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+					raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+					raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+					raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+						n, _ := wire.Write(p)
+						return n, os.ErrDeadlineExceeded
+					})
+					raw.EXPECT().Close().Return(nil)
+
+					str := newStream(raw, nil, nil, nil, nil)
+					rw := newResponseWriter(str, nil, false, nil)
+					rw.Header().Set("Trailer", "X-Result")
+					n, err := rw.Write([]byte("foobar"))
+					require.NoError(t, err)
+					require.Equal(t, 6, n)
+					require.NoError(t, rw.FlushError())
+					rw.Header().Add("X-Result", "a1")
+					rw.Header().Add("X-Result", "a2")
+					rw.Header().Add(tc.prefixedKey, "p1")
+					rw.Header().Add(tc.prefixedKey, "p2")
+
+					require.Equal(t, responseFinishClose, rw.finishResponse())
+					require.NoError(t, str.Close())
+
+					hdrs, body := decodeWireFrames(t, &wire)
+					require.Len(t, hdrs, 2)
+					require.Equal(t, "foobar", string(body))
+					require.Equal(t, []string{"a1", "a2", "p1", "p2"}, hdrs[1]["x-result"])
+				}
+			})
+		}
+	})
+
+	t.Run("complete bodyless response when final HEADERS also reports deadline finishes cleanly", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.WriteHeader(http.StatusOK)
+
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 1)
+		require.Equal(t, []string{"200"}, hdrs[0][":status"])
+		require.Equal(t, []string{"0"}, hdrs[0]["content-length"])
+		require.Empty(t, body)
+	})
+
+	t.Run("complete buffered body response when final DATA also reports deadline finishes cleanly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			setupTrailers func(http.Header)
+		}{
+			{name: "no trailers"},
+			{
+				name: "declared unset and invalid trailers",
+				setupTrailers: func(h http.Header) {
+					h.Set("Trailer", "X-Unset")
+					h.Set(http.TrailerPrefix+"Content-Length", "999")
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var wire bytes.Buffer
+				raw := NewMockDatagramStream(gomock.NewController(t))
+				raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+				raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+				raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+				raw.EXPECT().Write([]byte("foobar")).DoAndReturn(func(p []byte) (int, error) {
+					n, _ := wire.Write(p)
+					return n, os.ErrDeadlineExceeded
+				})
+				raw.EXPECT().Close().Return(nil)
+
+				str := newStream(raw, nil, nil, nil, nil)
+				rw := newResponseWriter(str, nil, false, nil)
+				if tc.setupTrailers != nil {
+					tc.setupTrailers(rw.Header())
+				}
+				n, err := rw.Write([]byte("foobar"))
+				require.NoError(t, err)
+				require.Equal(t, 6, n)
+
+				require.Equal(t, responseFinishClose, rw.finishResponse())
+				require.NoError(t, str.Close())
+
+				hdrs, body := decodeWireFrames(t, &wire)
+				require.Len(t, hdrs, 1)
+				require.Equal(t, []string{"200"}, hdrs[0][":status"])
+				require.Equal(t, "foobar", string(body))
+			})
+		}
+	})
+
+	t.Run("complete response with trailers when final trailer write also reports deadline finishes cleanly", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+		raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+		raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+			n, _ := wire.Write(p)
+			return n, os.ErrDeadlineExceeded
+		})
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-After")
+		n, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		rw.Header().Set("X-After", "done")
+
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 2)
+		require.Equal(t, []string{"200"}, hdrs[0][":status"])
+		require.Equal(t, "foobar", string(body))
+		require.Equal(t, []string{"done"}, hdrs[1]["x-after"])
+	})
+}
+
+func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
+	assertFollowUpOK := func(t *testing.T, ctx context.Context, client, server *quic.Conn, hconn *RawServerConn) {
+		t.Helper()
+		followStr, err := client.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, followStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+		_, err = followStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/ok", nil)))
+		require.NoError(t, err)
+		require.NoError(t, followStr.Close())
+
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		hconn.HandleRequestStream(incoming)
+
+		hdrs := decodeHeader(t, followStr)
+		require.Equal(t, []string{"200"}, hdrs[":status"])
+		fp := frameParser{r: followStr}
+		frame, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		require.Equal(t, &dataFrame{Length: 2}, frame)
+		body := make([]byte, 2)
+		_, err = io.ReadFull(followStr, body)
+		require.NoError(t, err)
+		require.Equal(t, "ok", string(body))
+		_, err = fp.ParseNext(nil)
+		require.ErrorIs(t, err, io.EOF)
+	}
+
+	t.Run("unsent final headers resets and retains request body cleanup and connection", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		reqStr, err := client.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+		// Leave the request body open so ordinary handler-return cleanup must send STOP_SENDING(H3_NO_ERROR).
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com/headers", nil)))
+		require.NoError(t, err)
+
+		s := &Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ok" {
+					_, err := w.Write([]byte("ok"))
+					require.NoError(t, err)
+					return
+				}
+				require.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second)))
+			}),
+		}
+		hconn, err := s.NewRawServerConn(server)
+		require.NoError(t, err)
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		hconn.HandleRequestStream(incoming)
+
+		_, err = io.ReadAll(reqStr)
+		require.ErrorIs(t, err, &quic.StreamError{
+			StreamID:  reqStr.StreamID(),
+			ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled),
+			Remote:    true,
+		})
+
+		// Ordinary request-body cleanup must cancel the server's receive side with H3_NO_ERROR.
+		select {
+		case <-reqStr.Context().Done():
+			require.ErrorIs(t, context.Cause(reqStr.Context()), &quic.StreamError{
+				StreamID:  reqStr.StreamID(),
+				ErrorCode: quic.StreamErrorCode(ErrCodeNoError),
+				Remote:    true,
+			})
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for STOP_SENDING(H3_NO_ERROR) on unread request body")
+		}
+
+		assertFollowUpOK(t, ctx, client, server, hconn)
+	})
+
+	t.Run("unsent pending trailers resets and keeps connection usable", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		reqStr, err := client.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/trailers", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+
+		bodyRead := make(chan struct{})
+		handlerErrCh := make(chan error, 1)
+		s := &Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ok" {
+					_, err := w.Write([]byte("ok"))
+					require.NoError(t, err)
+					return
+				}
+				rc := http.NewResponseController(w)
+				w.Header().Set("Trailer", "X-Result")
+				if _, err := w.Write([]byte("foobar")); err != nil {
+					handlerErrCh <- err
+					return
+				}
+				if err := rc.Flush(); err != nil {
+					handlerErrCh <- err
+					return
+				}
+				select {
+				case <-bodyRead:
+				case <-ctx.Done():
+					handlerErrCh <- ctx.Err()
+					return
+				}
+				w.Header().Set("X-Result", "done")
+				handlerErrCh <- rc.SetWriteDeadline(time.Now().Add(-time.Second))
+			}),
+		}
+		hconn, err := s.NewRawServerConn(server)
+		require.NoError(t, err)
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		handled := make(chan struct{})
+		go func() {
+			defer close(handled)
+			hconn.HandleRequestStream(incoming)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-handled
+		})
+
+		hdrs := decodeHeader(t, reqStr)
+		require.Equal(t, []string{"200"}, hdrs[":status"])
+		fp := frameParser{r: reqStr}
+		frame, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		require.Equal(t, &dataFrame{Length: 6}, frame)
+		body := make([]byte, 6)
+		_, err = io.ReadFull(reqStr, body)
+		require.NoError(t, err)
+		require.Equal(t, "foobar", string(body))
+		close(bodyRead)
+
+		_, err = fp.ParseNext(nil)
+		require.ErrorIs(t, err, &quic.StreamError{
+			StreamID:  reqStr.StreamID(),
+			ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled),
+			Remote:    true,
+		})
+
+		select {
+		case <-handled:
+			require.NoError(t, <-handlerErrCh)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for HandleRequestStream")
+		}
+
+		assertFollowUpOK(t, ctx, client, server, hconn)
+	})
+
+	t.Run("existing peer STOP_SENDING reset is preserved with expired write deadline", func(t *testing.T) {
+		client, server := newConnPair(t)
+		ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+		defer cancel()
+
+		reqStr, err := client.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, reqStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+		_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/stop", nil)))
+		require.NoError(t, err)
+		require.NoError(t, reqStr.Close())
+		reqStr.CancelRead(quic.StreamErrorCode(ErrCodeExcessiveLoad))
+
+		var flushErr error
+		s := &Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ok" {
+					_, err := w.Write([]byte("ok"))
+					require.NoError(t, err)
+					return
+				}
+				// Wait until the peer's STOP_SENDING(H3_EXCESSIVE_LOAD) has taken effect on the send side.
+				select {
+				case <-r.Context().Done():
+				case <-ctx.Done():
+					return
+				}
+				_, err := w.Write([]byte("foobar"))
+				require.NoError(t, err)
+				rc := http.NewResponseController(w)
+				require.NoError(t, rc.SetWriteDeadline(time.Now().Add(-time.Second)))
+				flushErr = rc.Flush()
+			}),
+		}
+		hconn, err := s.NewRawServerConn(server)
+		require.NoError(t, err)
+		incoming, err := server.AcceptStream(ctx)
+		require.NoError(t, err)
+		hconn.HandleRequestStream(incoming)
+
+		require.ErrorIs(t, flushErr, &Error{Remote: true, ErrorCode: ErrCodeExcessiveLoad})
+		// SendStream must preserve the earlier peer reset code rather than replacing it with H3_REQUEST_CANCELLED.
+		_, err = incoming.Write([]byte("after"))
+		require.ErrorIs(t, err, &quic.StreamError{
+			StreamID:  incoming.StreamID(),
+			ErrorCode: quic.StreamErrorCode(ErrCodeExcessiveLoad),
+			Remote:    true,
+		})
+
+		assertFollowUpOK(t, ctx, client, server, hconn)
+	})
 }

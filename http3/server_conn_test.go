@@ -381,13 +381,13 @@ func TestRawServerConnResponseCompletion(t *testing.T) {
 	for _, failFlush := range []bool{false, true} {
 		name := "informational response and trailers"
 		if failFlush {
-			name = "trailer attempt after flush failure"
+			name = "reset on flush deadline without trailer attempt"
 		}
 		t.Run(name, func(t *testing.T) {
 			client, server := newConnPair(t)
 			str, err := client.OpenStream()
 			require.NoError(t, err)
-			require.NoError(t, str.SetDeadline(time.Now().Add(time.Second)))
+			require.NoError(t, str.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
 			_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
 			require.NoError(t, err)
 			require.NoError(t, str.Close())
@@ -396,6 +396,11 @@ func TestRawServerConnResponseCompletion(t *testing.T) {
 			s := &Server{
 				Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/ok" {
+						_, err := w.Write([]byte("ok"))
+						require.NoError(t, err)
+						return
+					}
 					w.WriteHeader(http.StatusEarlyHints)
 					w.Header().Set("Trailer", "Result")
 					_, err := w.Write([]byte("foobar"))
@@ -408,18 +413,46 @@ func TestRawServerConnResponseCompletion(t *testing.T) {
 			}
 			conn, err := s.NewRawServerConn(server)
 			require.NoError(t, err)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
 			defer cancel()
 			incoming, err := server.AcceptStream(ctx)
 			require.NoError(t, err)
 			conn.HandleRequestStream(incoming)
 
 			if failFlush {
-				// Both operations report their own error, in completion order.
-				flush := bytes.Index(logs.Bytes(), []byte("could not flush to stream"))
-				trailers := bytes.Index(logs.Bytes(), []byte("could not write trailers"))
-				require.NotEqual(t, -1, flush, logs.String())
-				require.Greater(t, trailers, flush, logs.String())
+				_, err := io.ReadAll(str)
+				require.ErrorIs(t, err, &quic.StreamError{
+					StreamID:  str.StreamID(),
+					ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled),
+					Remote:    true,
+				})
+				require.Contains(t, logs.String(), "could not flush to stream")
+				require.NotContains(t, logs.String(), "could not write trailers")
+
+				// The connection must remain usable for subsequent requests.
+				followStr, err := client.OpenStream()
+				require.NoError(t, err)
+				require.NoError(t, followStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+				_, err = followStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com/ok", nil)))
+				require.NoError(t, err)
+				require.NoError(t, followStr.Close())
+
+				followIncoming, err := server.AcceptStream(ctx)
+				require.NoError(t, err)
+				conn.HandleRequestStream(followIncoming)
+
+				headers := decodeHeader(t, followStr)
+				require.Equal(t, []string{"200"}, headers[":status"])
+				fp := frameParser{r: followStr}
+				frame, err := fp.ParseNext(nil)
+				require.NoError(t, err)
+				require.Equal(t, &dataFrame{Length: 2}, frame)
+				body := make([]byte, 2)
+				_, err = io.ReadFull(followStr, body)
+				require.NoError(t, err)
+				require.Equal(t, "ok", string(body))
+				_, err = fp.ParseNext(nil)
+				require.ErrorIs(t, err, io.EOF)
 				return
 			}
 			require.Equal(t, []string{"103"}, decodeHeader(t, str)[":status"])

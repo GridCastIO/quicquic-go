@@ -54,7 +54,7 @@ type Stream struct {
 	frameParser *frameParser
 
 	buf          []byte // used as a temporary buffer when writing the HTTP/3 frame headers
-	writeAborted bool   // the send side was canceled after a deadline interrupted a DATA frame
+	writeAborted bool   // the send side was canceled after a deadline interrupted a frame
 
 	bytesRemainingInFrame uint64
 
@@ -285,7 +285,7 @@ func (s *Stream) abortTimedOutFrame(err error, incomplete bool) {
 }
 
 // Close closes the send direction. If a deadline already canceled an unfinished
-// DATA frame, Close reports that cancellation.
+// HTTP/3 frame, Close reports that cancellation.
 func (s *Stream) Close() error {
 	if s.writeAborted {
 		return errors.New("http3: send direction canceled after a DATA frame write timed out")

@@ -413,7 +413,8 @@ func extractAnnouncedTrailers(header http.Header) http.Header {
 }
 
 // writeTrailers encodes and writes HTTP trailers as a HEADERS frame.
-// It returns true if trailers were written, false if there were no trailers to write.
+// It returns true if the full trailer frame was accepted by wr, false if
+// there were no trailers to write or the write did not accept the full frame.
 func writeTrailers(wr io.Writer, trailers http.Header, streamID quic.StreamID, qlogger qlogwriter.Recorder) (bool, error) {
 	var hasValues bool
 	for k, vals := range trailers {
@@ -457,8 +458,8 @@ func writeTrailers(wr io.Writer, trailers http.Header, streamID quic.StreamID, q
 	if qlogger != nil {
 		qlogCreatedHeadersFrame(qlogger, streamID, len(b), buf.Len(), headerFields)
 	}
-	_, err := wr.Write(b)
-	return true, err
+	n, err := wr.Write(b)
+	return n == len(b), err
 }
 
 func decodeTrailers(r io.Reader, hf *headersFrame, maxHeaderBytes int, decoder *qpack.Decoder, qlogger qlogwriter.Recorder, streamID quic.StreamID) (http.Header, error) {

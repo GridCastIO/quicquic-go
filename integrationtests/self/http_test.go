@@ -28,6 +28,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/http3"
 	"github.com/GridCastIO/quicquic-go/http3/qlog"
 	quicproxy "github.com/GridCastIO/quicquic-go/integrationtests/tools/proxy"
+	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/assert"
@@ -1249,8 +1250,360 @@ func TestHTTPDeadlines(t *testing.T) {
 				ErrorCode: quic.ApplicationErrorCode(http3.ErrCodeFrameError),
 			})
 		})
+
+		for _, recoverInHandler := range []bool{false, true} {
+			name := "unrecovered small buffer"
+			if recoverInHandler {
+				name = "recovered small buffer"
+			}
+			t.Run(name, func(t *testing.T) {
+				var onDataFrame atomic.Pointer[func()]
+				recorder := &dataFrameHookRecorder{onDataFrame: &onDataFrame}
+				requestCtx, cancelRequest := context.WithCancel(context.Background())
+				defer cancelRequest()
+				headersReceived := make(chan struct{})
+				handlerDone := make(chan struct{})
+				var result struct {
+					writeN   int
+					writeErr error
+					flushErr error
+					retryErr error
+					err      error
+				}
+				mux := http.NewServeMux()
+				mux.HandleFunc("/small-buf", func(w http.ResponseWriter, r *http.Request) {
+					defer func() {
+						if result.err != nil {
+							cancelRequest()
+						}
+						close(handlerDone)
+					}()
+					rc := http.NewResponseController(w)
+					result.writeN, result.writeErr = io.WriteString(w, "foobar")
+					if result.writeErr != nil {
+						return
+					}
+					// Expire the real stream write deadline right after final HEADERS are written
+					// (with no Content-Length) and immediately before byte 0 of the DATA header.
+					hook := func() {
+						if err := rc.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+							result.err = fmt.Errorf("set write deadline before DATA frame: %w", err)
+						}
+					}
+					onDataFrame.Store(&hook)
+					result.flushErr = rc.Flush()
+					onDataFrame.Store(nil)
+
+					select {
+					case <-headersReceived:
+					case <-r.Context().Done():
+						result.err = r.Context().Err()
+						return
+					}
+					if recoverInHandler {
+						if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+							result.err = fmt.Errorf("clear write deadline: %w", err)
+							return
+						}
+						result.retryErr = rc.Flush()
+					}
+				})
+				mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, "ok")
+				})
+
+				var server *http3.Server
+				port := startHTTPServer(t, mux, func(s *http3.Server) {
+					server = s
+					prevTracer := s.QUICConfig.Tracer
+					s.QUICConfig.Tracer = func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
+						hookTrace := &dataFrameHookTrace{recorder: recorder}
+						if prevTracer != nil {
+							if prev := prevTracer(ctx, isClient, connID); prev != nil {
+								return &multiplexedTrace{Traces: []qlogwriter.Trace{prev, hookTrace}}
+							}
+						}
+						return hookTrace
+					}
+				})
+				cl := newHTTP3Client(t)
+				var resp *http.Response
+				t.Cleanup(func() {
+					cancelRequest()
+					if resp != nil {
+						assert.NoError(t, resp.Body.Close(), "close small-buffer response body")
+					}
+					assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close small-buffer client")
+					closeHTTPFixtureServer(t, server)
+				})
+
+				req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/small-buf", port), nil)
+				require.NoError(t, err)
+				resp, err = cl.Do(req)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.Equal(t, int64(-1), resp.ContentLength)
+				require.Empty(t, resp.Header.Get("Content-Length"))
+				close(headersReceived)
+
+				body, readErr := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+				select {
+				case <-handlerDone:
+					require.NoError(t, result.err)
+					require.NoError(t, result.writeErr)
+					require.Equal(t, 6, result.writeN)
+					require.ErrorIs(t, result.flushErr, os.ErrDeadlineExceeded)
+					require.NoError(t, result.retryErr)
+				case <-time.After(scaleDuration(2 * time.Second)):
+					t.Fatal("small-buffer handler did not finish")
+				}
+
+				if recoverInHandler {
+					require.NoError(t, readErr)
+					require.Equal(t, "foobar", string(body))
+					n, eofErr := resp.Body.Read(make([]byte, 1))
+					require.Zero(t, n)
+					require.ErrorIs(t, eofErr, io.EOF)
+				} else {
+					require.ErrorIs(t, readErr, &http3.Error{
+						Remote:    true,
+						ErrorCode: http3.ErrCodeRequestCanceled,
+					})
+				}
+
+				// The connection must remain usable for subsequent requests.
+				followResp, err := cl.Get(fmt.Sprintf("https://localhost:%d/ok", port))
+				require.NoError(t, err)
+				defer followResp.Body.Close()
+				followBody, err := io.ReadAll(&readerWithTimeout{Reader: followResp.Body, Timeout: scaleDuration(time.Second)})
+				require.NoError(t, err)
+				require.Equal(t, "ok", string(followBody))
+			})
+		}
+
+		t.Run("unrecovered pending trailers", func(t *testing.T) {
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			bodyRead := make(chan struct{})
+			handlerDone := make(chan struct{})
+			var handlerErr error
+			mux := http.NewServeMux()
+			mux.HandleFunc("/trailers", func(w http.ResponseWriter, r *http.Request) {
+				defer func() {
+					if handlerErr != nil {
+						cancelRequest()
+					}
+					close(handlerDone)
+				}()
+				rc := http.NewResponseController(w)
+				w.Header().Set("Trailer", "X-Result")
+				if _, err := io.WriteString(w, "foobar"); err != nil {
+					handlerErr = fmt.Errorf("write body: %w", err)
+					return
+				}
+				if err := rc.Flush(); err != nil {
+					handlerErr = fmt.Errorf("flush body: %w", err)
+					return
+				}
+				select {
+				case <-bodyRead:
+				case <-r.Context().Done():
+					handlerErr = r.Context().Err()
+					return
+				}
+				w.Header().Set("X-Result", "done")
+				if err := rc.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+					handlerErr = fmt.Errorf("set trailer deadline: %w", err)
+				}
+			})
+			mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "ok")
+			})
+
+			var server *http3.Server
+			port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
+			cl := newHTTP3Client(t)
+			var resp *http.Response
+			t.Cleanup(func() {
+				cancelRequest()
+				if resp != nil {
+					assert.NoError(t, resp.Body.Close(), "close trailer-deadline response body")
+				}
+				assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close trailer-deadline client")
+				closeHTTPFixtureServer(t, server)
+			})
+
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/trailers", port), nil)
+			require.NoError(t, err)
+			resp, err = cl.Do(req)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			prefix := make([]byte, 6)
+			_, err = io.ReadFull(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)}, prefix)
+			require.NoError(t, err)
+			require.Equal(t, "foobar", string(prefix))
+			close(bodyRead)
+
+			_, err = io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+			require.ErrorIs(t, err, &http3.Error{
+				Remote:    true,
+				ErrorCode: http3.ErrCodeRequestCanceled,
+			})
+
+			select {
+			case <-handlerDone:
+				require.NoError(t, handlerErr)
+			case <-time.After(scaleDuration(2 * time.Second)):
+				t.Fatal("trailer-deadline handler did not finish")
+			}
+
+			followResp, err := cl.Get(fmt.Sprintf("https://localhost:%d/ok", port))
+			require.NoError(t, err)
+			defer followResp.Body.Close()
+			followBody, err := io.ReadAll(&readerWithTimeout{Reader: followResp.Body, Timeout: scaleDuration(time.Second)})
+			require.NoError(t, err)
+			require.Equal(t, "ok", string(followBody))
+		})
+
+		for _, recoverInHandler := range []bool{false, true} {
+			name := "unrecovered pending trailers with nil announced and prefixed value"
+			if recoverInHandler {
+				name = "recovered merged announced and prefixed trailers"
+			}
+			t.Run(name, func(t *testing.T) {
+				requestCtx, cancelRequest := context.WithCancel(context.Background())
+				defer cancelRequest()
+				bodyRead := make(chan struct{})
+				handlerDone := make(chan struct{})
+				var handlerErr error
+				mux := http.NewServeMux()
+				mux.HandleFunc("/merged-trailers", func(w http.ResponseWriter, r *http.Request) {
+					defer func() {
+						if handlerErr != nil {
+							cancelRequest()
+						}
+						close(handlerDone)
+					}()
+					rc := http.NewResponseController(w)
+					w.Header().Set("Trailer", "X-Result")
+					w.Header()["X-Result"] = nil
+					if _, err := io.WriteString(w, "foobar"); err != nil {
+						handlerErr = fmt.Errorf("write body: %w", err)
+						return
+					}
+					if err := rc.Flush(); err != nil {
+						handlerErr = fmt.Errorf("flush body: %w", err)
+						return
+					}
+					select {
+					case <-bodyRead:
+					case <-r.Context().Done():
+						handlerErr = r.Context().Err()
+						return
+					}
+					if err := rc.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+						handlerErr = fmt.Errorf("set trailer deadline: %w", err)
+						return
+					}
+					if recoverInHandler {
+						if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+							handlerErr = fmt.Errorf("clear trailer deadline: %w", err)
+							return
+						}
+						w.Header().Add("X-Result", "announced")
+						w.Header().Add(http.TrailerPrefix+"X-Result", "prefixed")
+					} else {
+						w.Header().Set(http.TrailerPrefix+"X-Result", "done")
+					}
+				})
+				mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, "ok")
+				})
+
+				var server *http3.Server
+				port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
+				cl := newHTTP3Client(t)
+				var resp *http.Response
+				t.Cleanup(func() {
+					cancelRequest()
+					if resp != nil {
+						assert.NoError(t, resp.Body.Close(), "close merged-trailer response body")
+					}
+					assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close merged-trailer client")
+					closeHTTPFixtureServer(t, server)
+				})
+
+				req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/merged-trailers", port), nil)
+				require.NoError(t, err)
+				resp, err = cl.Do(req)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+
+				prefix := make([]byte, 6)
+				_, err = io.ReadFull(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)}, prefix)
+				require.NoError(t, err)
+				require.Equal(t, "foobar", string(prefix))
+				close(bodyRead)
+
+				rest, readErr := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+				select {
+				case <-handlerDone:
+					require.NoError(t, handlerErr)
+				case <-time.After(scaleDuration(2 * time.Second)):
+					t.Fatal("merged-trailer handler did not finish")
+				}
+
+				if recoverInHandler {
+					require.NoError(t, readErr)
+					require.Empty(t, rest)
+					n, eofErr := resp.Body.Read(make([]byte, 1))
+					require.Zero(t, n)
+					require.ErrorIs(t, eofErr, io.EOF)
+					require.Equal(t, []string{"announced", "prefixed"}, resp.Trailer.Values("X-Result"))
+				} else {
+					require.ErrorIs(t, readErr, &http3.Error{
+						Remote:    true,
+						ErrorCode: http3.ErrCodeRequestCanceled,
+					})
+				}
+
+				followResp, err := cl.Get(fmt.Sprintf("https://localhost:%d/ok", port))
+				require.NoError(t, err)
+				defer followResp.Body.Close()
+				followBody, err := io.ReadAll(&readerWithTimeout{Reader: followResp.Body, Timeout: scaleDuration(time.Second)})
+				require.NoError(t, err)
+				require.Equal(t, "ok", string(followBody))
+			})
+		}
 	})
 }
+
+type dataFrameHookTrace struct {
+	recorder qlogwriter.Recorder
+}
+
+func (t *dataFrameHookTrace) SupportsSchemas(string) bool      { return true }
+func (t *dataFrameHookTrace) AddProducer() qlogwriter.Recorder { return t.recorder }
+
+type dataFrameHookRecorder struct {
+	onDataFrame *atomic.Pointer[func()]
+}
+
+func (r *dataFrameHookRecorder) RecordEvent(ev qlogwriter.Event) {
+	fc, ok := ev.(qlog.FrameCreated)
+	if !ok {
+		return
+	}
+	if _, ok := fc.Frame.Frame.(qlog.DataFrame); !ok {
+		return
+	}
+	if fn := r.onDataFrame.Swap(nil); fn != nil {
+		(*fn)()
+	}
+}
+
+func (r *dataFrameHookRecorder) Close() error { return nil }
 
 func TestHTTPServeQUICConn(t *testing.T) {
 	tlsConf := getTLSConfig()

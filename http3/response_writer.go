@@ -2,10 +2,13 @@ package http3
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/textproto"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,7 +96,7 @@ func (w *responseWriter) WriteHeader(status int) {
 
 	// immediately write 1xx headers
 	if status < 200 {
-		w.writeHeader(status)
+		_, _ = w.writeHeader(status)
 		return
 	}
 
@@ -155,7 +158,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	if !w.headerWritten {
+	if !w.headerWritten && !w.str.writeAborted {
 		// Buffer small responses.
 		// This allows us to automatically set the Content-Length field.
 		if len(w.smallResponseBuf)+len(p) < maxSmallResponseSize {
@@ -174,10 +177,16 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	defer work.done()
 	if !w.headerWritten {
 		w.sniffContentType(w.smallResponseBuf)
-		if err := w.writeHeader(w.status); err != nil {
+		written, err := w.writeHeader(w.status)
+		if written {
+			w.headerWritten = true
+		}
+		if w.str.writeAborted {
+			w.smallResponseBuf = nil
+		}
+		if err != nil {
 			return 0, err
 		}
-		w.headerWritten = true
 	}
 
 	if len(w.smallResponseBuf)+len(p) == 0 {
@@ -190,14 +199,14 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *responseWriter) writeHeader(status int) error {
+func (w *responseWriter) writeHeader(status int) (bool, error) {
 	work := w.str.conn.startQlogWork(w.str.qlogger, w.str.qlogParent)
 	defer work.done()
 	var headerFields []qlog.HeaderField // only used for qlog
 	var headers bytes.Buffer
 	enc := qpack.NewEncoder(&headers)
 	if err := enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
-		return err
+		return false, err
 	}
 	if work.recorder != nil {
 		headerFields = append(headerFields, qlog.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
@@ -227,7 +236,7 @@ func (w *responseWriter) writeHeader(status int) error {
 			name := strings.ToLower(k)
 			value := v[index]
 			if err := enc.WriteField(qpack.HeaderField{Name: name, Value: value}); err != nil {
-				return err
+				return false, err
 			}
 			if work.recorder != nil {
 				headerFields = append(headerFields, qlog.HeaderField{Name: name, Value: value})
@@ -243,14 +252,32 @@ func (w *responseWriter) writeHeader(status int) error {
 		qlogCreatedHeadersFrame(work.recorder, w.str.StreamID(), len(buf), headers.Len(), headerFields)
 	}
 
-	_, err := w.str.writeUnframed(buf)
-	return err
+	n, err := w.str.writeUnframed(buf)
+	if n == len(buf) {
+		return true, err
+	}
+	w.str.abortTimedOutFrame(err, n > 0)
+	return false, err
 }
 
-// finishResponse completes a normal response before the server closes the stream.
-func (w *responseWriter) finishResponse() {
+type responseFinishDisposition uint8
+
+const (
+	responseFinishClose responseFinishDisposition = iota
+	responseFinishReset
+	responseFinishAborted
+)
+
+func (w *responseWriter) hasUnsentResponseData() bool {
+	return !w.headerWritten || len(w.smallResponseBuf) > 0
+}
+
+// finishResponse flushes any remaining final headers, buffered body bytes, and
+// pending trailers at normal handler return, returning the final send-side
+// disposition for the server stream.
+func (w *responseWriter) finishResponse() responseFinishDisposition {
 	if w.str.writeAborted {
-		return
+		return responseFinishAborted
 	}
 	// Response not written to the client yet, set Content-Length.
 	if !w.headerWritten {
@@ -258,11 +285,26 @@ func (w *responseWriter) finishResponse() {
 			w.header.Set("Content-Length", strconv.FormatInt(w.numWritten, 10))
 		}
 	}
-	w.Flush()
-	if w.str.writeAborted {
-		return
+	if err := w.FlushError(); err != nil {
+		if w.logger != nil {
+			w.logger.Debug("could not flush to stream", "error", err)
+		}
+		if w.str.writeAborted {
+			return responseFinishAborted
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) && w.hasUnsentResponseData() {
+			return responseFinishReset
+		}
 	}
-	w.flushTrailers()
+	if err := w.flushTrailers(); err != nil {
+		if w.str.writeAborted {
+			return responseFinishAborted
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) && !w.trailerWritten {
+			return responseFinishReset
+		}
+	}
+	return responseFinishClose
 }
 
 func (w *responseWriter) FlushError() error {
@@ -273,15 +315,15 @@ func (w *responseWriter) FlushError() error {
 	return err
 }
 
-func (w *responseWriter) flushTrailers() {
+func (w *responseWriter) flushTrailers() error {
 	if w.trailerWritten {
-		return
+		return nil
 	}
-	if err := w.writeTrailers(); err != nil {
-		if w.logger != nil {
-			w.logger.Debug("could not write trailers", "error", err)
-		}
+	err := w.writeTrailers()
+	if err != nil && w.logger != nil {
+		w.logger.Debug("could not write trailers", "error", err)
 	}
+	return err
 }
 
 func (w *responseWriter) Flush() {
@@ -312,23 +354,40 @@ func (w *responseWriter) declareTrailer(k string) {
 func (w *responseWriter) writeTrailers() error {
 	work := w.str.conn.startQlogWork(w.str.qlogger, w.str.qlogParent)
 	defer work.done()
-	// promote headers added via "Trailer:" convention as trailers, these can be added after
-	// streaming the status/headers have been written.
+
+	var prefixedKeys []string
 	for k := range w.header {
 		if strings.HasPrefix(k, http.TrailerPrefix) {
-			w.declareTrailer(k)
+			prefixedKeys = append(prefixedKeys, k)
 		}
 	}
-
-	if len(w.trailers) == 0 {
+	if len(w.trailers) == 0 && len(prefixedKeys) == 0 {
 		return nil
 	}
 
-	trailers := make(http.Header, len(w.trailers))
+	trailers := make(http.Header, len(w.trailers)+len(prefixedKeys))
+	// Merge announced trailers before Trailer:-prefixed entries in a fixed order
+	// so neither form overwrites the other and nil/empty entries contribute no values.
 	for trailer := range w.trailers {
-		if vals, ok := w.header[trailer]; ok {
-			trailers[strings.TrimPrefix(trailer, http.TrailerPrefix)] = vals
+		if vals := w.header[trailer]; len(vals) > 0 {
+			trailers[trailer] = append(trailers[trailer], vals...)
 		}
+	}
+	slices.Sort(prefixedKeys)
+	for _, k := range prefixedKeys {
+		name := textproto.CanonicalMIMEHeaderKey(strings.TrimPrefix(k, http.TrailerPrefix))
+		if !httpguts.ValidTrailerHeader(name) {
+			if w.logger != nil {
+				w.logger.Debug("ignoring invalid trailer", slog.String("header", name))
+			}
+			continue
+		}
+		if vals := w.header[k]; len(vals) > 0 {
+			trailers[name] = append(trailers[name], vals...)
+		}
+	}
+	if len(trailers) == 0 {
+		return nil
 	}
 
 	written, err := writeTrailers(w.str.datagramStream, trailers, w.str.StreamID(), work.recorder)
