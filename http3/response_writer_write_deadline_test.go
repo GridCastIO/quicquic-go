@@ -730,6 +730,101 @@ func TestResponseWriterFinishResponseDeadlineDisposition(t *testing.T) {
 		require.Equal(t, responseFinishReset, rw.finishResponse())
 	})
 
+	t.Run("announced nil trailer with prefixed value resets on deadline", func(t *testing.T) {
+		// Repeat to catch map-iteration-order nondeterminism if both entries collide.
+		for range 32 {
+			var wire bytes.Buffer
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+			raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+			raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+			raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // trailer HEADERS
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-Result")
+			rw.Header()["X-Result"] = nil
+			n, err := rw.Write([]byte("foobar"))
+			require.NoError(t, err)
+			require.Equal(t, 6, n)
+			require.NoError(t, rw.FlushError())
+			rw.Header().Set(http.TrailerPrefix+"X-Result", "done")
+
+			require.Equal(t, responseFinishReset, rw.finishResponse())
+		}
+	})
+
+	t.Run("announced value with nil prefixed entry resets on deadline", func(t *testing.T) {
+		for range 32 {
+			var wire bytes.Buffer
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+			raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+			raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+			raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // trailer HEADERS
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-Result")
+			n, err := rw.Write([]byte("foobar"))
+			require.NoError(t, err)
+			require.Equal(t, 6, n)
+			require.NoError(t, rw.FlushError())
+			rw.Header().Set("X-Result", "announced")
+			rw.Header()[http.TrailerPrefix+"X-Result"] = nil
+
+			require.Equal(t, responseFinishReset, rw.finishResponse())
+		}
+	})
+
+	t.Run("announced and prefixed trailers merge deterministically without loss", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			prefixedKey string
+		}{
+			{name: "canonical prefixed key", prefixedKey: http.TrailerPrefix + "X-Result"},
+			{name: "lowercase prefixed key", prefixedKey: http.TrailerPrefix + "x-result"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for range 16 {
+					var wire bytes.Buffer
+					raw := NewMockDatagramStream(gomock.NewController(t))
+					raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+					raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write) // HEADERS
+					raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write) // DATA header
+					raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+					raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+						n, _ := wire.Write(p)
+						return n, os.ErrDeadlineExceeded
+					})
+					raw.EXPECT().Close().Return(nil)
+
+					str := newStream(raw, nil, nil, nil, nil)
+					rw := newResponseWriter(str, nil, false, nil)
+					rw.Header().Set("Trailer", "X-Result")
+					n, err := rw.Write([]byte("foobar"))
+					require.NoError(t, err)
+					require.Equal(t, 6, n)
+					require.NoError(t, rw.FlushError())
+					rw.Header().Add("X-Result", "a1")
+					rw.Header().Add("X-Result", "a2")
+					rw.Header().Add(tc.prefixedKey, "p1")
+					rw.Header().Add(tc.prefixedKey, "p2")
+
+					require.Equal(t, responseFinishClose, rw.finishResponse())
+					require.NoError(t, str.Close())
+
+					hdrs, body := decodeWireFrames(t, &wire)
+					require.Len(t, hdrs, 2)
+					require.Equal(t, "foobar", string(body))
+					require.Equal(t, []string{"a1", "a2", "p1", "p2"}, hdrs[1]["x-result"])
+				}
+			})
+		}
+	})
+
 	t.Run("complete bodyless response when final HEADERS also reports deadline finishes cleanly", func(t *testing.T) {
 		var wire bytes.Buffer
 		raw := NewMockDatagramStream(gomock.NewController(t))

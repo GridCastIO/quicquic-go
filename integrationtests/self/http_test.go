@@ -1465,6 +1465,117 @@ func TestHTTPDeadlines(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "ok", string(followBody))
 		})
+
+		for _, recoverInHandler := range []bool{false, true} {
+			name := "unrecovered pending trailers with nil announced and prefixed value"
+			if recoverInHandler {
+				name = "recovered merged announced and prefixed trailers"
+			}
+			t.Run(name, func(t *testing.T) {
+				requestCtx, cancelRequest := context.WithCancel(context.Background())
+				defer cancelRequest()
+				bodyRead := make(chan struct{})
+				handlerDone := make(chan struct{})
+				var handlerErr error
+				mux := http.NewServeMux()
+				mux.HandleFunc("/merged-trailers", func(w http.ResponseWriter, r *http.Request) {
+					defer func() {
+						if handlerErr != nil {
+							cancelRequest()
+						}
+						close(handlerDone)
+					}()
+					rc := http.NewResponseController(w)
+					w.Header().Set("Trailer", "X-Result")
+					w.Header()["X-Result"] = nil
+					if _, err := io.WriteString(w, "foobar"); err != nil {
+						handlerErr = fmt.Errorf("write body: %w", err)
+						return
+					}
+					if err := rc.Flush(); err != nil {
+						handlerErr = fmt.Errorf("flush body: %w", err)
+						return
+					}
+					select {
+					case <-bodyRead:
+					case <-r.Context().Done():
+						handlerErr = r.Context().Err()
+						return
+					}
+					if err := rc.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+						handlerErr = fmt.Errorf("set trailer deadline: %w", err)
+						return
+					}
+					if recoverInHandler {
+						if err := rc.SetWriteDeadline(time.Time{}); err != nil {
+							handlerErr = fmt.Errorf("clear trailer deadline: %w", err)
+							return
+						}
+						w.Header().Add("X-Result", "announced")
+						w.Header().Add(http.TrailerPrefix+"X-Result", "prefixed")
+					} else {
+						w.Header().Set(http.TrailerPrefix+"X-Result", "done")
+					}
+				})
+				mux.HandleFunc("/ok", func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, "ok")
+				})
+
+				var server *http3.Server
+				port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
+				cl := newHTTP3Client(t)
+				var resp *http.Response
+				t.Cleanup(func() {
+					cancelRequest()
+					if resp != nil {
+						assert.NoError(t, resp.Body.Close(), "close merged-trailer response body")
+					}
+					assert.NoError(t, cl.Transport.(*http3.Transport).Close(), "close merged-trailer client")
+					closeHTTPFixtureServer(t, server)
+				})
+
+				req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, fmt.Sprintf("https://localhost:%d/merged-trailers", port), nil)
+				require.NoError(t, err)
+				resp, err = cl.Do(req)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+
+				prefix := make([]byte, 6)
+				_, err = io.ReadFull(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)}, prefix)
+				require.NoError(t, err)
+				require.Equal(t, "foobar", string(prefix))
+				close(bodyRead)
+
+				rest, readErr := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: scaleDuration(time.Second)})
+				select {
+				case <-handlerDone:
+					require.NoError(t, handlerErr)
+				case <-time.After(scaleDuration(2 * time.Second)):
+					t.Fatal("merged-trailer handler did not finish")
+				}
+
+				if recoverInHandler {
+					require.NoError(t, readErr)
+					require.Empty(t, rest)
+					n, eofErr := resp.Body.Read(make([]byte, 1))
+					require.Zero(t, n)
+					require.ErrorIs(t, eofErr, io.EOF)
+					require.Equal(t, []string{"announced", "prefixed"}, resp.Trailer.Values("X-Result"))
+				} else {
+					require.ErrorIs(t, readErr, &http3.Error{
+						Remote:    true,
+						ErrorCode: http3.ErrCodeRequestCanceled,
+					})
+				}
+
+				followResp, err := cl.Get(fmt.Sprintf("https://localhost:%d/ok", port))
+				require.NoError(t, err)
+				defer followResp.Body.Close()
+				followBody, err := io.ReadAll(&readerWithTimeout{Reader: followResp.Body, Timeout: scaleDuration(time.Second)})
+				require.NoError(t, err)
+				require.Equal(t, "ok", string(followBody))
+			})
+		}
 	})
 }
 

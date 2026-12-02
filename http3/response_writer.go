@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -353,23 +354,40 @@ func (w *responseWriter) declareTrailer(k string) {
 func (w *responseWriter) writeTrailers() error {
 	work := w.str.conn.startQlogWork(w.str.qlogger, w.str.qlogParent)
 	defer work.done()
-	// promote headers added via "Trailer:" convention as trailers, these can be added after
-	// streaming the status/headers have been written.
+
+	var prefixedKeys []string
 	for k := range w.header {
 		if strings.HasPrefix(k, http.TrailerPrefix) {
-			w.declareTrailer(k)
+			prefixedKeys = append(prefixedKeys, k)
 		}
 	}
-
-	if len(w.trailers) == 0 {
+	if len(w.trailers) == 0 && len(prefixedKeys) == 0 {
 		return nil
 	}
 
-	trailers := make(http.Header, len(w.trailers))
+	trailers := make(http.Header, len(w.trailers)+len(prefixedKeys))
+	// Merge announced trailers before Trailer:-prefixed entries in a fixed order
+	// so neither form overwrites the other and nil/empty entries contribute no values.
 	for trailer := range w.trailers {
-		if vals, ok := w.header[trailer]; ok {
-			trailers[strings.TrimPrefix(trailer, http.TrailerPrefix)] = vals
+		if vals := w.header[trailer]; len(vals) > 0 {
+			trailers[trailer] = append(trailers[trailer], vals...)
 		}
+	}
+	slices.Sort(prefixedKeys)
+	for _, k := range prefixedKeys {
+		name := textproto.CanonicalMIMEHeaderKey(strings.TrimPrefix(k, http.TrailerPrefix))
+		if !httpguts.ValidTrailerHeader(name) {
+			if w.logger != nil {
+				w.logger.Debug("ignoring invalid trailer", slog.String("header", name))
+			}
+			continue
+		}
+		if vals := w.header[k]; len(vals) > 0 {
+			trailers[name] = append(trailers[name], vals...)
+		}
+	}
+	if len(trailers) == 0 {
+		return nil
 	}
 
 	written, err := writeTrailers(w.str.datagramStream, trailers, w.str.StreamID(), work.recorder)
