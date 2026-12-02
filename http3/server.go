@@ -825,7 +825,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	// this operation only after drain authorization. Leave timer cleanup and
 	// the blocking QUIC close outside the server lock.
 	var drainedCloseStarted bool
-	startShutdownClose := func(drained bool) bool {
+	startShutdownClose := func(drained bool) {
 		s.mutex.Lock()
 		start := !drainedCloseStarted && (!drained || s.closeCtx.Err() == nil)
 		if start && drained {
@@ -835,30 +835,17 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		if start {
 			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
 		}
-		return start
 	}
-	acceptFailure := func(err error) error {
-		appErr, ok := errors.AsType[*quic.ApplicationError](err)
-		if ok && appErr.ErrorCode == quic.ApplicationErrorCode(ErrCodeNoError) {
-			return nil
-		}
-		return fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
-	}
-	var handleErr error
-	var useTerminalAcceptError bool
-	closeForEscalation := func() {
+	initiateEscalationClose := func() {
 		if !closeDrained {
 			hconn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-		} else if !startShutdownClose(false) {
-			// The drain worker initiated the close. The background accept
-			// loop gets QUIC's terminal error even if a caller supplied a
-			// connection context that canceled before QUIC closed.
-			useTerminalAcceptError = true
 			return
 		}
-		handleErr = http.ErrServerClosed
+		startShutdownClose(false)
 	}
 
+	var exit servingExitAction
+	var acceptErr error
 	var nextStreamID quic.StreamID
 	var inGracefulShutdown bool
 	// Process all requests immediately.
@@ -870,13 +857,16 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		// * after graceful shutdown: s.closeCtx
 		// This allows us to keep accepting (and resetting) streams after graceful shutdown has started.
 		var str *quic.Stream
+		var err error
 		if s.testAcceptStream != nil {
 			str, err = s.testAcceptStream(ctx, conn)
 		} else {
 			str, err = conn.AcceptStream(ctx)
 		}
 		if closeDrained && (err == nil || err == context.Canceled) && s.closeCtx.Err() != nil {
-			closeForEscalation()
+			initiateEscalationClose()
+			exit = servingExitEscalation
+			acceptErr = err
 			break
 		}
 		if err != nil {
@@ -884,7 +874,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// must not be treated as terminal QUIC closure merely because the
 			// application canceled the connection's parent context while the
 			// transport stayed live. If s.closeCtx cancels concurrently, the check
-			// below still escalates via closeForEscalation.
+			// below still escalates via initiateEscalationClose.
 			// Borrowed invariant: incomingStreamsMap.AcceptStream returns context.Canceled
 			// on ctx.Done() and checks closeErr before blocking on the next call, so a
 			// simultaneous transport close fails ctrlStr.Write (no wire GOAWAY) and
@@ -893,7 +883,8 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				err == context.Canceled && s.graceCtx.Err() != nil
 			// the underlying connection was closed (by either side)
 			if !optInGracefulEntry && conn.Context().Err() != nil {
-				handleErr = acceptFailure(err)
+				exit = servingExitTerminalAccept
+				acceptErr = err
 				break
 			}
 			if s.closeCtx.Err() != nil {
@@ -902,10 +893,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 					// wait for QUIC teardown. If the drain worker already
 					// started the close, wg.Wait joins it below.
 					startShutdownClose(false)
-					handleErr = acceptFailure(err)
+					exit = servingExitTerminalAccept
 				} else {
-					closeForEscalation()
+					initiateEscalationClose()
+					exit = servingExitEscalation
 				}
+				acceptErr = err
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
@@ -914,7 +907,8 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			// a terminal transport/stream-map error even if conn.Context() has not
 			// yet been canceled.
 			if inGracefulShutdown || s.graceCtx.Err() == nil || (closeDrained && err != context.Canceled) {
-				handleErr = acceptFailure(err)
+				exit = servingExitTerminalAccept
+				acceptErr = err
 				break
 			}
 			inGracefulShutdown = true
@@ -1011,16 +1005,64 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		})
 	}
 	wg.Wait()
-	if useTerminalAcceptError {
-		return acceptFailure(uniAcceptErr)
+	return resolveServingResult(servingOutcome{
+		closeDrained:        closeDrained,
+		drainedCloseStarted: drainedCloseStarted,
+		exit:                exit,
+		acceptErr:           acceptErr,
+		uniAcceptErr:        uniAcceptErr,
+	})
+}
+
+type servingExitAction uint8
+
+const (
+	servingExitNone servingExitAction = iota
+	servingExitTerminalAccept
+	servingExitEscalation
+)
+
+type servingOutcome struct {
+	closeDrained        bool
+	drainedCloseStarted bool
+	exit                servingExitAction
+	acceptErr           error
+	uniAcceptErr        error
+}
+
+func mapAcceptError(err error) error {
+	appErr, ok := errors.AsType[*quic.ApplicationError](err)
+	if ok && appErr.ErrorCode == quic.ApplicationErrorCode(ErrCodeNoError) {
+		return nil
 	}
-	// A socket error can be the same context.Canceled value as HTTP/3
-	// accept cancellation. If even the uncancelable accept returned it,
-	// QUIC recorded that terminal error before the local close could win.
-	if closeDrained && handleErr == http.ErrServerClosed && err == context.Canceled && uniAcceptErr == context.Canceled {
-		return acceptFailure(uniAcceptErr)
+	return fmt.Errorf("accepting stream failed: %w", maybeReplaceError(err))
+}
+
+func resolveServingResult(outcome servingOutcome) error {
+	switch outcome.exit {
+	case servingExitEscalation:
+		if outcome.closeDrained {
+			if outcome.drainedCloseStarted {
+				// The drain worker initiated the close. The background accept
+				// loop gets QUIC's terminal error even if a caller supplied a
+				// connection context that canceled before QUIC closed.
+				return mapAcceptError(outcome.uniAcceptErr)
+			}
+			// A socket error can be the same context.Canceled value as HTTP/3
+			// accept cancellation. If even the uncancelable accept returned it,
+			// QUIC recorded that terminal error before the local close could win.
+			if outcome.acceptErr == context.Canceled && outcome.uniAcceptErr == context.Canceled {
+				return mapAcceptError(outcome.uniAcceptErr)
+			}
+		}
+		return http.ErrServerClosed
+	case servingExitTerminalAccept:
+		return mapAcceptError(outcome.acceptErr)
+	case servingExitNone:
+		panic("http3: serving loop exited without recording an exit action")
+	default:
+		panic(fmt.Sprintf("http3: unexpected serving exit action %d", outcome.exit))
 	}
-	return handleErr
 }
 
 func (s *Server) maxHeaderBytes() int {
