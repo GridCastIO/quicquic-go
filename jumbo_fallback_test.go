@@ -322,6 +322,63 @@ func TestJumboRefusalPolicyAndQueuedDatagrams(t *testing.T) {
 	}
 }
 
+func TestJumboFallbackPublishesBeforeSignal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newJumboRefusalEmission(t).conn
+		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.publishPeerDatagramLimit(wire.MaxDatagramSize)
+		// Start mid-stage-two so PathMTUSettledV1 is still open while the path is jumbo-active.
+		c.pathMTUSettled = newPathMTUSettled()
+		c.mtuDiscoverer = c.newPathMTUFinder(1232, 8972)
+		now := monotime.Now()
+		for c.mtuDiscoverer.StageOneSize() == 0 {
+			ping, _ := c.mtuDiscoverer.GetPing(now)
+			ping.Handler.OnAcked(ping.Frame)
+		}
+		// Acknowledge the first stage-two jumbo probe without finishing discovery.
+		ping, _ := c.mtuDiscoverer.GetPing(now)
+		ping.Handler.OnAcked(ping.Frame)
+		require.False(t, c.mtuDiscoverer.done())
+		require.EqualValues(t, 1438, c.mtuDiscoverer.StageOneSize())
+		require.EqualValues(t, 5205, c.maxPacketSize())
+		c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
+		select {
+		case <-c.PathMTUSettledV1():
+			t.Fatal("PathMTUSettledV1 should remain open mid-stage-two")
+		default:
+		}
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'j'}, 4000)))
+		require.NoError(t, c.SendDatagram([]byte("surviving message")))
+
+		observed := make(chan struct{})
+		var settled bool
+		var sendErr error
+		var sendDrops uint64
+		go func() {
+			defer close(observed)
+			<-c.PathMTUFallbackV1()
+			select {
+			case <-c.PathMTUSettledV1():
+				settled = true
+			default:
+			}
+			sendErr = c.SendDatagram(bytes.Repeat([]byte{'j'}, 4000))
+			sendDrops = c.datagramQueue.sendDrops.Load()
+		}()
+		synctest.Wait()
+
+		c.packetSizeFeedback.publish(c.pathGeneration, c.maxPacketSize())
+		c.applyPacketSizeFallback(now)
+		<-observed
+
+		require.True(t, settled, "PathMTUSettledV1 must be closed before PathMTUFallbackV1")
+		var tooLarge *DatagramTooLargeError
+		require.ErrorAs(t, sendErr, &tooLarge)
+		require.EqualValues(t, estimateMaxPayloadSize(1438), tooLarge.MaxDatagramPayloadSize)
+		require.EqualValues(t, 1, sendDrops, "oversized queued datagram must be pruned before PathMTUFallbackV1 closes")
+	})
+}
+
 func TestJumboRefusalFeedbackLifetimeAndSegmentSize(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
