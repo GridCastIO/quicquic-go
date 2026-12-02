@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4044,4 +4046,373 @@ func TestConnectionSkippedStreamFrameMetadata(t *testing.T) {
 	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.StreamStateError})
 	require.Len(t, logged, 2)
 	require.Equal(t, &qlog.StreamFrame{StreamID: 0, Offset: 17, Length: protocol.MinStreamFrameBufferSize, Fin: true}, logged[1].Frame)
+}
+
+func TestConnectionZeroRTTOpenStreamConcurrentTransportParameters(t *testing.T) {
+	const (
+		oldBidiWindow protocol.ByteCount = 1024
+		newBidiWindow protocol.ByteCount = 2048
+		oldUniWindow  protocol.ByteCount = 4096
+		newUniWindow  protocol.ByteCount = 8192
+		streamsPerRun                    = 16
+	)
+
+	ctrl := gomock.NewController(t)
+	cs := mocks.NewMockCryptoSetup(ctrl)
+	cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+	tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+	tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	c := tc.conn
+
+	zeroRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		InitialMaxData:                  1 << 20,
+		MaxBidiStreamNum:                1000,
+		MaxUniStreamNum:                 1000,
+		InitialMaxStreamDataBidiLocal:   oldBidiWindow,
+		InitialMaxStreamDataBidiRemote:  oldBidiWindow,
+		InitialMaxStreamDataUni:         oldUniWindow,
+	}
+	oneRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		InitialMaxData:                  1 << 20,
+		MaxBidiStreamNum:                1000,
+		MaxUniStreamNum:                 1000,
+		InitialMaxStreamDataBidiLocal:   newBidiWindow,
+		InitialMaxStreamDataBidiRemote:  newBidiWindow,
+		InitialMaxStreamDataUni:         newUniWindow,
+	}
+
+	c.restoreTransportParameters(zeroRTTParams)
+
+	for range 20 {
+		c.restoreTransportParameters(zeroRTTParams)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		bidiWindows := make([]protocol.ByteCount, streamsPerRun)
+		bidiErrs := make([]error, streamsPerRun)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range streamsPerRun {
+				str, err := c.OpenStream()
+				if err != nil {
+					bidiErrs[i] = err
+					return
+				}
+				bidiWindows[i] = str.sendStr.flowController.SendWindowSize()
+			}
+		}()
+
+		uniWindows := make([]protocol.ByteCount, streamsPerRun)
+		uniErrs := make([]error, streamsPerRun)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range streamsPerRun {
+				str, err := c.OpenUniStream()
+				if err != nil {
+					uniErrs[i] = err
+					return
+				}
+				uniWindows[i] = str.flowController.SendWindowSize()
+			}
+		}()
+
+		close(start)
+		require.NoError(t, c.handleTransportParameters(oneRTTParams))
+		wg.Wait()
+
+		for i, err := range bidiErrs {
+			require.NoError(t, err, "bidi stream %d", i)
+		}
+		for i, err := range uniErrs {
+			require.NoError(t, err, "uni stream %d", i)
+		}
+		for _, w := range bidiWindows {
+			require.True(t, w == oldBidiWindow || w == newBidiWindow, "unexpected bidi initial send window: %d", w)
+		}
+		for _, w := range uniWindows {
+			require.True(t, w == oldUniWindow || w == newUniWindow, "unexpected uni initial send window: %d", w)
+		}
+	}
+}
+
+func TestConnectionZeroRTTAddPathConcurrentTransportParameters(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	cs := mocks.NewMockCryptoSetup(ctrl)
+	cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+	tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+	tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	c := tc.conn
+
+	target := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer target.Close()
+
+	zeroRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		DisableActiveMigration:          false,
+	}
+	oneRTTDisabled := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		DisableActiveMigration:          true,
+	}
+
+	for range 20 {
+		c.restoreTransportParameters(zeroRTTParams)
+
+		start := make(chan struct{})
+		done := make(chan struct{})
+		var errs []error
+		go func() {
+			defer close(done)
+			<-start
+			for range 8 {
+				_, err := c.AddPath(target)
+				if err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}()
+
+		close(start)
+		require.NoError(t, c.handleTransportParameters(oneRTTDisabled))
+		<-done
+
+		for _, err := range errs {
+			require.EqualError(t, err, "server disabled connection migration")
+		}
+		_, err := c.AddPath(target)
+		require.EqualError(t, err, "server disabled connection migration")
+	}
+}
+
+func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
+	t.Run("direct_struct_no_deadlock", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		sendConn := NewMockSendConn(ctrl)
+		sendConn.EXPECT().capabilities().Return(connCapabilities{GSO: true}).AnyTimes()
+
+		c := &Conn{
+			conn:                sendConn,
+			config:              &Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+			cryptoStreamHandler: cs,
+			peerParams: &wire.TransportParameters{
+				MaxDatagramFrameSize: wire.MaxDatagramSize,
+				EnableResetStreamAt:  true,
+			},
+		}
+		c.emission.conn = &c.conn
+		require.Zero(t, c.peerDatagramFrameLimit.Load())
+
+		state := c.ConnectionState()
+		require.True(t, state.SupportsDatagrams.Remote)
+		require.True(t, state.SupportsStreamResetPartialDelivery.Remote)
+		require.True(t, state.SupportsDatagrams.Local)
+		require.True(t, state.SupportsStreamResetPartialDelivery.Local)
+		require.True(t, state.GSO)
+	})
+
+	t.Run("unpublished_fallback_concurrent_param_replacement", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+		tc := newClientTestConnection(t, ctrl, &Config{EnableDatagrams: true, DisablePathMTUDiscovery: true}, true, connectionOptCryptoSetup(cs))
+		tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+		c := tc.conn
+
+		oldParams := &wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxDatagramFrameSize:            512,
+		}
+		newParams := &wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxDatagramFrameSize:            1024,
+		}
+
+		for range 20 {
+			c.restoreTransportParameters(oldParams)
+			// Simulate unpublished peerDatagramFrameLimit fallback while 0-RTT is active.
+			c.peerDatagramFrameLimit.Store(0)
+
+			start := make(chan struct{})
+			done := make(chan struct{})
+			limits := make([]protocol.ByteCount, 16)
+			remoteDatagrams := make([]bool, 16)
+			go func() {
+				defer close(done)
+				<-start
+				for i := range limits {
+					limits[i] = c.peerDatagramLimit()
+					remoteDatagrams[i] = c.ConnectionState().SupportsDatagrams.Remote
+				}
+			}()
+
+			close(start)
+			require.NoError(t, c.handleTransportParameters(newParams))
+			<-done
+
+			for _, limit := range limits {
+				require.True(t, limit == 512 || limit == 1024, "unexpected fallback datagram limit: %d", limit)
+			}
+			for _, supported := range remoteDatagrams {
+				require.True(t, supported, "SupportsDatagrams.Remote must remain true across fallback replacement")
+			}
+		}
+	})
+}
+
+func TestConnectionStateDoesNotHoldConnStateMutexAcrossExternalCalls(t *testing.T) {
+	t.Run("blocked_crypto_connection_state", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		inCrypto := make(chan struct{})
+		releaseCrypto := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCrypto) }) }
+		t.Cleanup(release)
+
+		var blockCrypto atomic.Bool
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().DoAndReturn(func() handshake.ConnectionState {
+			if blockCrypto.Load() {
+				close(inCrypto)
+				<-releaseCrypto
+			}
+			return handshake.ConnectionState{Used0RTT: true}
+		}).AnyTimes()
+
+		tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+		tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+		c := tc.conn
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxBidiStreamNum:                10,
+			MaxUniStreamNum:                 10,
+		})
+
+		target := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer target.Close()
+
+		blockCrypto.Store(true)
+		stateDone := make(chan ConnectionState, 1)
+		go func() {
+			stateDone <- c.ConnectionState()
+		}()
+
+		select {
+		case <-inCrypto:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not invoke cryptoStreamHandler.ConnectionState")
+		}
+
+		opsDone := make(chan error, 1)
+		go func() {
+			if _, err := c.OpenStream(); err != nil {
+				opsDone <- fmt.Errorf("OpenStream: %w", err)
+				return
+			}
+			if _, err := c.OpenUniStream(); err != nil {
+				opsDone <- fmt.Errorf("OpenUniStream: %w", err)
+				return
+			}
+			if _, err := c.AddPath(target); err != nil {
+				opsDone <- fmt.Errorf("AddPath: %w", err)
+				return
+			}
+			opsDone <- nil
+		}()
+
+		select {
+		case err := <-opsDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("peerTransportParameters callers stalled while ConnectionState was blocked in cryptoStreamHandler.ConnectionState")
+		}
+
+		release()
+		select {
+		case state := <-stateDone:
+			require.True(t, state.Used0RTT)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not return after releasing cryptoStreamHandler.ConnectionState")
+		}
+	})
+
+	t.Run("blocked_send_conn_capabilities", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		inCaps := make(chan struct{})
+		releaseCaps := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCaps) }) }
+		t.Cleanup(release)
+
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		sendConn := NewMockSendConn(ctrl)
+		sendConn.EXPECT().capabilities().DoAndReturn(func() connCapabilities {
+			close(inCaps)
+			<-releaseCaps
+			return connCapabilities{GSO: true}
+		})
+
+		c := &Conn{
+			conn:                sendConn,
+			config:              &Config{},
+			cryptoStreamHandler: cs,
+			peerParams:          &wire.TransportParameters{DisableActiveMigration: true},
+		}
+		c.emission.conn = &c.conn
+
+		stateDone := make(chan ConnectionState, 1)
+		go func() {
+			stateDone <- c.ConnectionState()
+		}()
+
+		select {
+		case <-inCaps:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not invoke sendConn.capabilities")
+		}
+
+		addPathDone := make(chan error, 1)
+		go func() {
+			_, err := c.AddPath(&Transport{})
+			addPathDone <- err
+		}()
+
+		select {
+		case err := <-addPathDone:
+			require.EqualError(t, err, "server disabled connection migration")
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("AddPath stalled while ConnectionState was blocked in sendConn.capabilities")
+		}
+
+		release()
+		select {
+		case state := <-stateDone:
+			require.True(t, state.GSO)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not return after releasing sendConn.capabilities")
+		}
+	})
 }

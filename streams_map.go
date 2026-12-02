@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -29,13 +30,16 @@ type streamsMap struct {
 	queueControlFrame func(wire.Frame)
 	newFlowController func(protocol.StreamID) *streamFlowController
 
-	mutex                 sync.Mutex
-	outgoingBidiStreams   *outgoingStreamsMap[*Stream]
-	outgoingUniStreams    *outgoingStreamsMap[*SendStream]
-	incomingBidiStreams   *incomingStreamsMap[*Stream]
-	incomingUniStreams    *incomingStreamsMap[*ReceiveStream]
-	reset                 bool
-	supportsResetStreamAt bool
+	mutex               sync.Mutex
+	outgoingBidiStreams *outgoingStreamsMap[*Stream]
+	outgoingUniStreams  *outgoingStreamsMap[*SendStream]
+	incomingBidiStreams *incomingStreamsMap[*Stream]
+	incomingUniStreams  *incomingStreamsMap[*ReceiveStream]
+	reset               bool
+	// supportsResetStreamAt is read lock-free inside sub-map stream factories
+	// (which hold a sub-map mutex and must not acquire m.mutex) and stored
+	// before EnableResetStreamAt propagates to existing outgoing streams.
+	supportsResetStreamAt atomic.Bool
 
 	// receivePhase is installed before any stream exists; see Conn.installReceivePhase.
 	receivePhase *receivePhase
@@ -80,7 +84,7 @@ func (m *streamsMap) initMaps() {
 	m.outgoingUniStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *SendStream {
-			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt)
+			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt.Load())
 		},
 		m.queueControlFrame,
 		m.perspective,
@@ -99,7 +103,7 @@ func (m *streamsMap) initMaps() {
 }
 
 func (m *streamsMap) newBidiStream(id protocol.StreamID) *Stream {
-	str := newStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt)
+	str := newStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt.Load())
 	str.receiveStr.gateReceivePhase(m.receivePhase)
 	return str
 }
@@ -327,7 +331,7 @@ func (m *streamsMap) HandleStreamFrame(f *wire.StreamFrame, rcvTime monotime.Tim
 }
 
 func (m *streamsMap) HandleTransportParameters(p *wire.TransportParameters) {
-	m.supportsResetStreamAt = p.EnableResetStreamAt
+	m.supportsResetStreamAt.Store(p.EnableResetStreamAt)
 	if p.EnableResetStreamAt {
 		m.outgoingBidiStreams.EnableResetStreamAt()
 		m.outgoingUniStreams.EnableResetStreamAt()
@@ -355,7 +359,7 @@ func (m *streamsMap) ResetFor0RTT() {
 	defer m.mutex.Unlock()
 	m.reset = true
 	m.CloseWithError(Err0RTTRejected)
-	m.supportsResetStreamAt = false
+	m.supportsResetStreamAt.Store(false)
 	m.initMaps()
 }
 

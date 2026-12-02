@@ -3,6 +3,8 @@ package quic
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -717,6 +719,362 @@ func testStreamsMap0RTTRejectionResetStreamAt(t *testing.T, enabled bool) {
 	str, err = m.AcceptStream(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, enabled, supportsResetStreamAt(t, str))
+}
+
+func TestStreamsMapResetStreamAtConcurrentHandleTransportParameters(t *testing.T) {
+	t.Run("outgoing_open_and_no_lost_update", func(t *testing.T) {
+		for range 20 {
+			mockSender := NewMockStreamSender(gomock.NewController(t))
+			mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+			mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any()).AnyTimes()
+			m := newStreamsMap(
+				context.Background(),
+				mockSender,
+				func(wire.Frame) {},
+				func(id protocol.StreamID) *streamFlowController {
+					return newTestStreamFlowControllerWithSendWindow(id, 1)
+				},
+				1,
+				1,
+				protocol.PerspectiveClient,
+			)
+			m.HandleTransportParameters(&wire.TransportParameters{
+				MaxBidiStreamNum:               10000,
+				MaxUniStreamNum:                10000,
+				InitialMaxStreamDataBidiRemote: 1,
+				InitialMaxStreamDataUni:        1,
+			})
+
+			preBidi, err := m.OpenStream()
+			require.NoError(t, err)
+			preUni := make([]*SendStream, 32)
+			for i := range preUni {
+				preUni[i], err = m.OpenUniStream()
+				require.NoError(t, err)
+			}
+
+			var (
+				bidiStreams []*Stream
+				bidiErr     error
+				uniStreams  []*SendStream
+				uniErr      error
+			)
+
+			start := make(chan struct{})
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for len(bidiStreams) < 256 {
+					str, err := m.OpenStream()
+					if err != nil {
+						bidiErr = err
+						return
+					}
+					bidiStreams = append(bidiStreams, str)
+					select {
+					case <-stop:
+						return
+					default:
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for len(uniStreams) < 256 {
+					str, err := m.OpenUniStream()
+					if err != nil {
+						uniErr = err
+						return
+					}
+					uniStreams = append(uniStreams, str)
+					select {
+					case <-stop:
+						return
+					default:
+					}
+				}
+			}()
+
+			close(start)
+			m.HandleTransportParameters(&wire.TransportParameters{
+				MaxBidiStreamNum:               10000,
+				MaxUniStreamNum:                10000,
+				InitialMaxStreamDataBidiRemote: 1,
+				InitialMaxStreamDataUni:        1,
+				EnableResetStreamAt:            true,
+			})
+			close(stop)
+			wg.Wait()
+
+			require.NoError(t, bidiErr)
+			require.NoError(t, uniErr)
+			require.True(t, supportsResetStreamAt(t, preBidi), "pre-existing bidi stream must have RESET_STREAM_AT enabled")
+			for i, str := range preUni {
+				require.True(t, sendStreamSupportsResetStreamAt(t, str), "pre-existing uni stream %d must have RESET_STREAM_AT enabled", i)
+			}
+			for i, str := range bidiStreams {
+				require.True(t, supportsResetStreamAt(t, str), "concurrently opened bidi stream %d lost RESET_STREAM_AT enable", i)
+			}
+			for i, str := range uniStreams {
+				require.True(t, sendStreamSupportsResetStreamAt(t, str), "concurrently opened uni stream %d lost RESET_STREAM_AT enable", i)
+			}
+		}
+	})
+
+	t.Run("implicit_incoming_accept", func(t *testing.T) {
+		const numImplicit = 16
+		for range 20 {
+			mockSender := NewMockStreamSender(gomock.NewController(t))
+			mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+			mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any()).AnyTimes()
+			m := newStreamsMap(
+				context.Background(),
+				mockSender,
+				func(wire.Frame) {},
+				func(id protocol.StreamID) *streamFlowController {
+					return newTestStreamFlowControllerWithSendWindow(id, 1)
+				},
+				numImplicit+1,
+				1,
+				protocol.PerspectiveClient,
+			)
+			// Opening stream 1 + 4*numImplicit implicitly opens the lower incoming bidi streams without materializing them.
+			highestID := protocol.FirstIncomingBidiStreamClient + 4*numImplicit
+			require.NoError(t, m.HandleStreamFrame(&wire.StreamFrame{StreamID: highestID}, monotime.Now()))
+
+			start := make(chan struct{})
+			done := make(chan struct{})
+			acceptErrs := make([]error, numImplicit)
+			go func() {
+				defer close(done)
+				<-start
+				for i := range numImplicit {
+					_, acceptErrs[i] = m.AcceptStream(context.Background())
+				}
+			}()
+
+			close(start)
+			m.HandleTransportParameters(&wire.TransportParameters{EnableResetStreamAt: true})
+			<-done
+
+			for i, err := range acceptErrs {
+				require.NoError(t, err, "accept implicit stream %d", i)
+			}
+		}
+	})
+
+	t.Run("deterministic_open_in_flight_no_lost_update", func(t *testing.T) {
+		for _, streamKind := range []string{"bidi", "uni"} {
+			t.Run(streamKind, func(t *testing.T) {
+				mockSender := NewMockStreamSender(gomock.NewController(t))
+				mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+				mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any()).AnyTimes()
+
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var once sync.Once
+				m := newStreamsMap(
+					context.Background(),
+					mockSender,
+					func(wire.Frame) {},
+					func(id protocol.StreamID) *streamFlowController {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+						return newTestStreamFlowControllerWithSendWindow(id, 1)
+					},
+					1,
+					1,
+					protocol.PerspectiveClient,
+				)
+				m.HandleTransportParameters(&wire.TransportParameters{
+					MaxBidiStreamNum:               10,
+					MaxUniStreamNum:                10,
+					InitialMaxStreamDataBidiRemote: 1,
+					InitialMaxStreamDataUni:        1,
+				})
+
+				var (
+					bidiStr *Stream
+					uniStr  *SendStream
+					openErr error
+				)
+				openDone := make(chan struct{})
+				go func() {
+					defer close(openDone)
+					if streamKind == "bidi" {
+						bidiStr, openErr = m.OpenStream()
+					} else {
+						uniStr, openErr = m.OpenUniStream()
+					}
+				}()
+
+				<-entered
+				handleDone := make(chan struct{})
+				go func() {
+					defer close(handleDone)
+					m.HandleTransportParameters(&wire.TransportParameters{
+						MaxBidiStreamNum:               10,
+						MaxUniStreamNum:                10,
+						InitialMaxStreamDataBidiRemote: 1,
+						InitialMaxStreamDataUni:        1,
+						EnableResetStreamAt:            true,
+					})
+				}()
+				for !m.supportsResetStreamAt.Load() {
+					runtime.Gosched()
+				}
+
+				close(release)
+				<-openDone
+				<-handleDone
+
+				require.NoError(t, openErr)
+				if streamKind == "bidi" {
+					require.True(t, supportsResetStreamAt(t, bidiStr))
+					afterStr, err := m.OpenStream()
+					require.NoError(t, err)
+					require.True(t, supportsResetStreamAt(t, afterStr))
+				} else {
+					require.True(t, sendStreamSupportsResetStreamAt(t, uniStr))
+					afterStr, err := m.OpenUniStream()
+					require.NoError(t, err)
+					require.True(t, sendStreamSupportsResetStreamAt(t, afterStr))
+				}
+			})
+		}
+	})
+}
+
+func TestStreamsMapResetStreamAtConcurrentResetFor0RTT(t *testing.T) {
+	t.Run("concurrent_open_and_reset_clears_capability", func(t *testing.T) {
+		for range 20 {
+			mockSender := NewMockStreamSender(gomock.NewController(t))
+			mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+			mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any()).AnyTimes()
+			m := newStreamsMap(
+				context.Background(),
+				mockSender,
+				func(wire.Frame) {},
+				func(id protocol.StreamID) *streamFlowController {
+					return newTestStreamFlowControllerWithSendWindow(id, 1)
+				},
+				2,
+				2,
+				protocol.PerspectiveClient,
+			)
+			m.HandleTransportParameters(&wire.TransportParameters{
+				MaxBidiStreamNum:               100,
+				MaxUniStreamNum:                100,
+				InitialMaxStreamDataBidiRemote: 1,
+				InitialMaxStreamDataUni:        1,
+				EnableResetStreamAt:            true,
+			})
+
+			const count = 16
+			bidiErrs := make([]error, count)
+			uniErrs := make([]error, count)
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := range count {
+					_, bidiErrs[i] = m.OpenStream()
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := range count {
+					_, uniErrs[i] = m.OpenUniStream()
+				}
+			}()
+
+			close(start)
+			m.ResetFor0RTT()
+			wg.Wait()
+
+			for i, err := range bidiErrs {
+				if err != nil {
+					require.ErrorIs(t, err, Err0RTTRejected, "bidi open %d", i)
+				}
+			}
+			for i, err := range uniErrs {
+				if err != nil {
+					require.ErrorIs(t, err, Err0RTTRejected, "uni open %d", i)
+				}
+			}
+
+			// Streams opened on the post-reset map before the next HandleTransportParameters
+			// must not inherit the rejected 0-RTT connection's EnableResetStreamAt setting.
+			require.NoError(t, m.HandleStreamFrame(&wire.StreamFrame{StreamID: protocol.FirstIncomingBidiStreamClient}, monotime.Now()))
+			m.UseResetMaps()
+			str, err := m.AcceptStream(context.Background())
+			require.NoError(t, err)
+			require.False(t, supportsResetStreamAt(t, str))
+		}
+	})
+
+	t.Run("in_flight_factory_no_lock_order_inversion", func(t *testing.T) {
+		mockSender := NewMockStreamSender(gomock.NewController(t))
+		mockSender.EXPECT().onHasStreamData(gomock.Any(), gomock.Any()).AnyTimes()
+		mockSender.EXPECT().onHasStreamControlFrame(gomock.Any(), gomock.Any()).AnyTimes()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		m := newStreamsMap(
+			context.Background(),
+			mockSender,
+			func(wire.Frame) {},
+			func(id protocol.StreamID) *streamFlowController {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+				return newTestStreamFlowControllerWithSendWindow(id, 1)
+			},
+			1,
+			1,
+			protocol.PerspectiveClient,
+		)
+		m.HandleTransportParameters(&wire.TransportParameters{
+			MaxBidiStreamNum:    10,
+			EnableResetStreamAt: true,
+		})
+
+		openDone := make(chan struct{})
+		var openErr error
+		go func() {
+			defer close(openDone)
+			_, openErr = m.OpenStream()
+		}()
+
+		<-entered
+		resetDone := make(chan struct{})
+		go func() {
+			defer close(resetDone)
+			m.ResetFor0RTT()
+		}()
+		// Wait until ResetFor0RTT holds m.mutex and blocks on the held sub-map lock.
+		for m.mutex.TryLock() {
+			m.mutex.Unlock()
+			runtime.Gosched()
+		}
+
+		close(release)
+		<-openDone
+		<-resetDone
+		require.NoError(t, openErr)
+	})
 }
 
 func supportsResetStreamAt(t *testing.T, str *Stream) bool {
