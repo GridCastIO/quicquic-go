@@ -617,14 +617,15 @@ func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
 		wire = append(wire, []byte("abc")...)
 		_, err = srvStr.Write(wire)
 		require.NoError(t, err)
-		require.NoError(t, srvStr.Close())
 
 		rsp, err := reqStr.ReadResponse()
 		require.NoError(t, err)
 		defer rsp.Body.Close()
 		require.Equal(t, int64(3), rsp.ContentLength)
 
-		// Synchronize so the truncated payload and FIN arrive together.
+		// Close after ReadResponse so FIN arrives in a separate STREAM frame, then
+		// synchronize with Peek and coalesce EOF onto the exact Content-Length read.
+		require.NoError(t, srvStr.Close())
 		_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, 32))
 		require.ErrorIs(t, peekErr, io.EOF)
 		reqStr.str.datagramStream = &coalesceEOFStream{
@@ -697,6 +698,16 @@ func (s *coalesceEOFStream) readDeferringEOF(b []byte) (int, error) {
 		n, err := s.stateTrackingStream.readDeferringEOF(b[total:])
 		total += n
 		if err != nil {
+			return total, err
+		}
+	}
+	if total > 0 {
+		// When b filled exactly (e.g. clipped to Content-Length), a separate empty
+		// FIN frame may already be buffered; probe and consume it so the caller
+		// observes same-read EOF deterministically.
+		var probe [1]byte
+		if n, err := s.Peek(probe[:]); n == 0 && err == io.EOF {
+			_, err = s.stateTrackingStream.readDeferringEOF(probe[:])
 			return total, err
 		}
 	}
