@@ -896,14 +896,10 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				handleErr = acceptFailure(err)
 				break
 			}
-			if s.closeCtx.Err() != nil {
-				// QUIC can publish its terminal error before its connection
-				// context is canceled. Preserve that result for opt-in serving.
-				if closeDrained && err != context.Canceled {
-					handleErr = acceptFailure(err)
-				} else {
-					closeForEscalation()
-				}
+			// Preserve terminal QUIC errors for opt-in connections even
+			// when escalation has already canceled closeCtx.
+			if s.closeCtx.Err() != nil && (!closeDrained || err == context.Canceled) {
+				closeForEscalation()
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
