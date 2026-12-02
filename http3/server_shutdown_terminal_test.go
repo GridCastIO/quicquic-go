@@ -111,7 +111,10 @@ func TestServerOptInShutdownTerminalAcceptResult(t *testing.T) {
 			waitShutdownSignal(t, postGoAway, "post-GOAWAY accept", 5*time.Second)
 			if socket != nil {
 				socket.cancelWrites.Store(true)
-				require.NoError(t, server.SendDatagram([]byte{1}))
+				// Queue a write if QUIC has not already hit the socket error.
+				if err := server.SendDatagram([]byte{1}); err != nil {
+					require.ErrorIs(t, err, context.Canceled)
+				}
 				waitShutdownSignal(t, rec.published, "stream-map close publication", 5*time.Second)
 				require.Equal(t, context.Canceled, waitServerResult(t, acceptResult))
 				require.NoError(t, s.closeCtx.Err())
@@ -134,6 +137,7 @@ func TestServerOptInShutdownTerminalAcceptResult(t *testing.T) {
 			require.NoError(t, server.Context().Err())
 			resumeHTTP()
 			serveErr := waitServerResult(t, served)
+			require.ErrorIs(t, server.Context().Err(), context.Canceled, "escalation must wait for QUIC teardown")
 			require.ErrorIs(t, waitServerResult(t, shutdown), context.Canceled)
 			switch {
 			case tc.transportErr != nil:
