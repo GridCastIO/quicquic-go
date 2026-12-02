@@ -212,20 +212,12 @@ func (w *responseWriter) writeHeader(status int) (bool, error) {
 		headerFields = append(headerFields, qlog.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
 	}
 
-	// Handle trailer fields
-	if vals, ok := w.header["Trailer"]; ok {
-		for _, val := range vals {
-			for trailer := range strings.SplitSeq(val, ",") {
-				// We need to convert to the canonical header key value here because this will be called when using
-				// headers.Add or headers.Set.
-				trailer = textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(trailer))
-				w.declareTrailer(trailer)
-			}
-		}
-	}
+	// Collect trailer declarations locally so informational 1xx or unaccepted
+	// HEADERS writes never mutate w.trailers.
+	declared := w.declaredTrailers()
 
 	for k, v := range w.header {
-		if _, excluded := w.trailers[k]; excluded {
+		if _, excluded := declared[k]; excluded {
 			continue
 		}
 		// Ignore "Trailer:" prefixed headers
@@ -254,6 +246,9 @@ func (w *responseWriter) writeHeader(status int) (bool, error) {
 
 	n, err := w.str.writeUnframed(buf)
 	if n == len(buf) {
+		if status >= 200 {
+			w.trailers = declared
+		}
 		return true, err
 	}
 	w.str.abortTimedOutFrame(err, n > 0)
@@ -334,20 +329,32 @@ func (w *responseWriter) Flush() {
 	}
 }
 
-// declareTrailer adds a trailer to the trailer list, while also validating that the trailer has a
-// valid name.
-func (w *responseWriter) declareTrailer(k string) {
-	if !httpguts.ValidTrailerHeader(k) {
-		// Forbidden by RFC 9110, section 6.5.1.
-		if w.logger != nil {
-			w.logger.Debug("ignoring invalid trailer", slog.String("header", k))
+// declaredTrailers parses valid trailer names from the current Trailer header.
+func (w *responseWriter) declaredTrailers() map[string]struct{} {
+	vals, ok := w.header["Trailer"]
+	if !ok {
+		return nil
+	}
+	var declared map[string]struct{}
+	for _, val := range vals {
+		for trailer := range strings.SplitSeq(val, ",") {
+			// We need to convert to the canonical header key value here because this will be called when using
+			// headers.Add or headers.Set.
+			trailer = textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(trailer))
+			if !httpguts.ValidTrailerHeader(trailer) {
+				// Forbidden by RFC 9110, section 6.5.1.
+				if w.logger != nil {
+					w.logger.Debug("ignoring invalid trailer", slog.String("header", trailer))
+				}
+				continue
+			}
+			if declared == nil {
+				declared = make(map[string]struct{})
+			}
+			declared[trailer] = struct{}{}
 		}
-		return
 	}
-	if w.trailers == nil {
-		w.trailers = make(map[string]struct{})
-	}
-	w.trailers[k] = struct{}{}
+	return declared
 }
 
 // writeTrailers will write trailers to the stream if there are any.
