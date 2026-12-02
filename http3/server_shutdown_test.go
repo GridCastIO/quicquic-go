@@ -17,6 +17,7 @@ import (
 	quic "github.com/GridCastIO/quicquic-go"
 	"github.com/GridCastIO/quicquic-go/http3/qlog"
 	"github.com/GridCastIO/quicquic-go/internal/streamack"
+	quicqlog "github.com/GridCastIO/quicquic-go/qlog"
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/quicvarint"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
@@ -2578,6 +2579,51 @@ func (c *deadlineTriggerContext) Err() error {
 	return nil
 }
 
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func acceptServerControlStreamAndSettingsWithCount(t *testing.T, clientConn *quic.Conn) (*quic.ReceiveStream, *countingReader) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	controlStr, err := clientConn.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	cr := &countingReader{r: controlStr}
+	typ, err := quicvarint.Read(quicvarint.NewReader(cr))
+	require.NoError(t, err)
+	require.EqualValues(t, streamTypeControlStream, typ)
+	f, err := (&frameParser{r: cr}).ParseNext(nil)
+	require.NoError(t, err)
+	require.IsType(t, &settingsFrame{}, f)
+	return controlStr, cr
+}
+
+func requireReceivedStreamBytes(t *testing.T, rec *events.Recorder, streamID quic.StreamID, expected int64) {
+	t.Helper()
+	var maxEnd int64
+	for _, ev := range rec.Events(quicqlog.PacketReceived{}) {
+		pr := ev.(quicqlog.PacketReceived)
+		for _, f := range pr.Frames {
+			sf, ok := f.Frame.(*quicqlog.StreamFrame)
+			if !ok || sf.StreamID != streamID {
+				continue
+			}
+			if end := sf.Offset + sf.Length; end > maxEnd {
+				maxEnd = end
+			}
+		}
+	}
+	require.Equal(t, expected, maxEnd, "unexpected received byte extent on stream %d", streamID)
+}
+
 func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 	awaitSignal := func(t *testing.T, signal <-chan struct{}, event string) {
 		t.Helper()
@@ -2596,11 +2642,16 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 		{name: "live_parent_control"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var clientRecorder events.Recorder
 			parent, cancelParent := context.WithCancel(t.Context())
 			defer cancelParent()
-			client, server := newConnPair(t, withServerConnContext(func(context.Context, *quic.ClientInfo) (context.Context, error) {
-				return parent, nil
-			}))
+			client, server := newConnPair(
+				t,
+				withClientRecorder(&clientRecorder),
+				withServerConnContext(func(context.Context, *quic.ClientInfo) (context.Context, error) {
+					return parent, nil
+				}),
+			)
 
 			handlerStarted := make(chan struct{})
 			handlerDone := make(chan struct{})
@@ -2634,7 +2685,7 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 			served, shutdown := make(chan error, 1), make(chan error, 1)
 			go func() { served <- s.ServeQUICConn(server) }()
 
-			control := acceptServerControlStreamAndSettings(t, client)
+			control, controlReader := acceptServerControlStreamAndSettingsWithCount(t, client)
 
 			// Open an active request without FIN to keep drained completion pending.
 			reqStr, err := client.OpenStream()
@@ -2660,7 +2711,7 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 
 			// Distinguish graceful entry from escalation via wire GOAWAY and post-GOAWAY accept entry.
 			require.NoError(t, control.SetReadDeadline(time.Now().Add(2*time.Second)))
-			f, err := (&frameParser{r: control}).ParseNext(nil)
+			f, err := (&frameParser{r: controlReader}).ParseNext(nil)
 			require.NoError(t, err, "peer must receive GOAWAY during graceful entry")
 			require.NoError(t, control.SetReadDeadline(time.Time{}))
 			require.Equal(t, &goAwayFrame{StreamID: 4}, f)
@@ -2684,17 +2735,15 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 			requireRemoteH3NoError(t, client)
 			awaitSignal(t, handlerDone, "handler exit after escalation")
 
-			// Verify no second GOAWAY arrived on the control stream before server close.
-			_, nextErr := (&frameParser{r: control}).ParseNext(nil)
-			var appErr *quic.ApplicationError
-			require.ErrorAs(t, nextErr, &appErr, "expected control stream close after single GOAWAY, got %v", nextErr)
-			require.True(t, appErr.Remote)
-			require.Equal(t, quic.ApplicationErrorCode(ErrCodeNoError), appErr.ErrorCode)
+			// Verify via received QUIC STREAM frame offsets that no bytes arrived on
+			// the control stream past stream type + SETTINGS + the single GOAWAY.
+			requireReceivedStreamBytes(t, &clientRecorder, control.StreamID(), controlReader.n)
 		})
 	}
 
 	t.Run("genuine_transport_teardown_concurrent_with_shutdown", func(t *testing.T) {
-		client, server := newConnPair(t)
+		var clientRecorder events.Recorder
+		client, server := newConnPair(t, withClientRecorder(&clientRecorder))
 		initialAcceptEntered := make(chan struct{})
 		releaseAccept := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(releaseAccept) })
@@ -2714,7 +2763,7 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 
 		served, shutdown := make(chan error, 1), make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(server) }()
-		control := acceptServerControlStreamAndSettings(t, client)
+		control, controlReader := acceptServerControlStreamAndSettingsWithCount(t, client)
 		awaitSignal(t, initialAcceptEntered, "initial accept entry")
 
 		// Peer closes the connection with a non-zero HTTP/3 error, and Shutdown
@@ -2735,13 +2784,12 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 		require.True(t, h3Err.Remote)
 		require.Equal(t, ErrCodeInternalError, h3Err.ErrorCode)
 		require.Equal(t, int32(1), acceptCalls.Load(), "genuine terminal error must exit without entering graceful shutdown")
-
-		_, nextErr := (&frameParser{r: control}).ParseNext(nil)
-		require.Error(t, nextErr, "no GOAWAY may be sent on genuine teardown")
+		requireReceivedStreamBytes(t, &clientRecorder, control.StreamID(), controlReader.n)
 	})
 
 	t.Run("concurrent_transport_close_after_grace_cancel", func(t *testing.T) {
-		client, server := newConnPair(t)
+		var clientRecorder events.Recorder
+		client, server := newConnPair(t, withClientRecorder(&clientRecorder))
 		initialAcceptEntered := make(chan struct{})
 		releaseAccept := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(releaseAccept) })
@@ -2764,7 +2812,7 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 
 		served, shutdown := make(chan error, 1), make(chan error, 1)
 		go func() { served <- s.ServeQUICConn(server) }()
-		control := acceptServerControlStreamAndSettings(t, client)
+		control, controlReader := acceptServerControlStreamAndSettingsWithCount(t, client)
 		awaitSignal(t, initialAcceptEntered, "initial accept entry")
 
 		require.NoError(t, client.CloseWithError(quic.ApplicationErrorCode(ErrCodeInternalError), "peer fault"))
@@ -2783,9 +2831,7 @@ func TestServerOptInShutdownGracefulEntryWithCanceledConnParent(t *testing.T) {
 		require.True(t, h3Err.Remote)
 		require.Equal(t, ErrCodeInternalError, h3Err.ErrorCode)
 		require.Equal(t, int32(2), acceptCalls.Load(), "subsequent AcceptStream(s.closeCtx) must immediately observe terminal close")
-
-		_, nextErr := (&frameParser{r: control}).ParseNext(nil)
-		require.Error(t, nextErr, "ctrlStr.Write on closed connection must not deliver GOAWAY")
+		requireReceivedStreamBytes(t, &clientRecorder, control.StreamID(), controlReader.n)
 	})
 }
 
