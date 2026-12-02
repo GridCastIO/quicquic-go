@@ -806,6 +806,70 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 		})
 	})
 
+	t.Run("consecutive_zero_drop_decreases_repark_then_reject", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 50),
+				}))
+			}
+
+			senderCtx := &countingErrContext{Context: context.Background()}
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- queue.AddContext(senderCtx, &wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'p'}, 500),
+				})
+			}()
+			synctest.Wait()
+			select {
+			case err := <-errCh:
+				t.Fatalf("sender did not park on full queue: %v", err)
+			default:
+			}
+			require.EqualValues(t, 1, senderCtx.errChecks.Load())
+
+			// First zero-drop decrease to 600: all 50B queued frames and the parked
+			// 500B sender still fit (503 <= 600), so the sender must wake, recheck
+			// once, re-register on a new decrease channel, and re-park without spinning.
+			queue.setPeerFrameLimit(600, protocol.Version1, nil)
+			synctest.Wait()
+
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+			require.Zero(t, queue.sendDrops.Load())
+			select {
+			case err := <-errCh:
+				t.Fatalf("parked sender unblocked prematurely after first decrease with %v", err)
+			default:
+			}
+			require.EqualValues(t, 2, senderCtx.errChecks.Load(), "parked sender should re-park after one recheck")
+
+			// Second zero-drop decrease to 200: all 50B queued frames still survive,
+			// while the parked 500B sender must wake from its re-registered channel
+			// and return DatagramTooLargeError(197) before any dequeue, cancel, or close.
+			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			synctest.Wait()
+
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+			require.Zero(t, queue.sendDrops.Load())
+			var tooLarge *DatagramTooLargeError
+			select {
+			case err := <-errCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("parked sender remained parked after second zero-drop peer-limit decrease")
+			}
+			require.EqualValues(t, 3, senderCtx.errChecks.Load(), "parked sender should reject on its second wakeup without spinning")
+		})
+	})
+
 	t.Run("initial_limit_installation_wakes_parked_waiters", func(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
@@ -997,40 +1061,58 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 	})
 
 	t.Run("concurrent_decreases_pop_cancel_and_close", func(t *testing.T) {
-		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
-		queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Go(func() {
-				for i := range 100 {
-					var size int
-					if i%2 == 0 {
-						size = 500
-					} else {
-						size = 50
-					}
-					_ = queue.AddContext(ctx, &wire.DatagramFrame{
-						DataLenPresent: true,
-						Data:           make([]byte, size),
-					})
-				}
-			})
-		}
-
-		for _, limit := range []protocol.ByteCount{400, 400, 600, 200, 100, 1, 0, protocol.InvalidByteCount} {
-			for range 8 {
-				if queue.Peek() == nil {
-					break
-				}
-				queue.Pop()
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 50),
+				}))
 			}
-			queue.setPeerFrameLimit(limit, protocol.Version1, nil)
-		}
-		cancel()
-		queue.CloseWithError(assert.AnError)
-		wg.Wait()
-		require.Nil(t, queue.Peek())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			const producerCount = 4
+			producerCtx := &countingErrContext{Context: ctx}
+			var wg sync.WaitGroup
+			for producer := range producerCount {
+				wg.Go(func() {
+					for i := range 100 {
+						var size int
+						if (i+producer)%2 == 0 {
+							size = 500
+						} else {
+							size = 50
+						}
+						_ = queue.AddContext(producerCtx, &wire.DatagramFrame{
+							DataLenPresent: true,
+							Data:           make([]byte, size),
+						})
+					}
+				})
+			}
+
+			// Synchronize that every producer has entered AddContext and parked on the
+			// full queue before concurrent limit decreases, pops, cancellation, and close.
+			synctest.Wait()
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+			require.EqualValues(t, producerCount, producerCtx.errChecks.Load())
+
+			for _, limit := range []protocol.ByteCount{400, 400, 600, 200, 100, 1, 0, protocol.InvalidByteCount} {
+				queue.setPeerFrameLimit(limit, protocol.Version1, nil)
+				for range 8 {
+					if queue.Peek() == nil {
+						break
+					}
+					queue.Pop()
+				}
+			}
+			cancel()
+			queue.CloseWithError(assert.AnError)
+			wg.Wait()
+			require.Nil(t, queue.Peek())
+		})
 	})
 }
