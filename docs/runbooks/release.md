@@ -20,9 +20,7 @@ The `v0.62.1-fast.N` series ended at fast.10. Inherited tags, including upstream
 
 ## JR1 minor-release handoff
 
-[JR1 (#1476)](https://github.com/GridCastIO/quicquic-go/issues/1476), merged in [PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477), deliberately changes the documented jumbo fallback behavior published in v0.63.0. It belongs in a minor release, not a v0.63.x patch. The [v0.64.0 unreleased changelog](../../CHANGELOG.md#v0640--unreleased) and [consumer migration guidance](../usage.md#migrate-jumbo-recovery-for-jr1) are prepared; choose the version, release type, date and exact candidate through the normal flow below.
-
-Carry the following into the selected release's notes:
+[JR1 (#1476)](https://github.com/GridCastIO/quicquic-go/issues/1476), merged in [PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477), deliberately changes the documented jumbo fallback behavior published in v0.63.0. It shipped in [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) (see the [v0.64.0 changelog](../../CHANGELOG.md#v0640--2026-12-02), [v0.64.0 release record](../releases/v0.64.0.md), and [consumer migration guidance](../usage.md#migrate-jumbo-recovery-for-jr1)). The handoff bullets carried into `v0.64.0` were:
 
 - `PathMTUFallbackV1` reports the first size drop once, with the same channel identity; later recovery episodes do not signal again. `PathMTUSettledV1` closes once when the first-path search concludes, discovery cannot run, the connection leaves that path or the connection ends; closure alone does not establish that a size was validated.
 - Live probe acknowledgments can restore jumbo packetization and transport DATAGRAM admission after confirmed fallback. Retry backoff is 60/120/240/480/900 seconds, capped at 900, retained across growth and migration; ordinary loss and send eligibility still apply, so it is not a recovery deadline.
