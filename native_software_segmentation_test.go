@@ -51,7 +51,7 @@ func TestNativeSoftwareShortDatagramGrouping(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		tc, sender, socket := nativeSoftwareBoundaryConnection(t)
 		c := tc.conn
-		c.peerParams = &wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize}
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		payloads := gsoTestPayloads(1090, 1090, 1140, 1090)
 		for _, payload := range payloads {
 			require.NoError(t, c.SendDatagram(payload))

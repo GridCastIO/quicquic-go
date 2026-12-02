@@ -109,7 +109,7 @@ func TestPathZeroMTUGrowthAfterAbortedMigration(t *testing.T) {
 				if controller == "bbrv3" {
 					require.EqualValues(t, 2600, c.emission.bbr.quantum, "ordinary emission refreshes BBR's two-packet quantum")
 				}
-				c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+				c.setPeerDatagramLimit(wire.MaxDatagramSize)
 				c.emission.selectRoute(monotime.Now())
 				var tooLarge *DatagramTooLargeError
 				require.ErrorAs(t, c.SendDatagram(make([]byte, 1300)), &tooLarge)

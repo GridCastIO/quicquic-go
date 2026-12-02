@@ -723,6 +723,7 @@ func TestPackCopiedDatagramReusesPayload(t *testing.T) {
 			tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
 			c := newOwnedDatagramTestConn()
 			c.datagramQueue = tp.datagramQueue
+			c.setPeerDatagramLimit(65535)
 			logger := utils.DefaultLogger.WithPrefix("test")
 			logger.SetLogLevel(utils.LogLevelNothing)
 			if mode == "debug" {

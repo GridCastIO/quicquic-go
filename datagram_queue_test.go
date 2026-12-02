@@ -647,11 +647,8 @@ func TestDatagramQueueBulkPruneWakesMultipleWaiters(t *testing.T) {
 				synctest.Wait()
 			}
 
-			published := false
-			queue.setPeerFrameLimit(200, protocol.Version1, func() {
-				published = true
-			})
-			require.True(t, published)
+			queue.setPeerFrameLimit(200, protocol.Version1)
+			require.EqualValues(t, 200, queue.effectivePeerFrameLimit())
 			synctest.Wait()
 
 			for i, ch := range fittingErrs {
@@ -725,7 +722,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 			defer queue.CloseWithError(assert.AnError)
 
-			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1)
 			for range maxDatagramSendQueueLen {
 				require.NoError(t, queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
@@ -762,7 +759,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			}
 
 			// Lower peer limit to 200: all 128 queued 50B frames survive (0 dropped).
-			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			queue.setPeerFrameLimit(200, protocol.Version1)
 			synctest.Wait()
 
 			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
@@ -811,7 +808,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 			defer queue.CloseWithError(assert.AnError)
 
-			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1)
 			for range maxDatagramSendQueueLen {
 				require.NoError(t, queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
@@ -838,7 +835,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			// First zero-drop decrease to 600: all 50B queued frames and the parked
 			// 500B sender still fit (503 <= 600), so the sender must wake, recheck
 			// once, re-register on a new decrease channel, and re-park without spinning.
-			queue.setPeerFrameLimit(600, protocol.Version1, nil)
+			queue.setPeerFrameLimit(600, protocol.Version1)
 			synctest.Wait()
 
 			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
@@ -853,7 +850,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			// Second zero-drop decrease to 200: all 50B queued frames still survive,
 			// while the parked 500B sender must wake from its re-registered channel
 			// and return DatagramTooLargeError(197) before any dequeue, cancel, or close.
-			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			queue.setPeerFrameLimit(200, protocol.Version1)
 			synctest.Wait()
 
 			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
@@ -885,9 +882,10 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					// Fresh queue with peerLimitSet == false.
+					// Fresh queue before installation: readback reports 0, direct Add retains fixture behavior.
 					queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 					defer queue.CloseWithError(assert.AnError)
+					require.Zero(t, queue.effectivePeerFrameLimit())
 
 					for range maxDatagramSendQueueLen {
 						require.NoError(t, queue.Add(&wire.DatagramFrame{
@@ -914,7 +912,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 					}()
 					synctest.Wait()
 
-					queue.setPeerFrameLimit(tc.limit, protocol.Version1, nil)
+					queue.setPeerFrameLimit(tc.limit, protocol.Version1)
 					synctest.Wait()
 
 					assertReject := func(label string, ch chan error) {
@@ -962,7 +960,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 			defer queue.CloseWithError(assert.AnError)
 
-			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			queue.setPeerFrameLimit(200, protocol.Version1)
 			for range maxDatagramSendQueueLen {
 				require.NoError(t, queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
@@ -982,11 +980,11 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			require.EqualValues(t, 1, wctx.errChecks.Load())
 
 			// Same limit and increased limit must not spuriously wake parked waiters.
-			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			queue.setPeerFrameLimit(200, protocol.Version1)
 			synctest.Wait()
 			require.EqualValues(t, 1, wctx.errChecks.Load(), "equal peer limit should not wake parked waiter")
 
-			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1)
 			synctest.Wait()
 			require.EqualValues(t, 1, wctx.errChecks.Load(), "increased peer limit should not wake parked waiter")
 
@@ -1001,9 +999,11 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			require.NoError(t, <-errCh)
 
 			// Equivalent disabled limits (0 <-> InvalidByteCount) remain no-ops and disabled.
-			queue.setPeerFrameLimit(0, protocol.Version1, nil)
-			queue.setPeerFrameLimit(protocol.InvalidByteCount, protocol.Version1, nil)
-			queue.setPeerFrameLimit(0, protocol.Version1, nil)
+			queue.setPeerFrameLimit(0, protocol.Version1)
+			require.Zero(t, queue.effectivePeerFrameLimit())
+			queue.setPeerFrameLimit(protocol.InvalidByteCount, protocol.Version1)
+			require.Zero(t, queue.effectivePeerFrameLimit())
+			queue.setPeerFrameLimit(0, protocol.Version1)
 			require.ErrorIs(t, queue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte{}}), errDatagramSupportDisabled)
 		})
 	})
@@ -1013,7 +1013,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
 			defer queue.CloseWithError(assert.AnError)
 
-			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1)
 			for range maxDatagramSendQueueLen {
 				require.NoError(t, queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
@@ -1037,7 +1037,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			// and leave a replacement capacity token on h.sent.
 			queue.sendMx.Lock()
 			_ = queue.sendQueue.PopFront()
-			queue.peerFrameLimit = 200
+			queue.peerFrameLimit.Store(encodePeerFrameLimit(200))
 			queue.signalSendCapacityLocked()
 			queue.sendMx.Unlock()
 			synctest.Wait()
@@ -1063,7 +1063,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 	t.Run("concurrent_decreases_pop_cancel_and_close", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
-			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1)
 			for range maxDatagramSendQueueLen {
 				require.NoError(t, queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
@@ -1101,7 +1101,7 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 			require.EqualValues(t, producerCount, producerCtx.errChecks.Load())
 
 			for _, limit := range []protocol.ByteCount{400, 400, 600, 200, 100, 1, 0, protocol.InvalidByteCount} {
-				queue.setPeerFrameLimit(limit, protocol.Version1, nil)
+				queue.setPeerFrameLimit(limit, protocol.Version1)
 				for range 8 {
 					if queue.Peek() == nil {
 						break

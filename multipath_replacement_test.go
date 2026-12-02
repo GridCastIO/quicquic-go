@@ -324,7 +324,7 @@ func TestPathZeroNoEligibleSurvivor(t *testing.T) {
 		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.PathAbandonFrame{PathID: 0}))
 		f.pass(t)
 		f.pass(t)
-		f.c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		f.c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		f.setPathMTU(1, 1400)
 		f.c.emission.selectRoute(monotime.Now())
 		limit := estimateMaxPayloadSize(1400)

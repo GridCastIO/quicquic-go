@@ -21,7 +21,38 @@ const (
 	// up small payloads or retaining jumbo buffers. This is a cache policy.
 	minReusableDatagramPayloadSize = 1024
 	maxReusableDatagramPayloadSize = 1280
+
+	// peerFrameLimitUninstalled is the zero value before the peer's
+	// max_datagram_frame_size has been installed. Public readback reports
+	// disabled (0), direct low-level queue admission retains its uninstalled
+	// fixture behavior, and first installation wakes parked waiters.
+	peerFrameLimitUninstalled int64 = 0
+	// peerFrameLimitDisabled represents an installed disabled limit (<= 0).
+	// Public readback reports 0, and queue commit rejects with
+	// errDatagramSupportDisabled.
+	peerFrameLimitDisabled int64 = -1
 )
+
+func normalizePeerDatagramLimit(limit protocol.ByteCount) protocol.ByteCount {
+	if limit <= 0 {
+		return 0
+	}
+	return limit
+}
+
+func encodePeerFrameLimit(limit protocol.ByteCount) int64 {
+	if limit <= 0 {
+		return peerFrameLimitDisabled
+	}
+	return int64(limit)
+}
+
+func decodePeerFrameLimit(encoded int64) protocol.ByteCount {
+	if encoded <= 0 {
+		return 0
+	}
+	return protocol.ByteCount(encoded)
+}
 
 var (
 	errDatagramSupportDisabled     = errors.New("datagram support disabled")
@@ -50,10 +81,11 @@ type datagramQueue struct {
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
 	sendPayloadCache []*[maxReusableDatagramPayloadSize]byte
-	// Peer max_datagram_frame_size enforced under sendMx so blocked 0-RTT waiters
-	// re-validate against downgraded transport parameters before taking ownership.
-	peerLimitSet   bool
-	peerFrameLimit protocol.ByteCount
+	// Installed peer max_datagram_frame_size: 0 means uninstalled, negative
+	// means installed-disabled (<= 0), and positive values are the exact peer
+	// frame limit. Written under sendMx in setPeerFrameLimit after pruning;
+	// read lock-free via effectivePeerFrameLimit and under sendMx at commit.
+	peerFrameLimit atomic.Int64
 	// Broadcast channel closed and cleared under sendMx whenever setPeerFrameLimit
 	// tightens the peer frame limit, waking all parked addContext waiters even
 	// when pruning drops zero frames or fitting waiters consume all freed slots.
@@ -127,8 +159,8 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, v
 		}
 		// Recheck the peer's current frame limit before taking ownership or
 		// committing the frame, closing the 0-RTT blocked-sender downgrade window.
-		if h.peerLimitSet {
-			if err := validatePeerDatagramFrameLimit(h.peerFrameLimit, f, version); err != nil {
+		if encoded := h.peerFrameLimit.Load(); encoded != peerFrameLimitUninstalled {
+			if err := validatePeerDatagramFrameLimit(decodePeerFrameLimit(encoded), f, version); err != nil {
 				h.signalSendCapacityLocked()
 				h.sendMx.Unlock()
 				return err
@@ -333,27 +365,29 @@ func (h *datagramQueue) sealAdmission(reason error) {
 	h.sendMx.Unlock()
 }
 
+// effectivePeerFrameLimit returns the installed peer max_datagram_frame_size
+// without taking sendMx (0 when uninstalled or installed-disabled).
+func (h *datagramQueue) effectivePeerFrameLimit() protocol.ByteCount {
+	return decodePeerFrameLimit(h.peerFrameLimit.Load())
+}
+
 // setPeerFrameLimit installs the peer's max_datagram_frame_size, prunes queued
-// frames that no longer fit, and invokes publish (if non-nil) while holding
-// sendMx so concurrent senders cannot observe an upgraded limit before the queue
-// enforces it.
-func (h *datagramQueue) setPeerFrameLimit(limit protocol.ByteCount, version protocol.Version, publish func()) {
+// frames that no longer fit, publishes the new effective value while holding
+// sendMx, and wakes parked waiters on first installation or tightening.
+func (h *datagramQueue) setPeerFrameLimit(limit protocol.ByteCount, version protocol.Version) {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
-	tightened := !h.peerLimitSet || normalizePeerDatagramLimit(limit) < normalizePeerDatagramLimit(h.peerFrameLimit)
-	h.peerLimitSet = true
-	h.peerFrameLimit = limit
+	prev := h.peerFrameLimit.Load()
+	tightened := prev == peerFrameLimitUninstalled || normalizePeerDatagramLimit(limit) < decodePeerFrameLimit(prev)
 	pruneRoom := limit
 	if pruneRoom < 2 {
 		pruneRoom = 0
 	}
 	h.discardOversizedLocked(pruneRoom, version)
+	h.peerFrameLimit.Store(encodePeerFrameLimit(limit))
 	if tightened && h.peerLimitDecreased != nil {
 		close(h.peerLimitDecreased)
 		h.peerLimitDecreased = nil
-	}
-	if publish != nil {
-		publish()
 	}
 }
 
