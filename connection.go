@@ -271,6 +271,9 @@ type Conn struct {
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
 
+	// peerParams is written solely on Conn.run under connStateMutex; published
+	// structs are immutable. Off-run-loop readers must hold connStateMutex or
+	// load a snapshot via peerTransportParameters.
 	peerParams *wire.TransportParameters
 	// zeroRTTParamsActive is true on the client from restoreTransportParameters
 	// until applyTransportParameters runs at handshake completion (Conn.run only).
@@ -934,10 +937,6 @@ func (c *Conn) Context() context.Context {
 	return c.ctx
 }
 
-func (c *Conn) supportsDatagrams() bool {
-	return c.peerDatagramLimit() > 0
-}
-
 // ConnectionState returns basic details about the QUIC connection.
 func (c *Conn) ConnectionState() ConnectionState {
 	c.connStateMutex.Lock()
@@ -947,7 +946,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 	c.connState.TLS = cs.ConnectionState
 	c.connState.Used0RTT = cs.Used0RTT
 	if c.peerParams != nil {
-		c.connState.SupportsDatagrams.Remote = c.supportsDatagrams()
+		c.connState.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(c.peerParams) > 0
 		c.connState.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
@@ -3288,13 +3287,21 @@ func (c *Conn) OpenUniStreamSync(ctx context.Context) (*SendStream, error) {
 	return c.streamsMap.OpenUniStreamSync(ctx)
 }
 
+func (c *Conn) peerTransportParameters() *wire.TransportParameters {
+	c.connStateMutex.Lock()
+	params := c.peerParams
+	c.connStateMutex.Unlock()
+	return params
+}
+
 func (c *Conn) newFlowController(id protocol.StreamID) *streamFlowController {
-	initialSendWindow := c.peerParams.InitialMaxStreamDataUni
+	params := c.peerTransportParameters()
+	initialSendWindow := params.InitialMaxStreamDataUni
 	if protocol.StreamTypeOf(id) == protocol.StreamTypeBidi {
 		if protocol.StreamInitiator(id) == c.perspective {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiRemote
+			initialSendWindow = params.InitialMaxStreamDataBidiRemote
 		} else {
-			initialSendWindow = c.peerParams.InitialMaxStreamDataBidiLocal
+			initialSendWindow = params.InitialMaxStreamDataBidiLocal
 		}
 	}
 	return newStreamFlowController(
@@ -3554,7 +3561,7 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if c.perspective == protocol.PerspectiveServer {
 		return nil, errors.New("server cannot initiate connection migration")
 	}
-	if c.peerParams.DisableActiveMigration {
+	if c.peerTransportParameters().DisableActiveMigration {
 		return nil, errors.New("server disabled connection migration")
 	}
 	origin := c.emission.activeConn()
@@ -3693,6 +3700,19 @@ func (c *Conn) publishPeerDatagramLimit(limit protocol.ByteCount) {
 	c.peerDatagramFrameLimit.Store(encoded)
 }
 
+func (c *Conn) peerDatagramLimitFrom(params *wire.TransportParameters) protocol.ByteCount {
+	if v := c.peerDatagramFrameLimit.Load(); v != 0 {
+		if v < 0 {
+			return 0
+		}
+		return protocol.ByteCount(v)
+	}
+	if params == nil {
+		return 0
+	}
+	return params.MaxDatagramFrameSize
+}
+
 func (c *Conn) peerDatagramLimit() protocol.ByteCount {
 	if v := c.peerDatagramFrameLimit.Load(); v != 0 {
 		if v < 0 {
@@ -3700,10 +3720,7 @@ func (c *Conn) peerDatagramLimit() protocol.ByteCount {
 		}
 		return protocol.ByteCount(v)
 	}
-	if c.peerParams == nil {
-		return 0
-	}
-	return c.peerParams.MaxDatagramFrameSize
+	return c.peerDatagramLimitFrom(c.peerTransportParameters())
 }
 
 func (c *Conn) pruneSinglePathDatagrams(size protocol.ByteCount) {

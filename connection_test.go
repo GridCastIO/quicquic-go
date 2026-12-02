@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4044,4 +4045,229 @@ func TestConnectionSkippedStreamFrameMetadata(t *testing.T) {
 	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.StreamStateError})
 	require.Len(t, logged, 2)
 	require.Equal(t, &qlog.StreamFrame{StreamID: 0, Offset: 17, Length: protocol.MinStreamFrameBufferSize, Fin: true}, logged[1].Frame)
+}
+
+func TestConnectionZeroRTTOpenStreamConcurrentTransportParameters(t *testing.T) {
+	const (
+		oldBidiWindow protocol.ByteCount = 1024
+		newBidiWindow protocol.ByteCount = 2048
+		oldUniWindow  protocol.ByteCount = 4096
+		newUniWindow  protocol.ByteCount = 8192
+		streamsPerRun                    = 16
+	)
+
+	ctrl := gomock.NewController(t)
+	cs := mocks.NewMockCryptoSetup(ctrl)
+	cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+	tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+	tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	c := tc.conn
+
+	zeroRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		InitialMaxData:                  1 << 20,
+		MaxBidiStreamNum:                1000,
+		MaxUniStreamNum:                 1000,
+		InitialMaxStreamDataBidiLocal:   oldBidiWindow,
+		InitialMaxStreamDataBidiRemote:  oldBidiWindow,
+		InitialMaxStreamDataUni:         oldUniWindow,
+	}
+	oneRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		InitialMaxData:                  1 << 20,
+		MaxBidiStreamNum:                1000,
+		MaxUniStreamNum:                 1000,
+		InitialMaxStreamDataBidiLocal:   newBidiWindow,
+		InitialMaxStreamDataBidiRemote:  newBidiWindow,
+		InitialMaxStreamDataUni:         newUniWindow,
+	}
+
+	c.restoreTransportParameters(zeroRTTParams)
+
+	for range 20 {
+		c.restoreTransportParameters(zeroRTTParams)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+
+		bidiWindows := make([]protocol.ByteCount, streamsPerRun)
+		bidiErrs := make([]error, streamsPerRun)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range streamsPerRun {
+				str, err := c.OpenStream()
+				if err != nil {
+					bidiErrs[i] = err
+					return
+				}
+				bidiWindows[i] = str.sendStr.flowController.SendWindowSize()
+			}
+		}()
+
+		uniWindows := make([]protocol.ByteCount, streamsPerRun)
+		uniErrs := make([]error, streamsPerRun)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := range streamsPerRun {
+				str, err := c.OpenUniStream()
+				if err != nil {
+					uniErrs[i] = err
+					return
+				}
+				uniWindows[i] = str.flowController.SendWindowSize()
+			}
+		}()
+
+		close(start)
+		require.NoError(t, c.handleTransportParameters(oneRTTParams))
+		wg.Wait()
+
+		for i, err := range bidiErrs {
+			require.NoError(t, err, "bidi stream %d", i)
+		}
+		for i, err := range uniErrs {
+			require.NoError(t, err, "uni stream %d", i)
+		}
+		for _, w := range bidiWindows {
+			require.True(t, w == oldBidiWindow || w == newBidiWindow, "unexpected bidi initial send window: %d", w)
+		}
+		for _, w := range uniWindows {
+			require.True(t, w == oldUniWindow || w == newUniWindow, "unexpected uni initial send window: %d", w)
+		}
+	}
+}
+
+func TestConnectionZeroRTTAddPathConcurrentTransportParameters(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	cs := mocks.NewMockCryptoSetup(ctrl)
+	cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+	tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+	tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	c := tc.conn
+
+	target := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer target.Close()
+
+	zeroRTTParams := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		DisableActiveMigration:          false,
+	}
+	oneRTTDisabled := &wire.TransportParameters{
+		InitialSourceConnectionID:       c.handshakeDestConnID,
+		OriginalDestinationConnectionID: c.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+		DisableActiveMigration:          true,
+	}
+
+	for range 20 {
+		c.restoreTransportParameters(zeroRTTParams)
+
+		start := make(chan struct{})
+		done := make(chan struct{})
+		var errs []error
+		go func() {
+			defer close(done)
+			<-start
+			for range 8 {
+				_, err := c.AddPath(target)
+				if err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}()
+
+		close(start)
+		require.NoError(t, c.handleTransportParameters(oneRTTDisabled))
+		<-done
+
+		for _, err := range errs {
+			require.EqualError(t, err, "server disabled connection migration")
+		}
+		_, err := c.AddPath(target)
+		require.EqualError(t, err, "server disabled connection migration")
+	}
+}
+
+func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
+	t.Run("direct_struct_no_deadlock", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		sendConn := NewMockSendConn(ctrl)
+		sendConn.EXPECT().capabilities().Return(connCapabilities{GSO: true}).AnyTimes()
+
+		c := &Conn{
+			conn:                sendConn,
+			config:              &Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
+			cryptoStreamHandler: cs,
+			peerParams: &wire.TransportParameters{
+				MaxDatagramFrameSize: wire.MaxDatagramSize,
+				EnableResetStreamAt:  true,
+			},
+		}
+		c.emission.conn = &c.conn
+		require.Zero(t, c.peerDatagramFrameLimit.Load())
+
+		state := c.ConnectionState()
+		require.True(t, state.SupportsDatagrams.Remote)
+		require.True(t, state.SupportsStreamResetPartialDelivery.Remote)
+		require.True(t, state.SupportsDatagrams.Local)
+		require.True(t, state.SupportsStreamResetPartialDelivery.Local)
+		require.True(t, state.GSO)
+	})
+
+	t.Run("unpublished_fallback_concurrent_param_replacement", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
+		tc := newClientTestConnection(t, ctrl, &Config{EnableDatagrams: true, DisablePathMTUDiscovery: true}, true, connectionOptCryptoSetup(cs))
+		tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+		c := tc.conn
+
+		oldParams := &wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxDatagramFrameSize:            512,
+		}
+		newParams := &wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxDatagramFrameSize:            1024,
+		}
+
+		for range 20 {
+			c.restoreTransportParameters(oldParams)
+			// Simulate unpublished peerDatagramFrameLimit fallback while 0-RTT is active.
+			c.peerDatagramFrameLimit.Store(0)
+
+			start := make(chan struct{})
+			done := make(chan struct{})
+			limits := make([]protocol.ByteCount, 16)
+			go func() {
+				defer close(done)
+				<-start
+				for i := range limits {
+					limits[i] = c.peerDatagramLimit()
+				}
+			}()
+
+			close(start)
+			require.NoError(t, c.handleTransportParameters(newParams))
+			<-done
+
+			for _, limit := range limits {
+				require.True(t, limit == 512 || limit == 1024, "unexpected fallback datagram limit: %d", limit)
+			}
+		}
+	})
 }
