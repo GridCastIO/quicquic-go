@@ -1012,6 +1012,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	if useTerminalAcceptError {
 		return acceptFailure(uniAcceptErr)
 	}
+	// A socket error can be the same context.Canceled value as HTTP/3
+	// accept cancellation. If even the uncancelable accept returned it,
+	// QUIC recorded that terminal error before the local close could win.
+	if closeDrained && handleErr == http.ErrServerClosed && err == context.Canceled && uniAcceptErr == context.Canceled {
+		return acceptFailure(uniAcceptErr)
+	}
 	return handleErr
 }
 

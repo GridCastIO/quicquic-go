@@ -144,6 +144,7 @@ func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 }
 
 type connPairOpts struct {
+	serverPacketConn      net.PacketConn
 	clientRecorder        qlogwriter.Recorder
 	serverRecorder        qlogwriter.Recorder
 	serverConnContext     func(context.Context, *quic.ClientInfo) (context.Context, error)
@@ -181,7 +182,10 @@ func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) 
 		opt(&o)
 	}
 
-	packetConn := newUDPConnLocalhost(t)
+	packetConn := o.serverPacketConn
+	if packetConn == nil {
+		packetConn = newUDPConnLocalhost(t)
+	}
 	conf := &quic.Config{
 		InitialStreamReceiveWindow:     maxByteCount,
 		InitialConnectionReceiveWindow: maxByteCount,
