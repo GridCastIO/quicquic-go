@@ -85,7 +85,7 @@ func TestSelectPathHoldsWithoutPrimary(t *testing.T) {
 func TestPathDatagramSmallerMTUSurvivor(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
-		f.c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		f.c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		f.c.pathCredit.selectPrimaryPrivate(1)
 		f.setPathMTU(1, 1400)
 		f.queueDatagram(t, 1250)
@@ -286,7 +286,7 @@ func TestPathDatagramSendLimitFollowsEligiblePaths(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		requireLimit := func(limit protocol.ByteCount) {
 			t.Helper()
 			c.emission.selectRoute(monotime.Now())
@@ -318,7 +318,7 @@ func TestPathDatagramSendLimitReservesLongCID(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		long := protocol.ParseConnectionID(bytes.Repeat([]byte{0xc}, protocol.MaxConnIDLen))
 		for _, id := range []protocol.PathID{0, 1} {
 			set := c.connIDManager.pathCIDs[id]

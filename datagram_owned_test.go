@@ -18,6 +18,7 @@ import (
 func newOwnedDatagramTestConn() *Conn {
 	c := &Conn{peerParams: &wire.TransportParameters{MaxDatagramFrameSize: 65535}, version: protocol.Version1, config: &Config{EnableDatagrams: true}}
 	c.datagramQueue = newDatagramQueue(func() {}, utils.DefaultLogger)
+	c.setPeerDatagramLimit(65535)
 	c.maxPayloadSizeEstimate.Store(1192)
 	return c
 }
@@ -159,7 +160,7 @@ func TestSealDatagramAdmissionPreservesReason(t *testing.T) {
 
 func TestSealDatagramAdmissionDisabledSupport(t *testing.T) {
 	send := newOwnedDatagramTestConn()
-	send.peerParams.MaxDatagramFrameSize = 0
+	send.setPeerDatagramLimit(0)
 	send.SealDatagramAdmissionV1(nil)
 	if err := send.SendDatagramOwnedContextV1(t.Context(), []byte("disabled")); err == nil || err.Error() != "datagram support disabled" {
 		t.Fatalf("disabled send: got %v, want datagram support disabled", err)

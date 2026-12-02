@@ -24,15 +24,16 @@ type datagramAdmissionContext struct {
 func TestConnectionSendDatagramContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
-		conn := &Conn{datagramQueue: queue, version: protocol.Version1, peerParams: &wire.TransportParameters{MaxDatagramFrameSize: wire.MaxDatagramSize}}
+		conn := &Conn{datagramQueue: queue, version: protocol.Version1}
+		conn.setPeerDatagramLimit(wire.MaxDatagramSize)
 		conn.maxPayloadSizeEstimate.Store(1200)
 		ctx, cancel := context.WithCancelCause(context.Background())
 		cancel(assert.AnError)
 		require.ErrorIs(t, conn.SendDatagramContext(ctx, make([]byte, 1<<16)), context.Canceled)
-		conn.peerParams.MaxDatagramFrameSize = 0
+		conn.setPeerDatagramLimit(0)
 		require.ErrorIs(t, conn.SendDatagramContext(ctx, nil), context.Canceled)
 		require.EqualError(t, conn.SendDatagramContext(context.Background(), nil), "datagram support disabled")
-		conn.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		conn.setPeerDatagramLimit(wire.MaxDatagramSize)
 		var tooLarge *DatagramTooLargeError
 		require.ErrorAs(t, conn.SendDatagramContext(context.Background(), make([]byte, 1201)), &tooLarge)
 		require.EqualValues(t, 1200, tooLarge.MaxDatagramPayloadSize)

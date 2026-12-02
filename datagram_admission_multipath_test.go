@@ -50,7 +50,7 @@ func TestDatagramAdmissionMultipathPath0MigrationSkipsDiscardOversized(t *testin
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		// Path 0 grows to 1452, path 1 stays 1452 so 1400B is admitted.
 		f.setPathMTU(0, 1452)
 		f.setPathMTU(1, 1452)
@@ -70,7 +70,7 @@ func TestDatagramAdmissionMultipathPath0CIDRetirementRefreshesCache(t *testing.T
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		// Abandon path 1 so path 0 is the sole eligible carrier at MTU 1200.
 		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.PathAbandonFrame{PathID: 1}))
 		f.pass(t)
@@ -124,7 +124,7 @@ func TestDatagramAdmissionMultipathSuspectPath0CIDDoesNotCapSurvivor(t *testing.
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		c.emission.selectRoute(monotime.Now())
 		require.NoError(t, c.SendDatagram(make([]byte, 1163)))
 		c.datagramQueue.Pop()
@@ -155,7 +155,7 @@ func TestDatagramAdmissionMultipathSuspectPath0FailoverReleasesSurvivorLimit(t *
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 
 		// Retire healthy path 0's active CID with a 20-byte replacement so path 0 caps admission at 1156.
 		longCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xe1}, protocol.MaxConnIDLen))
@@ -191,7 +191,7 @@ func TestDatagramAdmissionMultipathSuspectPath0RecoveryRefreshesLimit(t *testing
 		nativeOrdinaryTest(t, func(t *testing.T) {
 			f := newReliableFixture(t, protocol.PerspectiveServer)
 			c := f.c
-			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+			c.setPeerDatagramLimit(wire.MaxDatagramSize)
 			// Abandon path 1 so path 0 is the sole path at MTU 1200.
 			require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.PathAbandonFrame{PathID: 1}))
 			f.pass(t)
@@ -235,7 +235,7 @@ func TestDatagramAdmissionMultipathSuspectPath0RecoveryRefreshesLimit(t *testing
 		nativeOrdinaryTest(t, func(t *testing.T) {
 			f := newReliableFixture(t, protocol.PerspectiveServer)
 			c := f.c
-			c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+			c.setPeerDatagramLimit(wire.MaxDatagramSize)
 			c.emission.selectRoute(monotime.Now())
 			require.EqualValues(t, 1163, c.maxPayloadSizeEstimate.Load())
 
@@ -269,7 +269,7 @@ func TestDatagramAdmissionMultipathPath0OwnershipRegainAfterAbortedFence(t *test
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		f.setPathMTU(0, 1400)
 		f.setPathMTU(1, 1200)
 		c.emission.selectRoute(monotime.Now())
@@ -335,7 +335,7 @@ func TestDatagramAdmissionMultipathHealthyPath0CommitTuple4BTo20B(t *testing.T) 
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
 		c := f.c
-		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		f.setPathMTU(0, protocol.MinInitialPacketSize)
 
 		// Establish a known 4-byte active CID and an unused 20-byte replacement CID on healthy path 0.

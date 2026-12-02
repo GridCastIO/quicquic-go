@@ -202,11 +202,6 @@ type Conn struct {
 	// pathZeroDestConnIDLen caches path zero's active destination CID length
 	// on the connection run loop so ACK-path MTU updates avoid manager lookups.
 	pathZeroDestConnIDLen int
-	// peerDatagramFrameLimit publishes the peer's max_datagram_frame_size for
-	// lock-free reads by sendDatagram and ConnectionState. Zero means unpublished
-	// (direct-struct unit tests fall back to peerParams), negative means disabled
-	// (<= 0), and positive values are the exact peer limit.
-	peerDatagramFrameLimit atomic.Int64
 	// pathPayloadLimit is the smallest DATAGRAM payload limit over the eligible paths,
 	// and stays zero without path admission. Emission stores it.
 	pathPayloadLimit atomic.Uint32
@@ -947,11 +942,11 @@ func (c *Conn) ConnectionState() ConnectionState {
 
 	c.connStateMutex.Lock()
 	state := c.connState
+	// Sample the lock-free effective peer DATAGRAM limit while holding
+	// connStateMutex (which remains a leaf lock) so a concurrent parameter
+	// replacement cannot install a new limit before we read it alongside peerParams.
+	state.SupportsDatagrams.Remote = c.peerDatagramLimit() > 0
 	if c.peerParams != nil {
-		// Sample both remote capability fields while holding connStateMutex
-		// (peerDatagramLimitFrom is lock-free) so a concurrent replacement
-		// cannot publish a new datagram limit before we read it for old peerParams.
-		state.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(c.peerParams) > 0
 		state.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
 	}
 	c.connStateMutex.Unlock()
@@ -2931,7 +2926,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	c.peerParams = params
 	c.connStateMutex.Unlock()
 	c.zeroRTTParamsActive = true
-	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
+	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
 	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
 	if c.pathSurface == nil {
@@ -2975,7 +2970,7 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		// Apply decreases immediately (e.g. on 0-RTT rejection) to prune queued frames
 		// and enforce the tighter limit; defer increases while 0-RTT parameters are active
 		// until applyTransportParameters runs once 1-RTT keys are ready (RFC 9000 §7.4.1).
-		c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
+		c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
 	}
 	return nil
 }
@@ -3046,7 +3041,7 @@ func (c *Conn) applyTransportParameters() {
 	c.mtuDiscoverer = c.newPathMTUFinder(c.effectiveInitialPacketSize, c.effectivePacketCeiling())
 	c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
 	c.zeroRTTParamsActive = false
-	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
+	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
 }
 
 // newPathMTUFinder attaches the connection's settled signal to every finder, so a
@@ -3688,48 +3683,17 @@ func (c *Conn) publishCurrentPathZeroDatagramLimit(mtu protocol.ByteCount) {
 	c.publishPathZeroDatagramLimit(mtu, c.pathZeroDestConnIDLen)
 }
 
-func normalizePeerDatagramLimit(limit protocol.ByteCount) protocol.ByteCount {
-	if limit <= 0 {
-		return 0
+func (c *Conn) setPeerDatagramLimit(limit protocol.ByteCount) {
+	if q := c.datagramQueue; q != nil {
+		q.setPeerFrameLimit(limit, c.version)
 	}
-	return limit
-}
-
-func (c *Conn) publishPeerDatagramLimit(limit protocol.ByteCount) {
-	encoded := int64(-1)
-	if limit > 0 {
-		encoded = int64(limit)
-	}
-	if c.datagramQueue != nil {
-		c.datagramQueue.setPeerFrameLimit(limit, c.version, func() {
-			c.peerDatagramFrameLimit.Store(encoded)
-		})
-		return
-	}
-	c.peerDatagramFrameLimit.Store(encoded)
-}
-
-func (c *Conn) peerDatagramLimitFrom(params *wire.TransportParameters) protocol.ByteCount {
-	if v := c.peerDatagramFrameLimit.Load(); v != 0 {
-		if v < 0 {
-			return 0
-		}
-		return protocol.ByteCount(v)
-	}
-	if params == nil {
-		return 0
-	}
-	return params.MaxDatagramFrameSize
 }
 
 func (c *Conn) peerDatagramLimit() protocol.ByteCount {
-	if v := c.peerDatagramFrameLimit.Load(); v != 0 {
-		if v < 0 {
-			return 0
-		}
-		return protocol.ByteCount(v)
+	if q := c.datagramQueue; q != nil {
+		return q.effectivePeerFrameLimit()
 	}
-	return c.peerDatagramLimitFrom(c.peerTransportParameters())
+	return 0
 }
 
 func (c *Conn) pruneSinglePathDatagrams(size protocol.ByteCount) {

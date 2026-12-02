@@ -945,48 +945,39 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 		})
 	})
 
-	t.Run("upgrade_publishes_atomic_limit_under_sendMx", func(t *testing.T) {
+	t.Run("upgrade_publishes_limit_coherently_for_admission", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
-		c.publishPeerDatagramLimit(0)
-		require.EqualError(t, c.SendDatagram(make([]byte, 100)), "datagram support disabled")
-
-		// Synchronize inside setPeerFrameLimit's publish callback (still under sendMx) to prove
-		// the enforced queue limit is already installed before the atomic snapshot becomes visible,
-		// and that a sender observing the new snapshot enters addContext cleanly once unlocked.
-		type sendResult struct {
-			observed protocol.ByteCount
-			err      error
+		setLimit := func(limit protocol.ByteCount) {
+			t.Helper()
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            limit,
+				ActiveConnectionIDLimit:         2,
+			}))
 		}
-		var resultCh chan sendResult
-		c.datagramQueue.setPeerFrameLimit(200, c.version, func() {
-			if c.datagramQueue.sendMx.TryLock() {
-				c.datagramQueue.sendMx.Unlock()
-				t.Fatal("publish callback ran without sendMx held")
-			}
-			require.True(t, c.datagramQueue.peerLimitSet)
-			require.EqualValues(t, 200, c.datagramQueue.peerFrameLimit)
-			require.Less(t, c.peerDatagramFrameLimit.Load(), int64(0), "old snapshot still visible until publish callback stores")
-			c.peerDatagramFrameLimit.Store(200)
-			resultCh = make(chan sendResult, 1)
-			go func() {
-				obs := c.peerDatagramLimit()
-				resultCh <- sendResult{observed: obs, err: c.SendDatagram(make([]byte, 100))}
-			}()
-		})
-		res := <-resultCh
-		require.EqualValues(t, 200, res.observed)
-		require.NoError(t, res.err)
+
+		setLimit(0)
+		require.Zero(t, c.peerDatagramLimit())
+		require.False(t, c.ConnectionState().SupportsDatagrams.Remote)
+		require.EqualError(t, c.SendDatagram(make([]byte, 100)), errDatagramSupportDisabled.Error())
+
+		setLimit(200)
+		require.EqualValues(t, 200, c.peerDatagramLimit())
+		require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+		require.NoError(t, c.SendDatagram(make([]byte, 100)))
 		require.NotNil(t, c.datagramQueue.Peek())
 		c.datagramQueue.Pop()
 
-		// Also exercise Conn.publishPeerDatagramLimit across repeated 0 -> 200 upgrades:
-		// any sender that observes peerDatagramLimit() == 200 must never see the stale disabled limit.
+		// Exercise repeated concurrent 0 -> 200 upgrades: any sender that observes
+		// peerDatagramLimit() == 200 must immediately admit without seeing a stale disabled limit.
 		for range 50 {
-			c.publishPeerDatagramLimit(0)
+			setLimit(0)
 			done := make(chan struct{})
 			go func() {
-				c.publishPeerDatagramLimit(200)
+				setLimit(200)
 				close(done)
 			}()
 			for c.peerDatagramLimit() != 200 {
@@ -996,6 +987,7 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 				default:
 				}
 			}
+			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
 			require.NoError(t, c.SendDatagram(make([]byte, 100)))
 			<-done
 			c.datagramQueue.Pop()

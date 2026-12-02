@@ -4197,8 +4197,8 @@ func TestConnectionZeroRTTAddPathConcurrentTransportParameters(t *testing.T) {
 	}
 }
 
-func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
-	t.Run("direct_struct_no_deadlock", func(t *testing.T) {
+func TestConnectionStateQueueBackedPeerDatagramLimit(t *testing.T) {
+	t.Run("before_installation_no_raw_fallback_and_lock_free_readback", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		cs := mocks.NewMockCryptoSetup(ctrl)
 		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
@@ -4209,23 +4209,43 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 			conn:                sendConn,
 			config:              &Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true},
 			cryptoStreamHandler: cs,
+			version:             protocol.Version1,
 			peerParams: &wire.TransportParameters{
 				MaxDatagramFrameSize: wire.MaxDatagramSize,
 				EnableResetStreamAt:  true,
 			},
 		}
 		c.emission.conn = &c.conn
-		require.Zero(t, c.peerDatagramFrameLimit.Load())
 
+		// Without a queue, raw peerParams.MaxDatagramFrameSize does not enable sends or remote capability.
+		require.Zero(t, c.peerDatagramLimit())
+		require.EqualError(t, c.SendDatagram([]byte{}), errDatagramSupportDisabled.Error())
 		state := c.ConnectionState()
-		require.True(t, state.SupportsDatagrams.Remote)
+		require.False(t, state.SupportsDatagrams.Remote)
 		require.True(t, state.SupportsStreamResetPartialDelivery.Remote)
 		require.True(t, state.SupportsDatagrams.Local)
 		require.True(t, state.SupportsStreamResetPartialDelivery.Local)
 		require.True(t, state.GSO)
+
+		// With an uninstalled queue, public preflight and ConnectionState still report disabled
+		// while direct low-level queue admission retains its uninstalled fixture behavior.
+		c.datagramQueue = newDatagramQueue(func() {}, utils.DefaultLogger)
+		require.Zero(t, c.peerDatagramLimit())
+		require.False(t, c.ConnectionState().SupportsDatagrams.Remote)
+		require.EqualError(t, c.SendDatagram([]byte{}), errDatagramSupportDisabled.Error())
+		require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte("fixture")}))
+		c.datagramQueue.Pop()
+
+		// Once installed on the queue, ConnectionState reads the effective limit without taking sendMx.
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
+		c.datagramQueue.sendMx.Lock()
+		state = c.ConnectionState()
+		c.datagramQueue.sendMx.Unlock()
+		require.True(t, state.SupportsDatagrams.Remote)
+		require.EqualValues(t, wire.MaxDatagramSize, c.peerDatagramLimit())
 	})
 
-	t.Run("unpublished_fallback_concurrent_param_replacement", func(t *testing.T) {
+	t.Run("concurrent_param_replacement_retains_effective_limit_while_deferred", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		cs := mocks.NewMockCryptoSetup(ctrl)
 		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{Used0RTT: true}).AnyTimes()
@@ -4248,8 +4268,6 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 
 		for range 20 {
 			c.restoreTransportParameters(oldParams)
-			// Simulate unpublished peerDatagramFrameLimit fallback while 0-RTT is active.
-			c.peerDatagramFrameLimit.Store(0)
 
 			start := make(chan struct{})
 			done := make(chan struct{})
@@ -4269,11 +4287,15 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 			<-done
 
 			for _, limit := range limits {
-				require.True(t, limit == 512 || limit == 1024, "unexpected fallback datagram limit: %d", limit)
+				require.EqualValues(t, 512, limit, "deferred 0-RTT increase must not expose 1-RTT limit before applyTransportParameters")
 			}
 			for _, supported := range remoteDatagrams {
-				require.True(t, supported, "SupportsDatagrams.Remote must remain true across fallback replacement")
+				require.True(t, supported, "SupportsDatagrams.Remote must remain true across deferred replacement")
 			}
+
+			c.applyTransportParameters()
+			require.EqualValues(t, 1024, c.peerDatagramLimit())
+			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
 		}
 	})
 }
