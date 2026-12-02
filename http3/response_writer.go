@@ -96,7 +96,7 @@ func (w *responseWriter) WriteHeader(status int) {
 
 	// immediately write 1xx headers
 	if status < 200 {
-		_, _ = w.writeHeader(status)
+		_ = w.writeHeader(status)
 		return
 	}
 
@@ -177,10 +177,7 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	defer work.done()
 	if !w.headerWritten {
 		w.sniffContentType(w.smallResponseBuf)
-		written, err := w.writeHeader(w.status)
-		if written {
-			w.headerWritten = true
-		}
+		err := w.writeHeader(w.status)
 		if w.str.writeAborted {
 			w.smallResponseBuf = nil
 		}
@@ -199,14 +196,14 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	return n, err
 }
 
-func (w *responseWriter) writeHeader(status int) (bool, error) {
+func (w *responseWriter) writeHeader(status int) error {
 	work := w.str.conn.startQlogWork(w.str.qlogger, w.str.qlogParent)
 	defer work.done()
 	var headerFields []qlog.HeaderField // only used for qlog
 	var headers bytes.Buffer
 	enc := qpack.NewEncoder(&headers)
 	if err := enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
-		return false, err
+		return err
 	}
 	if work.recorder != nil {
 		headerFields = append(headerFields, qlog.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
@@ -228,7 +225,7 @@ func (w *responseWriter) writeHeader(status int) (bool, error) {
 			name := strings.ToLower(k)
 			value := v[index]
 			if err := enc.WriteField(qpack.HeaderField{Name: name, Value: value}); err != nil {
-				return false, err
+				return err
 			}
 			if work.recorder != nil {
 				headerFields = append(headerFields, qlog.HeaderField{Name: name, Value: value})
@@ -247,12 +244,13 @@ func (w *responseWriter) writeHeader(status int) (bool, error) {
 	n, err := w.str.writeUnframed(buf)
 	if n == len(buf) {
 		if status >= 200 {
+			w.headerWritten = true
 			w.trailers = declared
 		}
-		return true, err
+		return err
 	}
 	w.str.abortTimedOutFrame(err, n > 0)
-	return false, err
+	return err
 }
 
 type responseFinishDisposition uint8
