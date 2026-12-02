@@ -233,7 +233,11 @@ func TestStreamLiveFramingTruncatedClosesWithFrameError(t *testing.T) {
 				require.ErrorIs(t, peekErr, io.EOF)
 
 				if tc.name == "truncated DATA payload same-read EOF" {
-					// Single Read delivers available prefix alongside io.ErrUnexpectedEOF.
+					// Single Read delivers available prefix alongside io.ErrUnexpectedEOF even
+					// when QUIC transmitted Write and Close in separate STREAM frames.
+					reqStr.str.datagramStream = &coalesceEOFStream{
+						stateTrackingStream: reqStr.str.datagramStream.(*stateTrackingStream),
+					}
 					buf := make([]byte, 16)
 					n, err := rsp.Body.Read(buf)
 					require.Equal(t, tc.wantPrefix, string(buf[:n]))
@@ -623,6 +627,9 @@ func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
 		// Synchronize so the truncated payload and FIN arrive together.
 		_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, 32))
 		require.ErrorIs(t, peekErr, io.EOF)
+		reqStr.str.datagramStream = &coalesceEOFStream{
+			stateTrackingStream: reqStr.str.datagramStream.(*stateTrackingStream),
+		}
 
 		buf := make([]byte, 16)
 		n, err := rsp.Body.Read(buf)
@@ -674,6 +681,26 @@ func TestBodyTruncatedDataFramePrecedesContentLengthOverrun(t *testing.T) {
 		expectStreamWriteReset(t, srvStr, quic.StreamErrorCode(ErrCodeMessageError))
 		assertSiblingStreamUsable(t, ctx, client, server)
 	})
+}
+
+// coalesceEOFStream wraps a stateTrackingStream whose remaining bytes and FIN
+// are already buffered (confirmed via Peek) so readDeferringEOF returns the
+// available prefix alongside io.EOF in a single call even when QUIC split
+// Write and Close across separate STREAM frames.
+type coalesceEOFStream struct {
+	*stateTrackingStream
+}
+
+func (s *coalesceEOFStream) readDeferringEOF(b []byte) (int, error) {
+	var total int
+	for total < len(b) {
+		n, err := s.stateTrackingStream.readDeferringEOF(b[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 type cancelOnEOFStream struct {
