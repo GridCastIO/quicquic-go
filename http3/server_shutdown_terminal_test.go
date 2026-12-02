@@ -71,12 +71,17 @@ func TestServerOptInShutdownTerminalAcceptResult(t *testing.T) {
 			client, server := newConnPair(t, opts...)
 
 			// QUIC emits the close event after closing the stream maps and
-			// before canceling Conn.Context. Release it once HTTP/3 has chosen a
-			// branch, either at local close initiation or on return from handleConn.
+			// before canceling Conn.Context. Sample before releasing the recorder
+			// so deferred cleanup can't mask a missing wait. The stop at local
+			// close initiation can see a live context. The final stop runs on exit.
+			var canceledAtLastStop atomic.Bool
 			s := &Server{
 				CloseDrainedConnectionsOnShutdown: true,
 				IdleTimeout:                       time.Hour,
-				Logger:                            slog.New(&idleTimerLogHandler{onStop: resumeQUIC}),
+				Logger: slog.New(&idleTimerLogHandler{onStop: func() {
+					canceledAtLastStop.Store(server.Context().Err() == context.Canceled)
+					resumeQUIC()
+				}}),
 			}
 			postGoAway := make(chan struct{})
 			acceptResult := make(chan error, 1)
@@ -137,7 +142,7 @@ func TestServerOptInShutdownTerminalAcceptResult(t *testing.T) {
 			require.NoError(t, server.Context().Err())
 			resumeHTTP()
 			serveErr := waitServerResult(t, served)
-			require.ErrorIs(t, server.Context().Err(), context.Canceled, "escalation must wait for QUIC teardown")
+			require.True(t, canceledAtLastStop.Load(), "final idle-timer stop must observe QUIC teardown")
 			require.ErrorIs(t, waitServerResult(t, shutdown), context.Canceled)
 			switch {
 			case tc.transportErr != nil:
