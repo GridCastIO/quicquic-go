@@ -2919,7 +2919,9 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 		})
 	}
 
+	c.connStateMutex.Lock()
 	c.peerParams = params
+	c.connStateMutex.Unlock()
 	c.zeroRTTParamsActive = true
 	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
@@ -2950,7 +2952,9 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 	}
 
 	prevDatagramLimit := c.peerDatagramLimit()
+	c.connStateMutex.Lock()
 	c.peerParams = params
+	c.connStateMutex.Unlock()
 	c.pathMTUEffectiveCeiling.Store(uint32(c.effectivePacketCeiling()))
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.

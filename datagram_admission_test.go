@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -825,6 +826,10 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 		}
 		var resultCh chan sendResult
 		c.datagramQueue.setPeerFrameLimit(200, c.version, func() {
+			if c.datagramQueue.sendMx.TryLock() {
+				c.datagramQueue.sendMx.Unlock()
+				t.Fatal("publish callback ran without sendMx held")
+			}
 			require.True(t, c.datagramQueue.peerLimitSet)
 			require.EqualValues(t, 200, c.datagramQueue.peerFrameLimit)
 			require.Less(t, c.peerDatagramFrameLimit.Load(), int64(0), "old snapshot still visible until publish callback stores")
@@ -1545,22 +1550,29 @@ func TestDatagramAdmission0RTTPeerLimitIncreaseDeferral(t *testing.T) {
 				require.Equal(t, tc.wantSavedVisible > 0, c.ConnectionState().SupportsDatagrams.Remote)
 
 				// Payloads exceeding the remembered 0-RTT limit must be rejected across all
-				// send entry points and must never be queued or packed into a 0-RTT packet.
-				for _, op := range ops {
-					oversized := bytes.Repeat([]byte{'x'}, 500)
-					err := op.call(c, context.Background(), oversized)
+				// send entry points and by datagramQueue directly, and must never be queued
+				// or packed into a 0-RTT packet.
+				assertRejected := func(label string, err error) {
 					switch tc.wantSavedVisible {
 					case 0:
-						require.EqualError(t, err, errDatagramSupportDisabled.Error(), op.name)
+						require.EqualError(t, err, errDatagramSupportDisabled.Error(), label)
 					case 1:
-						require.EqualError(t, err, errDatagramPeerFrameLimitSmall.Error(), op.name)
+						require.EqualError(t, err, errDatagramPeerFrameLimitSmall.Error(), label)
 					default:
 						var tooLarge *DatagramTooLargeError
-						require.ErrorAs(t, err, &tooLarge, op.name)
-						require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize, op.name)
+						require.ErrorAs(t, err, &tooLarge, label)
+						require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize, label)
 					}
+				}
+				for _, op := range ops {
+					oversized := bytes.Repeat([]byte{'x'}, 500)
+					assertRejected(op.name, op.call(c, context.Background(), oversized))
 					require.Equal(t, bytes.Repeat([]byte{'x'}, 500), oversized, "%s must not mutate rejected payload", op.name)
 				}
+				assertRejected("datagramQueue.Add", c.datagramQueue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 500),
+				}))
 				require.Nil(t, c.datagramQueue.Peek())
 
 				now := monotime.Now()
@@ -1615,7 +1627,59 @@ func TestDatagramAdmission0RTTPeerLimitIncreaseDeferral(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent_senders_observe_atomic_upgrade_at_applyTransportParameters", func(t *testing.T) {
+	t.Run("concurrent_ConnectionState_across_0rtt_param_replacement", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		c.cryptoStreamHandler = cs
+
+		for range 50 {
+			c.restoreTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            0,
+				ActiveConnectionIDLimit:         2,
+			})
+
+			started := make(chan struct{})
+			stopPreApply := make(chan struct{})
+			readerDone := make(chan struct{})
+			var observedRemoteDuringDefer atomic.Bool
+			go func() {
+				defer close(readerDone)
+				close(started)
+				for {
+					if c.ConnectionState().SupportsDatagrams.Remote {
+						observedRemoteDuringDefer.Store(true)
+					}
+					select {
+					case <-stopPreApply:
+						return
+					default:
+					}
+				}
+			}()
+
+			<-started
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            wire.MaxDatagramSize,
+				ActiveConnectionIDLimit:         2,
+			}))
+			close(stopPreApply)
+			<-readerDone
+
+			require.False(t, observedRemoteDuringDefer.Load(), "SupportsDatagrams.Remote must stay false while 0-RTT increase is deferred")
+			c.applyTransportParameters()
+			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+		}
+	})
+
+	t.Run("concurrent_senders_observe_visibility_and_admission_at_applyTransportParameters", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
 
