@@ -272,6 +272,9 @@ type Conn struct {
 	pacingDeadline monotime.Time
 
 	peerParams *wire.TransportParameters
+	// zeroRTTParamsActive is true on the client from restoreTransportParameters
+	// until applyTransportParameters runs at handshake completion (Conn.run only).
+	zeroRTTParamsActive bool
 
 	timer *time.Timer
 	// pacingKick, when not nil, makes the runtime service timer at BBR's pacing
@@ -2917,6 +2920,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	}
 
 	c.peerParams = params
+	c.zeroRTTParamsActive = true
 	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
 	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
@@ -2945,8 +2949,8 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		}
 	}
 
+	prevDatagramLimit := c.peerDatagramLimit()
 	c.peerParams = params
-	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	c.pathMTUEffectiveCeiling.Store(uint32(c.effectivePacketCeiling()))
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
@@ -2955,6 +2959,11 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 		// On the server side, the early connection is ready as soon as we processed
 		// the client's transport parameters.
 		close(c.earlyConnReadyChan)
+	} else if !c.zeroRTTParamsActive || normalizePeerDatagramLimit(params.MaxDatagramFrameSize) < prevDatagramLimit {
+		// Apply decreases immediately (e.g. on 0-RTT rejection) to prune queued frames
+		// and enforce the tighter limit; defer increases while 0-RTT parameters are active
+		// until applyTransportParameters runs once 1-RTT keys are ready (RFC 9000 §7.4.1).
+		c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 	}
 	return nil
 }
@@ -3024,6 +3033,8 @@ func (c *Conn) applyTransportParameters() {
 	}
 	c.mtuDiscoverer = c.newPathMTUFinder(c.effectiveInitialPacketSize, c.effectivePacketCeiling())
 	c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
+	c.zeroRTTParamsActive = false
+	c.publishPeerDatagramLimit(params.MaxDatagramFrameSize)
 }
 
 // newPathMTUFinder attaches the connection's settled signal to every finder, so a
@@ -3655,6 +3666,13 @@ func (c *Conn) publishCurrentPathZeroDatagramLimit(mtu protocol.ByteCount) {
 	}
 	c.pathZeroDestConnIDLen = cid.Len()
 	c.publishPathZeroDatagramLimit(mtu, c.pathZeroDestConnIDLen)
+}
+
+func normalizePeerDatagramLimit(limit protocol.ByteCount) protocol.ByteCount {
+	if limit <= 0 {
+		return 0
+	}
+	return limit
 }
 
 func (c *Conn) publishPeerDatagramLimit(limit protocol.ByteCount) {

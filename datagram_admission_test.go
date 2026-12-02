@@ -537,6 +537,43 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 		}
 	})
 
+	t.Run("0rtt_downgrade_from_limit_one_disables_immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			newLimit protocol.ByteCount
+		}{
+			{"to_zero", 0},
+			{"to_omitted_invalid", protocol.InvalidByteCount},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+				c.restoreTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            1,
+					ActiveConnectionIDLimit:         2,
+				})
+				require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+				require.EqualError(t, c.SendDatagram([]byte{}), errDatagramPeerFrameLimitSmall.Error())
+
+				require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            tc.newLimit,
+					ActiveConnectionIDLimit:         2,
+				}))
+				require.Zero(t, c.peerDatagramLimit())
+				require.False(t, c.ConnectionState().SupportsDatagrams.Remote)
+				require.EqualError(t, c.SendDatagram([]byte{}), errDatagramSupportDisabled.Error())
+				require.EqualError(t, c.SendDatagramContext(context.Background(), []byte{1}), errDatagramSupportDisabled.Error())
+				require.EqualError(t, c.SendDatagramOwnedContextV1(context.Background(), []byte{1}), errDatagramSupportDisabled.Error())
+			})
+		}
+	})
+
 	t.Run("concurrent_early_send_race_across_param_replacement", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
@@ -1427,5 +1464,196 @@ func TestDatagramAdmission0RTTHoldAndKeyTransitionSendLoop(t *testing.T) {
 		require.True(t, res.supplyExhausted)
 		require.Empty(t, q.queue)
 		require.Nil(t, c.datagramQueue.Peek(), "standalone full-MTU 1-RTT still discards non-fitting frame")
+	})
+}
+
+func TestDatagramAdmission0RTTPeerLimitIncreaseDeferral(t *testing.T) {
+	type sendOp struct {
+		name string
+		call func(c *Conn, ctx context.Context, p []byte) error
+	}
+	ops := []sendOp{
+		{"SendDatagram", func(c *Conn, _ context.Context, p []byte) error { return c.SendDatagram(p) }},
+		{"SendDatagramContext", func(c *Conn, ctx context.Context, p []byte) error { return c.SendDatagramContext(ctx, p) }},
+		{"SendDatagramOwnedContextV1", func(c *Conn, ctx context.Context, p []byte) error { return c.SendDatagramOwnedContextV1(ctx, p) }},
+	}
+
+	t.Run("accepted_0rtt_increase_deferred_until_applyTransportParameters", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			savedLimit       protocol.ByteCount
+			wantSavedVisible protocol.ByteCount
+			newLimit         protocol.ByteCount
+		}{
+			{"disabled_zero_to_limit_one", 0, 0, 1},
+			{"omitted_invalid_to_limit_one", protocol.InvalidByteCount, 0, 1},
+			{"disabled_zero_to_max", 0, 0, wire.MaxDatagramSize},
+			{"omitted_invalid_to_max", protocol.InvalidByteCount, 0, wire.MaxDatagramSize},
+			{"limit_one_to_max", 1, 1, wire.MaxDatagramSize},
+			{"smaller_200_to_max", 200, 200, wire.MaxDatagramSize},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 8)
+				sealer := newAEAD16ShortSealer(ctrl)
+
+				// Simulate EncryptedExtensions arriving before ServerFinished:
+				// 0-RTT write keys are still active, 1-RTT write keys are unavailable,
+				// and cryptoSetup has not yet set Used0RTT to true.
+				var have1RTT bool
+				cs := mocks.NewMockCryptoSetup(ctrl)
+				cs.EXPECT().ConnectionState().DoAndReturn(func() handshake.ConnectionState {
+					return handshake.ConnectionState{Used0RTT: have1RTT}
+				}).AnyTimes()
+				c.cryptoStreamHandler = cs
+
+				tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+				tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+				tp.sealingManager.EXPECT().Get1RTTSealer().DoAndReturn(func() (handshake.ShortHeaderSealer, error) {
+					if !have1RTT {
+						return nil, handshake.ErrKeysNotYetAvailable
+					}
+					return sealer, nil
+				}).AnyTimes()
+				tp.sealingManager.EXPECT().Get0RTTSealer().DoAndReturn(func() (handshake.LongHeaderSealer, error) {
+					if have1RTT {
+						return nil, handshake.ErrKeysDropped
+					}
+					return aead16LongSealer{}, nil
+				}).AnyTimes()
+
+				c.restoreTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            tc.savedLimit,
+					ActiveConnectionIDLimit:         2,
+				})
+
+				// Server sends increased max_datagram_frame_size in EncryptedExtensions
+				// before ServerFinished (applyTransportParameters has not run yet).
+				require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+					InitialSourceConnectionID:       c.handshakeDestConnID,
+					OriginalDestinationConnectionID: c.origDestConnID,
+					MaxUDPPayloadSize:               1452,
+					MaxDatagramFrameSize:            tc.newLimit,
+					ActiveConnectionIDLimit:         2,
+				}))
+
+				require.False(t, c.ConnectionState().Used0RTT, "Used0RTT is still false before ServerFinished installs 1-RTT keys")
+				require.Equal(t, tc.wantSavedVisible, c.peerDatagramLimit())
+				require.Equal(t, tc.wantSavedVisible > 0, c.ConnectionState().SupportsDatagrams.Remote)
+
+				// Payloads exceeding the remembered 0-RTT limit must be rejected across all
+				// send entry points and must never be queued or packed into a 0-RTT packet.
+				for _, op := range ops {
+					oversized := bytes.Repeat([]byte{'x'}, 500)
+					err := op.call(c, context.Background(), oversized)
+					switch tc.wantSavedVisible {
+					case 0:
+						require.EqualError(t, err, errDatagramSupportDisabled.Error(), op.name)
+					case 1:
+						require.EqualError(t, err, errDatagramPeerFrameLimitSmall.Error(), op.name)
+					default:
+						var tooLarge *DatagramTooLargeError
+						require.ErrorAs(t, err, &tooLarge, op.name)
+						require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize, op.name)
+					}
+					require.Equal(t, bytes.Repeat([]byte{'x'}, 500), oversized, "%s must not mutate rejected payload", op.name)
+				}
+				require.Nil(t, c.datagramQueue.Peek())
+
+				now := monotime.Now()
+				res0 := c.triggerSending(now)
+				require.NoError(t, res0.err)
+				require.False(t, res0.progress)
+				require.Empty(t, q.queue, "no 0-RTT DATAGRAM packet may be emitted for rejected payloads")
+
+				// When the remembered 0-RTT limit allowed small frames (200), a fitting 100B
+				// payload is still admitted and packed in 0-RTT while the increase is deferred.
+				if tc.wantSavedVisible == 200 {
+					require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'s'}, 100)))
+					resFit := c.triggerSending(now)
+					require.NoError(t, resFit.err)
+					require.True(t, resFit.progress)
+					require.Len(t, q.queue, 1)
+					pkt := <-q.queue
+					require.True(t, wire.IsLongHeaderPacket(pkt.buf.Data[0]), "fitting payload must be packed in a 0-RTT long header packet")
+					pkt.buf.Release()
+					require.Nil(t, c.datagramQueue.Peek())
+				}
+
+				// Handshake completes: 1-RTT keys become available and applyTransportParameters runs.
+				have1RTT = true
+				c.applyTransportParameters()
+
+				require.Equal(t, tc.newLimit, c.peerDatagramLimit())
+				require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
+
+				if tc.newLimit == 1 {
+					for _, op := range ops {
+						err := op.call(c, context.Background(), []byte{})
+						require.EqualError(t, err, errDatagramPeerFrameLimitSmall.Error(), op.name)
+					}
+					return
+				}
+
+				// With 1-RTT keys and applied transport parameters, all send entry points
+				// admit 500B payloads and they pack into standalone 1-RTT packets.
+				for _, op := range ops {
+					require.NoError(t, op.call(c, context.Background(), bytes.Repeat([]byte{'1'}, 500)), op.name)
+					res1 := c.triggerSending(now)
+					require.NoError(t, res1.err, op.name)
+					require.True(t, res1.progress, op.name)
+					require.Len(t, q.queue, 1, op.name)
+					pkt := <-q.queue
+					require.False(t, wire.IsLongHeaderPacket(pkt.buf.Data[0]), "%s payload must be packed in a 1-RTT short header packet", op.name)
+					pkt.buf.Release()
+					require.Nil(t, c.datagramQueue.Peek(), op.name)
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent_senders_observe_atomic_upgrade_at_applyTransportParameters", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+
+		for range 50 {
+			c.restoreTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            0,
+				ActiveConnectionIDLimit:         2,
+			})
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            600,
+				ActiveConnectionIDLimit:         2,
+			}))
+			// Increase remains deferred before applyTransportParameters.
+			require.Zero(t, c.peerDatagramLimit())
+			require.EqualError(t, c.SendDatagram(make([]byte, 500)), errDatagramSupportDisabled.Error())
+
+			done := make(chan struct{})
+			go func() {
+				c.applyTransportParameters()
+				close(done)
+			}()
+			for c.peerDatagramLimit() != 600 {
+				select {
+				case <-done:
+					require.EqualValues(t, 600, c.peerDatagramLimit(), "applyTransportParameters finished without publishing upgraded limit")
+				default:
+				}
+			}
+			// Once the atomic snapshot exposes 600, datagramQueue must already enforce 600.
+			require.NoError(t, c.SendDatagram(make([]byte, 500)))
+			<-done
+			c.datagramQueue.Pop()
+		}
 	})
 }
