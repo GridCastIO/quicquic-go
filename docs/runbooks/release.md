@@ -20,7 +20,7 @@ The `v0.62.1-fast.N` series ended at fast.10. Inherited tags, including upstream
 
 ## JR1 minor-release handoff
 
-[JR1 (#1476)](https://github.com/GridCastIO/quicquic-go/issues/1476), merged in [PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477), deliberately changes the documented jumbo fallback behavior published in v0.63.0. It belongs in a minor release, not a v0.63.x patch. The [Unreleased changelog](../../CHANGELOG.md#unreleased--next-minor-release) and [consumer migration guidance](../usage.md#migrate-jumbo-recovery-for-jr1) are prepared; choose the version, release type, date and exact candidate through the normal flow below.
+[JR1 (#1476)](https://github.com/GridCastIO/quicquic-go/issues/1476), merged in [PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477), deliberately changes the documented jumbo fallback behavior published in v0.63.0. It belongs in a minor release, not a v0.63.x patch. The [v0.64.0 unreleased changelog](../../CHANGELOG.md#v0640--unreleased) and [consumer migration guidance](../usage.md#migrate-jumbo-recovery-for-jr1) are prepared; choose the version, release type, date and exact candidate through the normal flow below.
 
 Carry the following into the selected release's notes:
 
