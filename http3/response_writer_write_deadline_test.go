@@ -927,33 +927,35 @@ func TestResponseWriterFinishResponseDeadlineDisposition(t *testing.T) {
 	})
 }
 
+func assertRawServerConnFollowUpOK(t *testing.T, ctx context.Context, client, server *quic.Conn, hconn *RawServerConn) {
+	t.Helper()
+	followStr, err := client.OpenStream()
+	require.NoError(t, err)
+	require.NoError(t, followStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+	_, err = followStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/ok", nil)))
+	require.NoError(t, err)
+	require.NoError(t, followStr.Close())
+
+	incoming, err := server.AcceptStream(ctx)
+	require.NoError(t, err)
+	hconn.HandleRequestStream(incoming)
+
+	hdrs := decodeHeader(t, followStr)
+	require.Equal(t, []string{"200"}, hdrs[":status"])
+	fp := frameParser{r: followStr}
+	frame, err := fp.ParseNext(nil)
+	require.NoError(t, err)
+	require.Equal(t, &dataFrame{Length: 2}, frame)
+	body := make([]byte, 2)
+	_, err = io.ReadFull(followStr, body)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(body))
+	_, err = fp.ParseNext(nil)
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
-	assertFollowUpOK := func(t *testing.T, ctx context.Context, client, server *quic.Conn, hconn *RawServerConn) {
-		t.Helper()
-		followStr, err := client.OpenStream()
-		require.NoError(t, err)
-		require.NoError(t, followStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
-		_, err = followStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/ok", nil)))
-		require.NoError(t, err)
-		require.NoError(t, followStr.Close())
-
-		incoming, err := server.AcceptStream(ctx)
-		require.NoError(t, err)
-		hconn.HandleRequestStream(incoming)
-
-		hdrs := decodeHeader(t, followStr)
-		require.Equal(t, []string{"200"}, hdrs[":status"])
-		fp := frameParser{r: followStr}
-		frame, err := fp.ParseNext(nil)
-		require.NoError(t, err)
-		require.Equal(t, &dataFrame{Length: 2}, frame)
-		body := make([]byte, 2)
-		_, err = io.ReadFull(followStr, body)
-		require.NoError(t, err)
-		require.Equal(t, "ok", string(body))
-		_, err = fp.ParseNext(nil)
-		require.ErrorIs(t, err, io.EOF)
-	}
+	assertFollowUpOK := assertRawServerConnFollowUpOK
 
 	t.Run("unsent final headers resets and retains request body cleanup and connection", func(t *testing.T) {
 		client, server := newConnPair(t)
@@ -1140,4 +1142,336 @@ func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
 
 		assertFollowUpOK(t, ctx, client, server, hconn)
 	})
+}
+
+func TestResponseWriterTrailerDeclarationScope(t *testing.T) {
+	t.Run("1xx excludes pre-populated Trailer key without committing it for final 200", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write).AnyTimes()
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-Result")
+		rw.Header().Set("X-Result", "early-placeholder")
+		rw.Header().Set(http.TrailerPrefix+"X-Prefixed", "prefixed-early")
+		rw.WriteHeader(http.StatusEarlyHints)
+
+		// Delete Trailer before final 200; X-Result must now be sent as an ordinary 200 header,
+		// not suppressed from 200 or emitted as a trailer.
+		rw.Header().Del("Trailer")
+		rw.Header().Del(http.TrailerPrefix + "X-Prefixed")
+		rw.Header().Set("X-Result", "normal-header")
+		_, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 2) // 103 + 200 only; no trailer frame
+		require.Equal(t, []string{"103"}, hdrs[0][":status"])
+		require.NotContains(t, hdrs[0], "x-result")
+		require.NotContains(t, hdrs[0], "trailer:x-prefixed")
+		require.Equal(t, []string{"200"}, hdrs[1][":status"])
+		require.NotContains(t, hdrs[1], "trailer")
+		require.Equal(t, []string{"normal-header"}, hdrs[1]["x-result"])
+		require.Equal(t, "foobar", string(body))
+	})
+
+	t.Run("multiple 1xx responses with replaced Trailer commit only final 200 declarations", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write).AnyTimes()
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-One")
+		rw.Header().Set("X-One", "placeholder-1")
+		rw.WriteHeader(http.StatusEarlyHints)
+
+		rw.Header().Set("Trailer", "X-Two")
+		rw.Header().Set("X-Two", "placeholder-2")
+		rw.WriteHeader(http.StatusEarlyHints)
+
+		// Replace Trailer again before final 200: X-One becomes an ordinary header,
+		// X-Two is removed before flush and later set post-flush (must be ignored),
+		// and X-Three is the only declared trailer in final 200.
+		rw.Header().Set("Trailer", "X-Three")
+		rw.Header().Set("X-One", "ordinary-200")
+		rw.Header().Del("X-Two")
+		rw.Header().Set("X-Three", "excluded-from-200")
+		_, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.NoError(t, rw.FlushError())
+
+		rw.Header().Set("X-Two", "ignored-post-flush")
+		rw.Header().Set("X-Three", "final-trailer")
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 4) // 103, 103, 200, trailers
+		require.Equal(t, []string{"103"}, hdrs[0][":status"])
+		require.NotContains(t, hdrs[0], "x-one")
+		require.Equal(t, []string{"103"}, hdrs[1][":status"])
+		require.NotContains(t, hdrs[1], "x-two")
+		require.Equal(t, []string{"200"}, hdrs[2][":status"])
+		require.Equal(t, []string{"X-Three"}, hdrs[2]["trailer"])
+		require.Equal(t, []string{"ordinary-200"}, hdrs[2]["x-one"])
+		require.NotContains(t, hdrs[2], "x-three")
+		require.Equal(t, map[string][]string{"x-three": {"final-trailer"}}, hdrs[3])
+		require.Equal(t, "foobar", string(body))
+	})
+
+	t.Run("byte-0 deadline retry with deleted Trailer finishes cleanly without stale trailer", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // byte-0 failed 200 HEADERS
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)           // retried 200 HEADERS
+		raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write)           // DATA header
+		raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)       // DATA payload
+		// No trailer write must be attempted during finishResponse even if a deadline would fail writes.
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-Removed, X-Post")
+		_, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+		// Handler recovers, removes Trailer, sets X-Removed before retry, and retries flush.
+		rw.Header().Del("Trailer")
+		rw.Header().Set("X-Removed", "ordinary-header")
+		require.NoError(t, rw.FlushError())
+
+		// Post-flush ordinary header matching the abandoned Trailer must not trigger a trailer write.
+		rw.Header().Set("X-Post", "ignored-post-flush")
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 1) // retried 200 only; no trailer frame
+		require.Equal(t, []string{"200"}, hdrs[0][":status"])
+		require.NotContains(t, hdrs[0], "trailer")
+		require.Equal(t, []string{"ordinary-header"}, hdrs[0]["x-removed"])
+		require.Equal(t, "foobar", string(body))
+	})
+
+	t.Run("byte-0 deadline retry with replaced Trailer commits only replacement", func(t *testing.T) {
+		var wire bytes.Buffer
+		raw := NewMockDatagramStream(gomock.NewController(t))
+		raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+		raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded) // byte-0 failed 200 HEADERS
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)           // retried 200 HEADERS
+		raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write)           // DATA header
+		raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)       // DATA payload
+		raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)           // trailer HEADERS
+		raw.EXPECT().Close().Return(nil)
+
+		str := newStream(raw, nil, nil, nil, nil)
+		rw := newResponseWriter(str, nil, false, nil)
+		rw.Header().Set("Trailer", "X-Old")
+		_, err := rw.Write([]byte("foobar"))
+		require.NoError(t, err)
+		require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+		rw.Header().Set("Trailer", "X-New")
+		rw.Header().Set("X-Old", "now-header")
+		require.NoError(t, rw.FlushError())
+
+		rw.Header().Set("X-New", "committed")
+		require.Equal(t, responseFinishClose, rw.finishResponse())
+		require.NoError(t, str.Close())
+
+		hdrs, body := decodeWireFrames(t, &wire)
+		require.Len(t, hdrs, 2)
+		require.Equal(t, []string{"X-New"}, hdrs[0]["trailer"])
+		require.Equal(t, []string{"now-header"}, hdrs[0]["x-old"])
+		require.Equal(t, map[string][]string{"x-new": {"committed"}}, hdrs[1])
+		require.Equal(t, "foobar", string(body))
+	})
+
+	t.Run("full final HEADERS accepted alongside deadline commits Trailer declarations", func(t *testing.T) {
+		for _, failTrailerWrite := range []bool{false, true} {
+			name := "emits committed trailer after recovery"
+			if failTrailerWrite {
+				name = "resets when expired deadline blocks committed trailer"
+			}
+			t.Run(name, func(t *testing.T) {
+				var wire bytes.Buffer
+				raw := NewMockDatagramStream(gomock.NewController(t))
+				raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+				raw.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+					n, _ := wire.Write(p)
+					return n, os.ErrDeadlineExceeded
+				})
+				raw.EXPECT().Write([]byte{0, 6}).DoAndReturn(wire.Write)
+				raw.EXPECT().Write([]byte("foobar")).DoAndReturn(wire.Write)
+				if failTrailerWrite {
+					raw.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded)
+				} else {
+					raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write)
+					raw.EXPECT().Close().Return(nil)
+				}
+
+				str := newStream(raw, nil, nil, nil, nil)
+				rw := newResponseWriter(str, nil, false, nil)
+				rw.Header().Set("Trailer", "X-Result")
+				_, err := rw.Write([]byte("foobar"))
+				require.NoError(t, err)
+				require.ErrorIs(t, rw.FlushError(), os.ErrDeadlineExceeded)
+
+				// Mutating or deleting Trailer after QUIC accepted final HEADERS must not discard committed declarations.
+				rw.Header().Del("Trailer")
+				require.NoError(t, rw.FlushError())
+				rw.Header().Set("X-Result", "committed")
+
+				if failTrailerWrite {
+					require.Equal(t, responseFinishReset, rw.finishResponse())
+					return
+				}
+				require.Equal(t, responseFinishClose, rw.finishResponse())
+				require.NoError(t, str.Close())
+
+				hdrs, body := decodeWireFrames(t, &wire)
+				require.Len(t, hdrs, 2)
+				require.Equal(t, []string{"X-Result"}, hdrs[0]["trailer"])
+				require.Equal(t, map[string][]string{"x-result": {"committed"}}, hdrs[1])
+				require.Equal(t, "foobar", string(body))
+			})
+		}
+	})
+
+	t.Run("stale removed Trailer does not leak into same-named TrailerPrefix merge", func(t *testing.T) {
+		for range 16 {
+			var wire bytes.Buffer
+			raw := NewMockDatagramStream(gomock.NewController(t))
+			raw.EXPECT().StreamID().Return(quic.StreamID(0)).AnyTimes()
+			raw.EXPECT().Write(gomock.Any()).DoAndReturn(wire.Write).AnyTimes()
+			raw.EXPECT().Close().Return(nil)
+
+			str := newStream(raw, nil, nil, nil, nil)
+			rw := newResponseWriter(str, nil, false, nil)
+			rw.Header().Set("Trailer", "X-Result")
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.Header().Del("Trailer")
+			_, err := rw.Write([]byte("foobar"))
+			require.NoError(t, err)
+			require.NoError(t, rw.FlushError())
+
+			rw.Header().Set("X-Result", "stale-ordinary")
+			rw.Header().Set(http.TrailerPrefix+"X-Result", "prefixed-only")
+			require.Equal(t, responseFinishClose, rw.finishResponse())
+			require.NoError(t, str.Close())
+
+			hdrs, body := decodeWireFrames(t, &wire)
+			require.Len(t, hdrs, 3) // 103, 200, prefixed trailer
+			require.Equal(t, map[string][]string{"x-result": {"prefixed-only"}}, hdrs[2])
+			require.Equal(t, "foobar", string(body))
+		}
+	})
+}
+
+func TestResponseWriterTrailerDeclarationScopeRealStream(t *testing.T) {
+	for _, expireDeadline := range []bool{false, true} {
+		name := "1xx then deleted Trailer emits no undeclared trailer"
+		if expireDeadline {
+			name = "1xx then deleted Trailer finishes cleanly under expired post-flush write deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			client, server := newConnPair(t)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+			defer cancel()
+
+			reqStr, err := client.OpenStream()
+			require.NoError(t, err)
+			require.NoError(t, reqStr.SetDeadline(time.Now().Add(scaleDuration(time.Second))))
+			_, err = reqStr.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com/1xx-del", nil)))
+			require.NoError(t, err)
+			require.NoError(t, reqStr.Close())
+
+			bodyRead := make(chan struct{})
+			handlerErrCh := make(chan error, 1)
+			s := &Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/ok" {
+						_, err := w.Write([]byte("ok"))
+						require.NoError(t, err)
+						return
+					}
+					rc := http.NewResponseController(w)
+					w.Header().Set("Trailer", "X-Result")
+					w.WriteHeader(http.StatusEarlyHints)
+					w.Header().Del("Trailer")
+					if _, err := w.Write([]byte("foobar")); err != nil {
+						handlerErrCh <- err
+						return
+					}
+					if err := rc.Flush(); err != nil {
+						handlerErrCh <- err
+						return
+					}
+					select {
+					case <-bodyRead:
+					case <-ctx.Done():
+						handlerErrCh <- ctx.Err()
+						return
+					}
+					w.Header().Set("X-Result", "ordinary-post-flush")
+					if expireDeadline {
+						handlerErrCh <- rc.SetWriteDeadline(time.Now().Add(-time.Second))
+						return
+					}
+					handlerErrCh <- nil
+				}),
+			}
+			hconn, err := s.NewRawServerConn(server)
+			require.NoError(t, err)
+			incoming, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			handled := make(chan struct{})
+			go func() {
+				defer close(handled)
+				hconn.HandleRequestStream(incoming)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-handled
+			})
+
+			h103 := decodeHeader(t, reqStr)
+			require.Equal(t, []string{"103"}, h103[":status"])
+			h200 := decodeHeader(t, reqStr)
+			require.Equal(t, []string{"200"}, h200[":status"])
+			require.NotContains(t, h200, "trailer")
+
+			fp := frameParser{r: reqStr}
+			frame, err := fp.ParseNext(nil)
+			require.NoError(t, err)
+			require.Equal(t, &dataFrame{Length: 6}, frame)
+			body := make([]byte, 6)
+			_, err = io.ReadFull(reqStr, body)
+			require.NoError(t, err)
+			require.Equal(t, "foobar", string(body))
+			close(bodyRead)
+
+			_, err = fp.ParseNext(nil)
+			require.ErrorIs(t, err, io.EOF)
+
+			select {
+			case <-handled:
+				require.NoError(t, <-handlerErrCh)
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for HandleRequestStream")
+			}
+
+			assertRawServerConnFollowUpOK(t, ctx, client, server, hconn)
+		})
+	}
 }
