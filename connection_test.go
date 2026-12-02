@@ -4253,11 +4253,13 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 			start := make(chan struct{})
 			done := make(chan struct{})
 			limits := make([]protocol.ByteCount, 16)
+			remoteDatagrams := make([]bool, 16)
 			go func() {
 				defer close(done)
 				<-start
 				for i := range limits {
 					limits[i] = c.peerDatagramLimit()
+					remoteDatagrams[i] = c.ConnectionState().SupportsDatagrams.Remote
 				}
 			}()
 
@@ -4267,6 +4269,9 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 
 			for _, limit := range limits {
 				require.True(t, limit == 512 || limit == 1024, "unexpected fallback datagram limit: %d", limit)
+			}
+			for _, supported := range remoteDatagrams {
+				require.True(t, supported, "SupportsDatagrams.Remote must remain true across fallback replacement")
 			}
 		}
 	})

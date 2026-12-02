@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -925,6 +926,9 @@ func TestStreamsMapResetStreamAtConcurrentHandleTransportParameters(t *testing.T
 						EnableResetStreamAt:            true,
 					})
 				}()
+				for !m.supportsResetStreamAt.Load() {
+					runtime.Gosched()
+				}
 
 				close(release)
 				<-openDone
@@ -1060,6 +1064,11 @@ func TestStreamsMapResetStreamAtConcurrentResetFor0RTT(t *testing.T) {
 			defer close(resetDone)
 			m.ResetFor0RTT()
 		}()
+		// Wait until ResetFor0RTT holds m.mutex and blocks on the held sub-map lock.
+		for m.mutex.TryLock() {
+			m.mutex.Unlock()
+			runtime.Gosched()
+		}
 
 		close(release)
 		<-openDone
