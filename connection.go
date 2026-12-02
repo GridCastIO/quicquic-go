@@ -947,15 +947,17 @@ func (c *Conn) ConnectionState() ConnectionState {
 
 	c.connStateMutex.Lock()
 	state := c.connState
-	params := c.peerParams
+	if c.peerParams != nil {
+		// Sample both remote capability fields while holding connStateMutex
+		// (peerDatagramLimitFrom is lock-free) so a concurrent replacement
+		// cannot publish a new datagram limit before we read it for old peerParams.
+		state.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(c.peerParams) > 0
+		state.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
+	}
 	c.connStateMutex.Unlock()
 
 	state.TLS = cs.ConnectionState
 	state.Used0RTT = cs.Used0RTT
-	if params != nil {
-		state.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(params) > 0
-		state.SupportsStreamResetPartialDelivery.Remote = params.EnableResetStreamAt
-	}
 	state.SupportsDatagrams.Local = c.config.EnableDatagrams
 	state.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
 	state.GSO = gso
