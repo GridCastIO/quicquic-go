@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -704,5 +706,331 @@ func TestDatagramQueueBulkPruneWakesMultipleWaiters(t *testing.T) {
 			}
 			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
 		})
+	})
+}
+
+type countingErrContext struct {
+	context.Context
+	errChecks atomic.Int32
+}
+
+func (c *countingErrContext) Err() error {
+	c.errChecks.Add(1)
+	return c.Context.Err()
+}
+
+func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
+	t.Run("zero_drop_decrease_wakes_multiple_oversized_and_reparks_fitting_without_spinning", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 50),
+				}))
+			}
+
+			const oversizedCount = 3
+			oversizedErrs := make([]chan error, oversizedCount)
+			for i := range oversizedErrs {
+				ch := make(chan error, 1)
+				oversizedErrs[i] = ch
+				payload := bytes.Repeat([]byte{byte('O' + i)}, 500)
+				go func() {
+					ch <- queue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: payload})
+				}()
+				synctest.Wait()
+			}
+
+			const fittingCount = 2
+			fittingCtxs := make([]*countingErrContext, fittingCount)
+			fittingErrs := make([]chan error, fittingCount)
+			for i := range fittingErrs {
+				fctx := &countingErrContext{Context: context.Background()}
+				fittingCtxs[i] = fctx
+				ch := make(chan error, 1)
+				fittingErrs[i] = ch
+				payload := bytes.Repeat([]byte{byte('a' + i)}, 100)
+				go func() {
+					ch <- queue.AddContext(fctx, &wire.DatagramFrame{DataLenPresent: true, Data: payload})
+				}()
+				synctest.Wait()
+				require.EqualValues(t, 1, fctx.errChecks.Load())
+			}
+
+			// Lower peer limit to 200: all 128 queued 50B frames survive (0 dropped).
+			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			synctest.Wait()
+
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+			require.Zero(t, queue.sendDrops.Load())
+
+			for i, ch := range oversizedErrs {
+				var tooLarge *DatagramTooLargeError
+				select {
+				case err := <-ch:
+					require.ErrorAs(t, err, &tooLarge)
+					require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+				default:
+					t.Fatalf("oversized waiter %d remained parked after zero-drop peer-limit decrease", i)
+				}
+			}
+
+			// Fitting waiters woke once, revalidated, and re-parked cleanly without spinning.
+			for i, ch := range fittingErrs {
+				select {
+				case err := <-ch:
+					t.Fatalf("fitting waiter %d unblocked prematurely with %v", i, err)
+				default:
+				}
+				require.EqualValues(t, 2, fittingCtxs[i].errChecks.Load(), "fitting waiter %d should re-park after one recheck", i)
+			}
+
+			// Pop two slots: both fitting waiters admit cleanly.
+			queue.Pop()
+			queue.Pop()
+			synctest.Wait()
+
+			for i, ch := range fittingErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+				default:
+					t.Fatalf("fitting waiter %d did not admit after Pop", i)
+				}
+			}
+			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+		})
+	})
+
+	t.Run("initial_limit_installation_wakes_parked_waiters", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			limit       protocol.ByteCount
+			wantErr     error
+			wantTooBig  bool
+			fittingKeep bool
+		}{
+			{name: "lowered_200", limit: 200, wantTooBig: true, fittingKeep: true},
+			{name: "limit_one", limit: 1, wantErr: errDatagramPeerFrameLimitSmall},
+			{name: "disabled_zero", limit: 0, wantErr: errDatagramSupportDisabled},
+			{name: "disabled_invalid", limit: protocol.InvalidByteCount, wantErr: errDatagramSupportDisabled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					// Fresh queue with peerLimitSet == false.
+					queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+					defer queue.CloseWithError(assert.AnError)
+
+					for range maxDatagramSendQueueLen {
+						require.NoError(t, queue.Add(&wire.DatagramFrame{
+							DataLenPresent: true,
+							Data:           bytes.Repeat([]byte{'q'}, 50),
+						}))
+					}
+
+					oversizedErrCh := make(chan error, 1)
+					go func() {
+						oversizedErrCh <- queue.Add(&wire.DatagramFrame{
+							DataLenPresent: true,
+							Data:           bytes.Repeat([]byte{'o'}, 500),
+						})
+					}()
+					synctest.Wait()
+
+					fittingErrCh := make(chan error, 1)
+					go func() {
+						fittingErrCh <- queue.Add(&wire.DatagramFrame{
+							DataLenPresent: true,
+							Data:           bytes.Repeat([]byte{'f'}, 100),
+						})
+					}()
+					synctest.Wait()
+
+					queue.setPeerFrameLimit(tc.limit, protocol.Version1, nil)
+					synctest.Wait()
+
+					assertReject := func(label string, ch chan error) {
+						t.Helper()
+						select {
+						case err := <-ch:
+							if tc.wantTooBig {
+								var tooLarge *DatagramTooLargeError
+								require.ErrorAs(t, err, &tooLarge, label)
+								require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize, label)
+							} else {
+								require.ErrorIs(t, err, tc.wantErr, label)
+							}
+						default:
+							t.Fatalf("%s remained parked after initial setPeerFrameLimit(%d)", label, tc.limit)
+						}
+					}
+
+					assertReject("oversized waiter", oversizedErrCh)
+					if tc.fittingKeep {
+						select {
+						case err := <-fittingErrCh:
+							t.Fatalf("fitting waiter unblocked prematurely with %v", err)
+						default:
+						}
+						queue.Pop()
+						synctest.Wait()
+						select {
+						case err := <-fittingErrCh:
+							require.NoError(t, err)
+						default:
+							t.Fatal("fitting waiter did not admit after Pop")
+						}
+					} else {
+						assertReject("fitting waiter", fittingErrCh)
+						require.Nil(t, queue.Peek())
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("non_decreasing_limit_does_not_wake_parked_waiters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 50),
+				}))
+			}
+
+			wctx := &countingErrContext{Context: context.Background()}
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- queue.AddContext(wctx, &wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'f'}, 100),
+				})
+			}()
+			synctest.Wait()
+			require.EqualValues(t, 1, wctx.errChecks.Load())
+
+			// Same limit and increased limit must not spuriously wake parked waiters.
+			queue.setPeerFrameLimit(200, protocol.Version1, nil)
+			synctest.Wait()
+			require.EqualValues(t, 1, wctx.errChecks.Load(), "equal peer limit should not wake parked waiter")
+
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			synctest.Wait()
+			require.EqualValues(t, 1, wctx.errChecks.Load(), "increased peer limit should not wake parked waiter")
+
+			select {
+			case err := <-errCh:
+				t.Fatalf("waiter unexpectedly returned with %v", err)
+			default:
+			}
+
+			queue.Pop()
+			synctest.Wait()
+			require.NoError(t, <-errCh)
+
+			// Equivalent disabled limits (0 <-> InvalidByteCount) remain no-ops and disabled.
+			queue.setPeerFrameLimit(0, protocol.Version1, nil)
+			queue.setPeerFrameLimit(protocol.InvalidByteCount, protocol.Version1, nil)
+			queue.setPeerFrameLimit(0, protocol.Version1, nil)
+			require.ErrorIs(t, queue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte{}}), errDatagramSupportDisabled)
+		})
+	})
+
+	t.Run("validation_rejection_with_available_capacity_relays_sent_wakeup", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+			defer queue.CloseWithError(assert.AnError)
+
+			queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+			for range maxDatagramSendQueueLen {
+				require.NoError(t, queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'q'}, 50),
+				}))
+			}
+
+			// Park the oversized waiter as the sole h.sent receiver.
+			oversizedErrCh := make(chan error, 1)
+			go func() {
+				oversizedErrCh <- queue.Add(&wire.DatagramFrame{
+					DataLenPresent: true,
+					Data:           bytes.Repeat([]byte{'o'}, 500),
+				})
+			}()
+			synctest.Wait()
+
+			// Stage one free slot, a lowered peer limit, and one capacity token on h.sent
+			// without broadcasting peerLimitDecreased. The parked oversized waiter must
+			// consume that sole h.sent token, reject on validatePeerDatagramFrameLimit,
+			// and leave a replacement capacity token on h.sent.
+			queue.sendMx.Lock()
+			_ = queue.sendQueue.PopFront()
+			queue.peerFrameLimit = 200
+			queue.signalSendCapacityLocked()
+			queue.sendMx.Unlock()
+			synctest.Wait()
+
+			var tooLarge *DatagramTooLargeError
+			select {
+			case err := <-oversizedErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("parked oversized waiter did not wake from h.sent")
+			}
+
+			select {
+			case <-queue.sent:
+			default:
+				t.Fatal("rejected parked oversized waiter did not relay replacement token on h.sent")
+			}
+			require.Equal(t, maxDatagramSendQueueLen-1, queue.sendQueue.Len())
+		})
+	})
+
+	t.Run("concurrent_decreases_pop_cancel_and_close", func(t *testing.T) {
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		queue.setPeerFrameLimit(wire.MaxDatagramSize, protocol.Version1, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for i := range 100 {
+					var size int
+					if i%2 == 0 {
+						size = 500
+					} else {
+						size = 50
+					}
+					_ = queue.AddContext(ctx, &wire.DatagramFrame{
+						DataLenPresent: true,
+						Data:           make([]byte, size),
+					})
+				}
+			})
+		}
+
+		for _, limit := range []protocol.ByteCount{400, 400, 600, 200, 100, 1, 0, protocol.InvalidByteCount} {
+			for range 8 {
+				if queue.Peek() == nil {
+					break
+				}
+				queue.Pop()
+			}
+			queue.setPeerFrameLimit(limit, protocol.Version1, nil)
+		}
+		cancel()
+		queue.CloseWithError(assert.AnError)
+		wg.Wait()
+		require.Nil(t, queue.Peek())
 	})
 }

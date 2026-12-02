@@ -682,16 +682,37 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 			}))
 			require.Equal(t, maxDatagramSendQueueLen, c.datagramQueue.sendQueue.Len())
 
-			// Pop ONE slot. Even if the 500B owned waiter wakes first, it must reject without
-			// taking ownership and forward the h.sent wakeup so the 100B fitting waiter proceeds.
-			c.datagramQueue.Pop()
+			// Even though zero queued frames were dropped, the 500B owned waiter must wake and
+			// reject immediately at the downgrade without taking ownership, while the 100B fitting
+			// waiter stays parked without spinning until a slot is freed.
 			synctest.Wait()
 
 			var tooLarge *DatagramTooLargeError
-			require.ErrorAs(t, <-ownedErrCh, &tooLarge)
-			require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			select {
+			case err := <-ownedErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("oversized owned waiter remained parked after peer-limit downgrade with zero dropped frames")
+			}
 			require.Equal(t, bytes.Repeat([]byte{'o'}, 500), ownedPayload, "rejected owned payload remains caller-owned")
-			require.NoError(t, <-fittingErrCh)
+
+			select {
+			case err := <-fittingErrCh:
+				t.Fatalf("fitting waiter unexpectedly unblocked before Pop with %v", err)
+			default:
+			}
+
+			// Pop ONE slot: the parked 100B fitting waiter proceeds.
+			c.datagramQueue.Pop()
+			synctest.Wait()
+
+			select {
+			case err := <-fittingErrCh:
+				require.NoError(t, err)
+			default:
+				t.Fatal("fitting waiter did not unblock after Pop freed a slot")
+			}
 
 			// Drain queue and verify no 500B frame ever entered while the 100B fitting frame did.
 			foundFitting := false
@@ -808,6 +829,119 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 				c.datagramQueue.Pop()
 			}
 			require.Len(t, seenFitting, fittingWaiterCount)
+		})
+	})
+
+	t.Run("partial_prune_downgrade_rejects_oversized_despite_fitting_waiters_refilling_queue", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
+			c.restoreTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            wire.MaxDatagramSize,
+				ActiveConnectionIDLimit:         2,
+			})
+			defer c.datagramQueue.CloseWithError(errors.New("test cleanup"))
+
+			// Queue 126 fitting 50B frames and 2 oversized 500B frames (k = 2 freed slots),
+			// while parking 3 fitting waiters (fittingWaiters > k) and 2 oversized waiters.
+			// Even when fitting waiters consume every freed slot and refill the queue to 128,
+			// both oversized waiters must still wake and reject immediately at the downgrade.
+			const freedSlots = 2
+			const fittingWaiterCount = 3
+			for range maxDatagramSendQueueLen - freedSlots {
+				require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'q'}, 50)))
+			}
+			for range freedSlots {
+				require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'b'}, 500)))
+			}
+
+			fittingErrs := make([]chan error, fittingWaiterCount)
+			for i := range fittingErrs {
+				ch := make(chan error, 1)
+				fittingErrs[i] = ch
+				payload := bytes.Repeat([]byte{byte('a' + i)}, 100)
+				go func() {
+					ch <- c.SendDatagramContext(context.Background(), payload)
+				}()
+				synctest.Wait()
+			}
+
+			ownedPayload := bytes.Repeat([]byte{'o'}, 500)
+			ownedErrCh := make(chan error, 1)
+			go func() {
+				ownedErrCh <- c.SendDatagramOwnedContextV1(context.Background(), ownedPayload)
+			}()
+			synctest.Wait()
+
+			copyErrCh := make(chan error, 1)
+			go func() {
+				copyErrCh <- c.SendDatagramContext(context.Background(), bytes.Repeat([]byte{'c'}, 500))
+			}()
+			synctest.Wait()
+
+			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       c.handshakeDestConnID,
+				OriginalDestinationConnectionID: c.origDestConnID,
+				MaxUDPPayloadSize:               1452,
+				MaxDatagramFrameSize:            200,
+				ActiveConnectionIDLimit:         2,
+			}))
+			synctest.Wait()
+
+			var tooLarge *DatagramTooLargeError
+			select {
+			case err := <-ownedErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("oversized owned waiter remained parked after partial prune")
+			}
+			require.Equal(t, bytes.Repeat([]byte{'o'}, 500), ownedPayload, "rejected owned payload remains caller-owned")
+
+			select {
+			case err := <-copyErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
+			default:
+				t.Fatal("oversized copy waiter remained parked after partial prune")
+			}
+
+			admitted := make([]bool, fittingWaiterCount)
+			admittedCount := 0
+			for i, ch := range fittingErrs {
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+					admitted[i] = true
+					admittedCount++
+				default:
+				}
+			}
+			require.Equal(t, freedSlots, admittedCount, "exactly freedSlots fitting waiters must admit")
+			require.Equal(t, maxDatagramSendQueueLen, c.datagramQueue.sendQueue.Len())
+			require.EqualValues(t, freedSlots, c.datagramQueue.sendDrops.Load())
+
+			// Free one slot: the remaining excess fitting waiter admits cleanly.
+			c.datagramQueue.Pop()
+			synctest.Wait()
+
+			for i, ch := range fittingErrs {
+				if admitted[i] {
+					continue
+				}
+				select {
+				case err := <-ch:
+					require.NoError(t, err)
+					admitted[i] = true
+					admittedCount++
+				default:
+					t.Fatalf("excess fitting waiter %d did not admit after Pop", i)
+				}
+			}
+			require.Equal(t, fittingWaiterCount, admittedCount)
 		})
 	})
 

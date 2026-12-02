@@ -54,6 +54,11 @@ type datagramQueue struct {
 	// re-validate against downgraded transport parameters before taking ownership.
 	peerLimitSet   bool
 	peerFrameLimit protocol.ByteCount
+	// Broadcast channel closed and cleared under sendMx whenever setPeerFrameLimit
+	// tightens the peer frame limit, waking all parked addContext waiters even
+	// when pruning drops zero frames or fitting waiters consume all freed slots.
+	// Lazily created when a waiter parks so idle queues allocate nothing.
+	peerLimitDecreased chan struct{}
 
 	rcvMx    sync.Mutex
 	rcvQueue [][]byte
@@ -143,12 +148,17 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, v
 		case <-h.sent: // drain the queue so we don't loop immediately
 		default:
 		}
+		if h.peerLimitDecreased == nil {
+			h.peerLimitDecreased = make(chan struct{})
+		}
+		limitDecreased := h.peerLimitDecreased
 		h.sendMx.Unlock()
 		select {
 		case <-ctx.Done():
 		case <-h.closed:
 			return h.closeErr
 		case <-h.sent:
+		case <-limitDecreased:
 		}
 		h.sendMx.Lock()
 	}
@@ -330,6 +340,7 @@ func (h *datagramQueue) sealAdmission(reason error) {
 func (h *datagramQueue) setPeerFrameLimit(limit protocol.ByteCount, version protocol.Version, publish func()) {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
+	tightened := !h.peerLimitSet || normalizePeerDatagramLimit(limit) < normalizePeerDatagramLimit(h.peerFrameLimit)
 	h.peerLimitSet = true
 	h.peerFrameLimit = limit
 	pruneRoom := limit
@@ -337,6 +348,10 @@ func (h *datagramQueue) setPeerFrameLimit(limit protocol.ByteCount, version prot
 		pruneRoom = 0
 	}
 	h.discardOversizedLocked(pruneRoom, version)
+	if tightened && h.peerLimitDecreased != nil {
+		close(h.peerLimitDecreased)
+		h.peerLimitDecreased = nil
+	}
 	if publish != nil {
 		publish()
 	}
