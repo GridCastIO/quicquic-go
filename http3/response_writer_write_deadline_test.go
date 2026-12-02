@@ -923,6 +923,7 @@ func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
 		require.NoError(t, reqStr.Close())
 
 		bodyRead := make(chan struct{})
+		handlerErrCh := make(chan error, 1)
 		s := &Server{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/ok" {
@@ -932,16 +933,22 @@ func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
 				}
 				rc := http.NewResponseController(w)
 				w.Header().Set("Trailer", "X-Result")
-				_, err := w.Write([]byte("foobar"))
-				require.NoError(t, err)
-				require.NoError(t, rc.Flush())
+				if _, err := w.Write([]byte("foobar")); err != nil {
+					handlerErrCh <- err
+					return
+				}
+				if err := rc.Flush(); err != nil {
+					handlerErrCh <- err
+					return
+				}
 				select {
 				case <-bodyRead:
 				case <-ctx.Done():
+					handlerErrCh <- ctx.Err()
 					return
 				}
 				w.Header().Set("X-Result", "done")
-				require.NoError(t, rc.SetWriteDeadline(time.Now().Add(-time.Second)))
+				handlerErrCh <- rc.SetWriteDeadline(time.Now().Add(-time.Second))
 			}),
 		}
 		hconn, err := s.NewRawServerConn(server)
@@ -953,6 +960,10 @@ func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
 			defer close(handled)
 			hconn.HandleRequestStream(incoming)
 		}()
+		t.Cleanup(func() {
+			cancel()
+			<-handled
+		})
 
 		hdrs := decodeHeader(t, reqStr)
 		require.Equal(t, []string{"200"}, hdrs[":status"])
@@ -975,6 +986,7 @@ func TestResponseWriterFinishResponseRealStreamDeadlines(t *testing.T) {
 
 		select {
 		case <-handled:
+			require.NoError(t, <-handlerErrCh)
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for HandleRequestStream")
 		}

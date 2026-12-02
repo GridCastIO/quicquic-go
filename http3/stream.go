@@ -285,7 +285,7 @@ func (s *Stream) abortTimedOutFrame(err error, incomplete bool) {
 }
 
 // Close closes the send direction. If a deadline already canceled an unfinished
-// DATA frame, Close reports that cancellation.
+// HTTP/3 frame, Close reports that cancellation.
 func (s *Stream) Close() error {
 	if s.writeAborted {
 		return errors.New("http3: send direction canceled after a DATA frame write timed out")
