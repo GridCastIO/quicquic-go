@@ -880,8 +880,19 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			break
 		}
 		if err != nil {
+			// For opt-in connections, initial AcceptStream(s.graceCtx) cancellation
+			// must not be treated as terminal QUIC closure merely because the
+			// application canceled the connection's parent context while the
+			// transport stayed live. If s.closeCtx cancels concurrently, the check
+			// below still escalates via closeForEscalation.
+			// Borrowed invariant: incomingStreamsMap.AcceptStream returns context.Canceled
+			// on ctx.Done() and checks closeErr before blocking on the next call, so a
+			// simultaneous transport close fails ctrlStr.Write (no wire GOAWAY) and
+			// immediately surfaces its terminal error on AcceptStream(s.closeCtx).
+			optInGracefulEntry := closeDrained && !inGracefulShutdown &&
+				err == context.Canceled && s.graceCtx.Err() != nil
 			// the underlying connection was closed (by either side)
-			if conn.Context().Err() != nil {
+			if !optInGracefulEntry && conn.Context().Err() != nil {
 				handleErr = acceptFailure(err)
 				break
 			}
@@ -891,10 +902,11 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
-			// AcceptStream(s.graceCtx) is canceled. Once accepting with s.closeCtx,
-			// any non-closeCtx error is a terminal transport/stream-map error even
-			// if conn.Context() has not yet been canceled.
-			if inGracefulShutdown || s.graceCtx.Err() == nil {
+			// AcceptStream(s.graceCtx) is canceled. Any non-closeCtx error after
+			// graceful entry, or any non-context.Canceled error in opt-in mode, is
+			// a terminal transport/stream-map error even if conn.Context() has not
+			// yet been canceled.
+			if inGracefulShutdown || s.graceCtx.Err() == nil || (closeDrained && err != context.Canceled) {
 				handleErr = acceptFailure(err)
 				break
 			}
