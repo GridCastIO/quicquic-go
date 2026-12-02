@@ -1017,10 +1017,19 @@ func TestStateTrackingStreamFramedReadDefersCancelReadEOF(t *testing.T) {
 			require.ErrorIs(t, peekErr, io.EOF)
 
 			sts.beginFramedRead()
+			// Server Write and Close can arrive in separate STREAM frames, so Read may
+			// deliver "abc" with err == nil and io.EOF on the following read.
+			var got []byte
 			buf := make([]byte, 16)
-			n, err := sts.readDeferringEOF(buf)
-			require.Equal(t, "abc", string(buf[:n]))
-			require.ErrorIs(t, err, io.EOF)
+			for {
+				n, err := sts.readDeferringEOF(buf)
+				got = append(got, buf[:n]...)
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+			}
+			require.Equal(t, "abc", string(got))
 			require.Nil(t, clearer.cleared, "FIN must remain deferred while framed read is active")
 
 			switch tc.commitVia {
