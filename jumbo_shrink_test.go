@@ -5,12 +5,14 @@ package quic
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	quicproxy "github.com/GridCastIO/quicquic-go/internal/testutils/quicproxy"
@@ -196,6 +198,117 @@ func testJumboShrinkStream(t *testing.T, lostLiveness int64) {
 	t.Logf("far-side recovery %s after %d lost liveness packets (0.3s target, not a pass criterion)", time.Since(start), lostLiveness)
 }
 
+func awaitJumboShrinkFallback(send func() error, fallback <-chan struct{}, tick, deadline <-chan time.Time) error {
+	for {
+		select {
+		case <-fallback:
+			return nil
+		case <-deadline:
+			return errors.New("ACK-driven jumbo losses never triggered fallback")
+		case <-tick:
+			if err := send(); err != nil {
+				if _, ok := errors.AsType[*DatagramTooLargeError](err); !ok {
+					return err
+				}
+				select {
+				case <-fallback:
+					return nil
+				default:
+				}
+				select {
+				case <-fallback:
+					return nil
+				case <-deadline:
+					return errors.New("SendDatagram saw reduced limit but PathMTUFallbackV1 never closed")
+				}
+			}
+		}
+	}
+}
+
+func TestJumboShrinkFallbackWait(t *testing.T) {
+	t.Run("direct fallback closure", func(t *testing.T) {
+		fallback := make(chan struct{})
+		close(fallback)
+		require.NoError(t, awaitJumboShrinkFallback(
+			func() error { t.Fatal("send should not run after fallback closed"); return nil },
+			fallback,
+			make(chan time.Time),
+			make(chan time.Time),
+		))
+	})
+
+	t.Run("datagram too large before fallback closure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fallback := make(chan struct{})
+			tick := make(chan time.Time, 1)
+			deadline := make(chan time.Time)
+			tick <- time.Time{}
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- awaitJumboShrinkFallback(
+					func() error { return &DatagramTooLargeError{MaxDatagramPayloadSize: 1401} },
+					fallback,
+					tick,
+					deadline,
+				)
+			}()
+
+			synctest.Wait()
+			require.Empty(t, errCh, "must wait for fallback signal after DatagramTooLargeError")
+			// Close fallback only after awaitJumboShrinkFallback is blocked waiting for it,
+			// modeling the window between maxPayloadSizeEstimate.Store and close(dropped).
+			close(fallback)
+			require.NoError(t, <-errCh)
+		})
+	})
+
+	t.Run("datagram too large without fallback before deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fallback := make(chan struct{})
+			tick := make(chan time.Time, 1)
+			deadline := make(chan time.Time, 1)
+			tick <- time.Time{}
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- awaitJumboShrinkFallback(
+					func() error { return &DatagramTooLargeError{MaxDatagramPayloadSize: 1401} },
+					fallback,
+					tick,
+					deadline,
+				)
+			}()
+
+			synctest.Wait()
+			deadline <- time.Time{}
+			err := <-errCh
+			require.Error(t, err)
+			var tooLarge *DatagramTooLargeError
+			require.False(t, errors.As(err, &tooLarge), "timeout error should report missing fallback signal, not raw DatagramTooLargeError")
+		})
+	})
+
+	t.Run("unexpected send error fails immediately", func(t *testing.T) {
+		wantErr := errors.New("unexpected send failure")
+		fallback := make(chan struct{})
+		tick := make(chan time.Time, 1)
+		tick <- time.Time{}
+		err := awaitJumboShrinkFallback(
+			func() error {
+				// Close fallback during send so the test fails if unexpected errors are swallowed.
+				close(fallback)
+				return wantErr
+			},
+			fallback,
+			tick,
+			make(chan time.Time),
+		)
+		require.ErrorIs(t, err, wantErr)
+	})
+}
+
 func testJumboShrinkWithSmallReturns(t *testing.T) {
 	c, s, proxy := newJumboShrinkPair(t, 0)
 	// Keep acknowledged small packets flowing between the jumbo losses. This
@@ -209,24 +322,21 @@ func testJumboShrinkWithSmallReturns(t *testing.T) {
 	defer deadline.Stop()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-c.PathMTUFallbackV1():
-			t.Logf("steady-return recovery %s (0.3s target, not a pass criterion)", time.Since(start))
-			return
-		case <-deadline.C:
-			t.Fatal("ACK-driven jumbo losses never triggered fallback")
-		case <-ticker.C:
-			if err := c.SendDatagram(bytes.Repeat([]byte{'j'}, 8200)); err != nil {
-				select {
-				case <-c.PathMTUFallbackV1():
-					return
-				default:
-					require.NoError(t, err)
-				}
-			}
-		}
+	require.NoError(t, awaitJumboShrinkFallback(
+		func() error { return c.SendDatagram(bytes.Repeat([]byte{'j'}, 8200)) },
+		c.PathMTUFallbackV1(),
+		ticker.C,
+		deadline.C,
+	))
+	t.Logf("steady-return recovery %s (0.3s target, not a pass criterion)", time.Since(start))
+	select {
+	case <-c.PathMTUSettledV1():
+	default:
+		t.Fatal("PathMTUSettledV1 was not closed before PathMTUFallbackV1")
 	}
+	var tooLarge *DatagramTooLargeError
+	require.ErrorAs(t, c.SendDatagram(bytes.Repeat([]byte{'j'}, 8200)), &tooLarge)
+	require.Less(t, tooLarge.MaxDatagramPayloadSize, int64(8200))
 }
 
 // The workers exercise the application seam and are joined before socket cleanup.
