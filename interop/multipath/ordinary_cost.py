@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+from dataclasses import dataclass
 import json
 import hashlib
 import math
@@ -1784,13 +1785,23 @@ def _selected_arm64_build_sources(go_bin, package_dir, form, flags, environment)
         files.update(path for path in (root / "go.mod", root / "go.sum") if path.exists())
 
 
+@dataclass(frozen=True)
+class BoundArm64Binary:
+    """In-memory result of bind_linux_arm64_binary: serialized binding metadata separate
+    from the live caller-staged executable path (None in verification-only mode)."""
+    binding: dict
+    launch_path: str | None = None
+
+
 def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identity=None, stage_dir=None):
     """Bind a prebuilt Linux ARM64 binary (test or build) to the clean candidate checkout by
     verifying every selected main-module input is a regular file in the recorded commit tree,
     rebuilding its recorded package with the verified absolute A0 Go executable, and requiring
-    a byte-identical SHA-256 digest before output creation or role launch. When stage_dir is
-    provided, the verified executable is retained at stage_dir / basename(binary['path']) so
-    the driver launches those verified bytes rather than reopening the caller path."""
+    a byte-identical SHA-256 digest before output creation or role launch. Returns
+    BoundArm64Binary(binding=..., launch_path=...); when stage_dir is provided, the verified
+    executable is retained there and returned as launch_path so the caller launches those
+    verified bytes directly, whereas verification-only mode (stage_dir=None) cleans up its
+    temporary directory and returns launch_path=None."""
     source_path = Path(source).resolve(strict=True)
     before = source_identity if source_identity is not None else linux_source_identity(source_path, candidate)
     go_bin = toolchain["go_bin"]
@@ -1847,16 +1858,19 @@ def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identit
         if after != before:
             rebuilt_path.unlink(missing_ok=True)
             raise ValueError(f"source checkout {source_path} changed while binding {binary_path}")
-    return {
-        "method": ARM64_BIND_METHOD,
-        "package": package,
-        "form": form,
-        "toolchain": toolchain["goversion"],
-        "go_bin": go_bin,
-        "settings": dict(info["settings"]),
-        "sha256": digest,
-        "rebuild": candidate_binding.REBUILD,
-    }
+    return BoundArm64Binary(
+        binding={
+            "method": ARM64_BIND_METHOD,
+            "package": package,
+            "form": form,
+            "toolchain": toolchain["goversion"],
+            "go_bin": go_bin,
+            "settings": dict(info["settings"]),
+            "sha256": digest,
+            "rebuild": candidate_binding.REBUILD,
+        },
+        launch_path=str(rebuilt_path) if stage_dir is not None else None,
+    )
 
 
 def check_elf64_le(path, expected_machine):
@@ -2299,11 +2313,14 @@ def main(argv=None):
             arm64_source = linux_source_identity(source_path, args.candidate)
             binary = binary_identity(args.binary, go_bin=verified_go, platform_profile=LINUX_ARM64, expected_version=args.go_version)
             stage_dir = Path(run_stack.enter_context(tempfile.TemporaryDirectory(prefix="arm64-bound-bin-"))) / "fixture"
-            binary["binding"] = bind_linux_arm64_binary(
+            arm64_bound = bind_linux_arm64_binary(
                 source_path, args.candidate, binary, toolchain,
                 source_identity=arm64_source, stage_dir=stage_dir,
             )
-            launch_binary = str(stage_dir / Path(binary["path"]).name)
+            if not arm64_bound.launch_path:
+                raise ValueError(f"{binary['path']}: ARM64 candidate binding returned no staged launch path")
+            binary["binding"] = arm64_bound.binding
+            launch_binary = str(arm64_bound.launch_path)
         else:
             binary = binary_identity(args.binary)
             launch_binary = binary["path"]

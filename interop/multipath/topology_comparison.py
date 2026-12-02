@@ -695,11 +695,14 @@ def main(argv=None):
             launch_binaries = {}
             for name, binary in binaries.items():
                 stage_dir = bound_root / name
-                binary["binding"] = c1.bind_linux_arm64_binary(
+                arm64_bound = c1.bind_linux_arm64_binary(
                     source_path, args.candidate, binary, toolchain,
                     source_identity=arm64_source, stage_dir=stage_dir,
                 )
-                launch_binaries[name] = str(stage_dir / Path(binary["path"]).name)
+                if not arm64_bound.launch_path:
+                    raise ValueError(f"{binary['path']}: ARM64 candidate binding returned no staged launch path")
+                binary["binding"] = arm64_bound.binding
+                launch_binaries[name] = str(arm64_bound.launch_path)
         else:
             binaries = {"test": c1.binary_identity(args.test_binary), "relay": c1.binary_identity(args.relay_binary)}
             launch_binaries = {name: binary["path"] for name, binary in binaries.items()}

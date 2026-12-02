@@ -2611,6 +2611,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             real_run = subprocess.run
             rebuilt_bytes = arm_bin.read_bytes()
             include_ignored = [False]
+            rebuilt_outputs = []
 
             def fake_bind_run(cmd, **kwargs):
                 if cmd[0] == "git":
@@ -2633,6 +2634,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     return mock.Mock(stdout=json.dumps(pkg_obj) + "\n")
                 if cmd[1] in ("test", "build"):
                     out_idx = cmd.index("-o") + 1
+                    rebuilt_outputs.append(cmd[out_idx])
                     Path(cmd[out_idx]).write_bytes(rebuilt_bytes)
                     return mock.Mock(stdout="")
                 raise AssertionError(f"unexpected command {cmd}")
@@ -2644,11 +2646,20 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             stage_dir = root / "staged-bin"
             with mock.patch.object(driver.subprocess, "run", side_effect=fake_bind_run):
                 bound = driver.bind_linux_arm64_binary(repo, head, bin_record, info, stage_dir=stage_dir)
-            self.assertEqual(bound["method"], driver.ARM64_BIND_METHOD)
-            self.assertEqual(bound["form"], "test")
-            self.assertEqual(bound["go_bin"], str(go_bin.resolve()))
-            self.assertEqual(bound["sha256"], bin_record["sha256"])
-            self.assertEqual((stage_dir / arm_bin.name).read_bytes(), arm_bin.read_bytes())
+            self.assertIsInstance(bound, driver.BoundArm64Binary)
+            self.assertEqual(
+                set(bound.binding),
+                {"method", "package", "form", "toolchain", "go_bin", "settings", "sha256", "rebuild"},
+            )
+            self.assertEqual(bound.binding["method"], driver.ARM64_BIND_METHOD)
+            self.assertEqual(bound.binding["form"], "test")
+            self.assertEqual(bound.binding["go_bin"], str(go_bin.resolve()))
+            self.assertEqual(bound.binding["sha256"], bin_record["sha256"])
+            self.assertEqual(bound.launch_path, rebuilt_outputs[-1])
+            staged_output = Path(bound.launch_path)
+            self.assertTrue(staged_output.is_relative_to(stage_dir.resolve()))
+            self.assertTrue(staged_output.is_file(), "reported staged executable must stay live in caller-owned staging")
+            self.assertEqual(staged_output.read_bytes(), arm_bin.read_bytes())
 
             # Git-ignored source compiled into either test or build form is refused even when git status is clean.
             (repo / "mockgen_tmp.go").write_text("package quic\n")
@@ -2745,11 +2756,16 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             binary = root / "fixture.test"
             binary.write_bytes(fake_elf(183))
             launched_commands, launched_envs, seen_softirq = [], [], []
+            staged_paths, launch_exists, wait_exists = [], [], []
 
             class Process:
                 returncode = 0
 
+                def __init__(self, executable):
+                    self.executable = executable
+
                 def wait(self, timeout=None):
+                    wait_exists.append((self.executable, Path(self.executable).is_file()))
                     return 0
 
                 def kill(self):
@@ -2762,17 +2778,19 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     return real_popen(command, env=env, stdout=stdout, **kwargs)
                 launched_commands.append(command)
                 launched_envs.append(env)
+                executable = command[3]
+                launch_exists.append((executable, Path(executable).is_file()))
                 if "ORDINARY_COST_LIFECYCLE_SPEC" in env:
                     spec = json.loads(env["ORDINARY_COST_LIFECYCLE_SPEC"])
                     stdout.write("--- PASS: TestOrdinaryCostLifecycleRole (0.01s)\n")
                     record = lifecycle_record(spec["controller"], spec["retired_lifecycle"], platform=driver.LINUX_ARM64)
                     Path(spec["output"]).write_text(json.dumps(record[spec["role"]]))
-                    return Process()
+                    return Process(executable)
                 spec = json.loads(env["ORDINARY_COST_SPEC"])
                 stdout.write("--- PASS: TestOrdinaryCostRole (0.01s)\n")
                 record = observation(spec["cell"], spec["profile"], platform=driver.LINUX_ARM64, controller=spec["controller"])
                 Path(spec["output"]).write_text(json.dumps(record[spec["role"]]))
-                return Process()
+                return Process(executable)
 
             def softirq_spy(counter_cpus=driver.FIXTURE_CPUS, require_all=False):
                 self.assertTrue(require_all, "linux-arm64 must require complete per-CPU softirq counters")
@@ -2787,7 +2805,10 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 base = 0 if sched_calls[0] % 2 == 1 else 20 * 10**9
                 return {cpu: base if cpu == 0 else 0 for cpu in range(12)}
 
-            def invoke(output, *extra):
+            expected_binary_keys = {"path", "sha256", "build_info", "elf_machine", "binding"}
+            expected_binding_keys = {"method", "package", "form", "toolchain", "go_bin", "settings", "sha256", "rebuild"}
+
+            def invoke(output, *extra, bind_side_effect=None):
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
                     stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
@@ -2814,21 +2835,27 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
                         "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.27.4\n", "elf_machine": 183,
                     }))
-                    staged_paths = []
 
                     def fake_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                        launch_path = None
                         if stage_dir is not None:
                             Path(stage_dir).mkdir(parents=True, exist_ok=True)
-                            dest = Path(stage_dir) / Path(b["path"]).name
+                            dest = Path(stage_dir) / "verified-renamed-fixture.test"
                             dest.write_bytes(Path(b["path"]).read_bytes())
-                            staged_paths.append(str(dest))
-                        return {
-                            "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
-                            "form": "test", "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
-                            "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
-                        }
+                            launch_path = str(dest)
+                            staged_paths.append(launch_path)
+                        return driver.BoundArm64Binary(
+                            binding={
+                                "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                                "form": "test", "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                                "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
+                            },
+                            launch_path=launch_path,
+                        )
 
-                    stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", side_effect=fake_stage_bind))
+                    stack.enter_context(mock.patch.object(
+                        driver, "bind_linux_arm64_binary", side_effect=bind_side_effect or fake_stage_bind,
+                    ))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
                     stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=launch))
                     stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -2852,10 +2879,14 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertGreater(rec1["foreign_cpu_s"], 10.0)
             self.assertNotIn("contaminated", rec1, "C-006: amd64 contamination threshold must not apply to linux-arm64")
             self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]] * 2)
+            smoke_staged = staged_paths[-1]
+            self.assertTrue(smoke_staged.endswith("/verified-renamed-fixture.test"))
             for cmd in launched_commands:
+                self.assertEqual(cmd[3], smoke_staged, "must launch verifier-reported staged binary without reconstructing input filename")
                 self.assertNotEqual(cmd[3], str(binary), "must launch verified run-owned staged binary, not caller path")
-                self.assertTrue(cmd[3].endswith(f"/{binary.name}"))
                 self.assertFalse(Path(cmd[3]).exists(), "run-owned staged binary directory cleaned up after join")
+            self.assertEqual(launch_exists, [(smoke_staged, True)] * 4, "reported staged executable must exist at smoke launch")
+            self.assertEqual(wait_exists, [(smoke_staged, True)] * 4, "reported staged executable must exist during smoke child wait")
             self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4", "4", "4"])
             self.assertEqual(seen_softirq, [[0, 1, 2, 3, 4, 5, 6, 7]] * 4)
             ident = json.loads((out1 / "identity.json").read_text())
@@ -2865,6 +2896,9 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertIn("toolchain", ident)
             self.assertIn("venue", ident)
             self.assertIn("source", ident)
+            self.assertEqual(set(ident["binary"]), expected_binary_keys)
+            self.assertEqual(ident["binary"]["path"], str(binary))
+            self.assertEqual(set(ident["binary"]["binding"]), expected_binding_keys)
             self.assertEqual(ident["binary"]["binding"]["method"], driver.ARM64_BIND_METHOD)
             self.assertIn("host_core_attribution", ident["cpu_placement"])
 
@@ -2872,6 +2906,8 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             launched_commands.clear()
             launched_envs.clear()
             seen_softirq.clear()
+            launch_exists.clear()
+            wait_exists.clear()
             out2 = root / "out2"
             code = invoke(out2, "--smoke-cell", "mixed-bulk", "--server-cpus", "0-1", "--client-cpus", "2-3")
             self.assertEqual(code, 0)
@@ -2879,9 +2915,12 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["2", "2", "2", "2"])
             self.assertEqual(seen_softirq, [[0, 1, 2, 3]] * 4)
 
-            # Lifecycle memory runs cleanly on linux-arm64 after activation with validated CPU sets.
+            # Lifecycle memory runs cleanly on linux-arm64 after activation with validated CPU sets
+            # and shares the verifier-reported staged launch path.
             launched_commands.clear()
             launched_envs.clear()
+            launch_exists.clear()
+            wait_exists.clear()
             out_life = root / "out-life"
             code = invoke(out_life, "--lifecycle-memory", "--retired-lifecycle", "closed", "--controller", "bbrv3")
             self.assertEqual(code, 0)
@@ -2890,7 +2929,32 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             self.assertEqual(life_summary["mode"], driver.LIFECYCLE)
             self.assertEqual(life_summary["retired_lifecycle"], "closed")
             self.assertEqual([cmd[:3] for cmd in launched_commands], [["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
+            life_staged = staged_paths[-1]
+            self.assertTrue(life_staged.endswith("/verified-renamed-fixture.test"))
+            for cmd in launched_commands:
+                self.assertEqual(cmd[3], life_staged, "lifecycle mode must launch verifier-reported staged binary")
+                self.assertFalse(Path(cmd[3]).exists(), "lifecycle staged binary directory cleaned up after join")
+            self.assertEqual(launch_exists, [(life_staged, True)] * 2, "reported staged executable must exist at lifecycle launch")
+            self.assertEqual(wait_exists, [(life_staged, True)] * 2, "reported staged executable must exist during lifecycle child wait")
+            life_ident = json.loads((out_life / "identity.json").read_text())
+            self.assertEqual(set(life_ident["binary"]), expected_binary_keys)
+            self.assertEqual(set(life_ident["binary"]["binding"]), expected_binding_keys)
             self.assertEqual([env["GOMAXPROCS"] for env in launched_envs], ["4", "4"])
+
+            # Binding rejection in the ordinary-cost driver fails before output creation or role launch.
+            launched_commands.clear()
+            launched_envs.clear()
+            launch_exists.clear()
+            wait_exists.clear()
+            bad_bind_out = root / "out-bad-bind"
+            with self.assertRaisesRegex(ValueError, "does not match a clean candidate rebuild"):
+                invoke(
+                    bad_bind_out,
+                    "--smoke-cell", "stream-gso-on",
+                    bind_side_effect=ValueError("fixture.test does not match a clean candidate rebuild"),
+                )
+            self.assertFalse(bad_bind_out.exists(), "binding rejection must fail before creating output directory")
+            self.assertEqual(launched_commands, [], "binding rejection must not launch any role")
 
             # Partial launch failure on linux-arm64 kills and reaps the launched server and keeps the charge.
             partial_procs = []
@@ -2912,6 +2976,19 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 proc = PartialProc()
                 partial_procs.append(proc)
                 return proc
+
+            def partial_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                Path(stage_dir).mkdir(parents=True, exist_ok=True)
+                dest = Path(stage_dir) / "verified-renamed-fixture.test"
+                dest.write_bytes(Path(b["path"]).read_bytes())
+                return driver.BoundArm64Binary(
+                    binding={
+                        "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                        "form": "test", "toolchain": "go1.26.11", "go_bin": "/prepared/go1.26.11/bin/go",
+                        "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
+                    },
+                    launch_path=str(dest),
+                )
 
             out_partial = root / "out-partial"
             with contextlib.ExitStack() as stack:
@@ -2938,11 +3015,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(driver, "binary_identity", return_value={
                     "path": str(binary), "sha256": "c" * 64, "build_info": f"{binary}: go1.26.11\n", "elf_machine": 183,
                 }))
-                stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", return_value={
-                    "method": driver.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
-                    "form": "test", "toolchain": "go1.26.11", "go_bin": "/prepared/go1.26.11/bin/go",
-                    "settings": {}, "sha256": "c" * 64, "rebuild": "byte-identical",
-                }))
+                stack.enter_context(mock.patch.object(driver, "bind_linux_arm64_binary", side_effect=partial_stage_bind))
                 stack.enter_context(mock.patch.object(driver.subprocess, "Popen", side_effect=partial_launch))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 code = driver.main([
@@ -3054,7 +3127,7 @@ class LinuxArm64ProfileTests(unittest.TestCase):
             real_run = subprocess.run
             ambient_gocache = str(root / "ambient-gocache")
 
-            def make_fake_run(recorded_calls, *, rebuild_bytes=None, fail_rebuild=False):
+            def make_fake_run(recorded_calls, *, rebuild_bytes=None, fail_rebuild=False, rebuild_outputs=None):
                 def fake_run(cmd, **kwargs):
                     if cmd[0] == "git":
                         return real_run(cmd, **kwargs)
@@ -3074,17 +3147,34 @@ class LinuxArm64ProfileTests(unittest.TestCase):
                     if cmd[1] == "test":
                         if fail_rebuild:
                             raise subprocess.CalledProcessError(1, cmd, stderr="build failed")
-                        Path(cmd[cmd.index("-o") + 1]).write_bytes(rebuild_bytes)
+                        out_path = cmd[cmd.index("-o") + 1]
+                        if rebuild_outputs is not None:
+                            rebuild_outputs.append(out_path)
+                        Path(out_path).write_bytes(rebuild_bytes)
                         return mock.Mock(stdout="")
                     raise AssertionError(f"unexpected command {cmd}")
                 return fake_run
 
             ambient = {"GOCACHE": ambient_gocache, "GOCACHEPROG": "/ambient/cacheprog"}
-            # Success path: all 3 Go commands share one fresh temp GOCACHE, drop GOCACHEPROG, and remove temp GOCACHE.
+            # Success path: all 3 Go commands share one fresh temp GOCACHE, drop GOCACHEPROG, remove temp GOCACHE,
+            # and expose no live launch path in verification-only mode (stage_dir=None).
             success_calls = []
+            success_outputs = []
             with mock.patch.dict(os.environ, ambient), \
-                    mock.patch.object(driver.subprocess, "run", side_effect=make_fake_run(success_calls, rebuild_bytes=arm_bin.read_bytes())):
-                driver.bind_linux_arm64_binary(repo, head, bin_record, toolchain)
+                    mock.patch.object(driver.subprocess, "run", side_effect=make_fake_run(
+                        success_calls, rebuild_bytes=arm_bin.read_bytes(), rebuild_outputs=success_outputs,
+                    )):
+                bound = driver.bind_linux_arm64_binary(repo, head, bin_record, toolchain)
+            self.assertIsInstance(bound, driver.BoundArm64Binary)
+            self.assertIsNone(bound.launch_path, "verification-only mode must expose no launch path")
+            self.assertEqual(
+                set(bound.binding),
+                {"method", "package", "form", "toolchain", "go_bin", "settings", "sha256", "rebuild"},
+            )
+            self.assertEqual(bound.binding["method"], driver.ARM64_BIND_METHOD)
+            self.assertEqual(bound.binding["sha256"], bin_record["sha256"])
+            self.assertEqual(len(success_outputs), 1)
+            self.assertFalse(Path(success_outputs[0]).exists(), "verification-only rebuild output must not remain live")
             self.assertEqual(len(success_calls), 3)
             caches = {cache for _, cache, _, _ in success_calls}
             self.assertEqual(len(caches), 1, "go list -m, selected sources, and rebuild must share one GOCACHE")
