@@ -54,7 +54,7 @@ type Stream struct {
 	frameParser *frameParser
 
 	buf          []byte // used as a temporary buffer when writing the HTTP/3 frame headers
-	writeAborted bool   // the send side was canceled after a deadline interrupted a DATA frame
+	writeAborted bool   // the send side was canceled after a deadline interrupted a frame
 
 	bytesRemainingInFrame uint64
 

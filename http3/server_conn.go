@@ -359,11 +359,17 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream, work *qlog
 		return
 	}
 
-	r.finishResponse()
+	disposition := r.finishResponse()
 
 	// If the EOF was read by the handler, CancelRead() is a no-op.
 	str.CancelRead(quic.StreamErrorCode(ErrCodeNoError))
-	hstr.Close()
+	switch disposition {
+	case responseFinishClose:
+		hstr.Close()
+	case responseFinishReset:
+		hstr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+	case responseFinishAborted:
+	}
 }
 
 // handleRequestHeaders owns the initial HEADERS role through decoding and
