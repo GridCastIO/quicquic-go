@@ -327,7 +327,7 @@ func TestJumboFallbackPublishesBeforeSignal(t *testing.T) {
 		c := newJumboRefusalEmission(t).conn
 		c.peerParams.MaxDatagramFrameSize = wire.MaxDatagramSize
 		c.publishPeerDatagramLimit(wire.MaxDatagramSize)
-		// Start mid-stage-two so PathMTUSettledV1 is still open while the path is jumbo-active.
+		// Start mid-stage-two so PathMTUSettledV1 is still open after a stage-two jumbo probe succeeds.
 		c.pathMTUSettled = newPathMTUSettled()
 		c.mtuDiscoverer = c.newPathMTUFinder(1232, 8972)
 		now := monotime.Now()
