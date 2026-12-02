@@ -207,8 +207,7 @@ func awaitJumboShrinkFallback(send func() error, fallback <-chan struct{}, tick,
 			return errors.New("ACK-driven jumbo losses never triggered fallback")
 		case <-tick:
 			if err := send(); err != nil {
-				var tooLarge *DatagramTooLargeError
-				if !errors.As(err, &tooLarge) {
+				if _, ok := errors.AsType[*DatagramTooLargeError](err); !ok {
 					return err
 				}
 				select {
