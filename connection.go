@@ -939,20 +939,27 @@ func (c *Conn) Context() context.Context {
 
 // ConnectionState returns basic details about the QUIC connection.
 func (c *Conn) ConnectionState() ConnectionState {
-	c.connStateMutex.Lock()
-	defer c.connStateMutex.Unlock()
-
+	// Read TLS and socket state before acquiring connStateMutex so connStateMutex
+	// remains a strict leaf lock (cannot deadlock with tls.Conn.handshakeMutex
+	// or emission.connMutex when callbacks call peerTransportParameters).
 	cs := c.cryptoStreamHandler.ConnectionState()
-	c.connState.TLS = cs.ConnectionState
-	c.connState.Used0RTT = cs.Used0RTT
-	if c.peerParams != nil {
-		c.connState.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(c.peerParams) > 0
-		c.connState.SupportsStreamResetPartialDelivery.Remote = c.peerParams.EnableResetStreamAt
+	gso := c.emission.activeConn().capabilities().GSO
+
+	c.connStateMutex.Lock()
+	state := c.connState
+	params := c.peerParams
+	c.connStateMutex.Unlock()
+
+	state.TLS = cs.ConnectionState
+	state.Used0RTT = cs.Used0RTT
+	if params != nil {
+		state.SupportsDatagrams.Remote = c.peerDatagramLimitFrom(params) > 0
+		state.SupportsStreamResetPartialDelivery.Remote = params.EnableResetStreamAt
 	}
-	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
-	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
-	c.connState.GSO = c.emission.activeConn().capabilities().GSO
-	return c.connState
+	state.SupportsDatagrams.Local = c.config.EnableDatagrams
+	state.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
+	state.GSO = gso
+	return state
 }
 
 // ConnectionStats contains statistics about the QUIC connection

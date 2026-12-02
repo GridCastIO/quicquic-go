@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -4273,6 +4274,145 @@ func TestConnectionStateDirectStructAndPeerDatagramLimitFallback(t *testing.T) {
 			for _, supported := range remoteDatagrams {
 				require.True(t, supported, "SupportsDatagrams.Remote must remain true across fallback replacement")
 			}
+		}
+	})
+}
+
+func TestConnectionStateDoesNotHoldConnStateMutexAcrossExternalCalls(t *testing.T) {
+	t.Run("blocked_crypto_connection_state", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		inCrypto := make(chan struct{})
+		releaseCrypto := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCrypto) }) }
+		t.Cleanup(release)
+
+		var blockCrypto atomic.Bool
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().DoAndReturn(func() handshake.ConnectionState {
+			if blockCrypto.Load() {
+				close(inCrypto)
+				<-releaseCrypto
+			}
+			return handshake.ConnectionState{Used0RTT: true}
+		}).AnyTimes()
+
+		tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+		tc.connRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+		c := tc.conn
+		c.restoreTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       c.handshakeDestConnID,
+			OriginalDestinationConnectionID: c.origDestConnID,
+			ActiveConnectionIDLimit:         2,
+			MaxBidiStreamNum:                10,
+			MaxUniStreamNum:                 10,
+		})
+
+		target := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer target.Close()
+
+		blockCrypto.Store(true)
+		stateDone := make(chan ConnectionState, 1)
+		go func() {
+			stateDone <- c.ConnectionState()
+		}()
+
+		select {
+		case <-inCrypto:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not invoke cryptoStreamHandler.ConnectionState")
+		}
+
+		opsDone := make(chan error, 1)
+		go func() {
+			if _, err := c.OpenStream(); err != nil {
+				opsDone <- fmt.Errorf("OpenStream: %w", err)
+				return
+			}
+			if _, err := c.OpenUniStream(); err != nil {
+				opsDone <- fmt.Errorf("OpenUniStream: %w", err)
+				return
+			}
+			if _, err := c.AddPath(target); err != nil {
+				opsDone <- fmt.Errorf("AddPath: %w", err)
+				return
+			}
+			opsDone <- nil
+		}()
+
+		select {
+		case err := <-opsDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("peerTransportParameters callers stalled while ConnectionState was blocked in cryptoStreamHandler.ConnectionState")
+		}
+
+		release()
+		select {
+		case state := <-stateDone:
+			require.True(t, state.Used0RTT)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not return after releasing cryptoStreamHandler.ConnectionState")
+		}
+	})
+
+	t.Run("blocked_send_conn_capabilities", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		inCaps := make(chan struct{})
+		releaseCaps := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCaps) }) }
+		t.Cleanup(release)
+
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		sendConn := NewMockSendConn(ctrl)
+		sendConn.EXPECT().capabilities().DoAndReturn(func() connCapabilities {
+			close(inCaps)
+			<-releaseCaps
+			return connCapabilities{GSO: true}
+		})
+
+		c := &Conn{
+			conn:                sendConn,
+			config:              &Config{},
+			cryptoStreamHandler: cs,
+			peerParams:          &wire.TransportParameters{DisableActiveMigration: true},
+		}
+		c.emission.conn = &c.conn
+
+		stateDone := make(chan ConnectionState, 1)
+		go func() {
+			stateDone <- c.ConnectionState()
+		}()
+
+		select {
+		case <-inCaps:
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not invoke sendConn.capabilities")
+		}
+
+		addPathDone := make(chan error, 1)
+		go func() {
+			_, err := c.AddPath(&Transport{})
+			addPathDone <- err
+		}()
+
+		select {
+		case err := <-addPathDone:
+			require.EqualError(t, err, "server disabled connection migration")
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("AddPath stalled while ConnectionState was blocked in sendConn.capabilities")
+		}
+
+		release()
+		select {
+		case state := <-stateDone:
+			require.True(t, state.GSO)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ConnectionState did not return after releasing sendConn.capabilities")
 		}
 	})
 }
