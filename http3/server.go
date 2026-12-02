@@ -896,9 +896,16 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 				handleErr = acceptFailure(err)
 				break
 			}
-			// server (not gracefully) closed, close the connection immediately
 			if s.closeCtx.Err() != nil {
-				closeForEscalation()
+				if closeDrained && err != context.Canceled {
+					// Keep QUIC's terminal result and the existing escalation
+					// wait for QUIC teardown. If the drain worker already
+					// started the close, wg.Wait joins it below.
+					startShutdownClose(false)
+					handleErr = acceptFailure(err)
+				} else {
+					closeForEscalation()
+				}
 				break
 			}
 			// Graceful shutdown can only be entered once, when the initial
@@ -1005,6 +1012,12 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 	}
 	wg.Wait()
 	if useTerminalAcceptError {
+		return acceptFailure(uniAcceptErr)
+	}
+	// A socket error can be the same context.Canceled value as HTTP/3
+	// accept cancellation. If even the uncancelable accept returned it,
+	// QUIC recorded that terminal error before the local close could win.
+	if closeDrained && handleErr == http.ErrServerClosed && err == context.Canceled && uniAcceptErr == context.Canceled {
 		return acceptFailure(uniAcceptErr)
 	}
 	return handleErr

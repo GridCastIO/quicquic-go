@@ -2060,6 +2060,15 @@ func TestServerOptInShutdownFailClosed(t *testing.T) {
 	})
 }
 
+func waitShutdownSignal(t *testing.T, signal <-chan struct{}, event string, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(timeout):
+		t.Fatalf("timed out waiting for %s", event)
+	}
+}
+
 func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -2071,14 +2080,6 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 		{name: "escalation_first_with_canceled_connection_parent", cancelParent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			awaitSignal := func(signal <-chan struct{}, event string) {
-				t.Helper()
-				select {
-				case <-signal:
-				case <-time.After(3 * time.Second):
-					t.Fatalf("timed out waiting for %s", event)
-				}
-			}
 			var opts []connPairOpt
 			var cancelParent context.CancelFunc
 			if tc.cancelParent {
@@ -2122,12 +2123,12 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 			defer cancel()
 			go func() { shutdown <- s.Shutdown(ctx) }()
 			require.Equal(t, &goAwayFrame{StreamID: 0}, readControlStreamFrame(t, control))
-			awaitSignal(acceptPaused, "accept loop after GOAWAY")
-			awaitSignal(authorized, "drain authorization")
+			waitShutdownSignal(t, acceptPaused, "accept loop after GOAWAY", 3*time.Second)
+			waitShutdownSignal(t, authorized, "drain authorization", 3*time.Second)
 
 			if tc.cancelParent {
 				cancelParent()
-				awaitSignal(server.Context().Done(), "connection context cancellation")
+				waitShutdownSignal(t, server.Context().Done(), "connection context cancellation", 3*time.Second)
 			} else {
 				req, err := client.OpenStream()
 				require.NoError(t, err)
@@ -2140,17 +2141,17 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 			}
 			if !tc.drainedFirst {
 				cancel()
-				awaitSignal(s.closeCtx.Done(), "server escalation")
+				waitShutdownSignal(t, s.closeCtx.Done(), "server escalation", 3*time.Second)
 				if !tc.cancelParent {
 					require.NoError(t, server.Context().Err(), "connection must still be open at escalation")
 				}
 			}
 			releaseClose()
-			awaitSignal(workerDone, "drain worker completion")
+			waitShutdownSignal(t, workerDone, "drain worker completion", 3*time.Second)
 			if tc.drainedFirst {
 				requireRemoteH3NoError(t, client)
 				cancel()
-				awaitSignal(s.closeCtx.Done(), "server escalation")
+				waitShutdownSignal(t, s.closeCtx.Done(), "server escalation", 3*time.Second)
 			}
 			releaseAccept()
 			shutdownErr, serveErr := waitServerResult(t, shutdown), waitServerResult(t, served)
@@ -2403,6 +2404,7 @@ func TestServerOptInCloseObservesCloseCtxAfterQueuedAccept(t *testing.T) {
 }
 
 type idleTimerLogHandler struct {
+	onStop  func()
 	mx      sync.Mutex
 	actions []string
 }
@@ -2415,9 +2417,13 @@ func (h *idleTimerLogHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key == "action" {
+			action := a.Value.String()
 			h.mx.Lock()
-			h.actions = append(h.actions, a.Value.String())
+			h.actions = append(h.actions, action)
 			h.mx.Unlock()
+			if action == "stop" && h.onStop != nil {
+				h.onStop()
+			}
 			return false
 		}
 		return true
