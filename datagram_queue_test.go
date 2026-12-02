@@ -957,40 +957,42 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 				}))
 			}
 
-			fittingErrCh := make(chan error, 1)
+			// Park the oversized waiter as the sole h.sent receiver.
+			oversizedErrCh := make(chan error, 1)
 			go func() {
-				fittingErrCh <- queue.Add(&wire.DatagramFrame{
+				oversizedErrCh <- queue.Add(&wire.DatagramFrame{
 					DataLenPresent: true,
-					Data:           bytes.Repeat([]byte{'f'}, 100),
+					Data:           bytes.Repeat([]byte{'o'}, 500),
 				})
 			}()
 			synctest.Wait()
 
-			// Simulate a free slot already present alongside a lowered peer limit without
-			// yet signaling the parked fitting waiter; an oversized Add that rejects on
-			// validatePeerDatagramFrameLimit must relay capacity on h.sent so the fitting
-			// waiter proceeds.
+			// Stage one free slot, a lowered peer limit, and one capacity token on h.sent
+			// without broadcasting peerLimitDecreased. The parked oversized waiter must
+			// consume that sole h.sent token, reject on validatePeerDatagramFrameLimit,
+			// and leave a replacement capacity token on h.sent.
 			queue.sendMx.Lock()
 			_ = queue.sendQueue.PopFront()
 			queue.peerFrameLimit = 200
+			queue.signalSendCapacityLocked()
 			queue.sendMx.Unlock()
+			synctest.Wait()
 
 			var tooLarge *DatagramTooLargeError
-			err := queue.Add(&wire.DatagramFrame{
-				DataLenPresent: true,
-				Data:           bytes.Repeat([]byte{'o'}, 500),
-			})
-			require.ErrorAs(t, err, &tooLarge)
-			require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
-
-			synctest.Wait()
 			select {
-			case err := <-fittingErrCh:
-				require.NoError(t, err)
+			case err := <-oversizedErrCh:
+				require.ErrorAs(t, err, &tooLarge)
+				require.EqualValues(t, 197, tooLarge.MaxDatagramPayloadSize)
 			default:
-				t.Fatal("parked fitting waiter remained blocked after oversized rejection with free capacity")
+				t.Fatal("parked oversized waiter did not wake from h.sent")
 			}
-			require.Equal(t, maxDatagramSendQueueLen, queue.sendQueue.Len())
+
+			select {
+			case <-queue.sent:
+			default:
+				t.Fatal("rejected parked oversized waiter did not relay replacement token on h.sent")
+			}
+			require.Equal(t, maxDatagramSendQueueLen-1, queue.sendQueue.Len())
 		})
 	})
 
