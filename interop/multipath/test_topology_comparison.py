@@ -782,6 +782,9 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             root = Path(temporary)
             fixture = Fixture(root, c1.LINUX_ARM64)
             seen_commands, seen_binaries, seen_softirq = [], [], []
+            staged_paths = {}
+            expected_binary_keys = {"path", "sha256", "elf_machine", "binding"}
+            expected_binding_keys = {"method", "package", "form", "toolchain", "go_bin", "settings", "sha256", "rebuild"}
             real_popen = driver.subprocess.Popen
 
             def recording_popen(command, *args, **kwargs):
@@ -825,16 +828,23 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                         "path": str(Path(path).resolve()), "sha256": "d" * 64, "elf_machine": 183,
                     }))
                     def fake_stage_bind(src, cand, b, tc, source_identity=None, stage_dir=None):
+                        role_key = "test" if b["path"].endswith(".test") else "relay"
+                        launch_path = None
                         if stage_dir is not None:
                             Path(stage_dir).mkdir(parents=True, exist_ok=True)
-                            dest = Path(stage_dir) / Path(b["path"]).name
+                            dest = Path(stage_dir) / f"verified-renamed-{Path(b['path']).name}"
                             shutil.copy2(b["path"], dest)
-                        return {
-                            "method": c1.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
-                            "form": "test" if b["path"].endswith(".test") else "build",
-                            "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
-                            "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
-                        }
+                            launch_path = str(dest)
+                            staged_paths[role_key] = launch_path
+                        return c1.BoundArm64Binary(
+                            binding={
+                                "method": c1.ARM64_BIND_METHOD, "package": "github.com/GridCastIO/quicquic-go",
+                                "form": "test" if role_key == "test" else "build",
+                                "toolchain": tc["goversion"], "go_bin": tc["go_bin"],
+                                "settings": {}, "sha256": b["sha256"], "rebuild": "byte-identical",
+                            },
+                            launch_path=launch_path,
+                        )
 
                     stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=fake_stage_bind))
                     stack.enter_context(mock.patch.object(driver.candidate_binding, "bind", side_effect=AssertionError("Darwin bind must not run on linux-arm64")))
@@ -853,20 +863,23 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             self.assertTrue(summary["passed"])
             self.assertEqual(summary["evidence_class"], driver.EVIDENCE_CLASS[c1.LINUX_ARM64])
             # Relay, server, client pinned to disjoint A0 vCPU sets within 0-11, and launched
-            # from the run-owned verified staged executables rather than reopening caller paths.
+            # from the verifier-reported staged executables without reconstructing input filenames.
             self.assertEqual(seen_commands, [["taskset", "-c", "8-9"], ["taskset", "-c", "0-3"], ["taskset", "-c", "4-7"]])
-            self.assertEqual(len(seen_binaries), 3)
+            self.assertEqual(seen_binaries, [staged_paths["relay"], staged_paths["test"], staged_paths["test"]])
             self.assertNotIn(str(fixture.relay.resolve()), seen_binaries)
             self.assertNotIn(str(fixture.test.resolve()), seen_binaries)
-            self.assertTrue(seen_binaries[0].endswith(f"/{fixture.relay.name}"))
-            self.assertTrue(seen_binaries[1].endswith(f"/{fixture.test.name}"))
-            self.assertTrue(seen_binaries[2].endswith(f"/{fixture.test.name}"))
+            self.assertTrue(seen_binaries[0].endswith(f"/verified-renamed-{fixture.relay.name}"))
+            self.assertTrue(seen_binaries[1].endswith(f"/verified-renamed-{fixture.test.name}"))
+            self.assertTrue(seen_binaries[2].endswith(f"/verified-renamed-{fixture.test.name}"))
             for staged in seen_binaries:
                 self.assertFalse(Path(staged).exists(), "run-owned staged binary dir cleaned up after join")
             self.assertEqual(seen_softirq, [list(range(10)), list(range(10))])
             ident = json.loads((out1 / "identity.json").read_text())
-            self.assertEqual(ident["binaries"]["test"]["path"], str(fixture.test.resolve()))
-            self.assertEqual(ident["binaries"]["relay"]["path"], str(fixture.relay.resolve()))
+            self.assertEqual(set(ident["binaries"]), {"test", "relay"})
+            for name, expected_path in (("test", str(fixture.test.resolve())), ("relay", str(fixture.relay.resolve()))):
+                self.assertEqual(set(ident["binaries"][name]), expected_binary_keys)
+                self.assertEqual(ident["binaries"][name]["path"], expected_path)
+                self.assertEqual(set(ident["binaries"][name]["binding"]), expected_binding_keys)
             self.assertEqual(ident["cpu_placement"]["server_cpus"], "0-3")
             self.assertEqual(ident["cpu_placement"]["client_cpus"], "4-7")
             self.assertEqual(ident["cpu_placement"]["relay_cpus"], "8-9")
@@ -899,6 +912,8 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
             # C-002: stale test or relay binary fails binding before output creation or role launch.
             for failing_name in ("fixture.test", "udprelay"):
                 stale_out = root / f"stale-{failing_name}"
+                refused_launches = []
+                refused_staged = []
                 with self.subTest(stale=failing_name), contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.object(driver.platform, "system", return_value="Linux"))
                     stack.enter_context(mock.patch.object(driver.platform, "machine", return_value="aarch64"))
@@ -918,8 +933,20 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                     def fail_one(src, cand, b, tc, **kw):
                         if Path(b["path"]).name == failing_name:
                             raise ValueError(f"{failing_name} does not match a clean candidate rebuild")
-                        return {"method": c1.ARM64_BIND_METHOD, "sha256": b["sha256"]}
+                        stage_dir = kw["stage_dir"]
+                        Path(stage_dir).mkdir(parents=True, exist_ok=True)
+                        dest = Path(stage_dir) / f"verified-renamed-{Path(b['path']).name}"
+                        shutil.copy2(b["path"], dest)
+                        refused_staged.append(str(dest))
+                        return c1.BoundArm64Binary(
+                            binding={"method": c1.ARM64_BIND_METHOD, "sha256": b["sha256"]},
+                            launch_path=str(dest),
+                        )
                     stack.enter_context(mock.patch.object(c1, "bind_linux_arm64_binary", side_effect=fail_one))
+                    stack.enter_context(mock.patch.object(
+                        driver.subprocess, "Popen",
+                        side_effect=lambda *a, **kw: refused_launches.append(a[0]) or (_ for _ in ()).throw(AssertionError("binding failure must not launch roles")),
+                    ))
                     with self.assertRaisesRegex(ValueError, f"{re.escape(failing_name)} does not match"):
                         driver.main([
                             "--test-binary", str(fixture.test), "--relay-binary", str(fixture.relay),
@@ -928,6 +955,9 @@ class LinuxArm64ComparisonTests(unittest.TestCase):
                             "--timeout-seconds", "30",
                         ])
                 self.assertFalse(stale_out.exists(), "stale binary refused before creating output")
+                self.assertEqual(refused_launches, [], "binding refusal must not launch any role")
+                for staged in refused_staged:
+                    self.assertFalse(Path(staged).exists(), "staged sibling binary cleaned up after binding refusal")
 
             # Aggregate arm runs with bbrv3 on linux-arm64 after activation.
             seen_commands.clear()
