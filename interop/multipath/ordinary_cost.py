@@ -21,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from typing import Optional
 
 import candidate_binding
 import native_darwin
@@ -1790,7 +1791,7 @@ class BoundArm64Binary:
     """In-memory result of bind_linux_arm64_binary: serialized binding metadata separate
     from the live caller-staged executable path (None in verification-only mode)."""
     binding: dict
-    launch_path: str | None = None
+    launch_path: Optional[str] = None
 
 
 def bind_linux_arm64_binary(source, candidate, binary, toolchain, source_identity=None, stage_dir=None):
