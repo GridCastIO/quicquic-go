@@ -948,23 +948,22 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 	t.Run("upgrade_publishes_limit_coherently_for_admission", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		c, _, _ := newSinglePathDatagramConn(t, ctrl, 4, 1200, 1452)
-		setLimit := func(limit protocol.ByteCount) {
-			t.Helper()
-			require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+		applyLimit := func(limit protocol.ByteCount) error {
+			return c.handleTransportParameters(&wire.TransportParameters{
 				InitialSourceConnectionID:       c.handshakeDestConnID,
 				OriginalDestinationConnectionID: c.origDestConnID,
 				MaxUDPPayloadSize:               1452,
 				MaxDatagramFrameSize:            limit,
 				ActiveConnectionIDLimit:         2,
-			}))
+			})
 		}
 
-		setLimit(0)
+		require.NoError(t, applyLimit(0))
 		require.Zero(t, c.peerDatagramLimit())
 		require.False(t, c.ConnectionState().SupportsDatagrams.Remote)
 		require.EqualError(t, c.SendDatagram(make([]byte, 100)), errDatagramSupportDisabled.Error())
 
-		setLimit(200)
+		require.NoError(t, applyLimit(200))
 		require.EqualValues(t, 200, c.peerDatagramLimit())
 		require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
 		require.NoError(t, c.SendDatagram(make([]byte, 100)))
@@ -974,15 +973,17 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 		// Exercise repeated concurrent 0 -> 200 upgrades: any sender that observes
 		// peerDatagramLimit() == 200 must immediately admit without seeing a stale disabled limit.
 		for range 50 {
-			setLimit(0)
+			require.NoError(t, applyLimit(0))
 			done := make(chan struct{})
+			var applyErr error
 			go func() {
-				setLimit(200)
-				close(done)
+				defer close(done)
+				applyErr = applyLimit(200)
 			}()
 			for c.peerDatagramLimit() != 200 {
 				select {
 				case <-done:
+					require.NoError(t, applyErr)
 					require.EqualValues(t, 200, c.peerDatagramLimit(), "publisher finished without exposing upgraded limit")
 				default:
 				}
@@ -990,6 +991,7 @@ func TestDatagramAdmissionPeerLimitDowngradeAndConcurrency(t *testing.T) {
 			require.True(t, c.ConnectionState().SupportsDatagrams.Remote)
 			require.NoError(t, c.SendDatagram(make([]byte, 100)))
 			<-done
+			require.NoError(t, applyErr)
 			c.datagramQueue.Pop()
 		}
 	})
