@@ -293,11 +293,16 @@ func TestJumboShrinkFallbackWait(t *testing.T) {
 
 	t.Run("unexpected send error fails immediately", func(t *testing.T) {
 		wantErr := errors.New("unexpected send failure")
+		fallback := make(chan struct{})
 		tick := make(chan time.Time, 1)
 		tick <- time.Time{}
 		err := awaitJumboShrinkFallback(
-			func() error { return wantErr },
-			make(chan struct{}),
+			func() error {
+				// Close fallback during send so the test fails if unexpected errors are swallowed.
+				close(fallback)
+				return wantErr
+			},
+			fallback,
 			tick,
 			make(chan time.Time),
 		)
