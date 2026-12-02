@@ -2071,12 +2071,14 @@ func waitShutdownSignal(t *testing.T, signal <-chan struct{}, event string, time
 
 func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		drainedFirst bool
-		cancelParent bool
+		name             string
+		drainedFirst     bool
+		cancelParent     bool
+		acceptCtxErrOnly bool
 	}{
 		{name: "escalation_first"},
 		{name: "drained_close_first", drainedFirst: true},
+		{name: "drained_close_first_with_accept_cancellation", drainedFirst: true, acceptCtxErrOnly: true},
 		{name: "escalation_first_with_canceled_connection_parent", cancelParent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2107,6 +2109,9 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 				if ctx == s.closeCtx {
 					close(acceptPaused)
 					<-allowAccept
+					if tc.acceptCtxErrOnly {
+						return nil, ctx.Err()
+					}
 				}
 				return conn.AcceptStream(ctx)
 			}
@@ -2152,6 +2157,9 @@ func TestServerOptInShutdownCloseInitiation(t *testing.T) {
 				requireRemoteH3NoError(t, client)
 				cancel()
 				waitShutdownSignal(t, s.closeCtx.Done(), "server escalation", 3*time.Second)
+				if tc.acceptCtxErrOnly {
+					require.Equal(t, context.Canceled, s.closeCtx.Err())
+				}
 			}
 			releaseAccept()
 			shutdownErr, serveErr := waitServerResult(t, shutdown), waitServerResult(t, served)
