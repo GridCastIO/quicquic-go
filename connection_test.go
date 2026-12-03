@@ -1635,7 +1635,7 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 			reconstructed    []byte
 			firstPktHadDone  bool
 			firstPktHadToken bool
-			highestEmittedPN = protocol.InvalidPacketNumber
+			emittedPNs       []protocol.PacketNumber
 			firstShortSeen   bool
 		)
 
@@ -1653,9 +1653,7 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 				}
 				hdrLen, pn, _, _, err := wire.ParseShortHeader(short, connIDLen)
 				require.NoError(t, err)
-				if pn > highestEmittedPN {
-					highestEmittedPN = pn
-				}
+				emittedPNs = append(emittedPNs, pn)
 				wireFrames := parseSerializedPayloadFrames(t, short[hdrLen:len(short)-7], protocol.Encryption1RTT)
 				for _, wf := range wireFrames {
 					switch f := wf.(type) {
@@ -1678,16 +1676,32 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 			}
 		}
 
+		// Build descending ACK ranges covering only observed packet numbers so
+		// intentional packet-number skips are never acknowledged.
+		coalesceAckRanges := func(pns []protocol.PacketNumber) []wire.AckRange {
+			var ranges []wire.AckRange
+			for i := len(pns) - 1; i >= 0; i-- {
+				hi := pns[i]
+				lo := hi
+				for i > 0 && pns[i-1] == lo-1 {
+					i--
+					lo = pns[i]
+				}
+				ranges = append(ranges, wire.AckRange{Smallest: lo, Largest: hi})
+			}
+			return ranges
+		}
+
 		var nextAckPN protocol.PacketNumber
 		ackEmitted := func() {
 			t.Helper()
-			if highestEmittedPN == protocol.InvalidPacketNumber {
+			if len(emittedPNs) == 0 {
 				return
 			}
 			pn := nextAckPN
 			nextAckPN++
 			ackPayload, err := (&wire.AckFrame{
-				AckRanges: []wire.AckRange{{Smallest: 0, Largest: highestEmittedPN}},
+				AckRanges: coalesceAckRanges(emittedPNs),
 			}).Append(nil, protocol.Version1)
 			require.NoError(t, err)
 			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
@@ -1714,9 +1728,11 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 		require.True(t, firstPktHadToken, "NEW_TOKEN must be sent in the first 1-RTT packet")
 		require.Equal(t, ticket, reconstructed)
 
-		// Queue subsequent post-handshake 1-RTT CRYPTO data and verify full ascending drain.
+		// Wait for the final ACK to be processed before writing follow-up 1-RTT CRYPTO data
+		// so the write cannot race with Conn.run checking HasData(Encryption1RTT).
 		time.Sleep(10 * time.Millisecond)
 		ackEmitted()
+		synctest.Wait()
 		require.NoError(t, tc.conn.cryptoStreamManager.Write(protocol.Encryption1RTT, followUp))
 		tc.conn.scheduleSending()
 		for range 10 {

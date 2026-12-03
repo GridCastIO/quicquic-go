@@ -1375,7 +1375,6 @@ func TestPackPostHandshakeCryptoSerializedAscendingOrder(t *testing.T) {
 
 				// Verify serialized wire frames directly from the packet buffer.
 				wireFrames := parseSerializedShortHeaderFrames(t, buf.Data, testPackerConnIDLen)
-				buf.Release()
 				var cryptoInPacket int
 				for _, wf := range wireFrames {
 					cf, ok := wf.(*wire.CryptoFrame)
@@ -1388,6 +1387,7 @@ func TestPackPostHandshakeCryptoSerializedAscendingOrder(t *testing.T) {
 					expectedOffset += protocol.ByteCount(len(cf.Data))
 					reconstructed = append(reconstructed, cf.Data...)
 				}
+				buf.Release()
 				require.Greater(t, cryptoInPacket, 0)
 				if cryptoInPacket > maxCryptoInPacket {
 					maxCryptoInPacket = cryptoInPacket
@@ -1460,7 +1460,6 @@ func TestPackPostHandshakeCryptoPreservesDatagramAndRetransmissionOrder(t *testi
 		_, err := tp.packer.AppendPacket(buf, 8957, monotime.Now(), protocol.Version1)
 		require.NoError(t, err)
 		wireFrames := parseSerializedShortHeaderFrames(t, buf.Data, testPackerConnIDLen)
-		buf.Release()
 
 		var (
 			sawRetransCrypto bool
@@ -1482,6 +1481,7 @@ func TestPackPostHandshakeCryptoPreservesDatagramAndRetransmissionOrder(t *testi
 				datagramIDs = append(datagramIDs, f.Data[0])
 			}
 		}
+		buf.Release()
 		require.True(t, sawRetransCrypto, "retransmitted CRYPTO frame must be selected")
 		require.True(t, sawDataBlocked, "post-CRYPTO DATA_BLOCKED frame must be preserved after rotation")
 		require.Len(t, newOffsets, 4, "expected 4 newly sent 1-RTT CRYPTO frames in jumbo packet")
