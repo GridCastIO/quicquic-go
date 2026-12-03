@@ -3,10 +3,17 @@ package http3
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -960,4 +967,167 @@ func TestServerGracefulShutdown(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
+}
+
+func generateTestClientCert(t *testing.T) (*x509.CertPool, tls.Certificate) {
+	t.Helper()
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-client-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	clientKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	clientTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "test-client"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTmpl, caCert, &clientKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return pool, tls.Certificate{
+		Certificate: [][]byte{clientDER},
+		PrivateKey:  clientKey,
+	}
+}
+
+func startServerListenAndServeTLS(t *testing.T, s *Server) string {
+	t.Helper()
+	certFile, keyFile := testdata.GetCertificatePaths()
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- s.ListenAndServeTLS(certFile, keyFile)
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, s.Close())
+		select {
+		case err := <-errChan:
+			require.ErrorIs(t, err, http.ErrServerClosed)
+		case <-time.After(5 * time.Second):
+			t.Fatal("ListenAndServeTLS did not exit after Close")
+		}
+	})
+	waitForServerListeners(t, s, 1)
+	s.mutex.RLock()
+	addr := (*s.listeners[0].ln).Addr().String()
+	s.mutex.RUnlock()
+	return addr
+}
+
+func TestServerListenAndServeTLSPreservesTLSConfig(t *testing.T) {
+	t.Run("client auth required", func(t *testing.T) {
+		clientCAs, clientCert := generateTestClientCert(t)
+		var handlerCalls atomic.Int32
+		callerTLS := &tls.Config{
+			// Pre-populate Certificates and NextProtos with values incompatible with the
+			// test client so a successful request proves the file certificate and h3 ALPN
+			// were applied to a clone while leaving callerTLS unmutated.
+			Certificates: []tls.Certificate{clientCert},
+			NextProtos:   []string{"custom"},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    clientCAs,
+		}
+		s := &Server{
+			Addr:      "127.0.0.1:0",
+			TLSConfig: callerTLS,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerCalls.Add(1)
+				if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = io.WriteString(w, "ok")
+			}),
+		}
+		addr := startServerListenAndServeTLS(t, s)
+
+		// Caller's TLSConfig must not be mutated when ListenAndServeTLS applies the file certificate.
+		require.Equal(t, []tls.Certificate{clientCert}, callerTLS.Certificates)
+		require.Equal(t, []string{"custom"}, callerTLS.NextProtos)
+		require.Equal(t, tls.RequireAndVerifyClientCert, callerTLS.ClientAuth)
+
+		// A client presenting a trusted client certificate succeeds.
+		trustedTr := &Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      testdata.GetRootCA(),
+				ServerName:   "localhost",
+				Certificates: []tls.Certificate{clientCert},
+			},
+		}
+		t.Cleanup(func() { _ = trustedTr.Close() })
+		trustedClient := &http.Client{Transport: trustedTr, Timeout: 5 * time.Second}
+		resp, err := trustedClient.Get("https://" + addr + "/")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+		require.Equal(t, int32(1), handlerCalls.Load())
+
+		// A client without a certificate is rejected with a remote TLS alert.
+		unauthTr := &Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    testdata.GetRootCA(),
+				ServerName: "localhost",
+			},
+		}
+		t.Cleanup(func() { _ = unauthTr.Close() })
+		unauthClient := &http.Client{Transport: unauthTr, Timeout: 5 * time.Second}
+		resp, err = unauthClient.Get("https://" + addr + "/")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err)
+		te, ok := errors.AsType[*quic.TransportError](err)
+		require.True(t, ok, "expected *quic.TransportError, got %T: %v", err, err)
+		require.True(t, te.Remote)
+		require.True(t, te.ErrorCode.IsCryptoError(), "expected crypto error, got %v", te.ErrorCode)
+		require.Contains(t, te.ErrorCode.Message(), "certificate required")
+		require.Equal(t, int32(1), handlerCalls.Load())
+	})
+
+	t.Run("nil TLSConfig", func(t *testing.T) {
+		s := &Server{
+			Addr: "127.0.0.1:0",
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "ok")
+			}),
+		}
+		addr := startServerListenAndServeTLS(t, s)
+
+		tr := &Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    testdata.GetRootCA(),
+				ServerName: "localhost",
+			},
+		}
+		t.Cleanup(func() { _ = tr.Close() })
+		client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		resp, err := client.Get("https://" + addr + "/")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "ok", string(body))
+	})
 }
