@@ -1,9 +1,18 @@
 package self_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"io"
+	"math/big"
 	"net"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -146,4 +155,221 @@ func handshakeWithSessionResumption(t *testing.T, serverTLSConf *tls.Config, exp
 			require.False(t, serverConn2.ConnectionState().TLS.DidResume)
 		}
 	})
+}
+
+type deliveredTicket struct {
+	ticket []byte
+	err    error
+}
+
+type ticketRecordingCache struct {
+	mu      sync.Mutex
+	entries map[string]*tls.ClientSessionState
+	puts    chan deliveredTicket
+}
+
+func newTicketRecordingCache() *ticketRecordingCache {
+	return &ticketRecordingCache{
+		entries: make(map[string]*tls.ClientSessionState),
+		puts:    make(chan deliveredTicket, 4),
+	}
+}
+
+func (c *ticketRecordingCache) Get(sessionKey string) (*tls.ClientSessionState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cs, ok := c.entries[sessionKey]
+	return cs, ok
+}
+
+func (c *ticketRecordingCache) Put(sessionKey string, cs *tls.ClientSessionState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cs == nil {
+		delete(c.entries, sessionKey)
+		return
+	}
+	c.entries[sessionKey] = cs
+	ticket, _, err := cs.ResumptionState()
+	select {
+	case c.puts <- deliveredTicket{ticket: bytes.Clone(ticket), err: err}:
+	default:
+	}
+}
+
+// testLargeMTLSSessionTicketDelivery verifies clean-path delivery of a >16 KiB
+// mTLS session ticket before exchanging bidirectional application data on the
+// same established connection. The 16 KiB threshold is fixed so future receive
+// window changes (#1691) do not weaken this regression.
+func testLargeMTLSSessionTicketDelivery(t *testing.T, serverTLSConf, clientTLSConf *tls.Config) {
+	t.Helper()
+
+	const minTicketBytes = 16 * 1024
+
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 10 * time.Millisecond
+
+		n := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
+		defer n.Close()
+		settings := simnet.NodeBiDiLinkSettings{Latency: rtt / 2}
+		clientPacketConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
+		defer clientPacketConn.Close()
+		serverPacketConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002}, settings)
+		defer serverPacketConn.Close()
+
+		require.NoError(t, n.Start())
+
+		server, err := quic.Listen(serverPacketConn, serverTLSConf, getQuicConfig(nil))
+		require.NoError(t, err)
+		defer server.Close()
+
+		cache := newTicketRecordingCache()
+		clientConf := clientTLSConf.Clone()
+		clientConf.ClientSessionCache = cache
+
+		serverConnCh := make(chan *quic.Conn, 1)
+		serverErrCh := make(chan error, 1)
+		go func() {
+			sc, err := server.Accept(context.Background())
+			if err != nil {
+				serverErrCh <- err
+				return
+			}
+			serverConnCh <- sc
+		}()
+
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		clientConn, err := quic.Dial(dialCtx, clientPacketConn, server.Addr(), clientConf, getQuicConfig(nil))
+		require.NoError(t, err)
+		defer clientConn.CloseWithError(0, "")
+
+		var serverConn *quic.Conn
+		select {
+		case serverConn = <-serverConnCh:
+		case err := <-serverErrCh:
+			t.Fatalf("server accept failed: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for server accept")
+		}
+		defer serverConn.CloseWithError(0, "")
+
+		// Prove large ticket delivery first, before exchanging application traffic.
+		var delivered deliveredTicket
+		select {
+		case delivered = <-cache.puts:
+		case <-clientConn.Context().Done():
+			t.Fatalf("client connection closed before ticket delivery: %v", context.Cause(clientConn.Context()))
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for session ticket delivery")
+		}
+		require.NoError(t, delivered.err)
+		require.Greater(t, len(delivered.ticket), minTicketBytes, "expected mTLS session ticket > 16 KiB")
+
+		// Verify the same established connection remains usable in both directions.
+		clientPayload := []byte("client-to-server-after-large-ticket")
+		serverPayload := []byte("server-to-client-after-large-ticket")
+
+		serverDone := make(chan error, 1)
+		go func() {
+			stream, err := serverConn.AcceptStream(context.Background())
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			got, err := io.ReadAll(stream)
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			if !bytes.Equal(got, clientPayload) {
+				serverDone <- io.ErrUnexpectedEOF
+				return
+			}
+			if _, err := stream.Write(serverPayload); err != nil {
+				serverDone <- err
+				return
+			}
+			serverDone <- stream.Close()
+		}()
+
+		stream, err := clientConn.OpenStreamSync(context.Background())
+		require.NoError(t, err)
+		_, err = stream.Write(clientPayload)
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+
+		reply, err := io.ReadAll(stream)
+		require.NoError(t, err)
+		require.Equal(t, serverPayload, reply)
+
+		select {
+		case err := <-serverDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timeout waiting for server stream handler")
+		}
+		require.NoError(t, clientConn.Context().Err())
+		require.NoError(t, serverConn.Context().Err())
+	})
+}
+
+func TestLargeMTLSSessionTicketDelivery(t *testing.T) {
+	notBefore := time.Date(1990, 1, 1, 0, 0, 0, 0, time.UTC)
+	notAfter := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-client-ca"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	// Pad the client certificate with a non-critical extension so the server's
+	// TLS 1.3 NewSessionTicket exceeds 16 KiB on both Go 1.26 and Go 1.27.
+	extVal, err := asn1.Marshal(bytes.Repeat([]byte{'t'}, 20*1024))
+	require.NoError(t, err)
+
+	leafPub, leafPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "large-mtls-client"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtraExtensions: []pkix.Extension{{
+			Id:       asn1.ObjectIdentifier{2, 999, 1},
+			Critical: false,
+			Value:    extVal,
+		}},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafPub, caPriv)
+	require.NoError(t, err)
+
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(caCert)
+
+	serverTLSConf := getTLSConfig()
+	serverTLSConf.ClientAuth = tls.RequireAndVerifyClientCert
+	serverTLSConf.ClientCAs = clientCAs
+
+	clientTLSConf := getTLSClientConfig()
+	clientTLSConf.Certificates = []tls.Certificate{{
+		Certificate: [][]byte{leafDER},
+		PrivateKey:  leafPriv,
+	}}
+
+	testLargeMTLSSessionTicketDelivery(t, serverTLSConf, clientTLSConf)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
@@ -23,10 +24,12 @@ type sealer interface {
 }
 
 type payload struct {
-	streamFrames []ackhandler.StreamFrame
-	frames       []ackhandler.Frame
-	ack          *wire.AckFrame
-	length       protocol.ByteCount
+	streamFrames   []ackhandler.StreamFrame
+	frames         []ackhandler.Frame
+	ack            *wire.AckFrame
+	length         protocol.ByteCount
+	newCryptoStart int // [newCryptoStart:newCryptoEnd] in frames are newly sent 1-RTT CRYPTO frames
+	newCryptoEnd   int
 }
 
 type longHeaderPacket struct {
@@ -115,7 +118,8 @@ type sealingManager interface {
 
 type frameSource interface {
 	HasData() bool
-	Append([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount, monotime.Time, protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount)
+	AppendControlFrames([]ackhandler.Frame, protocol.ByteCount, monotime.Time, protocol.Version) ([]ackhandler.Frame, protocol.ByteCount)
+	AppendStreamFrames([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount, protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount)
 }
 
 type ackFrameSource interface {
@@ -906,11 +910,14 @@ func (p *packetPacker) composeNextPacket(
 	}
 
 	hasData := p.framer.HasData()
+	// RFC 9000 Table 3: CRYPTO frames are forbidden in 0-RTT packets (ackAllowed == false).
+	hasPostHandshakeCrypto := ackAllowed && p.cryptoStreamManager.HasData(protocol.Encryption1RTT)
 	hasRetransmission := p.retransmissionQueue.HasData(protocol.Encryption1RTT)
 
 	pl := payload{streamFrames: streamStorage}
+	onlyIfQueued := !hasRetransmission && !hasData && !hasPostHandshakeCrypto
 	if ackAllowed {
-		if ack := p.appDataAck(acks, carrier, now, !hasRetransmission && !hasData); ack != nil {
+		if ack := p.appDataAck(acks, carrier, now, onlyIfQueued); ack != nil {
 			ack.Truncate(maxAckSize, v)
 			pl.ack = ack
 			pl.length += ack.Length(v)
@@ -918,7 +925,7 @@ func (p *packetPacker) composeNextPacket(
 	}
 
 	if ackAllowed {
-		p.appendPathAcks(&pl, acks, carrier, maxAckSize, now, !hasRetransmission && !hasData, v)
+		p.appendPathAcks(&pl, acks, carrier, maxAckSize, now, onlyIfQueued, v)
 	}
 	if p.datagramQueue != nil {
 		if f := p.datagramQueue.Peek(); f != nil {
@@ -953,11 +960,31 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 
+	startLen := len(pl.frames)
 	if hasData {
-		var lengthAdded protocol.ByteCount
-		startLen := len(pl.frames)
-		pl.frames, pl.streamFrames, lengthAdded = p.framer.Append(pl.frames, pl.streamFrames, maxPayloadSize-pl.length, now, v)
-		pl.length += lengthAdded
+		var controlLen protocol.ByteCount
+		pl.frames, controlLen = p.framer.AppendControlFrames(pl.frames, maxPayloadSize-pl.length, now, v)
+		pl.length += controlLen
+	}
+	if hasPostHandshakeCrypto {
+		pl.newCryptoStart = len(pl.frames)
+		for {
+			cf := p.cryptoStreamManager.GetPostHandshakeData(maxPayloadSize - pl.length)
+			if cf == nil {
+				break
+			}
+			pl.frames = append(pl.frames, ackhandler.Frame{
+				Frame:   cf,
+				Handler: p.retransmissionQueue.AckHandler(protocol.Encryption1RTT),
+			})
+			pl.length += cf.Length(v)
+		}
+		pl.newCryptoEnd = len(pl.frames)
+	}
+	if hasData {
+		var streamLen protocol.ByteCount
+		pl.frames, pl.streamFrames, streamLen = p.framer.AppendStreamFrames(pl.frames, pl.streamFrames, maxPayloadSize-pl.length, v)
+		pl.length += streamLen
 		// add handlers for the control frames that were added
 		for i := startLen; i < len(pl.frames); i++ {
 			if pl.frames[i].Handler != nil {
@@ -1428,7 +1455,8 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		raw = append(raw, make([]byte, paddingLen)...)
 	}
 	// Randomize control frames, but preserve the queue-relative order of packed
-	// DATAGRAMs. Reverse partitioning keeps their order without extra storage.
+	// DATAGRAMs and the ascending offset order of newly sent 1-RTT CRYPTO frames.
+	// Reverse partitioning and in-place rotation keep their order without extra storage.
 	shuffle := len(pl.frames)
 	datagrams := 0
 	for _, frame := range pl.frames {
@@ -1436,13 +1464,38 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 			datagrams++
 		}
 	}
+	newCryptoStart, newCryptoEnd := pl.newCryptoStart, pl.newCryptoEnd
+	newCryptos := newCryptoEnd - newCryptoStart
 	if datagrams > 1 {
-		for i := len(pl.frames) - 1; i >= 0; i-- {
-			if _, ok := pl.frames[i].Frame.(*wire.DatagramFrame); ok {
-				shuffle--
-				pl.frames[i], pl.frames[shuffle] = pl.frames[shuffle], pl.frames[i]
+		if newCryptos > 1 {
+			// Keep non-DATAGRAM relative order intact so newly sent 1-RTT CRYPTO frames stay contiguous and ordered.
+			for i, frame := range slices.Backward(pl.frames) {
+				if _, ok := frame.Frame.(*wire.DatagramFrame); ok {
+					shuffle--
+					copy(pl.frames[i:shuffle], pl.frames[i+1:shuffle+1])
+					pl.frames[shuffle] = frame
+					if i < newCryptoStart {
+						newCryptoStart--
+						newCryptoEnd--
+					}
+				}
+			}
+		} else {
+			for i := len(pl.frames) - 1; i >= 0; i-- {
+				if _, ok := pl.frames[i].Frame.(*wire.DatagramFrame); ok {
+					shuffle--
+					pl.frames[i], pl.frames[shuffle] = pl.frames[shuffle], pl.frames[i]
+				}
 			}
 		}
+	}
+	if newCryptos > 1 {
+		if newCryptoEnd < shuffle {
+			slices.Reverse(pl.frames[newCryptoStart:newCryptoEnd])
+			slices.Reverse(pl.frames[newCryptoEnd:shuffle])
+			slices.Reverse(pl.frames[newCryptoStart:shuffle])
+		}
+		shuffle -= newCryptos
 	}
 	if shuffle > 1 {
 		p.rand.Shuffle(shuffle, func(i, j int) { pl.frames[i], pl.frames[j] = pl.frames[j], pl.frames[i] })

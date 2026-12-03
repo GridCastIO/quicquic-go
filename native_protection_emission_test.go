@@ -59,10 +59,15 @@ func newNativeProtectionEmissionFixtureMode(t *testing.T, deferred bool) nativeP
 	}
 	framer := NewMockFrameSource(gomock.NewController(t))
 	framer.EXPECT().HasData().Return(true).AnyTimes()
-	framer.EXPECT().Append(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ []ackhandler.Frame, streams []ackhandler.StreamFrame, _ protocol.ByteCount, _ monotime.Time, version protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
+	framer.EXPECT().AppendControlFrames(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ []ackhandler.Frame, _ protocol.ByteCount, _ monotime.Time, version protocol.Version) ([]ackhandler.Frame, protocol.ByteCount) {
 			frame := &wire.PingFrame{}
-			return []ackhandler.Frame{{Frame: frame, Handler: &nativeProtectionFrameHandler{}}}, streams, frame.Length(version)
+			return []ackhandler.Frame{{Frame: frame, Handler: &nativeProtectionFrameHandler{}}}, frame.Length(version)
+		},
+	).AnyTimes()
+	framer.EXPECT().AppendStreamFrames(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(control []ackhandler.Frame, streams []ackhandler.StreamFrame, _ protocol.ByteCount, _ protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
+			return control, streams, 0
 		},
 	).AnyTimes()
 	c.emission.packer.framer = framer
@@ -382,8 +387,13 @@ func TestNativeProtectionEmissionLaterSealErrorReleasesPrefix(t *testing.T) {
 	framer := NewMockFrameSource(gomock.NewController(t))
 	framer.EXPECT().HasData().Return(true).AnyTimes()
 	var frames []*nativeProtectionFrameHandler
-	framer.EXPECT().Append(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(control []ackhandler.Frame, streams []ackhandler.StreamFrame, maxSize protocol.ByteCount, _ monotime.Time, version protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
+	framer.EXPECT().AppendControlFrames(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(control []ackhandler.Frame, _ protocol.ByteCount, _ monotime.Time, _ protocol.Version) ([]ackhandler.Frame, protocol.ByteCount) {
+			return control, 0
+		},
+	).Times(2)
+	framer.EXPECT().AppendStreamFrames(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(control []ackhandler.Frame, streams []ackhandler.StreamFrame, maxSize protocol.ByteCount, version protocol.Version) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
 			frame := &wire.StreamFrame{StreamID: 0, DataLenPresent: true}
 			frame.Data = make([]byte, frame.MaxDataLen(maxSize, version))
 			handler := &nativeProtectionFrameHandler{}
