@@ -1130,4 +1130,28 @@ func TestServerListenAndServeTLSPreservesTLSConfig(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		require.Equal(t, "ok", string(body))
 	})
+
+	t.Run("closed server does not touch TLSConfig", func(t *testing.T) {
+		randReader := &failingReader{}
+		callerTLS := &tls.Config{
+			Rand: randReader,
+		}
+		s := &Server{
+			Addr:      "127.0.0.1:0",
+			TLSConfig: callerTLS,
+		}
+		require.NoError(t, s.Close())
+		require.ErrorIs(t, s.ListenAndServeTLS(testdata.GetCertificatePaths()), http.ErrServerClosed)
+		require.Zero(t, randReader.reads.Load())
+		require.Empty(t, callerTLS.Certificates)
+	})
+}
+
+type failingReader struct {
+	reads atomic.Int32
+}
+
+func (r *failingReader) Read([]byte) (int, error) {
+	r.reads.Add(1)
+	return 0, io.ErrUnexpectedEOF
 }

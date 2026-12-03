@@ -306,6 +306,12 @@ func (s *Server) ListenAndServeTLS(certFile, keyFile string) error {
 	if err != nil {
 		return err
 	}
+	s.mutex.RLock()
+	closed := s.closed
+	s.mutex.RUnlock()
+	if closed {
+		return http.ErrServerClosed
+	}
 	var tlsConf *tls.Config
 	if s.TLSConfig != nil {
 		// Workaround for https://github.com/golang/go/issues/60506.
