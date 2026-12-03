@@ -295,6 +295,8 @@ func (s *Server) ListenAndServe() error {
 
 // ListenAndServeTLS listens on the UDP address [Server.Addr] and calls [Server.Handler]
 // to handle HTTP/3 requests on incoming connections.
+// If [Server.TLSConfig] is non-nil, it is cloned before applying the certificate
+// loaded from certFile and keyFile.
 //
 // If [Server.Addr] is blank, ":https" is used.
 func (s *Server) ListenAndServeTLS(certFile, keyFile string) error {
@@ -304,9 +306,23 @@ func (s *Server) ListenAndServeTLS(certFile, keyFile string) error {
 	if err != nil {
 		return err
 	}
-	// We currently only use the cert-related stuff from tls.Config,
-	// so we don't need to make a full copy.
-	ln, err := s.setupListenerForConn(&tls.Config{Certificates: certs}, nil)
+	s.mutex.RLock()
+	closed := s.closed
+	s.mutex.RUnlock()
+	if closed {
+		return http.ErrServerClosed
+	}
+	var tlsConf *tls.Config
+	if s.TLSConfig != nil {
+		// Workaround for https://github.com/golang/go/issues/60506.
+		// This initializes the session tickets _before_ cloning the config.
+		_, _ = s.TLSConfig.DecryptTicket(nil, tls.ConnectionState{})
+		tlsConf = s.TLSConfig.Clone()
+	} else {
+		tlsConf = &tls.Config{}
+	}
+	tlsConf.Certificates = certs
+	ln, err := s.setupListenerForConn(tlsConf, nil)
 	if err != nil {
 		return err
 	}
