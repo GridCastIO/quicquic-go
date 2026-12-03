@@ -1719,8 +1719,13 @@ func TestPackPostHandshakeCryptoCompetesWithControlAndStream(t *testing.T) {
 	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), false).Return(nil).AnyTimes()
 
 	// Queue control frames, a ticket sized to leave a short final tail (< 128 B), and active stream data.
-	fr.QueueControlFrame(&wire.NewTokenFrame{Token: bytes.Repeat([]byte{'k'}, 48)})
-	fr.QueueControlFrame(&wire.HandshakeDoneFrame{})
+	// With a 64 B token (67 B frame) + 1 B HANDSHAKE_DONE + 1000 B first CRYPTO frame inside a 1200 B
+	// packet (7 B header + 7 B mock tag => 1186 B payload), 118 B (< 128 B floor) remains for the 54 B tail.
+	tokenFrame := &wire.NewTokenFrame{Token: bytes.Repeat([]byte{'k'}, 64)}
+	doneFrame := &wire.HandshakeDoneFrame{}
+	require.Less(t, protocol.ByteCount(1200-7-7)-tokenFrame.Length(protocol.Version1)-doneFrame.Length(protocol.Version1)-protocol.MaxPostHandshakeCryptoFrameSize, protocol.MinStreamFrameSize)
+	fr.QueueControlFrame(tokenFrame)
+	fr.QueueControlFrame(doneFrame)
 	ticket := bytes.Repeat([]byte{'t'}, 1050) // packet 1 takes 1000B (996B data), leaving 54B short tail
 	require.NoError(t, tp.cryptoStreamManager.Write(protocol.Encryption1RTT, ticket))
 

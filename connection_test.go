@@ -1640,6 +1640,7 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 		)
 
 		drainPackets := func() {
+			t.Helper()
 			synctest.Wait()
 			outputMu.Lock()
 			pkts := output[parsedIdx:]
@@ -1679,6 +1680,7 @@ func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
 
 		var nextAckPN protocol.PacketNumber
 		ackEmitted := func() {
+			t.Helper()
 			if highestEmittedPN == protocol.InvalidPacketNumber {
 				return
 			}
