@@ -126,19 +126,33 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 	f.controlFrames = append(f.controlFrames, frame)
 }
 
-func (f *framer) Append(
+func (f *framer) AppendControlFrames(
 	frames []ackhandler.Frame,
-	streamFrames []ackhandler.StreamFrame,
 	maxLen protocol.ByteCount,
 	now monotime.Time,
 	v protocol.Version,
-) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
+) ([]ackhandler.Frame, protocol.ByteCount) {
 	f.controlFrameMutex.Lock()
-	frames, controlFrameLen := f.appendControlFrames(frames, maxLen, now, v)
-	maxLen -= controlFrameLen
+	defer f.controlFrameMutex.Unlock()
+	return f.appendControlFrames(frames, maxLen, now, v)
+}
+
+func (f *framer) AppendStreamFrames(
+	frames []ackhandler.Frame,
+	streamFrames []ackhandler.StreamFrame,
+	maxLen protocol.ByteCount,
+	v protocol.Version,
+) ([]ackhandler.Frame, []ackhandler.StreamFrame, protocol.ByteCount) {
+	if maxLen < protocol.MinStreamFrameSize {
+		return frames, streamFrames, 0
+	}
 
 	var lastFrame ackhandler.StreamFrame
+	var controlFrameLen protocol.ByteCount
 	var streamFrameLen protocol.ByteCount
+	var overflowStreamBlocked *wire.StreamDataBlockedFrame
+	var overflowConnBlocked *wire.DataBlockedFrame
+
 	f.mutex.Lock()
 	// retransmit all lost STREAM data before sending new STREAM data
 retransmissions:
@@ -179,12 +193,13 @@ retransmissions:
 	}
 	var hasNewStreamData bool
 	// pop STREAM frames, until less than 128 bytes are left in the packet
+activeStreams:
 	for urgency := range f.incrementalStreams {
 		numActiveStreams := f.incrementalStreams[urgency].Len() + f.nonIncrementalStreams[urgency].Len()
 
 		for range numActiveStreams {
 			if protocol.MinStreamFrameSize > maxLen {
-				break
+				break activeStreams
 			}
 			sf, blocked, hasMoreData := f.getNextStreamFrame(maxLen, int8(urgency), v)
 			if hasMoreData || blocked != nil || (sf.Frame != nil && sf.Frame.DataLen() > 0) {
@@ -202,8 +217,8 @@ retransmissions:
 				l := blocked.Length(v)
 				// In case it doesn't fit, queue it for the next packet.
 				if maxLen < l {
-					f.controlFrames = append(f.controlFrames, blocked)
-					break
+					overflowStreamBlocked = blocked
+					break activeStreams
 				}
 				frames = append(frames, ackhandler.Frame{Frame: blocked})
 				maxLen -= l
@@ -223,13 +238,23 @@ retransmissions:
 				frames = append(frames, ackhandler.Frame{Frame: blocked})
 				controlFrameLen += l
 			} else {
-				f.controlFrames = append(f.controlFrames, blocked)
+				overflowConnBlocked = blocked
 			}
 		}
 	}
 
 	f.mutex.Unlock()
-	f.controlFrameMutex.Unlock()
+
+	if overflowStreamBlocked != nil || overflowConnBlocked != nil {
+		f.controlFrameMutex.Lock()
+		if overflowStreamBlocked != nil {
+			f.controlFrames = append(f.controlFrames, overflowStreamBlocked)
+		}
+		if overflowConnBlocked != nil {
+			f.controlFrames = append(f.controlFrames, overflowConnBlocked)
+		}
+		f.controlFrameMutex.Unlock()
+	}
 
 	if lastFrame.Frame != nil {
 		// account for the smaller size of the last STREAM frame

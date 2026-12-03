@@ -1244,11 +1244,8 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 		return err
 	}
 	if ticket != nil { // may be nil if session tickets are disabled via tls.Config.SessionTicketsDisabled
-		c.cryptoStreamManager.Write(protocol.Encryption1RTT, ticket)
-		for c.cryptoStreamManager.HasData(protocol.Encryption1RTT) {
-			if cf := c.cryptoStreamManager.PopCryptoFrame(protocol.Encryption1RTT, protocol.MaxPostHandshakeCryptoFrameSize); cf != nil {
-				c.queueControlFrame(cf)
-			}
+		if err := c.cryptoStreamManager.Write(protocol.Encryption1RTT, ticket); err != nil {
+			return err
 		}
 	}
 	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.observedRTT().SmoothedRTT())
@@ -3131,9 +3128,6 @@ func (c *Conn) prepareEmission(now monotime.Time) emissionIntent {
 	}
 	if offset := c.connFlowController.GetWindowUpdate(now); offset > 0 {
 		c.framer.QueueControlFrame(&wire.MaxDataFrame{MaximumData: offset})
-	}
-	if cf := c.cryptoStreamManager.GetPostHandshakeData(protocol.MaxPostHandshakeCryptoFrameSize); cf != nil {
-		c.queueControlFrame(cf)
 	}
 	return emissionIntent{}
 }

@@ -1546,6 +1546,189 @@ func TestConnectionHandshakeServer(t *testing.T) {
 	})
 }
 
+func TestConnectionPostHandshakeCryptoAscendingOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(mockCtrl)
+		unpacker := NewMockUnpacker(mockCtrl)
+		tc := newServerTestConnection(
+			t,
+			mockCtrl,
+			nil,
+			false,
+			connectionOptCryptoSetup(cs),
+			connectionOptUnpacker(unpacker),
+		)
+
+		useLifecyclePacketPacker(t, mockCtrl, tc)
+		var (
+			outputMu sync.Mutex
+			output   [][]byte
+		)
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(data []byte, _ uint16, _ protocol.ECN) error {
+			outputMu.Lock()
+			output = append(output, bytes.Clone(data))
+			outputMu.Unlock()
+			return nil
+		}).AnyTimes()
+
+		ticket := make([]byte, 24*1024)
+		for i := range ticket {
+			ticket[i] = byte(i*17 + 3)
+		}
+		followUp := make([]byte, 3500)
+		for i := range followUp {
+			followUp[i] = byte(i*29 + 5)
+		}
+
+		hdr := &wire.ExtendedHeader{
+			Header:          wire.Header{Type: protocol.PacketTypeHandshake, Version: protocol.Version1},
+			PacketNumberLen: protocol.PacketNumberLen2,
+		}
+		handshakeCrypto, err := (&wire.CryptoFrame{Data: []byte("foobar")}).Append(nil, protocol.Version1)
+		require.NoError(t, err)
+
+		cs.EXPECT().DiscardInitialKeys().Times(2)
+		cs.EXPECT().Set1RTTAcked(gomock.Any(), gomock.Any()).AnyTimes()
+		gomock.InOrder(
+			cs.EXPECT().StartHandshake(gomock.Any()),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
+			unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(
+				&unpackedPacket{hdr: hdr, encryptionLevel: protocol.EncryptionHandshake, data: handshakeCrypto}, nil,
+			),
+			cs.EXPECT().HandleMessage([]byte("foobar"), protocol.EncryptionHandshake),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventHandshakeComplete}),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
+			cs.EXPECT().SetHandshakeConfirmed(),
+			cs.EXPECT().GetSessionTicket().Return(ticket, nil),
+		)
+
+		errChan := make(chan error, 1)
+		go func() { errChan <- tc.conn.run() }()
+		defer func() {
+			cs.EXPECT().Close().AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			select {
+			case err := <-errChan:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("timeout")
+			}
+		}()
+
+		p := getLongHeaderPacket(t, tc.remoteAddr, hdr, nil)
+		tc.conn.handlePacket(receivedPacket{data: p.data, buffer: p.buffer, rcvTime: monotime.Now()})
+
+		select {
+		case <-tc.conn.HandshakeComplete():
+		case <-tc.conn.Context().Done():
+			t.Fatal("connection context done")
+		case <-time.After(time.Second):
+			t.Fatal("timeout")
+		}
+
+		connIDLen := tc.conn.connIDManager.Get().Len()
+		var (
+			parsedIdx        int
+			expectedOffset   protocol.ByteCount
+			reconstructed    []byte
+			firstPktHadDone  bool
+			firstPktHadToken bool
+			highestEmittedPN = protocol.InvalidPacketNumber
+			firstShortSeen   bool
+		)
+
+		drainPackets := func() {
+			synctest.Wait()
+			outputMu.Lock()
+			pkts := output[parsedIdx:]
+			parsedIdx = len(output)
+			outputMu.Unlock()
+			for _, raw := range pkts {
+				_, short := parsePacket(t, raw)
+				if len(short) == 0 {
+					continue
+				}
+				hdrLen, pn, _, _, err := wire.ParseShortHeader(short, connIDLen)
+				require.NoError(t, err)
+				if pn > highestEmittedPN {
+					highestEmittedPN = pn
+				}
+				wireFrames := parseSerializedPayloadFrames(t, short[hdrLen:len(short)-7], protocol.Encryption1RTT)
+				for _, wf := range wireFrames {
+					switch f := wf.(type) {
+					case *wire.CryptoFrame:
+						require.Equal(t, expectedOffset, f.Offset, "emitted 1-RTT CRYPTO frames must have strictly ascending contiguous offsets")
+						require.LessOrEqual(t, f.Length(protocol.Version1), protocol.ByteCount(protocol.MaxPostHandshakeCryptoFrameSize))
+						expectedOffset += protocol.ByteCount(len(f.Data))
+						reconstructed = append(reconstructed, f.Data...)
+					case *wire.HandshakeDoneFrame:
+						if !firstShortSeen {
+							firstPktHadDone = true
+						}
+					case *wire.NewTokenFrame:
+						if !firstShortSeen {
+							firstPktHadToken = true
+						}
+					}
+				}
+				firstShortSeen = true
+			}
+		}
+
+		var nextAckPN protocol.PacketNumber
+		ackEmitted := func() {
+			if highestEmittedPN == protocol.InvalidPacketNumber {
+				return
+			}
+			pn := nextAckPN
+			nextAckPN++
+			ackPayload, err := (&wire.AckFrame{
+				AckRanges: []wire.AckRange{{Smallest: 0, Largest: highestEmittedPN}},
+			}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, ackPayload, nil,
+			)
+			shortRaw, err := wire.AppendShortHeader(nil, tc.srcConnID, pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero)
+			require.NoError(t, err)
+			buf := getPacketBuffer()
+			buf.Data = append(buf.Data, shortRaw...)
+			buf.Data = append(buf.Data, make([]byte, 16)...)
+			tc.conn.handlePacket(receivedPacket{remoteAddr: tc.remoteAddr, data: buf.Data, buffer: buf, rcvTime: monotime.Now()})
+		}
+
+		// Drain the entire 24 KiB ticket across congestion and pacing flights with no application traffic.
+		for range 10 {
+			drainPackets()
+			if len(reconstructed) == len(ticket) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+			ackEmitted()
+		}
+		require.True(t, firstPktHadDone, "HANDSHAKE_DONE must be sent in the first 1-RTT packet")
+		require.True(t, firstPktHadToken, "NEW_TOKEN must be sent in the first 1-RTT packet")
+		require.Equal(t, ticket, reconstructed)
+
+		// Queue subsequent post-handshake 1-RTT CRYPTO data and verify full ascending drain.
+		time.Sleep(10 * time.Millisecond)
+		ackEmitted()
+		require.NoError(t, tc.conn.cryptoStreamManager.Write(protocol.Encryption1RTT, followUp))
+		tc.conn.scheduleSending()
+		for range 10 {
+			drainPackets()
+			if len(reconstructed) == len(ticket)+len(followUp) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+			ackEmitted()
+		}
+		require.Equal(t, append(bytes.Clone(ticket), followUp...), reconstructed)
+	})
+}
+
 func TestConnectionFinishesCryptoStreamWhenReadKeysBecomeAvailable(t *testing.T) {
 	for _, test := range []struct {
 		event    handshake.EventKind

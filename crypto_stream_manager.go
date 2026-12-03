@@ -53,6 +53,14 @@ func (m *cryptoStreamManager) GetPostHandshakeData(maxSize protocol.ByteCount) *
 	if !m.oneRTTStream.HasData() {
 		return nil
 	}
+	maxSize = min(maxSize, protocol.MaxPostHandshakeCryptoFrameSize)
+	if maxSize < protocol.MinStreamFrameSize {
+		// Avoid tiny opportunistic fragments while still allowing a short final tail to drain.
+		f := wire.CryptoFrame{Offset: m.oneRTTStream.writeOffset}
+		if protocol.ByteCount(len(m.oneRTTStream.writeBuf)) > f.MaxDataLen(maxSize) {
+			return nil
+		}
+	}
 	return m.oneRTTStream.PopCryptoFrame(maxSize)
 }
 
