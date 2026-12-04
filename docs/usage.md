@@ -68,7 +68,7 @@ Check fallback handling, DATAGRAM sizing and application-inactivity policy again
 
 Each `CRYPTO` stream bounds out-of-order receipt by an offset span ahead of `ReadPos` (clamped at `protocol.MaxByteCount`), rejecting any frame whose end offset exceeds `ReadPos + window` with `CRYPTO_BUFFER_EXCEEDED`:
 
-- **Initial `CRYPTO` stream:** **16 KiB** (`16,384` bytes) ahead of `ReadPos`. Kept at 16 KiB for the upcoming release to preserve the pre-authentication buffering bound.
+- **Initial `CRYPTO` stream:** **16 KiB** (`16,384` bytes) ahead of `ReadPos`. Kept at 16 KiB for the upcoming release to limit buffering of packets protected by publicly derivable Initial keys (the 64 KiB Handshake receive window can apply before TLS verifies peer identity).
 - **Handshake and 1-RTT `CRYPTO` streams:** **64 KiB** (`65,536` bytes) ahead of `ReadPos` (16 KiB in `v0.64.0`), accommodating larger post-quantum ML-DSA certificate chains and post-handshake 1-RTT session tickets under packet loss or reordering. On a server, verification of a peer's client identity depends on the server's configured TLS client-authentication policy.
 
 In-order `CRYPTO` data can still exceed these windows as TLS consumes bytes and advances `ReadPos`.
