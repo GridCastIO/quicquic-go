@@ -228,6 +228,20 @@ def persistent_forward_signal(run):
     return False
 
 
+def pair_has_decisive_failure(arm, row):
+    if arm != "forward":
+        return row.get("drop_verdict") == "fail"
+    if not row.get("forward_cap_reached_with_queue"):
+        return False
+    return (
+        row["drop_verdict"] == "fail"
+        or row["p95_delay_increase_ms"] > 10
+        or row["retransmitted_packet_increase"] > 0
+        or row["retransmitted_byte_increase"] > 0
+        or not row["persistent_forward_delay_enters_avoidance"]
+    )
+
+
 def compare(runs, inconclusive):
     pairs = {}
     for arm in ARMS:
@@ -268,8 +282,10 @@ def compare(runs, inconclusive):
                 "forward_cap_reached_with_queue": saturated_and_queued if arm == "forward" else None,
                 "persistent_forward_delay_enters_avoidance": persistent_forward_signal(candidate) if arm == "forward" else None,
             })
+        decisive_failure = any(pair_has_decisive_failure(arm, row) for row in rows)
         if any("captures" in row for row in rows):
-            pairs[arm] = {"verdict": "inconclusive", "median_5s_ratio": None, "median_60s_ratio": None, "pairs": rows}
+            verdict = "fail" if decisive_failure else "inconclusive"
+            pairs[arm] = {"verdict": verdict, "median_5s_ratio": None, "median_60s_ratio": None, "pairs": rows}
             continue
         five = median(row["five_ratio"] for row in rows)
         total = median(row["total_ratio"] for row in rows)
@@ -278,17 +294,11 @@ def compare(runs, inconclusive):
             rate_pass = total >= 0.95 and median(row["stock_deficit_mbps"] for row in rows) > 0 and median(
                 row["half_deficit_margin_mbps"] for row in rows
             ) >= 0
-        checks = [rate_pass]
-        if arm == "forward":
-            checks.extend(all((
-                row["p95_delay_increase_ms"] <= 10,
-                row["retransmitted_packet_increase"] <= 0,
-                row["retransmitted_byte_increase"] <= 0,
-                row["persistent_forward_delay_enters_avoidance"],
-            )) for row in rows)
-        if arm == "forward" and not all(row["forward_cap_reached_with_queue"] for row in rows):
+        if decisive_failure:
+            verdict = "fail"
+        elif arm == "forward" and not all(row["forward_cap_reached_with_queue"] for row in rows):
             verdict = "inconclusive"
-        elif not all(checks) or any(row["drop_verdict"] == "fail" for row in rows):
+        elif not rate_pass:
             verdict = "fail"
         elif any(row["drop_verdict"] == "inconclusive" for row in rows):
             verdict = "inconclusive"

@@ -59,10 +59,20 @@ class StartupEvidenceTest(unittest.TestCase):
         missing = "block-2-before-candidate"
         del runs[missing]
         scored = compare(runs, {missing: "no reverse probes at bulk start"})
-        self.assertEqual(scored["before"]["verdict"], "inconclusive")
+        self.assertEqual(scored["before"]["verdict"], "fail")
+        self.assertIsNone(scored["before"]["median_5s_ratio"])
         self.assertEqual(scored["before"]["pairs"][1]["captures"], {missing: "no reverse probes at bulk start"})
         self.assertEqual(len(scored["before"]["pairs"]), 3)
         self.assertEqual(scored["after"]["verdict"], "pass")
+
+    def test_missing_capture_is_inconclusive_without_a_known_failure(self):
+        path = Path(__file__).with_name("results.json")
+        runs = json.loads(path.read_text())["runs"]
+        missing = "block-2-after-candidate"
+        del runs[missing]
+        scored = compare(runs, {missing: "no reverse probes at bulk start"})
+        self.assertEqual(scored["after"]["verdict"], "inconclusive")
+        self.assertIsNone(scored["after"]["median_60s_ratio"])
 
     @unittest.skipUnless(os.environ.get("RENO_CSS_SMOKE_DIR"), "set RENO_CSS_SMOKE_DIR to replay archived smokes")
     def test_capture_cli_reports_truncation_and_preserves_other_runs(self):

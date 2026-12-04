@@ -9,13 +9,15 @@ audit=$(cd "$(dirname "$0")" && pwd)
 root=$(git -C "$audit" rev-parse --show-toplevel)
 base=09312a51bd9bc4990c43540f264544bbeda8e731
 mkdir "$1"
-output=$(cd "$1" && pwd)
+output=$(cd "$1" && pwd -P)
 mkdir "$output/stock-src" "$output/candidate-src"
 for variant in stock candidate; do
     git -C "$root" archive "$base" | tar -xf - -C "$output/$variant-src"
 done
 (
     cd "$output/candidate-src"
+    # Keep Git from treating an enclosing checkout as the patch target.
+    export GIT_CEILING_DIRECTORIES="$output"
     git apply --check "$audit/candidate.patch"
     git apply "$audit/candidate.patch"
 )
