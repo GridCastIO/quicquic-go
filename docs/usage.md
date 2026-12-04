@@ -64,10 +64,12 @@ Check fallback handling, DATAGRAM sizing and application-inactivity policy again
 
 ## CRYPTO stream receive windows
 
+**Availability:** the 64 KiB Handshake and 1-RTT receive windows are unreleased behavior on `main`, introduced after [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) by [PR #1694](https://github.com/GridCastIO/quicquic-go/pull/1694) ([Issue #1691](https://github.com/GridCastIO/quicquic-go/issues/1691)). Tag `v0.64.0` enforces a 16 KiB sliding receive window at all three `CRYPTO` encryption levels (Initial, Handshake, and 1-RTT).
+
 Each `CRYPTO` stream bounds out-of-order receipt by an offset span ahead of `ReadPos` (clamped at `protocol.MaxByteCount`), rejecting any frame whose end offset exceeds `ReadPos + window` with `CRYPTO_BUFFER_EXCEEDED`:
 
-- **Initial `CRYPTO` stream:** **16 KiB** (`16,384` bytes) ahead of `ReadPos`. Kept at 16 KiB for this release to preserve the pre-authentication buffering bound.
-- **Handshake and 1-RTT `CRYPTO` streams:** **64 KiB** (`65,536` bytes) ahead of `ReadPos`, accommodating larger post-quantum ML-DSA certificate chains and post-handshake 1-RTT session tickets under packet loss or reordering. On a server, verification of a peer's client identity depends on the server's configured TLS client-authentication policy.
+- **Initial `CRYPTO` stream:** **16 KiB** (`16,384` bytes) ahead of `ReadPos`. Kept at 16 KiB for the upcoming release to preserve the pre-authentication buffering bound.
+- **Handshake and 1-RTT `CRYPTO` streams:** **64 KiB** (`65,536` bytes) ahead of `ReadPos` (16 KiB in `v0.64.0`), accommodating larger post-quantum ML-DSA certificate chains and post-handshake 1-RTT session tickets under packet loss or reordering. On a server, verification of a peer's client identity depends on the server's configured TLS client-authentication policy.
 
 In-order `CRYPTO` data can still exceed these windows as TLS consumes bytes and advances `ReadPos`.
 
@@ -79,7 +81,7 @@ In Fable's measured configuration—both endpoints running `quicquic-go` at `a0d
 
 Two mitigations are available for deployments whose resumed mTLS `ClientHello` (carrying a large session ticket) can exceed the 16 KiB Initial window:
 
-- **Server-side (`tls.Config.SessionTicketsDisabled = true`):** Stops the server from issuing post-handshake session tickets. This disables TLS session resumption; the loopback experiment verified only that the established connection stayed open.
+- **Server-side (`tls.Config.SessionTicketsDisabled = true`):** Prevents future post-handshake session-ticket issuance from the server and disables TLS session resumption. Because QUIC enforces the 16 KiB Initial window before passing `ClientHello` data to server TLS, a client that already cached an oversized ticket before a server-only rollout can still offer it as a PSK identity and fail its next reconnect with `CRYPTO_BUFFER_EXCEEDED` unless that client evicts the cached ticket or leaves `ClientSessionCache` nil before reconnecting. The loopback experiment verified only that the established connection stayed open with the server setting.
 - **Client-side (`tls.Config.ClientSessionCache = nil`):** Leaves the client session cache unset, disabling client-side session resumption under Go's documented [`crypto/tls.Config`](https://pkg.go.dev/crypto/tls#Config) behavior. This mitigation was untested in that experiment.
 
 ## Platform controls

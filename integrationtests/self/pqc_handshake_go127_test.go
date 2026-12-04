@@ -204,7 +204,7 @@ type faultRecord struct {
 	delayedArrived         bool
 	arrivedAheadOfDelayed  int
 	clientInitialDatagrams int
-	clientInitialBytes     int
+	clientInitialUDPBytes  int
 }
 
 func (r *faultRecord) arm(spec faultSpec) {
@@ -221,7 +221,7 @@ func (r *faultRecord) arm(spec faultSpec) {
 	r.delayedArrived = false
 	r.arrivedAheadOfDelayed = 0
 	r.clientInitialDatagrams = 0
-	r.clientInitialBytes = 0
+	r.clientInitialUDPBytes = 0
 }
 
 func (r *faultRecord) shouldDrop(dir direction, b []byte) bool {
@@ -265,7 +265,7 @@ func (r *faultRecord) observeArrival(dir direction, b []byte) {
 	if dir == directionToServer {
 		if info := inspectDatagram(b); info.hasInitial {
 			r.clientInitialDatagrams++
-			r.clientInitialBytes += len(b)
+			r.clientInitialUDPBytes += len(b)
 		}
 	}
 	if !r.active || r.spec.kind != faultReorder || r.delayedPacket == nil || dir != r.spec.dir {
@@ -283,10 +283,10 @@ func (r *faultRecord) observeArrival(dir direction, b []byte) {
 	}
 }
 
-func (r *faultRecord) clientInitialStats() (datagrams, bytes int) {
+func (r *faultRecord) clientInitialUDPStats() (datagrams, udpBytes int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.clientInitialDatagrams, r.clientInitialBytes
+	return r.clientInitialDatagrams, r.clientInitialUDPBytes
 }
 
 func (r *faultRecord) assertVerified(t *testing.T, spec faultSpec) {
@@ -891,12 +891,14 @@ func TestMLDSAMTLSResumption(t *testing.T) {
 				require.True(t, conn2.ConnectionState().TLS.DidResume, "expected TLS.DidResume on client conn2")
 				require.True(t, srvConn2.ConnectionState().TLS.DidResume, "expected TLS.DidResume on server conn2")
 				require.NotEmpty(t, srvConn2.ConnectionState().TLS.PeerCertificates)
-				resumedInitialDatagrams, resumedInitialBytes := record.clientInitialStats()
+				resumedInitialDatagrams, resumedInitialUDPBytes := record.clientInitialUDPStats()
 				require.Greater(t, resumedInitialDatagrams, 0)
 				if sc.conn2.kind == faultClean {
-					require.Less(t, resumedInitialBytes, 14*1024, "expected complete resumed ClientHello to leave comfortable headroom under 16 KiB Initial window")
+					// Initial-bearing UDP datagram bytes include headers/padding and conservatively
+					// upper-bound the complete resumed ClientHello CRYPTO payload.
+					require.Less(t, resumedInitialUDPBytes, 14*1024, "expected clean resumed Initial-bearing UDP bytes (ClientHello upper bound) to stay under 14 KiB")
 				}
-				t.Logf("resumption %s: ticket=%dB resumed_client_initial=%dB (%d datagrams)", sc.name, len(delivered.ticket), resumedInitialBytes, resumedInitialDatagrams)
+				t.Logf("resumption %s: ticket=%dB resumed_client_initial_udp=%dB (%d datagrams)", sc.name, len(delivered.ticket), resumedInitialUDPBytes, resumedInitialDatagrams)
 				exchangeBidirectionalStream(t, conn2, srvConn2)
 				record.assertVerified(t, sc.conn2)
 			})
