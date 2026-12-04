@@ -15,6 +15,7 @@ QUEUED_DELAY_MS = PROPAGATION_MS + 10
 METRICS = "recovery:metrics_updated"
 LOSS = "recovery:packet_lost"
 STATE = "recovery:congestion_state_updated"
+PACKET_RECEIVED = "transport:packet_received"
 
 
 def records(path, marker):
@@ -34,9 +35,14 @@ def qlog(path):
         reference = int(datetime.fromisoformat(clock).replace(microsecond=0).timestamp()) * SECOND
         if fraction:
             reference += int(fraction[1].ljust(9, "0"))
+        previous = None
         for line in stream:
             event = json.loads(line.removeprefix("\x1e"))
-            yield reference + round(event["time"] * MS), event["name"], event["data"]
+            when = reference + round(event["time"] * MS)
+            if previous is not None and when < previous:
+                raise ValueError("decreasing qlog timestamps")
+            previous = when
+            yield when, event["name"], event["data"]
 
 
 def probe_delays(probes, start, end, *, received_before=None):
@@ -80,7 +86,7 @@ def find_exit(events, bulk, finish):
         # so the next packet is insufficient to attribute a recovery event.
         if state == "congestion_avoidance":
             for _, following_name, fields in events[index + 1:]:
-                if following_name == "transport:packet_received":
+                if following_name == PACKET_RECEIVED:
                     ack = any(frame["frame_type"] == "ack" for frame in fields.get("frames", []))
                     break
                 if following_name == METRICS:
@@ -105,10 +111,11 @@ def find_exit(events, bulk, finish):
 
 def queue_rate(first, last, bulk):
     elapsed = last["started"] - first["started"]
-    if elapsed <= 0:
+    transferred = last["queue"]["bytes"] - first["queue"]["bytes"]
+    if elapsed <= 0 or transferred < 0:
         return None
     return {
-        "mbps": round((last["queue"]["bytes"] - first["queue"]["bytes"]) * 8000 / elapsed, 3),
+        "mbps": round(transferred * 8000 / elapsed, 3),
         "start_ms_from_bulk": round((first["started"] - bulk) / MS, 3),
         "end_ms_from_bulk": round((last["started"] - bulk) / MS, 3),
     }
@@ -120,6 +127,13 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
         sample = json.loads(line)
         queues[sample["direction"]].append(sample)
 
+    forward = queues["forward"]
+    first = next((sample for sample in forward if sample["started"] >= bulk), None)
+    near_second = next((sample for sample in forward if sample["started"] >= bulk + SECOND), None)
+    first_second_rate = queue_rate(first, near_second, bulk) if first and near_second else None
+    if first_second_rate is None:
+        raise ValueError("missing first-second forward rate")
+
     startup_end = min(finish, max(bulk, exit_time or bulk) + 100 * MS)
     evidence = {}
     for direction, samples in queues.items():
@@ -127,13 +141,18 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
         startup = next((sample for sample in samples if sample["started"] >= startup_end), None)
         if startup is None:
             raise ValueError(f"missing {direction} queue sample after the startup window")
+        if samples[-1]["started"] < finish:
+            raise ValueError(f"missing {direction} queue sample at or after deadline")
+        startup_delays = probe_delays(probes, bulk, startup_end)
+        if direction == "forward" and not startup_delays:
+            raise ValueError("missing forward startup probes")
         through_exit = after_exit = None
         if exit_time is not None:
             if bulk < exit_time:
                 through_exit = probe_stats(probe_delays(probes, bulk, exit_time))
             after_exit = probe_stats(probe_delays(probes, max(bulk, exit_time), finish))
         evidence[direction] = {
-            "startup_probes": probe_stats(probe_delays(probes, bulk, startup_end)),
+            "startup_probes": probe_stats(startup_delays),
             "through_exit_probes": through_exit,
             "after_exit_probes": after_exit,
             "transfer_probes": probe_stats(probe_delays(probes, bulk, finish)),
@@ -144,14 +163,11 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
             "last_sample_ms": round((samples[-1]["finished"] - bulk) / MS, 3),
         }
 
-    forward = queues["forward"]
-    first = next(sample for sample in forward if sample["started"] >= bulk)
-    near_second = next((sample for sample in forward if sample["started"] >= bulk + SECOND), None)
     exit_sample = next(
         (sample for sample in reversed(forward) if exit_time is not None and sample["finished"] <= exit_time),
         None,
     )
-    evidence["forward"]["rate_near_first_second"] = queue_rate(first, near_second, bulk) if near_second else None
+    evidence["forward"]["rate_near_first_second"] = first_second_rate
     evidence["forward"]["rate_before_exit"] = queue_rate(first, exit_sample, bulk) if exit_sample else None
     return evidence
 
@@ -191,7 +207,20 @@ def summarize(path):
         raise ValueError("inconsistent handshake or bulk markers")
     load_starts = [when for when, in records(client, "load_start")]
 
+    finish = bulk + duration
     events = list(qlog(path / "server.sqlog"))
+    # The receiver ends a completed run with a normal application close.
+    # A qlog ending at a valid record boundary can still be incomplete.
+    completed = any(
+        frame["frame_type"] == "connection_close"
+        and frame.get("error_space") == "application"
+        and frame.get("raw_error_code") == 0
+        for when, name, packet in events
+        if when >= finish and name == PACKET_RECEIVED
+        for frame in packet.get("frames", [])
+    )
+    if not completed:
+        raise ValueError("missing application close at or after deadline")
     server_alpn, = (when for when, name, _ in events if name == "transport:alpn_information")
     measured_rtts = [(when, data["min_rtt"]) for when, name, data in events if name == METRICS and "min_rtt" in data]
     pre_bulk_rtts = [(when, value) for when, value in measured_rtts if when < bulk]
@@ -207,7 +236,6 @@ def summarize(path):
         "bulk_start": probe_delays(reverse_probes, bulk, bulk + 100 * MS),
     }
     validate_exposure(mode, load_starts, dial, handshake_end, bulk, exposure)
-    finish = bulk + duration
     exit_time, exit_metrics = find_exit(events, bulk, finish)
     if exit_metrics:
         delivered = [count for when, count in records(client, "progress") if when <= exit_time]

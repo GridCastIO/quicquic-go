@@ -35,9 +35,11 @@ A reverse queue present at dial raised the median pre-bulk minimum RTT from **72
 | 3 | after | −0.5 | −365.0 | −1.1 | −28.36 | −26.31 / −8.48 |
 | 3 | before | +48.8 | +28.6 | −1.2 | −2.76 | −0.40 / −0.18 |
 
-The post-handshake queue was still pronounced at bulk start, with reverse probe medians of 94.9–95.4 ms. The preloaded queue produced 107.1–112.9 ms before dial and 86.6–91.5 ms during handshake. It had drained to 53.2–56.2 ms by bulk start. Through exit, the reverse probe medians were 35.1 ms in the quiet arm, 94.1–94.2 ms in the post-handshake arm, and 38.7–42.5 ms in the preloaded arm. After exit, they were 35.1 ms, 44.8–79.4 ms, and 95.6–156.2 ms, respectively. In the preloaded runs, the sender's minimum RTT had returned to 71.2–74.3 ms by exit. Load timing therefore changed both the initial RTT baseline and the reverse queue the sender encountered during startup. At the end of the transfer, the preloaded reverse-path medians were 153.6–161.9 ms. Between 86.6% and 97.8% of received reverse probes over those transfers exceeded 45 ms.
+The post-handshake queue was still pronounced at bulk start, with reverse probe medians of 94.9–95.4 ms. The preloaded queue produced 107.1–112.9 ms before dial and 86.6–91.5 ms during handshake. At bulk start it had drained to 53.2–56.2 ms, with all five probes per run still above 45 ms. Through exit, the reverse probe medians were 35.1 ms in the quiet arm, 94.1–94.2 ms in the post-handshake arm, and 38.7–42.5 ms in the preloaded arm. After exit, they were 35.1 ms, 44.8–79.4 ms, and 95.6–156.2 ms, respectively. Only 8–11 of 27 through-exit reverse probes per preloaded run exceeded 45 ms, and the sender's minimum RTT had returned to 71.2–74.3 ms by exit. The quiet-like exit timing in this arm occurred while the reverse queue was draining and the initial RTT baseline was falling. At the end of the transfer, the preloaded reverse-path medians were 153.6–161.9 ms. Between 86.6% and 97.8% of received reverse probes over those transfers exceeded 45 ms.
 
 The server logged all nine first exits as congestion avoidance, with an ACK in the following packet record. Sender loss declarations through that ACK and both qdisc drop counters through the startup window were zero for every run. Post-handshake-load forward probes stayed near 35 ms through startup. Forward egress measured 3.0–3.2 Mb/s on the available pre-exit qdisc intervals and 5.5–5.6 Mb/s around the first second against the configured 40 Mb/s. Quiet startup measured 24.8–26.2 Mb/s before exit and 33.4–33.8 Mb/s around the first second. Preloaded startup measured 19.3–21.3 and 30.1–31.1 Mb/s over those intervals, respectively. The forward qdisc recorded zero drops through the last sample in all runs, so the within-block forward drop differences were zero both at startup and at the end. In the preloaded arms, the reverse qdisc later recorded 249–479 drops.
+
+Run 09 after had receiver progress gaps of 1.06, 1.18, and 1.22 s beginning about 10.4, 32.2, and 35.3 s into the transfer. They overlapped gaps in reverse probe sends and forward qdisc polling. That run received 2,791 reverse probes during the transfer, compared with 3,000 in each of the other after runs. The gaps occurred after both the slow-start exit and the five-second goodput cutoff. The measured 29.31 Mb/s stands, and the 44.8 ms after-exit median describes the probes received. The cause of the gaps and their effect on the 60-second result remain unresolved. The after-arm median of 32.288 Mb/s comes from run 04.
 
 The [run ledger](results.json) includes per-phase probe counts and ranges, exact byte counts, timing and counter samples, and later sender loss declarations. All nine 60-second runs qualified on the first attempt. The three 5-second smokes are archived separately from the comparison.
 
@@ -60,8 +62,8 @@ Each run started fresh endpoints and queues. One 5-second smoke per arm checked 
 ## Reading the evidence
 
 - **Reverse-path exposure.** Probes carry a send timestamp and record their one-way delay on receipt. Phase selection uses send time. Before dial covers the preceding 200 ms and requires arrival before dial. Handshake covers dial through the later of client handshake completion and server acceptance. Before bulk and bulk start are the 100 ms on either side of the server's first write. Each phase needs at least two probes. The threshold for a queued phase is an unrounded median above 45 ms, which is 10 ms of excess over configured propagation. Load-onset markers and the phase measurements both have to agree with the assigned arm. Probe summaries split at exit, with additional whole-transfer and final-second summaries. The through-exit interval excludes the exit timestamp and the after-exit interval starts there.
-- **RTT and slow start.** Server qlog emits measured minimum RTT as it changes. The first measurement and last value before bulk describe the initial baseline. The first congestion-avoidance or recovery event identifies the first exit. The last congestion window emitted before that event describes the window at entry. The ledger preserves the most recent RTT values before the transition. For congestion avoidance, the nearest following packet event is checked for an ACK. When it contains an ACK, the ledger includes RTT field updates and cumulative sender loss declarations through that packet. Recovery can begin on a loss timer and keeps the pre-event RTT values with ACK attribution unset. A pre-bulk exit has a negative offset. An absent exit is recorded as a null result. Delivered bytes at exit are the last receiver sample at or before the event.
-- **Goodput and forward path.** The receiver counts payload after the start header, using five seconds and the full 60 seconds from the first sender write. Rates use decimal units. Startup probes cover the period from bulk start through 100 ms past exit, or the first 100 ms for a pre-bulk or absent exit. Startup drop counters come from the first samples started after that window. Forward rate near the first second uses the forward qdisc byte-counter difference between the first samples started at or after bulk start and bulk start plus one second. The ledger also reports a rate from samples fully observed before exit when the polling cadence permits. Probe delay, loss declarations, and drop counts help distinguish spare forward capacity from a filled forward queue.
+- **RTT and slow start.** Server qlog emits measured minimum RTT as it changes. The first measurement and last value before bulk describe the initial baseline. The first congestion-avoidance or recovery event identifies the first exit. The last congestion window emitted before that event describes the window at entry. The ledger preserves the most recent RTT values before the transition. For congestion avoidance, the nearest following packet event is checked for an ACK. When it contains an ACK, the ledger includes RTT field updates and cumulative sender loss declarations through that packet. Recovery can begin on a loss timer and keeps the pre-event RTT values with ACK attribution unset. The sender trace must have nondecreasing timestamps and contain the receiver's normal application close at or after the measurement deadline. A pre-bulk exit has a negative offset. An absent exit is recorded as a null result. Delivered bytes at exit are the last receiver sample at or before the event.
+- **Goodput and forward path.** The receiver counts payload after the start header, using five seconds and the full 60 seconds from the first sender write. Rates use decimal units. Startup probes cover the period from bulk start through 100 ms past exit, or the first 100 ms for a pre-bulk or absent exit. Startup drop counters come from the first samples started after that window. Forward rate near the first second uses the forward qdisc byte-counter difference between the first samples started at or after bulk start and bulk start plus one second. Capture validation requires forward startup probes, a usable first-second forward rate pair, and a final poll at or after the deadline in each direction. The ledger also reports a rate from samples fully observed before exit when the polling cadence permits. Probe delay, loss declarations, and drop counts help distinguish spare forward capacity from a filled forward queue.
 - **Scope of inference.** The load begins at different times in the two queueing arms, so queue age and achieved delay at bulk start can differ. The experiment compares the measured schedules. A genuine forward-bottleneck control belongs in the subsequent controller evaluation.
 
 ## Reproduce
@@ -69,22 +71,25 @@ Each run started fresh endpoints and queues. One 5-second smoke per arm checked 
 Run from the repository root on Linux with Go 1.27.4, Bash, Python 3.11 or later, iproute2, ethtool, and permission to create disposable network namespaces. Use a scratch directory. The shapers apply to veth interfaces inside the two namespaces.
 
 ```sh
-audit=docs/audits/reno-reverse-handshake-1696
-scratch=$(mktemp -d)
-go build -o "$scratch/reno-handshake" "./$audit/main.go"
-for arm in quiet after before; do
-    sudo bash "$audit/run.sh" "$scratch/reno-handshake" "$scratch/smoke-$arm" "$arm" 5s
-done
-python3 "$audit/summarize.py" "$scratch"/smoke-quiet "$scratch"/smoke-after "$scratch"/smoke-before
-for run in 01-quiet 02-after 03-before 04-after 05-before 06-quiet 07-before 08-quiet 09-after; do
-    sudo bash "$audit/run.sh" "$scratch/reno-handshake" "$scratch/$run" "${run#*-}" 60s
-done
-python3 "$audit/summarize.py" "$scratch"/0*
+(
+    set -e
+    audit=docs/audits/reno-reverse-handshake-1696
+    scratch=$(mktemp -d)
+    go build -o "$scratch/reno-handshake" "./$audit/main.go"
+    for arm in quiet after before; do
+        sudo bash "$audit/run.sh" "$scratch/reno-handshake" "$scratch/smoke-$arm" "$arm" 5s
+    done
+    python3 "$audit/summarize.py" "$scratch"/smoke-quiet "$scratch"/smoke-after "$scratch"/smoke-before
+    for run in 01-quiet 02-after 03-before 04-after 05-before 06-quiet 07-before 08-quiet 09-after; do
+        sudo bash "$audit/run.sh" "$scratch/reno-handshake" "$scratch/$run" "${run#*-}" 60s
+    done
+    python3 "$audit/summarize.py" "$scratch"/0*
+)
 ```
 
 ## Archived captures
 
-The tested production source is [commit `370dbb7d5649a516e7142afcda474b2bfc5bcad1`](https://github.com/GridCastIO/quicquic-go/commit/370dbb7d5649a516e7142afcda474b2bfc5bcad1). The archive contains the nine comparison runs under `campaign/`, the three short runs under `smokes/`, and the build, guest, and run receipts. The raw packet events are QUIC qlog. Both endpoints and both qdiscs supplied logs for each run. The archive is 51,058,781 bytes. Its postprocessing manifest identifies the opening draft. The checked-in summarizer reproduces the current ledger from the same raw captures.
+The tested production source is [commit `370dbb7d5649a516e7142afcda474b2bfc5bcad1`](https://github.com/GridCastIO/quicquic-go/commit/370dbb7d5649a516e7142afcda474b2bfc5bcad1). The archive contains the nine comparison runs under `campaign/`, the three short runs under `smokes/`, and the build, guest, and run receipts. The raw packet events are QUIC qlog. Both endpoints and both qdiscs supplied logs for each run. The archive is 51,058,781 bytes. The archive's `smokes/results.json` was produced with the summarizer at [opening-draft commit `87307944a36e1a295a338e1fce7420138d5d215c`](https://github.com/GridCastIO/quicquic-go/commit/87307944a36e1a295a338e1fce7420138d5d215c), which its postprocessing manifest identifies by checksum. Use the checked-in summarizer to replay those raw smokes in the current format and reproduce the comparison ledger.
 
 The record is pinned to [commit `a9cffe0f6e046c13253142beeca02cda78363c94`](https://github.com/GridCastIO/quicquic-go/commit/a9cffe0f6e046c13253142beeca02cda78363c94). The recovery bundle is at `/Volumes/data/archive/github/GridCastIO/quicquic-go/reno-handshake-1696/reno-handshake-1696.bundle`.
 

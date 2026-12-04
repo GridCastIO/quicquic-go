@@ -25,6 +25,7 @@ class SummarizeTest(unittest.TestCase):
         self.write(
             "client.log",
             f"load_start {ms(0)}\ndial_start {ms(200)}\nhandshake {ms(300)}\n"
+            f"probe {ms(645)} 35000000\n"
             f"delivered {ms(600)} 5000000000 1000000 1000000",
         )
         reverse_probes = [
@@ -58,7 +59,12 @@ class SummarizeTest(unittest.TestCase):
     def write(self, name, value):
         (self.run_dir / name).write_text(value + "\n", encoding="utf-8")
 
-    def summarize(self):
+    def summarize(self, *, complete=True):
+        events = self.qlog_events.copy()
+        if complete:
+            events.append((5600, "transport:packet_received", {"frames": [{
+                "frame_type": "connection_close", "error_space": "application", "raw_error_code": 0,
+            }]}))
         header = {"trace": {"common_fields": {"reference_time": {
             "wall_clock_time": "2024-01-01T00:00:00.000000123Z",
         }}}}
@@ -66,7 +72,7 @@ class SummarizeTest(unittest.TestCase):
             "\x1e" + json.dumps(item)
             for item in [header, *(
                 {"time": when, "name": name, "data": data}
-                for when, name, data in self.qlog_events
+                for when, name, data in events
             )]
         ))
         return subprocess.run(
@@ -165,6 +171,74 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(run["exit"]["latest_rtt_before_event_ms"], 132)
         self.assertIsNone(run["exit"]["latest_rtt_ms"])
         self.assertIsNone(run["exit"]["through_received_packet_loss_declarations"])
+
+    def test_decreasing_qlog_times_invalidate_the_capture(self):
+        self.qlog_events[1], self.qlog_events[2] = self.qlog_events[2], self.qlog_events[1]
+        result = self.summarize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("decreasing qlog timestamps", result.stderr)
+
+    def test_missing_application_close_invalidates_an_apparently_complete_qlog(self):
+        result = self.summarize(complete=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing application close at or after deadline", result.stderr)
+
+    def test_missing_forward_startup_probes_invalidate_the_capture(self):
+        path = self.run_dir / "client.log"
+        self.write("client.log", "\n".join(
+            line for line in path.read_text().splitlines() if not line.startswith("probe ")
+        ))
+        result = self.summarize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing forward startup probes", result.stderr)
+
+    def test_forward_counts_need_a_first_second_pair_and_final_coverage(self):
+        path = self.run_dir / "queues.jsonl"
+        samples = [json.loads(line) for line in path.read_text().splitlines()]
+        cases = [
+            ("missing first-second forward rate", lambda t: t < ms(1600)),
+            ("missing forward queue sample at or after deadline", lambda t: t < ms(5600)),
+        ]
+        for error, keep in cases:
+            with self.subTest(error=error):
+                self.write("queues.jsonl", "\n".join(
+                    json.dumps(row) for row in samples if row["direction"] != "forward" or keep(row["started"])
+                ))
+                result = self.summarize()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
+    def test_after_load_starts_after_the_later_handshake_marker(self):
+        self.write("mode.txt", "after")
+        server = self.run_dir / "server.log"
+        logs = server.read_text()
+        for sent, prior in [(85, 62), (105, 61), (125, 60), (220, 59), (240, 57)]:
+            logs = logs.replace(f"probe {ms(sent + prior)} {prior * 1_000_000}", f"probe {ms(sent + 35)} 35000000")
+        server.write_text(logs)
+        client = self.run_dir / "client.log"
+        original = client.read_text()
+
+        client.write_text(original.replace(f"load_start {ms(0)}", f"load_start {ms(310)}"))
+        result = self.summarize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("load onset contradicts after arm", result.stderr)
+
+        client.write_text(original.replace(f"load_start {ms(0)}", f"load_start {ms(400)}"))
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_quiet_arm_rejects_a_load_marker(self):
+        self.write("mode.txt", "quiet")
+        result = self.summarize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("load onset contradicts quiet arm", result.stderr)
+
+    def test_handshake_cannot_complete_before_dial(self):
+        client = self.run_dir / "client.log"
+        client.write_text(client.read_text().replace(f"handshake {ms(300)}", f"handshake {ms(150)}"))
+        result = self.summarize()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inconsistent handshake or bulk markers", result.stderr)
 
 
 if __name__ == "__main__":
