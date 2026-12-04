@@ -1,0 +1,239 @@
+"""Summarize the fixed capture format produced by this audit's run.sh."""
+
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+from statistics import median
+
+
+MS = 1_000_000
+SECOND = 1_000 * MS
+PROPAGATION_MS = 35
+QUEUED_DELAY_MS = PROPAGATION_MS + 10
+METRICS = "recovery:metrics_updated"
+LOSS = "recovery:packet_lost"
+STATE = "recovery:congestion_state_updated"
+
+
+def records(path, marker):
+    prefix = marker + " "
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(prefix):
+            yield tuple(map(int, line[len(prefix):].split()))
+
+
+def qlog(path):
+    with path.open(encoding="utf-8") as stream:
+        header = json.loads(next(stream).removeprefix("\x1e"))
+        clock = header["trace"]["common_fields"]["reference_time"]["wall_clock_time"]
+        # Go emits RFC3339Nano. datetime parses the timezone but truncates
+        # fractional seconds at microseconds, so keep the fraction separately.
+        fraction = re.search(r"\.(\d{1,9})", clock)
+        reference = int(datetime.fromisoformat(clock).replace(microsecond=0).timestamp()) * SECOND
+        if fraction:
+            reference += int(fraction[1].ljust(9, "0"))
+        for line in stream:
+            event = json.loads(line.removeprefix("\x1e"))
+            yield reference + round(event["time"] * MS), event["name"], event["data"]
+
+
+def probe_stats(probes, start, end, *, received_before=None):
+    # A packet can arrive after a phase boundary while still measuring the
+    # queue it entered before the boundary.
+    delays = [
+        delay / MS for received, delay in probes
+        if start <= received - delay < end and (received_before is None or received < received_before)
+    ]
+    return {
+        "samples": len(delays),
+        "median_delay_ms": round(median(delays), 3) if delays else None,
+        "min_delay_ms": round(min(delays), 3) if delays else None,
+        "max_delay_ms": round(max(delays), 3) if delays else None,
+    }
+
+
+def find_exit(events, bulk, finish):
+    metrics = {}
+    prior_losses = 0
+    for index, (when, name, data) in enumerate(events):
+        if when >= finish:
+            break
+        if name == METRICS:
+            metrics.update(data)
+        if name == LOSS:
+            prior_losses += 1
+        if name != STATE or data["new"] not in {"congestion_avoidance", "recovery"}:
+            continue
+
+        # ACK processing emits the state change before metrics for the
+        # current ACK. Keep the earlier cwnd and recover the ACK's RTT.
+        rtt = metrics.copy()
+        losses = prior_losses
+        ack = False
+        for _, following_name, fields in events[index + 1:]:
+            if following_name == "transport:packet_received":
+                ack = any(frame["frame_type"] == "ack" for frame in fields.get("frames", []))
+                break
+            if following_name == METRICS:
+                rtt.update(fields)
+            if following_name == LOSS:
+                losses += 1
+        return when, {
+            "phase": "pre_bulk" if when < bulk else "bulk",
+            "state": data["new"],
+            "offset_ms": round((when - bulk) / MS, 3),
+            "cwnd_bytes": metrics.get("congestion_window"),
+            "min_rtt_before_event_ms": metrics.get("min_rtt"),
+            "min_rtt_ms": rtt.get("min_rtt") if ack else None,
+            "latest_rtt_ms": rtt.get("latest_rtt") if ack else None,
+            "prior_loss_declarations": prior_losses,
+            "through_received_packet_loss_declarations": losses if ack else None,
+            "following_packet_contains_ack": ack,
+        }
+    return None, None
+
+
+def queue_rate(first, last, bulk):
+    elapsed = last["started"] - first["started"]
+    if elapsed <= 0:
+        return None
+    return {
+        "mbps": round((last["queue"]["bytes"] - first["queue"]["bytes"]) * 8000 / elapsed, 3),
+        "start_ms_from_bulk": round((first["started"] - bulk) / MS, 3),
+        "end_ms_from_bulk": round((last["started"] - bulk) / MS, 3),
+    }
+
+
+def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
+    queues = {"forward": [], "reverse": []}
+    for line in (path / "queues.jsonl").read_text(encoding="utf-8").splitlines():
+        sample = json.loads(line)
+        queues[sample["direction"]].append(sample)
+
+    startup_end = min(finish, max(bulk, exit_time or bulk) + 100 * MS)
+    evidence = {}
+    for direction, samples in queues.items():
+        probes = probes_by_direction[direction]
+        startup = next((sample for sample in samples if sample["started"] >= startup_end), None)
+        if startup is None:
+            raise ValueError(f"missing {direction} queue sample after the startup window")
+        evidence[direction] = {
+            "startup_probes": probe_stats(probes, bulk, startup_end),
+            "late_probes": probe_stats(probes, finish - SECOND, finish),
+            "startup_drops": startup["queue"]["drops"],
+            "startup_sample_ms": round((startup["finished"] - bulk) / MS, 3),
+            "last_sample_drops": samples[-1]["queue"]["drops"],
+            "last_sample_ms": round((samples[-1]["finished"] - bulk) / MS, 3),
+        }
+
+    forward = queues["forward"]
+    first = next(sample for sample in forward if sample["started"] >= bulk)
+    near_second = next((sample for sample in forward if sample["started"] >= bulk + SECOND), None)
+    through_exit = next((sample for sample in reversed(forward) if exit_time and sample["finished"] <= exit_time), None)
+    evidence["forward"]["rate_near_first_second"] = queue_rate(first, near_second, bulk) if near_second else None
+    evidence["forward"]["rate_before_exit"] = queue_rate(first, through_exit, bulk) if through_exit else None
+    return evidence
+
+
+def validate_exposure(mode, load_starts, dial, handshake_end, bulk, exposure):
+    if mode == "quiet":
+        valid_onset = not load_starts
+    elif mode == "before":
+        valid_onset = len(load_starts) == 1 and load_starts[0] < dial
+    elif mode == "after":
+        valid_onset = len(load_starts) == 1 and handshake_end < load_starts[0] < bulk
+    else:
+        raise ValueError(f"unrecognized arm: {mode}")
+    if not valid_onset:
+        raise ValueError(f"load onset contradicts {mode} arm")
+
+    for phase, stats in exposure.items():
+        if stats["samples"] < 2:
+            raise ValueError(f"{phase} has fewer than two probes")
+        should_queue = mode == "before" or (mode == "after" and phase in {"before_bulk", "bulk_start"})
+        observed_queue = stats["median_delay_ms"] > QUEUED_DELAY_MS
+        if should_queue != observed_queue:
+            raise ValueError(f"{phase} median delay contradicts {mode} arm: {stats['median_delay_ms']} ms")
+
+
+def summarize(path):
+    server = path / "server.log"
+    client = path / "client.log"
+    mode = (path / "mode.txt").read_text(encoding="utf-8").strip()
+    (bulk, duration, first_five, total), = records(client, "delivered")
+    (server_bulk,), = records(server, "bulk_start")
+    (dial,), = records(client, "dial_start")
+    (client_done,), = records(client, "handshake")
+    (server_done,), = records(server, "accepted")
+    handshake_end = max(client_done, server_done)
+    if server_bulk != bulk or not (dial < min(client_done, server_done) <= handshake_end < bulk):
+        raise ValueError("inconsistent handshake or bulk markers")
+    load_starts = [when for when, in records(client, "load_start")]
+
+    events = list(qlog(path / "server.sqlog"))
+    server_alpn, = (when for when, name, _ in events if name == "transport:alpn_information")
+    measured_rtts = [(when, data["min_rtt"]) for when, name, data in events if name == METRICS and "min_rtt" in data]
+    pre_bulk_rtts = [(when, value) for when, value in measured_rtts if when < bulk]
+    if not dial <= server_alpn <= server_done or not pre_bulk_rtts:
+        raise ValueError("missing pre-bulk RTT sample or inconsistent server handshake evidence")
+    first_measurement_time, first_min = pre_bulk_rtts[0]
+    _, pre_bulk_min = pre_bulk_rtts[-1]
+    reverse_probes = list(records(server, "probe"))
+    exposure = {
+        "before_dial": probe_stats(reverse_probes, dial - 200 * MS, dial, received_before=dial),
+        "handshake": probe_stats(reverse_probes, dial, handshake_end),
+        "before_bulk": probe_stats(reverse_probes, bulk - 100 * MS, bulk),
+        "bulk_start": probe_stats(reverse_probes, bulk, bulk + 100 * MS),
+    }
+    validate_exposure(mode, load_starts, dial, handshake_end, bulk, exposure)
+    finish = bulk + duration
+    exit_time, exit_metrics = find_exit(events, bulk, finish)
+    if exit_metrics:
+        delivered = [count for when, count in records(client, "progress") if when <= exit_time]
+        exit_metrics["last_sample_delivered_bytes"] = delivered[-1] if delivered else 0
+
+    probes = {"forward": list(records(client, "probe")), "reverse": reverse_probes}
+    return {
+        "run": path.name,
+        "arm": mode,
+        "duration_ns": duration,
+        "first_five_seconds_bytes": first_five,
+        "total_bytes": total,
+        "first_five_seconds_mbps": round(first_five * 8000 / min(duration, 5 * SECOND), 3),
+        "whole_transfer_mbps": round(total * 8000 / duration, 3),
+        "timeline_ms_from_bulk": {
+            "dial_start": round((dial - bulk) / MS, 3),
+            "client_handshake": round((client_done - bulk) / MS, 3),
+            "server_alpn": round((server_alpn - bulk) / MS, 3),
+            "server_accept": round((server_done - bulk) / MS, 3),
+            "load_start": round((load_starts[0] - bulk) / MS, 3) if load_starts else None,
+            "first_min_rtt": round((first_measurement_time - bulk) / MS, 3),
+        },
+        "first_min_rtt_ms": first_min,
+        "pre_bulk_min_rtt_ms": pre_bulk_min,
+        "reverse_exposure": exposure,
+        "exit": exit_metrics,
+        "sender_loss_declarations_during_transfer": sum(
+            name == LOSS and bulk <= when < finish for when, name, _ in events
+        ),
+        **queue_evidence(path, probes, bulk, finish, exit_time),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", nargs="+", type=Path)
+    args = parser.parse_args()
+    results = []
+    for run in args.runs:
+        try:
+            results.append(summarize(run))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"{run}: {error}\n")
+    print(json.dumps(results, indent=2))
+
+
+if __name__ == "__main__":
+    main()
