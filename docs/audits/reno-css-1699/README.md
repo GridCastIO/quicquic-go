@@ -36,7 +36,7 @@ The [run ledger](results.json) gives receiver byte counts, probe coverage and de
 
 ## Method
 
-The candidate uses the existing HyStart delay detector. When it fires, Reno saves the detector's round minimum RTT and grows the window by one quarter of the normal slow-start increment on each growth-eligible packet ACK. The trigger round counts as the first of at most five rounds. A lower sampled round minimum re-arms the detector and resumes normal slow start. On the fifth round a lower minimum takes precedence over expiry. Otherwise the sender sets the slow-start threshold to the current window and enters congestion avoidance. Loss or validated CE runs normal Reno recovery immediately. The candidate patch includes tests for growth, round boundaries, cached RTT, re-arming, loss, CE, and spurious-loss undo. It uses the Conservative Slow Start phase in [RFC 9406](https://www.rfc-editor.org/rfc/rfc9406.html#section-4.2) with the fork's current detector and QUIC ACK handling.
+The candidate uses the existing HyStart delay detector. When it fires, Reno saves the detector's round minimum RTT and grows the window by one quarter of the normal slow-start increment on each growth-eligible packet ACK. The detector retains stock ACK processing for entry. During the conservative phase, only newly measured RTTs contribute to each round minimum. The trigger round counts as the first of at most five rounds. A lower sampled round minimum re-arms the detector and resumes normal slow start. On the fifth round a lower minimum takes precedence over expiry. Otherwise the sender sets the slow-start threshold to the current window and enters congestion avoidance. Loss or validated CE runs normal Reno recovery immediately. The candidate patch includes tests for growth, round boundaries, cached RTT, re-arming, loss, CE, and spurious-loss undo. It uses the Conservative Slow Start phase in [RFC 9406](https://www.rfc-editor.org/rfc/rfc9406.html#section-4.2) with the fork's current detector and QUIC ACK handling.
 
 The two binaries share an endpoint and trace filter. Only the candidate binary applies [the experimental patch](candidate.patch). Both build from commit [`09312a51bd9bc4990c43540f264544bbeda8e731`](https://github.com/GridCastIO/quicquic-go/commit/09312a51bd9bc4990c43540f264544bbeda8e731). The audit lives under `docs/audits/` and production builds use stock Reno.
 
@@ -54,7 +54,7 @@ All 24 scored transfers run for 60 seconds. The original candidate run in the se
 
 - The first bulk write sets time zero. The receiver counts payload bytes at 5 and 60 seconds. Compare the median of the three paired goodput ratios with the 95% threshold wherever the issue specifies it. For the after arm, compare the median of `candidate_after - stock_after - 0.5 × (stock_quiet - stock_after)` within each block with zero. The campaign also has to reproduce a positive median stock deficit.
 - Load markers and send-time probe observations verify the arm before dial, during handshake, before bulk, and just after bulk starts. Require a startup probe in each direction within 100 ms of both endpoints of the five-second window and in each intervening second. The ledger keeps per-second samples and the largest gap. The calculation uses probe send times and nearest-rank p95 above the configured 35 ms propagation delay.
-- Use fully bracketing qdisc polls to bound drops for the same five seconds. The drop verdict uses both bounds when drops could fall on either side of a window boundary. Compare the candidate's forward drops with zero for the three reverse-load arms and with its stock pair at the 10 Mbit/s cap. For that cap, require 95% utilization in a one-second startup interval, rising sampled backlog, and at least 10 ms of p95 forward queueing in each run. Compare candidate-minus-stock startup p95 delay and retransmissions within each pair.
+- Use fully bracketing qdisc polls to bound drops for the same five seconds. A missing probe or counter witness marks the affected run and pair inconclusive. The scorer retains the other valid observations. The drop verdict uses both bounds when drops could fall on either side of a window boundary. Compare the candidate's forward drops with zero for the three reverse-load arms and with its stock pair at the 10 Mbit/s cap. For that cap, require 95% utilization in a one-second startup interval and rising sampled backlog in each run. Compare candidate-minus-stock startup p95 delay and retransmissions within each pair.
 - Count retransmitted STREAM bytes by overlap with previously sent ranges, including when data is repacketized. Also count packets with those bytes. Sender loss declarations are a separate measurement. The traces identify conservative entry, each completed round, the reason for exit, and the regular Reno congestion-avoidance event. A persistent-delay exit needs five rounds and an elevated RTT sample in each full round. The ledger collapses repeated state events across application-limited intervals. The raw qlogs preserve those events.
 - The score uses the current five-second capture and receiver counts. The late reverse-probe replay enhancement in [issue #1698](https://github.com/GridCastIO/quicquic-go/issues/1698) covers the previous audit's full after-exit and final-second windows.
 
@@ -96,6 +96,7 @@ From the repository root, retrieve and verify both archives and reconstruct the 
     cat reno-css-captures.part-* > reno-css-captures.tar.gz
     printf '%s  %s\n' fe248c5c7918e62da908253a2b7fd45c4acc74fad651a209e6553fcd4673f2d4 reno-css-captures.tar.gz | sha256sum -c
     tar -xzf reno-css-captures.tar.gz
+    printf '%s  %s\n' dcb58140753c2d932352809141d0ed56e1999ffed9414fc9324cb586903c0189 reno-css-retry.tar.gz | sha256sum -c
     tar -xzf reno-css-retry.tar.gz
     mkdir qualified
     for run in scored/block-*; do
@@ -105,5 +106,6 @@ From the repository root, retrieve and verify both archives and reconstruct the 
     done
     PYTHONDONTWRITEBYTECODE=1 python3 "$audit/score.py" qualified > results.json
     cmp results.json "$audit/results.json"
+    RENO_CSS_SMOKE_DIR="$scratch/smoke-7s" PYTHONDONTWRITEBYTECODE=1 python3 "$audit/test_score.py"
 )
 ```

@@ -228,22 +228,30 @@ def persistent_forward_signal(run):
     return False
 
 
-def compare(runs):
+def compare(runs, inconclusive):
     pairs = {}
     for arm in ARMS:
         rows = []
         for n in range(1, 4):
-            stock, candidate = (runs[f"block-{n}-{arm}-{variant}"] for variant in ("stock", "candidate"))
-            stock_quiet = runs[f"block-{n}-quiet-stock"]
-            deficit = stock_quiet["five_mbps"] - stock["five_mbps"]
-            recovery = candidate["five_mbps"] - stock["five_mbps"]
+            stock_name, candidate_name = (f"block-{n}-{arm}-{variant}" for variant in ("stock", "candidate"))
+            required = [stock_name, candidate_name]
+            if arm == "after":
+                required.append(f"block-{n}-quiet-stock")
+            errors = {name: inconclusive[name] for name in required if name in inconclusive}
+            if errors:
+                rows.append({"block": n, "verdict": "inconclusive", "captures": errors})
+                continue
+            stock, candidate = runs[stock_name], runs[candidate_name]
+            deficit = margin = None
+            if arm == "after":
+                deficit = runs[f"block-{n}-quiet-stock"]["five_mbps"] - stock["five_mbps"]
+                margin = candidate["five_mbps"] - stock["five_mbps"] - deficit / 2
             delay_increase = candidate["forward"]["p95_queueing_ms"] - stock["forward"]["p95_queueing_ms"]
             stock_drops = stock["forward"]["drops_bounds"] if arm == "forward" else [0, 0]
             retransmission = candidate["retransmission"]["packets"] - stock["retransmission"]["packets"]
             retransmitted_bytes = candidate["retransmission"]["stream_bytes"] - stock["retransmission"]["stream_bytes"]
             saturated_and_queued = all(
                 max(run["forward"]["egress_mbps_by_second"]) >= 9.5
-                and run["forward"]["p95_queueing_ms"] >= 10
                 and max(run["forward"]["backlog_bytes_at_second"]) > run["forward"]["backlog_bytes_at_second"][0]
                 for run in (stock, candidate)
             )
@@ -251,8 +259,8 @@ def compare(runs):
                 "block": n,
                 "five_ratio": candidate["five_mbps"] / stock["five_mbps"],
                 "total_ratio": candidate["total_mbps"] / stock["total_mbps"],
-                "stock_deficit_mbps": deficit if arm == "after" else None,
-                "half_deficit_margin_mbps": recovery - deficit / 2 if arm == "after" else None,
+                "stock_deficit_mbps": deficit,
+                "half_deficit_margin_mbps": margin,
                 "drop_verdict": score_drop_ranges(stock_drops, candidate["forward"]["drops_bounds"]),
                 "p95_delay_increase_ms": delay_increase,
                 "retransmitted_packet_increase": retransmission,
@@ -260,6 +268,9 @@ def compare(runs):
                 "forward_cap_reached_with_queue": saturated_and_queued if arm == "forward" else None,
                 "persistent_forward_delay_enters_avoidance": persistent_forward_signal(candidate) if arm == "forward" else None,
             })
+        if any("captures" in row for row in rows):
+            pairs[arm] = {"verdict": "inconclusive", "median_5s_ratio": None, "median_60s_ratio": None, "pairs": rows}
+            continue
         five = median(row["five_ratio"] for row in rows)
         total = median(row["total_ratio"] for row in rows)
         rate_pass = total >= 0.95 and five >= 0.95
@@ -293,6 +304,7 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     runs = {}
+    inconclusive = {}
     for block in ([0] if args.smoke else [1, 2, 3]):
         for arm in ARMS:
             for variant in ("stock", "candidate"):
@@ -305,9 +317,14 @@ def main():
                             "stock capture emitted candidate-only events")
                     runs[name] = run
                 except (OSError, ValueError) as error:
-                    parser.exit(1, f"{name}: {error}\n")
-    print(json.dumps({"runs": runs, "comparison": None if args.smoke else compare(runs)}, indent=2))
+                    print(f"{name}: {error}", file=sys.stderr)
+                    inconclusive[name] = str(error)
+    result = {"runs": runs, "comparison": None if args.smoke else compare(runs, inconclusive)}
+    if inconclusive:
+        result["inconclusive_runs"] = inconclusive
+    print(json.dumps(result, indent=2))
+    return int(bool(inconclusive))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

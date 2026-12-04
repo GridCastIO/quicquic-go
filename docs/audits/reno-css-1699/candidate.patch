@@ -318,3 +318,58 @@ new file mode 100644
 +		})
 +	}
 +}
+diff --git a/internal/ackhandler/conservative_slow_start_test.go b/internal/ackhandler/conservative_slow_start_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/ackhandler/conservative_slow_start_test.go
+@@ -0,0 +1,50 @@
++package ackhandler
++
++import (
++	"testing"
++	"time"
++
++	"github.com/GridCastIO/quicquic-go/internal/congestion"
++	"github.com/GridCastIO/quicquic-go/internal/monotime"
++	"github.com/GridCastIO/quicquic-go/internal/protocol"
++	"github.com/GridCastIO/quicquic-go/internal/utils"
++	"github.com/GridCastIO/quicquic-go/internal/wire"
++
++	"github.com/stretchr/testify/require"
++)
++
++type conservativeRTTRecorder struct {
++	congestion.SendAlgorithmWithDebugInfos
++	rtt     *utils.RTTStats
++	samples []time.Duration
++}
++
++func (r *conservativeRTTRecorder) OnFreshSlowStartRTT() {
++	r.samples = append(r.samples, r.rtt.LatestRTT())
++}
++
++func TestConservativeSlowStartReceivesFreshRTTOncePerACK(t *testing.T) {
++	h := newCongestionTestHandler(&congestionRecorder{})
++	sender := &conservativeRTTRecorder{SendAlgorithmWithDebugInfos: h.congestion, rtt: h.rttStats}
++	h.congestion = sender
++	now := monotime.Now()
++	level := protocol.EncryptionInitial
++	sendCongestionTestPacket(h, now, level, 1200)
++	first := sendCongestionTestPacket(h, now.Add(time.Millisecond), level, 1200)
++	reordered := sendCongestionTestPacket(h, now.Add(2*time.Millisecond), level, 1200)
++	last := sendCongestionTestPacket(h, now.Add(3*time.Millisecond), level, 1200)
++
++	_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(first, last)}, level, now.Add(103*time.Millisecond))
++	require.NoError(t, err)
++	require.Equal(t, []time.Duration{100 * time.Millisecond}, sender.samples)
++
++	_, err = h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(reordered)}, level, now.Add(104*time.Millisecond))
++	require.NoError(t, err)
++	_, err = h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(last)}, level, now.Add(105*time.Millisecond))
++	require.NoError(t, err)
++	sendTime := now.Add(200 * time.Millisecond)
++	sameTime := sendCongestionTestPacket(h, sendTime, level, 1200)
++	_, err = h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(sameTime)}, level, sendTime)
++	require.NoError(t, err)
++	require.Equal(t, []time.Duration{100 * time.Millisecond}, sender.samples)
++}

@@ -1,6 +1,13 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
-from score import MS, SECOND, insert_range, score_drop_ranges, validate_startup_probes
+from score import MS, SECOND, compare, insert_range, records, score_drop_ranges, validate_startup_probes
 
 
 def probes_with_gaps():
@@ -44,6 +51,46 @@ class StartupEvidenceTest(unittest.TestCase):
         self.assertEqual(insert_range(ranges, 90, 150), 40)
         self.assertEqual(insert_range(ranges, 90, 150), 60)
         self.assertEqual(ranges, [(0, 170)])
+
+
+    def test_independent_pairs_are_reported_when_evidence_is_missing(self):
+        path = Path(__file__).with_name("results.json")
+        runs = json.loads(path.read_text())["runs"]
+        missing = "block-2-before-candidate"
+        del runs[missing]
+        scored = compare(runs, {missing: "no reverse probes at bulk start"})
+        self.assertEqual(scored["before"]["verdict"], "inconclusive")
+        self.assertEqual(scored["before"]["pairs"][1]["captures"], {missing: "no reverse probes at bulk start"})
+        self.assertEqual(len(scored["before"]["pairs"]), 3)
+        self.assertEqual(scored["after"]["verdict"], "pass")
+
+    @unittest.skipUnless(os.environ.get("RENO_CSS_SMOKE_DIR"), "set RENO_CSS_SMOKE_DIR to replay archived smokes")
+    def test_capture_cli_reports_truncation_and_preserves_other_runs(self):
+        archived = Path(os.environ["RENO_CSS_SMOKE_DIR"]).resolve()
+        script = Path(__file__).with_name("score.py")
+        target = "block-0-before-candidate"
+        with tempfile.TemporaryDirectory() as scratch:
+            local = Path(scratch)
+            for folder in sorted(archived.glob("block-*")):
+                if folder.name == target:
+                    shutil.copytree(folder, local / target)
+                else:
+                    (local / folder.name).symlink_to(folder)
+            args = [sys.executable, str(script), "--smoke", str(local)]
+            intact = subprocess.run(args, capture_output=True, text=True, check=True)
+            self.assertEqual(len(json.loads(intact.stdout)["runs"]), 8)
+            log = local / target / "server.log"
+            (bulk,), = records(log, "bulk_start")
+            lines = log.read_text().splitlines(keepends=True)
+            log.write_text("".join(
+                line for line in lines
+                if not (line.startswith("probe ") and int(line.split()[1]) >= bulk + SECOND)
+            ))
+            truncated = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(truncated.returncode, 1)
+            result = json.loads(truncated.stdout)
+            self.assertEqual(len(result["runs"]), 7)
+            self.assertIn("five-second boundaries", result["inconclusive_runs"][target])
 
 
 if __name__ == "__main__":
