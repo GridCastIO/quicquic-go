@@ -1,0 +1,206 @@
+[
+  {
+    "run": "01-quiet",
+    "arm": "quiet",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 22771104,
+    "total_bytes": 283462017,
+    "first_five_seconds_mbps": 36.434,
+    "whole_transfer_mbps": 37.795,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 505.837,
+      "cwnd_bytes": 1386240,
+      "min_rtt_ms": 70.396821,
+      "latest_rtt_ms": 141.442938,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 1444294
+    },
+    "forward": {
+      "startup_probe_median_ms": 35.471,
+      "late_probe_median_ms": 300.879,
+      "startup_drops": 0,
+      "startup_sample_ms": 613.042,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 35.115,
+      "late_probe_median_ms": 35.114,
+      "startup_drops": 0,
+      "startup_sample_ms": 614.115,
+      "last_sample_drops": 0
+    }
+  },
+  {
+    "run": "02-loaded",
+    "arm": "loaded",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 6367024,
+    "total_bytes": 244413847,
+    "first_five_seconds_mbps": 10.187,
+    "whole_transfer_mbps": 32.589,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 142.095,
+      "cwnd_bytes": 58880,
+      "min_rtt_ms": 72.066042,
+      "latest_rtt_ms": 130.591041,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 40177
+    },
+    "forward": {
+      "startup_probe_median_ms": 35.118,
+      "late_probe_median_ms": 35.474,
+      "startup_drops": 0,
+      "startup_sample_ms": 272.888,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 96.8,
+      "late_probe_median_ms": 138.656,
+      "startup_drops": 0,
+      "startup_sample_ms": 273.887,
+      "last_sample_drops": 0
+    }
+  },
+  {
+    "run": "03-loaded",
+    "arm": "loaded",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 6331602,
+    "total_bytes": 242125107,
+    "first_five_seconds_mbps": 10.131,
+    "whole_transfer_mbps": 32.283,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 143.784,
+      "cwnd_bytes": 58880,
+      "min_rtt_ms": 73.961601,
+      "latest_rtt_ms": 131.167933,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 40177
+    },
+    "forward": {
+      "startup_probe_median_ms": 35.269,
+      "late_probe_median_ms": 35.57,
+      "startup_drops": 0,
+      "startup_sample_ms": 297.04,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 97.154,
+      "late_probe_median_ms": 134.53,
+      "startup_drops": 0,
+      "startup_sample_ms": 298.465,
+      "last_sample_drops": 0
+    }
+  },
+  {
+    "run": "04-quiet",
+    "arm": "quiet",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 22773614,
+    "total_bytes": 283463272,
+    "first_five_seconds_mbps": 36.438,
+    "whole_transfer_mbps": 37.795,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 506.92,
+      "cwnd_bytes": 1395200,
+      "min_rtt_ms": 70.412369,
+      "latest_rtt_ms": 142.193374,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 1445549
+    },
+    "forward": {
+      "startup_probe_median_ms": 35.386,
+      "late_probe_median_ms": 303.314,
+      "startup_drops": 0,
+      "startup_sample_ms": 624.177,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 35.102,
+      "late_probe_median_ms": 35.12,
+      "startup_drops": 0,
+      "startup_sample_ms": 625.241,
+      "last_sample_drops": 0
+    }
+  },
+  {
+    "run": "05-quiet",
+    "arm": "quiet",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 22691763,
+    "total_bytes": 283382676,
+    "first_five_seconds_mbps": 36.307,
+    "whole_transfer_mbps": 37.784,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 480.717,
+      "cwnd_bytes": 1169920,
+      "min_rtt_ms": 70.68659,
+      "latest_rtt_ms": 98.081635,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 1194700
+    },
+    "forward": {
+      "startup_probe_median_ms": 37.229,
+      "late_probe_median_ms": 264.228,
+      "startup_drops": 0,
+      "startup_sample_ms": 601.436,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 35.745,
+      "late_probe_median_ms": 35.105,
+      "startup_drops": 0,
+      "startup_sample_ms": 606.105,
+      "last_sample_drops": 0
+    }
+  },
+  {
+    "run": "06-loaded",
+    "arm": "loaded",
+    "duration_ns": 60000000000,
+    "first_five_seconds_bytes": 6526955,
+    "total_bytes": 248882845,
+    "first_five_seconds_mbps": 10.443,
+    "whole_transfer_mbps": 33.184,
+    "sender_loss_declarations_during_transfer": 0,
+    "exit": {
+      "state": "congestion_avoidance",
+      "offset_ms": 146.3,
+      "cwnd_bytes": 61440,
+      "min_rtt_ms": 71.96028,
+      "latest_rtt_ms": 130.588836,
+      "prior_loss_declarations": 0,
+      "through_received_packet_loss_declarations": 0,
+      "last_sample_delivered_bytes": 27627
+    },
+    "forward": {
+      "startup_probe_median_ms": 35.084,
+      "late_probe_median_ms": 41.165,
+      "startup_drops": 0,
+      "startup_sample_ms": 287.904,
+      "last_sample_drops": 0
+    },
+    "reverse": {
+      "startup_probe_median_ms": 96.25,
+      "late_probe_median_ms": 120.62,
+      "startup_drops": 0,
+      "startup_sample_ms": 289.026,
+      "last_sample_drops": 0
+    }
+  }
+]
