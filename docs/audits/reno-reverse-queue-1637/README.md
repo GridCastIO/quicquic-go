@@ -6,11 +6,11 @@
 
 Reverse-path queueing reproduced premature slow-start exit in all three pairs. The loaded sender left slow start at 142–146 ms with a 58.9–61.4 kB congestion window. On the quiet reverse path, it left at 481–507 ms with a 1.17–1.40 MB window. There were no sender loss declarations through the exit ACK or Linux queue drops in the measured startup interval.
 
-Median goodput fell from **36.43 to 10.19 Mb/s over the first five seconds** and from **37.80 to 32.59 Mb/s over 60 seconds**. The paired reductions were 71.2–72.2% and 12.2–14.6%, respectively.
+Median goodput fell from **36.43 to 10.19 Mb/s over the first five seconds** and from **37.79 to 32.59 Mb/s over 60 seconds**. The paired reductions were 71.2–72.2% and 12.2–14.6%, respectively.
 
 | Pair | Arm | Exit (ms) | cwnd at exit (B) | Sampled delivered at exit (B) | Min / latest RTT (ms) | 5 s goodput (Mb/s) | 60 s goodput (Mb/s) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | quiet | 505.8 | 1,386,240 | 1,444,294 | 70.4 / 141.4 | 36.43 | 37.80 |
+| 1 | quiet | 505.8 | 1,386,240 | 1,444,294 | 70.4 / 141.4 | 36.43 | 37.79 |
 | 1 | loaded | 142.1 | 58,880 | 40,177 | 72.1 / 130.6 | 10.19 | 32.59 |
 | 2 | quiet | 506.9 | 1,395,200 | 1,445,549 | 70.4 / 142.2 | 36.44 | 37.80 |
 | 2 | loaded | 143.8 | 58,880 | 40,177 | 74.0 / 131.2 | 10.13 | 32.28 |
@@ -34,11 +34,11 @@ Per-pair differences below use the loaded arm minus the quiet arm.
 | 3 | quiet | 37.2 | 35.7 | 32.63 | 35.1 |
 | 3 | loaded | 35.1 | 96.2 | 5.70 | 120.6 |
 
-The loaded forward probes stayed near the configured 35 ms while the reverse probes showed queueing. The loaded forward egress rate was well below 40 Mb/s around the first second, and its congestion window at exit was well below the unloaded forward bandwidth-delay product. In the quiet arm, the forward queue grew as the transfer approached the shaper capacity. The reverse queue's delay varied later in the loaded runs, so the 60-second goodput covers the whole schedule, including periods when the queue drained. In 100 ms buckets, median reverse probe delay stayed above 45 ms for the first 0.7 s in all loaded runs. It later stayed above that threshold through the end of each run, starting at 18.3, 18.8, and 33.7 s, respectively. The threshold is 10 ms above configured propagation delay.
+The loaded forward probes stayed near the configured 35 ms while the reverse probes showed queueing. The loaded forward egress rate was well below 40 Mb/s around the first second, and its congestion window at exit was well below the unloaded forward bandwidth-delay product. In the quiet arm, the forward queue grew as the transfer approached the shaper capacity. The reverse queue's delay varied later in the loaded runs, so the 60-second goodput covers the whole schedule, including periods when the queue drained. Grouping server-side reverse probe arrivals into 100 ms buckets aligned to bulk start, median reverse probe delay stayed strictly above 45 ms for the first 0.7 s in all loaded runs. It later stayed above that threshold through the end of each run, starting at 18.3, 18.8, and 33.7 s, respectively. The threshold is 10 ms above configured propagation delay.
 
 **Decision.** Investigate a controller change in a follow-up. Compare a candidate with stock Reno under both reverse-path queueing and a real forward bottleneck. Include a same-connection QUIC upload to compare with the upstream workload and check whether the candidate preserves slow-start behavior when the forward bottleneck fills.
 
-The [run ledger](results.json) includes precise RTTs, per-run byte totals, sample times, drop counts, and exit classification.
+The [run ledger](results.json) includes RTTs, per-run byte totals, sample times, drop counts, and exit classification. Rates in the tables and headline are rounded directly from the receiver counts. The frozen qlog summarizer converts the wall-clock reference through microsecond-resolution and floating-point timestamps, which introduces about 1 µs of uncertainty in the bulk-relative exit times.
 
 ## Experiment
 
@@ -52,7 +52,7 @@ Each pair used fresh connections. The run order was quiet/loaded, loaded/quiet, 
 
 - Transfer time starts at the server's first application write. Receiver goodput counts stream payload bytes after the start header. The receiver reports totals at five and 60 seconds. Delivered bytes at exit are the last receiver sample at or before the exit, sampled approximately every 20 ms while data arrives.
 - The server captures selected production qlog events. The first congestion-avoidance or recovery event gives the first exit. The last emitted congestion window before the transition is the window at entry into that event. For a delay-triggered exit, the RTT update is recorded after the transition, before the matching received-packet event. The raw qlog confirmed that the next packet event contained an ACK for each exit. The ledger reports losses before the transition and losses between the transition and packet event in separate fields. A negative exit offset identifies a pre-bulk transition and leaves that run inconclusive for the bulk-triggered claim.
-- Startup probe medians include samples from the first bulk write through 100 ms after exit. The corresponding drop count is the first cumulative counter sampled after that interval. A zero count therefore also covers the exit itself. The first-second forward rate comes from the difference in forward qdisc byte counters at the first samples after bulk start and one second after bulk start, divided by the actual interval. The late probe median covers the final second and shows whether the original reverse queue persisted.
+- Startup probe medians include samples from the first bulk write through 100 ms after exit. The corresponding drop count is the first cumulative counter sampled after that interval. A zero count therefore also covers the exit itself. The first-second forward rate comes from the difference in forward qdisc byte counters at the first forward qdisc samples whose `started` timestamps are at or after bulk start and bulk start plus one second. Divide the byte-counter difference by the interval between those `started` timestamps. The late probe median covers the final second and shows whether the original reverse queue persisted.
 - The Linux guest's qdisc counts bytes and drops at the configured queues. The receiver measures delivered application payload. The reported Mb/s uses decimal units. The six cases estimate the effect for these controls and this load schedule. The forward queue's final-second probe medians were 264–303 ms in the quiet arm and 35–41 ms in the loaded arm. The raw evidence includes both traces and per-direction counters for the entire transfer.
 
 ## Reproduce
@@ -63,6 +63,9 @@ Run from the repository root on Linux with Go 1.27.4, Bash, Python 3, iproute2, 
 audit=docs/audits/reno-reverse-queue-1637
 scratch=$(mktemp -d)
 go build -o "$scratch/reno-queue" "./$audit/main.go"
+sudo bash "$audit/run.sh" "$scratch/reno-queue" "$scratch/smoke-quiet" quiet 5s
+sudo bash "$audit/run.sh" "$scratch/reno-queue" "$scratch/smoke-loaded" loaded 5s
+python3 "$audit/summarize.py" "$scratch/smoke-quiet" "$scratch/smoke-loaded"
 for run in 01-quiet 02-loaded 03-loaded 04-quiet 05-quiet 06-loaded; do
     sudo bash "$audit/run.sh" "$scratch/reno-queue" "$scratch/$run" "${run#*-}" 60s
 done
