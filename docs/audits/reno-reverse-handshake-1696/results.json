@@ -53,11 +53,12 @@
       "offset_ms": 505.381,
       "cwnd_bytes": 1383680,
       "min_rtt_before_event_ms": 70.413191,
+      "latest_rtt_before_event_ms": 140.838674,
       "min_rtt_ms": 70.413191,
       "latest_rtt_ms": 140.822466,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1450569
     },
     "sender_loss_declarations_during_transfer": 2,
@@ -68,6 +69,20 @@
         "median_delay_ms": 44.007,
         "min_delay_ms": 35.107,
         "max_delay_ms": 250.868
+      },
+      "through_exit_probes": {
+        "samples": 25,
+        "samples_above_45_ms": 10,
+        "median_delay_ms": 35.982,
+        "min_delay_ms": 35.107,
+        "max_delay_ms": 232.76
+      },
+      "after_exit_probes": {
+        "samples": 2959,
+        "samples_above_45_ms": 2959,
+        "median_delay_ms": 276.49,
+        "min_delay_ms": 211.22,
+        "max_delay_ms": 300.749
       },
       "transfer_probes": {
         "samples": 2984,
@@ -105,6 +120,20 @@
         "median_delay_ms": 35.108,
         "min_delay_ms": 35.069,
         "max_delay_ms": 35.341
+      },
+      "through_exit_probes": {
+        "samples": 25,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.113,
+        "min_delay_ms": 35.069,
+        "max_delay_ms": 35.341
+      },
+      "after_exit_probes": {
+        "samples": 2975,
+        "samples_above_45_ms": 4,
+        "median_delay_ms": 35.109,
+        "min_delay_ms": 35.05,
+        "max_delay_ms": 49.658
       },
       "transfer_probes": {
         "samples": 3000,
@@ -180,11 +209,12 @@
       "offset_ms": 142.143,
       "cwnd_bytes": 58880,
       "min_rtt_before_event_ms": 71.801944,
+      "latest_rtt_before_event_ms": 131.186192,
       "min_rtt_ms": 71.801944,
       "latest_rtt_ms": 130.717231,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 26372
     },
     "sender_loss_declarations_during_transfer": 35,
@@ -195,6 +225,20 @@
         "median_delay_ms": 35.131,
         "min_delay_ms": 35.057,
         "max_delay_ms": 36.224
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.099,
+        "min_delay_ms": 35.057,
+        "max_delay_ms": 35.588
+      },
+      "after_exit_probes": {
+        "samples": 2987,
+        "samples_above_45_ms": 451,
+        "median_delay_ms": 35.515,
+        "min_delay_ms": 35.024,
+        "max_delay_ms": 134.462
       },
       "transfer_probes": {
         "samples": 2994,
@@ -232,6 +276,20 @@
         "median_delay_ms": 89.171,
         "min_delay_ms": 81.235,
         "max_delay_ms": 98.192
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 7,
+        "median_delay_ms": 94.136,
+        "min_delay_ms": 89.078,
+        "max_delay_ms": 98.192
+      },
+      "after_exit_probes": {
+        "samples": 2993,
+        "samples_above_45_ms": 1975,
+        "median_delay_ms": 65.278,
+        "min_delay_ms": 35.055,
+        "max_delay_ms": 123.38
       },
       "transfer_probes": {
         "samples": 3000,
@@ -307,11 +365,12 @@
       "offset_ms": 543.802,
       "cwnd_bytes": 1227520,
       "min_rtt_before_event_ms": 74.296744,
+      "latest_rtt_before_event_ms": 121.78634,
       "min_rtt_ms": 74.296744,
       "latest_rtt_ms": 123.029138,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1313222
     },
     "sender_loss_declarations_during_transfer": 0,
@@ -322,6 +381,20 @@
         "median_delay_ms": 35.97,
         "min_delay_ms": 35.036,
         "max_delay_ms": 217.461
+      },
+      "through_exit_probes": {
+        "samples": 27,
+        "samples_above_45_ms": 9,
+        "median_delay_ms": 35.334,
+        "min_delay_ms": 35.036,
+        "max_delay_ms": 205.525
+      },
+      "after_exit_probes": {
+        "samples": 2965,
+        "samples_above_45_ms": 2908,
+        "median_delay_ms": 137.341,
+        "min_delay_ms": 35.038,
+        "max_delay_ms": 223.388
       },
       "transfer_probes": {
         "samples": 2992,
@@ -359,6 +432,20 @@
         "median_delay_ms": 41.642,
         "min_delay_ms": 38.221,
         "max_delay_ms": 60.579
+      },
+      "through_exit_probes": {
+        "samples": 27,
+        "samples_above_45_ms": 11,
+        "median_delay_ms": 42.463,
+        "min_delay_ms": 39.447,
+        "max_delay_ms": 60.579
+      },
+      "after_exit_probes": {
+        "samples": 2933,
+        "samples_above_45_ms": 2759,
+        "median_delay_ms": 156.201,
+        "min_delay_ms": 35.121,
+        "max_delay_ms": 166.989
       },
       "transfer_probes": {
         "samples": 2960,
@@ -434,11 +521,12 @@
       "offset_ms": 142.981,
       "cwnd_bytes": 58880,
       "min_rtt_before_event_ms": 73.93332,
+      "latest_rtt_before_event_ms": 130.494213,
       "min_rtt_ms": 73.93332,
       "latest_rtt_ms": 130.617422,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 40177
     },
     "sender_loss_declarations_during_transfer": 0,
@@ -449,6 +537,20 @@
         "median_delay_ms": 35.152,
         "min_delay_ms": 35.039,
         "max_delay_ms": 37.281
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.179,
+        "min_delay_ms": 35.076,
+        "max_delay_ms": 37.281
+      },
+      "after_exit_probes": {
+        "samples": 2991,
+        "samples_above_45_ms": 198,
+        "median_delay_ms": 35.401,
+        "min_delay_ms": 35.018,
+        "max_delay_ms": 56.804
       },
       "transfer_probes": {
         "samples": 2998,
@@ -486,6 +588,20 @@
         "median_delay_ms": 89.474,
         "min_delay_ms": 79.637,
         "max_delay_ms": 97.415
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 7,
+        "median_delay_ms": 94.236,
+        "min_delay_ms": 89.12,
+        "max_delay_ms": 97.415
+      },
+      "after_exit_probes": {
+        "samples": 2993,
+        "samples_above_45_ms": 2109,
+        "median_delay_ms": 79.376,
+        "min_delay_ms": 35.053,
+        "max_delay_ms": 134.634
       },
       "transfer_probes": {
         "samples": 3000,
@@ -561,11 +677,12 @@
       "offset_ms": 530.627,
       "cwnd_bytes": 1240320,
       "min_rtt_before_event_ms": 71.248719,
+      "latest_rtt_before_event_ms": 124.747049,
       "min_rtt_ms": 71.248719,
       "latest_rtt_ms": 124.751216,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1272786
     },
     "sender_loss_declarations_during_transfer": 0,
@@ -576,6 +693,20 @@
         "median_delay_ms": 35.581,
         "min_delay_ms": 35.037,
         "max_delay_ms": 217.618
+      },
+      "through_exit_probes": {
+        "samples": 26,
+        "samples_above_45_ms": 9,
+        "median_delay_ms": 35.309,
+        "min_delay_ms": 35.037,
+        "max_delay_ms": 204.867
+      },
+      "after_exit_probes": {
+        "samples": 2965,
+        "samples_above_45_ms": 2929,
+        "median_delay_ms": 158.22,
+        "min_delay_ms": 35.039,
+        "max_delay_ms": 226.077
       },
       "transfer_probes": {
         "samples": 2991,
@@ -613,6 +744,20 @@
         "median_delay_ms": 38.819,
         "min_delay_ms": 36.79,
         "max_delay_ms": 56.678
+      },
+      "through_exit_probes": {
+        "samples": 27,
+        "samples_above_45_ms": 8,
+        "median_delay_ms": 38.661,
+        "min_delay_ms": 36.79,
+        "max_delay_ms": 56.678
+      },
+      "after_exit_probes": {
+        "samples": 2956,
+        "samples_above_45_ms": 2909,
+        "median_delay_ms": 124.826,
+        "min_delay_ms": 38.48,
+        "max_delay_ms": 166.33
       },
       "transfer_probes": {
         "samples": 2983,
@@ -688,11 +833,12 @@
       "offset_ms": 507.493,
       "cwnd_bytes": 1393920,
       "min_rtt_before_event_ms": 70.295627,
+      "latest_rtt_before_event_ms": 142.059095,
       "min_rtt_ms": 70.295627,
       "latest_rtt_ms": 142.113928,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1451824
     },
     "sender_loss_declarations_during_transfer": 0,
@@ -703,6 +849,20 @@
         "median_delay_ms": 46.061,
         "min_delay_ms": 35.052,
         "max_delay_ms": 253.249
+      },
+      "through_exit_probes": {
+        "samples": 26,
+        "samples_above_45_ms": 11,
+        "median_delay_ms": 35.868,
+        "min_delay_ms": 35.052,
+        "max_delay_ms": 248.246
+      },
+      "after_exit_probes": {
+        "samples": 2959,
+        "samples_above_45_ms": 2959,
+        "median_delay_ms": 279.35,
+        "min_delay_ms": 251.724,
+        "max_delay_ms": 307.427
       },
       "transfer_probes": {
         "samples": 2985,
@@ -740,6 +900,20 @@
         "median_delay_ms": 35.095,
         "min_delay_ms": 35.061,
         "max_delay_ms": 35.401
+      },
+      "through_exit_probes": {
+        "samples": 25,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.092,
+        "min_delay_ms": 35.061,
+        "max_delay_ms": 35.401
+      },
+      "after_exit_probes": {
+        "samples": 2975,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.101,
+        "min_delay_ms": 35.049,
+        "max_delay_ms": 41.34
       },
       "transfer_probes": {
         "samples": 3000,
@@ -815,11 +989,12 @@
       "offset_ms": 535.705,
       "cwnd_bytes": 1263360,
       "min_rtt_before_event_ms": 72.097426,
+      "latest_rtt_before_event_ms": 127.147093,
       "min_rtt_ms": 72.097426,
       "latest_rtt_ms": 127.059051,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1365925
     },
     "sender_loss_declarations_during_transfer": 0,
@@ -830,6 +1005,20 @@
         "median_delay_ms": 35.381,
         "min_delay_ms": 35.046,
         "max_delay_ms": 223.285
+      },
+      "through_exit_probes": {
+        "samples": 26,
+        "samples_above_45_ms": 8,
+        "median_delay_ms": 35.151,
+        "min_delay_ms": 35.046,
+        "max_delay_ms": 205.032
+      },
+      "after_exit_probes": {
+        "samples": 2966,
+        "samples_above_45_ms": 2952,
+        "median_delay_ms": 184.983,
+        "min_delay_ms": 35.038,
+        "max_delay_ms": 246.686
       },
       "transfer_probes": {
         "samples": 2992,
@@ -867,6 +1056,20 @@
         "median_delay_ms": 38.679,
         "min_delay_ms": 37.062,
         "max_delay_ms": 56.767
+      },
+      "through_exit_probes": {
+        "samples": 27,
+        "samples_above_45_ms": 9,
+        "median_delay_ms": 38.831,
+        "min_delay_ms": 37.062,
+        "max_delay_ms": 56.767
+      },
+      "after_exit_probes": {
+        "samples": 2953,
+        "samples_above_45_ms": 2572,
+        "median_delay_ms": 95.562,
+        "min_delay_ms": 35.387,
+        "max_delay_ms": 166.956
       },
       "transfer_probes": {
         "samples": 2980,
@@ -942,11 +1145,12 @@
       "offset_ms": 507.096,
       "cwnd_bytes": 1396480,
       "min_rtt_before_event_ms": 70.291413,
+      "latest_rtt_before_event_ms": 141.916916,
       "min_rtt_ms": 70.291413,
       "latest_rtt_ms": 142.161418,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 1446804
     },
     "sender_loss_declarations_during_transfer": 8,
@@ -957,6 +1161,20 @@
         "median_delay_ms": 45.941,
         "min_delay_ms": 35.065,
         "max_delay_ms": 253.593
+      },
+      "through_exit_probes": {
+        "samples": 26,
+        "samples_above_45_ms": 11,
+        "median_delay_ms": 36.363,
+        "min_delay_ms": 35.065,
+        "max_delay_ms": 249.786
+      },
+      "after_exit_probes": {
+        "samples": 2955,
+        "samples_above_45_ms": 2955,
+        "median_delay_ms": 275.706,
+        "min_delay_ms": 64.115,
+        "max_delay_ms": 363.406
       },
       "transfer_probes": {
         "samples": 2981,
@@ -994,6 +1212,20 @@
         "median_delay_ms": 35.097,
         "min_delay_ms": 35.054,
         "max_delay_ms": 35.458
+      },
+      "through_exit_probes": {
+        "samples": 25,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.098,
+        "min_delay_ms": 35.068,
+        "max_delay_ms": 35.458
+      },
+      "after_exit_probes": {
+        "samples": 2972,
+        "samples_above_45_ms": 21,
+        "median_delay_ms": 35.111,
+        "min_delay_ms": 35.048,
+        "max_delay_ms": 66.549
       },
       "transfer_probes": {
         "samples": 2997,
@@ -1069,11 +1301,12 @@
       "offset_ms": 142.066,
       "cwnd_bytes": 58880,
       "min_rtt_before_event_ms": 72.348338,
+      "latest_rtt_before_event_ms": 131.270523,
       "min_rtt_ms": 72.348338,
       "latest_rtt_ms": 130.599269,
       "prior_loss_declarations": 0,
       "through_received_packet_loss_declarations": 0,
-      "following_packet_contains_ack": true,
+      "exit_ack_identified": true,
       "last_sample_delivered_bytes": 40177
     },
     "sender_loss_declarations_during_transfer": 30,
@@ -1084,6 +1317,20 @@
         "median_delay_ms": 35.14,
         "min_delay_ms": 35.039,
         "max_delay_ms": 35.486
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 0,
+        "median_delay_ms": 35.253,
+        "min_delay_ms": 35.088,
+        "max_delay_ms": 35.453
+      },
+      "after_exit_probes": {
+        "samples": 2980,
+        "samples_above_45_ms": 1344,
+        "median_delay_ms": 42.818,
+        "min_delay_ms": 35.025,
+        "max_delay_ms": 1254.879
       },
       "transfer_probes": {
         "samples": 2987,
@@ -1121,6 +1368,20 @@
         "median_delay_ms": 89.005,
         "min_delay_ms": 81.062,
         "max_delay_ms": 97.41
+      },
+      "through_exit_probes": {
+        "samples": 7,
+        "samples_above_45_ms": 7,
+        "median_delay_ms": 94.244,
+        "min_delay_ms": 88.42,
+        "max_delay_ms": 97.41
+      },
+      "after_exit_probes": {
+        "samples": 2784,
+        "samples_above_45_ms": 1379,
+        "median_delay_ms": 44.79,
+        "min_delay_ms": 35.053,
+        "max_delay_ms": 1254.097
       },
       "transfer_probes": {
         "samples": 2791,

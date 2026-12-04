@@ -39,13 +39,16 @@ def qlog(path):
             yield reference + round(event["time"] * MS), event["name"], event["data"]
 
 
-def probe_stats(probes, start, end, *, received_before=None):
+def probe_delays(probes, start, end, *, received_before=None):
     # A packet can arrive after a phase boundary while still measuring the
     # queue it entered before the boundary.
-    delays = [
+    return [
         delay / MS for received, delay in probes
         if start <= received - delay < end and (received_before is None or received < received_before)
     ]
+
+
+def probe_stats(delays):
     return {
         "samples": len(delays),
         "samples_above_45_ms": sum(delay > QUEUED_DELAY_MS for delay in delays),
@@ -68,30 +71,34 @@ def find_exit(events, bulk, finish):
         if name != STATE or data["new"] not in {"congestion_avoidance", "recovery"}:
             continue
 
-        # ACK processing emits the state change before metrics for the
-        # current ACK. Keep the earlier cwnd and recover the ACK's RTT.
+        state = data["new"]
         rtt = metrics.copy()
         losses = prior_losses
         ack = False
-        for _, following_name, fields in events[index + 1:]:
-            if following_name == "transport:packet_received":
-                ack = any(frame["frame_type"] == "ack" for frame in fields.get("frames", []))
-                break
-            if following_name == METRICS:
-                rtt.update(fields)
-            if following_name == LOSS:
-                losses += 1
+        # In this stock Reno capture, the congestion-avoidance transition
+        # comes from ACK processing. Recovery can also start on a timer,
+        # so the next packet is insufficient to attribute a recovery event.
+        if state == "congestion_avoidance":
+            for _, following_name, fields in events[index + 1:]:
+                if following_name == "transport:packet_received":
+                    ack = any(frame["frame_type"] == "ack" for frame in fields.get("frames", []))
+                    break
+                if following_name == METRICS:
+                    rtt.update(fields)
+                if following_name == LOSS:
+                    losses += 1
         return when, {
             "phase": "pre_bulk" if when < bulk else "bulk",
-            "state": data["new"],
+            "state": state,
             "offset_ms": round((when - bulk) / MS, 3),
             "cwnd_bytes": metrics.get("congestion_window"),
             "min_rtt_before_event_ms": metrics.get("min_rtt"),
+            "latest_rtt_before_event_ms": metrics.get("latest_rtt"),
             "min_rtt_ms": rtt.get("min_rtt") if ack else None,
             "latest_rtt_ms": rtt.get("latest_rtt") if ack else None,
             "prior_loss_declarations": prior_losses,
             "through_received_packet_loss_declarations": losses if ack else None,
-            "following_packet_contains_ack": ack,
+            "exit_ack_identified": ack,
         }
     return None, None
 
@@ -120,10 +127,17 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
         startup = next((sample for sample in samples if sample["started"] >= startup_end), None)
         if startup is None:
             raise ValueError(f"missing {direction} queue sample after the startup window")
+        through_exit = after_exit = None
+        if exit_time is not None:
+            if bulk < exit_time:
+                through_exit = probe_stats(probe_delays(probes, bulk, exit_time))
+            after_exit = probe_stats(probe_delays(probes, max(bulk, exit_time), finish))
         evidence[direction] = {
-            "startup_probes": probe_stats(probes, bulk, startup_end),
-            "transfer_probes": probe_stats(probes, bulk, finish),
-            "late_probes": probe_stats(probes, finish - SECOND, finish),
+            "startup_probes": probe_stats(probe_delays(probes, bulk, startup_end)),
+            "through_exit_probes": through_exit,
+            "after_exit_probes": after_exit,
+            "transfer_probes": probe_stats(probe_delays(probes, bulk, finish)),
+            "late_probes": probe_stats(probe_delays(probes, finish - SECOND, finish)),
             "startup_drops": startup["queue"]["drops"],
             "startup_sample_ms": round((startup["finished"] - bulk) / MS, 3),
             "last_sample_drops": samples[-1]["queue"]["drops"],
@@ -133,9 +147,12 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
     forward = queues["forward"]
     first = next(sample for sample in forward if sample["started"] >= bulk)
     near_second = next((sample for sample in forward if sample["started"] >= bulk + SECOND), None)
-    through_exit = next((sample for sample in reversed(forward) if exit_time and sample["finished"] <= exit_time), None)
+    exit_sample = next(
+        (sample for sample in reversed(forward) if exit_time is not None and sample["finished"] <= exit_time),
+        None,
+    )
     evidence["forward"]["rate_near_first_second"] = queue_rate(first, near_second, bulk) if near_second else None
-    evidence["forward"]["rate_before_exit"] = queue_rate(first, through_exit, bulk) if through_exit else None
+    evidence["forward"]["rate_before_exit"] = queue_rate(first, exit_sample, bulk) if exit_sample else None
     return evidence
 
 
@@ -151,13 +168,13 @@ def validate_exposure(mode, load_starts, dial, handshake_end, bulk, exposure):
     if not valid_onset:
         raise ValueError(f"load onset contradicts {mode} arm")
 
-    for phase, stats in exposure.items():
-        if stats["samples"] < 2:
+    for phase, delays in exposure.items():
+        if len(delays) < 2:
             raise ValueError(f"{phase} has fewer than two probes")
         should_queue = mode == "before" or (mode == "after" and phase in {"before_bulk", "bulk_start"})
-        observed_queue = stats["median_delay_ms"] > QUEUED_DELAY_MS
-        if should_queue != observed_queue:
-            raise ValueError(f"{phase} median delay contradicts {mode} arm: {stats['median_delay_ms']} ms")
+        delay = median(delays)
+        if should_queue != (delay > QUEUED_DELAY_MS):
+            raise ValueError(f"{phase} median delay contradicts {mode} arm: {delay} ms")
 
 
 def summarize(path):
@@ -184,10 +201,10 @@ def summarize(path):
     _, pre_bulk_min = pre_bulk_rtts[-1]
     reverse_probes = list(records(server, "probe"))
     exposure = {
-        "before_dial": probe_stats(reverse_probes, dial - 200 * MS, dial, received_before=dial),
-        "handshake": probe_stats(reverse_probes, dial, handshake_end),
-        "before_bulk": probe_stats(reverse_probes, bulk - 100 * MS, bulk),
-        "bulk_start": probe_stats(reverse_probes, bulk, bulk + 100 * MS),
+        "before_dial": probe_delays(reverse_probes, dial - 200 * MS, dial, received_before=dial),
+        "handshake": probe_delays(reverse_probes, dial, handshake_end),
+        "before_bulk": probe_delays(reverse_probes, bulk - 100 * MS, bulk),
+        "bulk_start": probe_delays(reverse_probes, bulk, bulk + 100 * MS),
     }
     validate_exposure(mode, load_starts, dial, handshake_end, bulk, exposure)
     finish = bulk + duration
@@ -215,7 +232,7 @@ def summarize(path):
         },
         "first_min_rtt_ms": first_min,
         "pre_bulk_min_rtt_ms": pre_bulk_min,
-        "reverse_exposure": exposure,
+        "reverse_exposure": {phase: probe_stats(delays) for phase, delays in exposure.items()},
         "exit": exit_metrics,
         "sender_loss_declarations_during_transfer": sum(
             name == LOSS and bulk <= when < finish for when, name, _ in events

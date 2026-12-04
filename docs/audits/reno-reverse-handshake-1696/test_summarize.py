@@ -130,6 +130,42 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(run["reverse"]["transfer_probes"]["samples"], 4)
         self.assertEqual(run["reverse"]["transfer_probes"]["samples_above_45_ms"], 2)
 
+    def test_exposure_uses_the_unrounded_median_at_the_queueing_threshold(self):
+        path = self.run_dir / "server.log"
+        logs = path.read_text()
+        delay = 45_000_400
+        for sent, previous_delay in [(220, 59), (240, 57)]:
+            logs = logs.replace(
+                f"probe {ms(sent + previous_delay)} {previous_delay * 1_000_000}",
+                f"probe {ms(sent) + delay} {delay}",
+            )
+        path.write_text(logs)
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = json.loads(result.stdout)
+        self.assertEqual(run["reverse_exposure"]["handshake"]["median_delay_ms"], 45)
+
+    def test_bulk_exit_divides_the_reverse_probes_at_their_send_time(self):
+        self.qlog_events.append((740, "recovery:congestion_state_updated", {"new": "congestion_avoidance"}))
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = json.loads(result.stdout)
+        self.assertEqual(run["reverse"]["through_exit_probes"]["median_delay_ms"], 50)
+        self.assertEqual(run["reverse"]["after_exit_probes"]["median_delay_ms"], 42)
+
+    def test_recovery_leaves_a_later_ack_unassigned_and_preserves_the_prior_rtt(self):
+        self.qlog_events.extend([
+            (730, "recovery:congestion_state_updated", {"new": "recovery"}),
+            (750, "recovery:metrics_updated", {"latest_rtt": 140}),
+            (750, "transport:packet_received", {"frames": [{"frame_type": "ack"}]}),
+        ])
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = json.loads(result.stdout)
+        self.assertEqual(run["exit"]["latest_rtt_before_event_ms"], 132)
+        self.assertIsNone(run["exit"]["latest_rtt_ms"])
+        self.assertIsNone(run["exit"]["through_received_packet_loss_declarations"])
+
 
 if __name__ == "__main__":
     unittest.main()
