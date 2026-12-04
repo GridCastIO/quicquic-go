@@ -48,6 +48,7 @@ def probe_stats(probes, start, end, *, received_before=None):
     ]
     return {
         "samples": len(delays),
+        "samples_above_45_ms": sum(delay > QUEUED_DELAY_MS for delay in delays),
         "median_delay_ms": round(median(delays), 3) if delays else None,
         "min_delay_ms": round(min(delays), 3) if delays else None,
         "max_delay_ms": round(max(delays), 3) if delays else None,
@@ -121,6 +122,7 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
             raise ValueError(f"missing {direction} queue sample after the startup window")
         evidence[direction] = {
             "startup_probes": probe_stats(probes, bulk, startup_end),
+            "transfer_probes": probe_stats(probes, bulk, finish),
             "late_probes": probe_stats(probes, finish - SECOND, finish),
             "startup_drops": startup["queue"]["drops"],
             "startup_sample_ms": round((startup["finished"] - bulk) / MS, 3),

@@ -27,7 +27,10 @@ class SummarizeTest(unittest.TestCase):
             f"load_start {ms(0)}\ndial_start {ms(200)}\nhandshake {ms(300)}\n"
             f"delivered {ms(600)} 5000000000 1000000 1000000",
         )
-        reverse_probes = [(85, 62), (105, 61), (125, 60), (220, 59), (240, 57), (510, 52), (530, 50), (610, 51), (630, 49)]
+        reverse_probes = [
+            (85, 62), (105, 61), (125, 60), (220, 59), (240, 57),
+            (510, 52), (530, 50), (610, 51), (630, 49), (740, 45), (790, 39),
+        ]
         self.write(
             "server.log",
             f"accepted {ms(330)}\nbulk_start {ms(600)}\n"
@@ -119,6 +122,13 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         run, = json.loads(result.stdout)
         self.assertIsNone(run["exit"])
+
+    def test_whole_transfer_stats_show_how_often_the_reverse_queue_remained(self):
+        result = self.summarize()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = json.loads(result.stdout)
+        self.assertEqual(run["reverse"]["transfer_probes"]["samples"], 4)
+        self.assertEqual(run["reverse"]["transfer_probes"]["samples_above_45_ms"], 2)
 
 
 if __name__ == "__main__":
