@@ -50,13 +50,18 @@ configure "$server_ns" veth-server 198.18.0.1 40mbit 1700 > forward.config
 configure "$client_ns" veth-client 198.18.0.2 12mbit 500 > reverse.config
 printf '%s\n' "$mode" > mode.txt
 
-python3 -u - "$server_ns" "$client_ns" > queues.jsonl <<'PY' &
+sampler_finish=endpoints-finished
+python3 -u - "$server_ns" "$client_ns" "$sampler_finish" > queues.jsonl <<'PY' &
 import json
+from pathlib import Path
 import subprocess
 import sys
 import time
 
+completion_signal = Path(sys.argv[3])
 while True:
+    # A signal arriving during a pair is handled before the next pair.
+    final_pair = completion_signal.exists()
     for direction, netns, link in [
         ("forward", sys.argv[1], "veth-server"),
         ("reverse", sys.argv[2], "veth-client"),
@@ -66,6 +71,8 @@ while True:
         finished = time.time_ns()
         queue, = (q for q in json.loads(output) if q["kind"] == "netem")
         print(json.dumps({"direction": direction, "started": started, "finished": finished, "queue": queue}))
+    if final_pair:
+        break
     time.sleep(0.05)
 PY
 sampler_pid=$!
@@ -82,5 +89,14 @@ grep -qx ready server.log
 ip netns exec "$client_ns" "$binary" -role client -duration "$duration" -mode "$mode" > client.log 2>&1
 wait "$server_pid"
 server_pid=
-kill -0 "$sampler_pid"
 test -s server.sqlog
+
+# Keep the namespaces alive until the sampler completes both final polls.
+: > "$sampler_finish"
+sampler_status=0
+wait "$sampler_pid" || sampler_status=$?
+sampler_pid=
+if (( sampler_status != 0 )); then
+    echo "qdisc sampler failed" >&2
+    exit "$sampler_status"
+fi

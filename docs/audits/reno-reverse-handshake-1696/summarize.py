@@ -128,8 +128,10 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
         queues[sample["direction"]].append(sample)
 
     forward = queues["forward"]
-    first = next((sample for sample in forward if sample["started"] >= bulk), None)
-    near_second = next((sample for sample in forward if sample["started"] >= bulk + SECOND), None)
+    rate_window = 100 * MS
+    first = next((sample for sample in forward if bulk <= sample["started"] < bulk + rate_window), None)
+    second = bulk + SECOND
+    near_second = next((sample for sample in forward if second <= sample["started"] < second + rate_window), None)
     first_second_rate = queue_rate(first, near_second, bulk) if first and near_second else None
     if first_second_rate is None:
         raise ValueError("missing first-second forward rate")
@@ -144,12 +146,15 @@ def queue_evidence(path, probes_by_direction, bulk, finish, exit_time):
         if samples[-1]["started"] < finish:
             raise ValueError(f"missing {direction} queue sample at or after deadline")
         startup_delays = probe_delays(probes, bulk, startup_end)
-        if direction == "forward" and not startup_delays:
-            raise ValueError("missing forward startup probes")
         through_exit = after_exit = None
+        if exit_time is not None and bulk < exit_time:
+            through_exit_delays = probe_delays(probes, bulk, exit_time)
+            if direction == "forward" and not through_exit_delays:
+                raise ValueError("missing forward probes through exit")
+            through_exit = probe_stats(through_exit_delays)
+        elif direction == "forward" and not startup_delays:
+            raise ValueError("missing forward startup probes")
         if exit_time is not None:
-            if bulk < exit_time:
-                through_exit = probe_stats(probe_delays(probes, bulk, exit_time))
             after_exit = probe_stats(probe_delays(probes, max(bulk, exit_time), finish))
         evidence[direction] = {
             "startup_probes": probe_stats(startup_delays),

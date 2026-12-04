@@ -192,11 +192,22 @@ class SummarizeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing forward startup probes", result.stderr)
 
+    def test_probes_sent_after_bulk_exit_cannot_qualify_the_through_exit_window(self):
+        client = self.run_dir / "client.log"
+        client.write_text(client.read_text().replace(f"probe {ms(645)}", f"probe {ms(795)}"))
+        self.qlog_events.append((740, "recovery:congestion_state_updated", {"new": "congestion_avoidance"}))
+
+        result = self.summarize()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing forward probes through exit", result.stderr)
+
     def test_forward_counts_need_a_first_second_pair_and_final_coverage(self):
         path = self.run_dir / "queues.jsonl"
         samples = [json.loads(line) for line in path.read_text().splitlines()]
         cases = [
             ("missing first-second forward rate", lambda t: t < ms(1600)),
+            ("missing first-second forward rate", lambda t: t < ms(1600) or t >= ms(5600)),
             ("missing forward queue sample at or after deadline", lambda t: t < ms(5600)),
         ]
         for error, keep in cases:
