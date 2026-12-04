@@ -1,0 +1,2 @@
+# Preserve literal unified-diff context indentation inside the archived patch.
+candidate.patch -whitespace

@@ -1,0 +1,320 @@
+diff --git a/internal/ackhandler/sent_packet_handler.go b/internal/ackhandler/sent_packet_handler.go
+--- a/internal/ackhandler/sent_packet_handler.go
++++ b/internal/ackhandler/sent_packet_handler.go
+@@ -659,6 +659,11 @@
+ 				}
+ 				if h.largestAckedTime.IsZero() || !p.SendTime.Before(h.largestAckedTime) {
+ 					h.rttStats.UpdateRTT(rcvTime.Sub(p.SendTime), ackDelay)
++					if rcvTime.After(p.SendTime) {
++						if sender, ok := h.congestion.(interface{ OnFreshSlowStartRTT() }); ok {
++							sender.OnFreshSlowStartRTT()
++						}
++					}
+ 					if h.congestionEvents != nil {
+ 						h.congestionEvents.event.RTTUpdated = rcvTime.After(p.SendTime)
+ 						h.captureDeliveryRTT(p, rcvTime)
+diff --git a/internal/congestion/cubic_sender.go b/internal/congestion/cubic_sender.go
+--- a/internal/congestion/cubic_sender.go
++++ b/internal/congestion/cubic_sender.go
+@@ -32,6 +32,7 @@
+ 
+ type cubicSender struct {
+ 	hybridSlowStart HybridSlowStart
++	conservative    conservativeSlowStart
+ 	rttStats        *utils.RTTStats
+ 	connStats       *utils.ConnectionStats
+ 	cubic           *Cubic
+@@ -180,8 +181,19 @@
+ }
+ 
+ func (c *cubicSender) MaybeExitSlowStart() {
++	if c.conservative.active() {
++		return
++	}
+ 	if c.InSlowStart() &&
+ 		c.hybridSlowStart.ShouldExitSlowStart(c.rttStats.LatestRTT(), c.rttStats.MinRTT(), c.GetCongestionWindow()/c.maxDatagramSize) {
++		if c.reno {
++			c.conservative = conservativeSlowStart{
++				entry: c.hybridSlowStart.currentMinRTT,
++				round: c.hybridSlowStart.round,
++			}
++			c.recordConservativeSlowStart("enter")
++			return
++		}
+ 		// exit slow start
+ 		c.slowStartThreshold = c.congestionWindow
+ 		c.maybeQlogStateChange(qlog.CongestionStateCongestionAvoidance)
+@@ -207,7 +219,9 @@
+ 		return
+ 	}
+ 	c.maybeIncreaseCwnd(ackedBytes, priorInFlight, eventTime)
+-	if c.InSlowStart() {
++	if c.conservative.active() {
++		c.finishConservativeRound(packet)
++	} else if c.InSlowStart() {
+ 		c.hybridSlowStart.OnPacketAcked(packet)
+ 	}
+ }
+@@ -228,6 +242,9 @@
+ 			c.undoState.outstanding++
+ 		}
+ 		return
++	}
++	if c.conservative.active() {
++		c.endConservativeSlowStart("congestion")
+ 	}
+ 	if c.reno && lostBytes > 0 {
+ 		c.undoState = renoUndoState{
+@@ -303,6 +320,10 @@
+ 	}
+ 	if c.InSlowStart() {
+ 		// TCP slow start, exponential growth, increase by one for each ACK.
++		if c.conservative.active() {
++			c.congestionWindow += c.maxDatagramSize / 4
++			return
++		}
+ 		c.congestionWindow += c.maxDatagramSize
+ 		c.maybeQlogStateChange(qlog.CongestionStateSlowStart)
+ 		return
+@@ -352,6 +373,7 @@
+ 	if !packetsRetransmitted {
+ 		return
+ 	}
++	c.endConservativeSlowStart("timeout")
+ 	c.hybridSlowStart.Restart()
+ 	c.cubic.Reset()
+ 	c.slowStartThreshold = c.congestionWindow / 2
+@@ -360,6 +382,7 @@
+ 
+ // OnConnectionMigration is called when the connection is migrated (?)
+ func (c *cubicSender) OnConnectionMigration() {
++	c.endConservativeSlowStart("migration")
+ 	c.OnPacketsDiscarded()
+ 	c.hybridSlowStart.Restart()
+ 	c.registered, c.eligible = packetPrefix{}, packetPrefix{}
+diff --git a/internal/congestion/conservative_slow_start.go b/internal/congestion/conservative_slow_start.go
+new file mode 100644
+--- /dev/null
++++ b/internal/congestion/conservative_slow_start.go
+@@ -0,0 +1,95 @@
++package congestion
++
++import (
++	"time"
++
++	"github.com/GridCastIO/quicquic-go/qlog"
++	"github.com/GridCastIO/quicquic-go/qlogwriter/jsontext"
++)
++
++const conservativeSlowStartRounds = 5
++
++type conservativeSlowStart struct {
++	entry, minimum time.Duration
++	round          packetPrefix
++	completed      int
++}
++
++func (s conservativeSlowStart) active() bool { return s.entry > 0 }
++
++// OnFreshSlowStartRTT receives one sample per RTT update, before the ACK's
++// packet callbacks. Duplicate and reordered ACKs without a sample add nothing.
++func (c *cubicSender) OnFreshSlowStartRTT() {
++	if s := &c.conservative; s.active() {
++		if sample := c.rttStats.LatestRTT(); s.minimum == 0 || sample < s.minimum {
++			s.minimum = sample
++		}
++	}
++}
++
++func (c *cubicSender) finishConservativeRound(packet PacketKey) {
++	s := &c.conservative
++	if !s.round.after(packet) {
++		return
++	}
++	s.completed++
++	switch {
++	case s.minimum > 0 && s.minimum < s.entry:
++		c.endConservativeSlowStart("rtt_fell")
++		c.maybeQlogStateChange(qlog.CongestionStateSlowStart)
++	case s.completed == conservativeSlowStartRounds:
++		c.endConservativeSlowStart("round_limit")
++		c.slowStartThreshold = c.congestionWindow
++		c.maybeQlogStateChange(qlog.CongestionStateCongestionAvoidance)
++	default:
++		c.recordConservativeSlowStart("round")
++		// The complete prefix covers every other packet in this ACK, so
++		// per-packet callbacks can't count the same ACK twice.
++		s.round = c.registered
++		s.minimum = 0
++	}
++}
++
++func (c *cubicSender) endConservativeSlowStart(reason string) {
++	if c.conservative.active() {
++		c.recordConservativeSlowStart(reason)
++		c.conservative = conservativeSlowStart{}
++		c.hybridSlowStart.Restart()
++	}
++}
++
++func (c *cubicSender) recordConservativeSlowStart(reason string) {
++	if c.qlogger != nil {
++		c.qlogger.RecordEvent(conservativeSlowStartEvent{
++			Reason: reason, Completed: c.conservative.completed,
++			EntryRTT: c.conservative.entry, RoundRTT: c.conservative.minimum,
++			Cwnd: int64(c.congestionWindow),
++		})
++	}
++}
++
++type conservativeSlowStartEvent struct {
++	Reason             string
++	Completed          int
++	EntryRTT, RoundRTT time.Duration
++	Cwnd               int64
++}
++
++func (conservativeSlowStartEvent) Name() string { return "reno_experiment:conservative_slow_start" }
++
++func (e conservativeSlowStartEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
++	for _, token := range []jsontext.Token{
++		jsontext.BeginObject,
++		jsontext.String("reason"), jsontext.String(e.Reason),
++		jsontext.String("rounds"), jsontext.Int(int64(e.Completed)),
++		jsontext.String("entry_rtt_ns"), jsontext.Int(int64(e.EntryRTT)),
++		jsontext.String("round_rtt_ns"), jsontext.Int(int64(e.RoundRTT)),
++		jsontext.String("cwnd_bytes"), jsontext.Int(e.Cwnd),
++		jsontext.EndObject,
++	} {
++		if err := enc.WriteToken(token); err != nil {
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/internal/congestion/conservative_slow_start_test.go b/internal/congestion/conservative_slow_start_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/congestion/conservative_slow_start_test.go
+@@ -0,0 +1,121 @@
++package congestion
++
++import (
++	"testing"
++	"time"
++
++	"github.com/GridCastIO/quicquic-go/internal/monotime"
++	"github.com/GridCastIO/quicquic-go/internal/protocol"
++	"github.com/GridCastIO/quicquic-go/internal/utils"
++
++	"github.com/stretchr/testify/require"
++)
++
++func cssPacket(n protocol.PacketNumber) PacketKey { return NewPacketKey(protocol.Encryption1RTT, n) }
++
++func cssAcknowledge(c *cubicSender, rtt *utils.RTTStats, n protocol.PacketNumber, sample time.Duration) {
++	if sample != 0 {
++		rtt.UpdateRTT(sample, 0)
++		if receiver, ok := any(c).(interface{ OnFreshSlowStartRTT() }); ok {
++			receiver.OnFreshSlowStartRTT()
++		}
++		c.MaybeExitSlowStart()
++	}
++	c.OnPacketAcked(cssPacket(n), 1200, c.GetCongestionWindow(), monotime.Time(n+1))
++}
++
++func cssTrigger(t *testing.T) (*cubicSender, *utils.RTTStats) {
++	t.Helper()
++	rtt := utils.NewRTTStats()
++	rtt.UpdateRTT(60*time.Millisecond, 0)
++	c := NewCubicSender(DefaultClock{}, rtt, &utils.ConnectionStats{}, 1200, true, nil)
++	c.OnPacketSent(1, 0, cssPacket(10), 1200, true, false)
++	for n := protocol.PacketNumber(1); n < 8; n++ {
++		cssAcknowledge(c, rtt, n, 100*time.Millisecond)
++	}
++	before := c.GetCongestionWindow()
++	cssAcknowledge(c, rtt, 8, 100*time.Millisecond)
++	require.True(t, c.InSlowStart())
++	require.Equal(t, before+300, c.GetCongestionWindow())
++	return c, rtt
++}
++
++func TestRenoConservativeSlowStartGrowth(t *testing.T) {
++	c, rtt := cssTrigger(t)
++	before := c.GetCongestionWindow()
++	cssAcknowledge(c, rtt, 9, 100*time.Millisecond)
++	require.Equal(t, before+300, c.GetCongestionWindow())
++}
++
++func cssCompleteRound(c *cubicSender, rtt *utils.RTTStats, end protocol.PacketNumber, sample time.Duration) {
++	c.OnPacketSent(1, 0, cssPacket(end+2), 1200, true, false)
++	cssAcknowledge(c, rtt, end, sample)
++	// The remaining packet in the same ACK is inside the new prefix.
++	cssAcknowledge(c, rtt, end+1, 0)
++}
++
++func TestRenoConservativeSlowStartRoundLimit(t *testing.T) {
++	c, rtt := cssTrigger(t)
++	for _, end := range []protocol.PacketNumber{11, 14, 17, 20} {
++		cssCompleteRound(c, rtt, end, 100*time.Millisecond)
++		require.True(t, c.InSlowStart())
++	}
++	cssCompleteRound(c, rtt, 23, 100*time.Millisecond)
++	require.False(t, c.InSlowStart())
++}
++
++func TestRenoConservativeSlowStartLowerRTTWinsLastRoundAndRearms(t *testing.T) {
++	c, rtt := cssTrigger(t)
++	for _, end := range []protocol.PacketNumber{11, 14, 17, 20} {
++		cssCompleteRound(c, rtt, end, 100*time.Millisecond)
++	}
++	cssCompleteRound(c, rtt, 23, 99*time.Millisecond)
++	require.True(t, c.InSlowStart())
++	before := c.GetCongestionWindow()
++	c.OnPacketSent(1, 0, cssPacket(40), 1200, true, false)
++	cssAcknowledge(c, rtt, 25, 100*time.Millisecond)
++	require.Equal(t, before+1200, c.GetCongestionWindow())
++	for n := protocol.PacketNumber(26); n <= 31; n++ {
++		cssAcknowledge(c, rtt, n, 100*time.Millisecond)
++	}
++	before = c.GetCongestionWindow()
++	cssAcknowledge(c, rtt, 32, 100*time.Millisecond)
++	require.True(t, c.InSlowStart())
++	require.Equal(t, before+300, c.GetCongestionWindow())
++}
++
++func TestRenoConservativeSlowStartIgnoresCachedRTT(t *testing.T) {
++	c, rtt := cssTrigger(t)
++	// Simulate a cached value that a reordered ACK didn't update.
++	rtt.UpdateRTT(80*time.Millisecond, 0)
++	c.MaybeExitSlowStart()
++	cssCompleteRound(c, rtt, 11, 0)
++	before := c.GetCongestionWindow()
++	cssAcknowledge(c, rtt, 13, 0)
++	require.Equal(t, before+300, c.GetCongestionWindow())
++}
++
++func TestRenoConservativeSlowStartCongestion(t *testing.T) {
++	for _, signal := range []struct {
++		name string
++		lost protocol.ByteCount
++	}{{"loss", 1200}, {"validated_CE", 0}} {
++		t.Run(signal.name, func(t *testing.T) {
++			c, rtt := cssTrigger(t)
++			before := c.GetCongestionWindow()
++			c.OnCongestionEvent(cssPacket(9), signal.lost, before)
++			require.False(t, c.InSlowStart())
++			require.True(t, c.InRecovery())
++			require.Equal(t, protocol.ByteCount(32970), c.GetCongestionWindow())
++			c.OnSpuriousLoss(cssPacket(9))
++			if signal.lost == 0 {
++				require.True(t, c.InRecovery())
++				return
++			}
++			require.Equal(t, before, c.GetCongestionWindow())
++			require.True(t, c.InSlowStart())
++			cssAcknowledge(c, rtt, 10, 60*time.Millisecond)
++			require.Equal(t, before+1200, c.GetCongestionWindow())
++		})
++	}
++}
