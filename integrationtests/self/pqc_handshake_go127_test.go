@@ -283,6 +283,12 @@ func (r *faultRecord) observeArrival(dir direction, b []byte) {
 	}
 }
 
+func (r *faultRecord) clientInitialStats() (datagrams, bytes int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.clientInitialDatagrams, r.clientInitialBytes
+}
+
 func (r *faultRecord) assertVerified(t *testing.T, spec faultSpec) {
 	t.Helper()
 	r.mu.Lock()
@@ -885,10 +891,11 @@ func TestMLDSAMTLSResumption(t *testing.T) {
 				require.True(t, conn2.ConnectionState().TLS.DidResume, "expected TLS.DidResume on client conn2")
 				require.True(t, srvConn2.ConnectionState().TLS.DidResume, "expected TLS.DidResume on server conn2")
 				require.NotEmpty(t, srvConn2.ConnectionState().TLS.PeerCertificates)
-				record.mu.Lock()
-				resumedInitialBytes := record.clientInitialBytes
-				resumedInitialDatagrams := record.clientInitialDatagrams
-				record.mu.Unlock()
+				resumedInitialDatagrams, resumedInitialBytes := record.clientInitialStats()
+				require.Greater(t, resumedInitialDatagrams, 0)
+				if sc.conn2.kind == faultClean {
+					require.Less(t, resumedInitialBytes, 14*1024, "expected complete resumed ClientHello to leave comfortable headroom under 16 KiB Initial window")
+				}
 				t.Logf("resumption %s: ticket=%dB resumed_client_initial=%dB (%d datagrams)", sc.name, len(delivered.ticket), resumedInitialBytes, resumedInitialDatagrams)
 				exchangeBidirectionalStream(t, conn2, srvConn2)
 				record.assertVerified(t, sc.conn2)

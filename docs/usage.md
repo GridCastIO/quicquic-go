@@ -73,11 +73,11 @@ In-order `CRYPTO` data can still exceed these windows as TLS consumes bytes and 
 
 ### Large mTLS session tickets and Initial-window resumption limits
 
-After [PR #1693](https://github.com/GridCastIO/quicquic-go/pull/1693) (ascending-offset post-handshake `CRYPTO` frame ordering), a large mTLS `NewSessionTicket` (> 16 KiB) can arrive successfully on a clean 1-RTT connection, and with the 64 KiB 1-RTT window can also survive early-packet loss or reordering. Offering that ticket in a resumed mTLS `ClientHello` on the next connection can still exceed the **16 KiB Initial** receive window (including under `ClientHello` SNI scrambling, which holds a small gap near the start of the `ClientHello` until its tail arrives) and fail with `CRYPTO_BUFFER_EXCEEDED`.
+After [PR #1693](https://github.com/GridCastIO/quicquic-go/pull/1693) (ascending-offset post-handshake `CRYPTO` frame ordering), a large mTLS `NewSessionTicket` (including tickets over 16 KiB) can arrive successfully on a clean 1-RTT connection, and with the 64 KiB 1-RTT window can also survive early-packet loss or reordering. However, offering a large ticket in a resumed mTLS `ClientHello` on the next connection can still exceed the **16 KiB Initial** receive window—even when the ticket itself is slightly below 16 KiB, once combined with `ClientHello` framing, key-share overhead, and `ClientHello` SNI scrambling (which holds a small gap near the start of the `ClientHello` until its tail arrives)—and fail with `CRYPTO_BUFFER_EXCEEDED`.
 
 In Fable's measured configuration—both endpoints running `quicquic-go` at `a0de01acf` with Go `1.27.4` on clean loopback, using one shared client session cache across five sequential connections per certificate chain—a 16,030-byte ticket produced an alternating result: connections 1, 3, and 5 succeeded with full handshakes, while resumption attempts 2 and 4 failed against the 16 KiB Initial window.
 
-Two mitigations are available for deployments whose mTLS tickets can exceed the 16 KiB Initial window:
+Two mitigations are available for deployments whose resumed mTLS `ClientHello` (carrying a large session ticket) can exceed the 16 KiB Initial window:
 
 - **Server-side (`tls.Config.SessionTicketsDisabled = true`):** Stops the server from issuing post-handshake session tickets. This disables TLS session resumption; the loopback experiment verified only that the established connection stayed open.
 - **Client-side (`tls.Config.ClientSessionCache = nil`):** Leaves the client session cache unset, disabling client-side session resumption under Go's documented [`crypto/tls.Config`](https://pkg.go.dev/crypto/tls#Config) behavior. This mitigation was untested in that experiment.
