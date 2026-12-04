@@ -94,9 +94,9 @@ From the repository root, retrieve and verify both archives and reconstruct the 
     tar -xf record.tar
     sha256sum -c SHA256SUMS
     cat reno-css-captures.part-* > reno-css-captures.tar.gz
-    printf '%s  %s\n' fe248c5c7918e62da908253a2b7fd45c4acc74fad651a209e6553fcd4673f2d4 reno-css-captures.tar.gz | sha256sum -c
+    printf '%s  %s\n' fe248c5c7918e62da908253a2b7fd45c4acc74fad651a209e6553fcd4673f2d4 reno-css-captures.tar.gz | sha256sum -c -
     tar -xzf reno-css-captures.tar.gz
-    printf '%s  %s\n' dcb58140753c2d932352809141d0ed56e1999ffed9414fc9324cb586903c0189 reno-css-retry.tar.gz | sha256sum -c
+    printf '%s  %s\n' dcb58140753c2d932352809141d0ed56e1999ffed9414fc9324cb586903c0189 reno-css-retry.tar.gz | sha256sum -c -
     tar -xzf reno-css-retry.tar.gz
     mkdir qualified
     for run in scored/block-*; do
