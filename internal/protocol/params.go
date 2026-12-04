@@ -92,8 +92,11 @@ const MinStreamFrameBufferSize = 128
 // If a packet has less than this number of bytes, we won't coalesce any more packets onto it.
 const MinCoalescedPacketSize = 128
 
-// MaxCryptoStreamBufferSize is the maximum amount of out-of-order data buffered on any of the crypto streams.
-const MaxCryptoStreamBufferSize = 16 * (1 << 10)
+// MaxInitialCryptoStreamBufferSize is the maximum offset span ahead of ReadPos allowed on the Initial CRYPTO stream.
+const MaxInitialCryptoStreamBufferSize = 16 * (1 << 10)
+
+// MaxCryptoStreamBufferSize is the maximum offset span ahead of ReadPos allowed on the Handshake and 1-RTT CRYPTO streams.
+const MaxCryptoStreamBufferSize = 64 * (1 << 10)
 
 // MinRemoteIdleTimeout is the minimum value that we accept for the remote idle timeout
 const MinRemoteIdleTimeout = 5 * time.Second

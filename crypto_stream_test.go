@@ -36,44 +36,103 @@ func TestCryptoStreamDataAssembly(t *testing.T) {
 }
 
 func TestCryptoStreamReceiveWindow(t *testing.T) {
-	const window = 16 * 1024
-	stream := newCryptoStream()
-	bufferExceeded := &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded}
+	testCases := []struct {
+		name      string
+		newStream func() interface {
+			HandleCryptoFrame(*wire.CryptoFrame) error
+			GetCryptoData() []byte
+		}
+		window protocol.ByteCount
+	}{
+		{
+			name: "Initial client",
+			newStream: func() interface {
+				HandleCryptoFrame(*wire.CryptoFrame) error
+				GetCryptoData() []byte
+			} {
+				return newInitialCryptoStream(true)
+			},
+			window: 16 * 1024,
+		},
+		{
+			name: "Initial server",
+			newStream: func() interface {
+				HandleCryptoFrame(*wire.CryptoFrame) error
+				GetCryptoData() []byte
+			} {
+				return newInitialCryptoStream(false)
+			},
+			window: 16 * 1024,
+		},
+		{
+			name: "Handshake and 1-RTT",
+			newStream: func() interface {
+				HandleCryptoFrame(*wire.CryptoFrame) error
+				GetCryptoData() []byte
+			} {
+				return newCryptoStream()
+			},
+			window: 64 * 1024,
+		},
+	}
 
-	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
-	atInitialEdge := &wire.CryptoFrame{Offset: window - 1, Data: []byte("x")}
-	require.NoError(t, stream.HandleCryptoFrame(atInitialEdge))
-	atAdvancedEdge := &wire.CryptoFrame{Offset: window + 5, Data: []byte("y")}
-	require.ErrorIs(t, stream.HandleCryptoFrame(atAdvancedEdge), bufferExceeded)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := tc.newStream()
+			bufferExceeded := &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded}
 
-	require.Equal(t, []byte("foobar"), stream.GetCryptoData())
-	require.Nil(t, stream.GetCryptoData())
-	require.NoError(t, stream.HandleCryptoFrame(atAdvancedEdge))
-	require.Nil(t, stream.GetCryptoData())
-	require.ErrorIs(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: window + 6,
-		Data:   []byte("z"),
-	}), bufferExceeded)
+			require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
+
+			// ReadPos is still 0: exact boundary ReadPos + window is accepted, ReadPos + window + 1 is rejected.
+			require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+				Offset: tc.window - 1,
+				Data:   []byte("x"),
+			}))
+			err := stream.HandleCryptoFrame(&wire.CryptoFrame{
+				Offset: tc.window,
+				Data:   []byte("y"),
+			})
+			require.ErrorIs(t, err, bufferExceeded)
+			require.ErrorContains(t, err, fmt.Sprintf("maximum allowed %d", tc.window))
+
+			// Advance ReadPos by 6 bytes: exact boundary 6 + window is accepted, 6 + window + 1 is rejected.
+			require.Equal(t, []byte("foobar"), stream.GetCryptoData())
+			require.Nil(t, stream.GetCryptoData())
+
+			require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
+				Offset: tc.window + 5,
+				Data:   []byte("y"),
+			}))
+			require.Nil(t, stream.GetCryptoData())
+
+			err = stream.HandleCryptoFrame(&wire.CryptoFrame{
+				Offset: tc.window + 6,
+				Data:   []byte("z"),
+			})
+			require.ErrorIs(t, err, bufferExceeded)
+			require.ErrorContains(t, err, fmt.Sprintf("maximum allowed %d", tc.window+6))
+		})
+	}
 }
 
 func TestCryptoStreamOverlapAfterReceiveWindowAdvances(t *testing.T) {
-	const oldOffsetLimit = 16 * 1024
+	const window = 64 * 1024
 	stream := newCryptoStream()
 
-	prefix := make([]byte, oldOffsetLimit)
+	prefix := make([]byte, window)
 	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{Data: prefix}))
-	require.Len(t, stream.GetCryptoData(), oldOffsetLimit)
+	require.Len(t, stream.GetCryptoData(), window)
 
 	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: oldOffsetLimit + 3,
+		Offset: window + 3,
 		Data:   []byte("def"),
 	}))
 	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: oldOffsetLimit,
+		Offset: window,
 		Data:   []byte("abcdef"),
 	}))
 	require.NoError(t, stream.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: oldOffsetLimit,
+		Offset: window,
 		Data:   []byte("abcdef"),
 	}))
 
@@ -173,20 +232,65 @@ func TestCryptoStreamFinishWithQueuedData(t *testing.T) {
 }
 
 func TestCryptoStreamReceiveDataAfterFinish(t *testing.T) {
-	str := newCryptoStream()
-	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
-	require.Equal(t, []byte("foobar"), str.GetCryptoData())
-	emptyFrame := &wire.CryptoFrame{Offset: 16*1024 + 1}
-	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
-	require.NoError(t, str.Finish())
-	require.NoError(t, str.HandleCryptoFrame(emptyFrame))
-	// receiving a retransmission is ok
-	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("bar"), Offset: 3}))
-	// but receiving new data is not
-	require.ErrorIs(t,
-		str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("new"), Offset: 100}),
-		&qerr.TransportError{ErrorCode: qerr.ProtocolViolation},
-	)
+	testCases := []struct {
+		name      string
+		newStream func() interface {
+			HandleCryptoFrame(*wire.CryptoFrame) error
+			GetCryptoData() []byte
+			Finish() error
+		}
+		window protocol.ByteCount
+	}{
+		{
+			name: "Initial",
+			newStream: func() interface {
+				HandleCryptoFrame(*wire.CryptoFrame) error
+				GetCryptoData() []byte
+				Finish() error
+			} {
+				return newInitialCryptoStream(false)
+			},
+			window: 16 * 1024,
+		},
+		{
+			name: "Handshake",
+			newStream: func() interface {
+				HandleCryptoFrame(*wire.CryptoFrame) error
+				GetCryptoData() []byte
+				Finish() error
+			} {
+				return newCryptoStream()
+			},
+			window: 64 * 1024,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			str := tc.newStream()
+			require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
+			require.Equal(t, []byte("foobar"), str.GetCryptoData())
+
+			// ReadPos is now 6: empty frame at exact boundary 6 + window is allowed,
+			// while 6 + window + 1 exceeds the window both before and after Finish.
+			atEdge := &wire.CryptoFrame{Offset: tc.window + 6}
+			pastEdge := &wire.CryptoFrame{Offset: tc.window + 7}
+			require.NoError(t, str.HandleCryptoFrame(atEdge))
+			require.ErrorIs(t, str.HandleCryptoFrame(pastEdge), &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded})
+
+			require.NoError(t, str.Finish())
+			require.NoError(t, str.HandleCryptoFrame(atEdge))
+			require.ErrorIs(t, str.HandleCryptoFrame(pastEdge), &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded})
+
+			// receiving a retransmission is ok
+			require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("bar"), Offset: 3}))
+			// but receiving new data is not
+			require.ErrorIs(t,
+				str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("new"), Offset: 100}),
+				&qerr.TransportError{ErrorCode: qerr.ProtocolViolation},
+			)
+		})
+	}
 }
 
 func expectedCryptoFrameLen(offset protocol.ByteCount) protocol.ByteCount {

@@ -133,7 +133,7 @@ func TestHandshakeWithCryptoStreamLargerThanReceiveWindow(t *testing.T) {
 	require.NoError(t, err)
 
 	dnsNames := []string{"localhost"}
-	for i := range 700 {
+	for i := range 3000 {
 		dnsNames = append(dnsNames, fmt.Sprintf("host-%04d.example.test", i))
 	}
 	certificateTemplate := &x509.Certificate{
@@ -152,7 +152,7 @@ func TestHandshakeWithCryptoStreamLargerThanReceiveWindow(t *testing.T) {
 		caPrivateKey,
 	)
 	require.NoError(t, err)
-	require.Greater(t, len(certificateDER), 16*1024)
+	require.Greater(t, len(certificateDER), 64*1024)
 
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)

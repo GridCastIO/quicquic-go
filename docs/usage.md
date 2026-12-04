@@ -62,6 +62,28 @@ A changing path can now cause repeated growth and fallback interruptions. A reco
 
 Check fallback handling, DATAGRAM sizing and application-inactivity policy against the assumptions above, then exercise recovery and another shrink in the application's own workload. Keep the consumer-published DATAGRAM limit fixed during that evaluation. The Evidence section of [PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477) reports repeated local and far-side recovery with Reno and BBR using streams and fixed-size application DATAGRAMs. The [JR1 finite-evidence contract](adr/2026-11-18-jumbo-reclimb-plan.md#jr1--restore-jumbo-with-repeatable-fallback) names the migration, threshold, stale-feedback and blocked-send completion cases. The [final local certification for PR #1477](https://github.com/GridCastIO/quicquic-go/pull/1477#issuecomment-6999228101) records the exact-head checks. Those are implementation evidence, not physical-link qualification, a throughput result or a general interruption bound. The [JR1 contract](adr/2026-11-18-jumbo-reclimb-plan.md) retains the policy and evidence boundary; the [release runbook](runbooks/release.md#jr1-minor-release-handoff) owns candidate-specific release validation and publication.
 
+## CRYPTO stream receive windows
+
+**Availability:** the 64 KiB Handshake and 1-RTT receive windows are unreleased behavior on `main`, introduced after [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) by [PR #1694](https://github.com/GridCastIO/quicquic-go/pull/1694) ([Issue #1691](https://github.com/GridCastIO/quicquic-go/issues/1691)). Tag `v0.64.0` enforces a 16 KiB sliding receive window at all three `CRYPTO` encryption levels (Initial, Handshake, and 1-RTT).
+
+Each `CRYPTO` stream bounds out-of-order receipt by an offset span ahead of `ReadPos` (clamped at `protocol.MaxByteCount`), rejecting any frame whose end offset exceeds `ReadPos + window` with `CRYPTO_BUFFER_EXCEEDED`:
+
+- **Initial `CRYPTO` stream:** **16 KiB** (`16,384` bytes) ahead of `ReadPos`. Kept at 16 KiB for the upcoming release to limit buffering of packets protected by publicly derivable Initial keys (the 64 KiB Handshake receive window can apply before TLS verifies peer identity).
+- **Handshake and 1-RTT `CRYPTO` streams:** **64 KiB** (`65,536` bytes) ahead of `ReadPos` (16 KiB in `v0.64.0`), accommodating larger post-quantum ML-DSA certificate chains and post-handshake 1-RTT session tickets under packet loss or reordering. On a server, verification of a peer's client identity depends on the server's configured TLS client-authentication policy.
+
+In-order `CRYPTO` data can still exceed these windows as TLS consumes bytes and advances `ReadPos`.
+
+### Large mTLS session tickets and Initial-window resumption limits
+
+After [PR #1693](https://github.com/GridCastIO/quicquic-go/pull/1693) (ascending-offset post-handshake `CRYPTO` frame ordering), a large mTLS `NewSessionTicket` (including tickets over 16 KiB) can arrive successfully on a clean 1-RTT connection, and with the 64 KiB 1-RTT window can also survive early-packet loss or reordering. However, offering a large ticket in a resumed mTLS `ClientHello` on the next connection can still exceed the **16 KiB Initial** receive window—even when the ticket itself is slightly below 16 KiB, once combined with `ClientHello` framing, key-share overhead, and `ClientHello` SNI scrambling (which holds a small gap near the start of the `ClientHello` until its tail arrives)—and fail with `CRYPTO_BUFFER_EXCEEDED`.
+
+In Fable's measured configuration—both endpoints running `quicquic-go` at `a0de01acf` with Go `1.27.4` on clean loopback, using one shared client session cache across five sequential connections per certificate chain—a 16,030-byte ticket produced an alternating result: connections 1, 3, and 5 succeeded with full handshakes, while resumption attempts 2 and 4 failed against the 16 KiB Initial window.
+
+Two mitigations are available for deployments whose resumed mTLS `ClientHello` (carrying a large session ticket) can exceed the 16 KiB Initial window:
+
+- **Server-side (`tls.Config.SessionTicketsDisabled = true`):** Prevents future post-handshake session-ticket issuance from the server and disables TLS session resumption. Because QUIC enforces the 16 KiB Initial window before passing `ClientHello` data to server TLS, a client that already cached an oversized ticket before a server-only rollout can still offer it as a PSK identity and fail its next reconnect with `CRYPTO_BUFFER_EXCEEDED` unless that client evicts the cached ticket or leaves `ClientSessionCache` nil before reconnecting. The loopback experiment verified only that the established connection stayed open with the server setting.
+- **Client-side (`tls.Config.ClientSessionCache = nil`):** Leaves the client session cache unset, disabling client-side session resumption under Go's documented [`crypto/tls.Config`](https://pkg.go.dev/crypto/tls#Config) behavior. This mitigation was untested in that experiment.
+
 ## Platform controls
 
 Offload availability depends on the host, packet-I/O path and explicit permissions. Generic platform CI does not prove native offload engagement. Qualified macOS batching uses the private `sendmsg_x` syscall with kernel qualification and a startup self-check. Build with `-tags quic_go_no_private_syscalls` to disable private-syscall paths.

@@ -2,9 +2,11 @@ package quic
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -117,4 +119,59 @@ func TestCryptoStreamManagerPostHandshakeSizingFloorAndCap(t *testing.T) {
 	require.Equal(t, expectedOffset, f3.Offset)
 	require.Equal(t, payload[expectedOffset:], f3.Data)
 	require.False(t, csm.HasData(protocol.Encryption1RTT))
+}
+
+func TestCryptoStreamManagerReceiveWindows(t *testing.T) {
+	perspectives := []protocol.Perspective{
+		protocol.PerspectiveClient,
+		protocol.PerspectiveServer,
+	}
+	levels := []struct {
+		level  protocol.EncryptionLevel
+		window protocol.ByteCount
+	}{
+		{level: protocol.EncryptionInitial, window: 16 * 1024},
+		{level: protocol.EncryptionHandshake, window: 64 * 1024},
+		{level: protocol.Encryption1RTT, window: 64 * 1024},
+	}
+
+	bufferExceeded := &qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded}
+
+	for _, perspective := range perspectives {
+		for _, tc := range levels {
+			t.Run(fmt.Sprintf("%s/%s", perspective, tc.level), func(t *testing.T) {
+				csm := newCryptoStreamManager(perspective)
+
+				// ReadPos == 0: exact boundary ReadPos + window is accepted, ReadPos + window + 1 is rejected.
+				require.NoError(t, csm.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}, tc.level))
+				require.NoError(t, csm.HandleCryptoFrame(&wire.CryptoFrame{
+					Offset: tc.window - 1,
+					Data:   []byte("x"),
+				}, tc.level))
+				err := csm.HandleCryptoFrame(&wire.CryptoFrame{
+					Offset: tc.window,
+					Data:   []byte("y"),
+				}, tc.level)
+				require.ErrorIs(t, err, bufferExceeded)
+				require.ErrorContains(t, err, fmt.Sprintf("maximum allowed %d", tc.window))
+
+				// Advance ReadPos by 6 bytes: exact boundary 6 + window is accepted, 6 + window + 1 is rejected.
+				require.Equal(t, []byte("foobar"), csm.GetCryptoData(tc.level))
+				require.Nil(t, csm.GetCryptoData(tc.level))
+
+				require.NoError(t, csm.HandleCryptoFrame(&wire.CryptoFrame{
+					Offset: tc.window + 5,
+					Data:   []byte("y"),
+				}, tc.level))
+				require.Nil(t, csm.GetCryptoData(tc.level))
+
+				err = csm.HandleCryptoFrame(&wire.CryptoFrame{
+					Offset: tc.window + 6,
+					Data:   []byte("z"),
+				}, tc.level)
+				require.ErrorIs(t, err, bufferExceeded)
+				require.ErrorContains(t, err, fmt.Sprintf("maximum allowed %d", tc.window+6))
+			})
+		}
+	}
 }
