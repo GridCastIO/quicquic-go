@@ -41,7 +41,7 @@ The server logged all nine first exits as congestion avoidance, with an ACK in t
 
 Run 09 after had receiver progress gaps of 1.06, 1.18, and 1.22 s beginning about 10.4, 32.2, and 35.3 s into the transfer. They overlapped gaps in reverse probe sends and forward qdisc polling. That run received 2,791 reverse probes during the transfer, compared with 3,000 in each of the other after runs. The gaps occurred after both the slow-start exit and the five-second goodput cutoff. The measured 29.31 Mb/s stands, and the 44.8 ms after-exit median describes the probes received. The cause of the gaps and their effect on the 60-second result remain unresolved. The after-arm median of 32.288 Mb/s comes from run 04.
 
-The [run ledger](results.json) includes per-phase probe counts and ranges, exact byte counts, timing and counter samples, and later sender loss declarations. All nine 60-second runs qualified on the first attempt. The three initial 5-second smokes are archived separately from the comparison. An additional 5-second before-arm smoke verified both final qdisc polls after endpoint completion.
+The [run ledger](results.json) includes per-phase probe counts and ranges, exact byte counts, timing and counter samples, and later sender loss declarations. All nine 60-second runs qualified on the first attempt. The three initial 5-second smokes are archived separately from the comparison. The [supplemental 5-second before-arm smoke](#final-poll-smoke) verified both final qdisc polls after endpoint completion.
 
 **Follow-up.** Compare a candidate controller with stock Reno under both reverse queue schedules and a deliberate forward bottleneck. This keeps the early-exit regression case and the standing-queue case in the evaluation while providing a control for a full forward queue.
 
@@ -98,4 +98,15 @@ git fetch --no-tags https://github.com/GridCastIO/quicquic-go.git refs/records/c
 test "$(git rev-parse FETCH_HEAD)" = a9cffe0f6e046c13253142beeca02cda78363c94
 git show FETCH_HEAD:reno-handshake-captures.tar.gz > reno-handshake-captures.tar.gz
 printf '%s  %s\n' db104f190b23b4d0089a151d744299be306e7e4aa7bb71fcdcd1e3b1b0f0aac5 reno-handshake-captures.tar.gz | sha256sum -c
+```
+
+### Final-poll smoke
+
+The supplemental before-arm smoke is pinned separately at [record `3640e01612790b55f0a7df28dccbc651231a1d1b`](https://github.com/GridCastIO/quicquic-go/commit/3640e01612790b55f0a7df28dccbc651231a1d1b). The 307,704-byte archive includes the raw capture, guest receipt, timing receipt, and smoke ledger. The final forward and reverse polls started 45.893 ms and 49.549 ms after the endpoint completion marker, respectively.
+
+```sh
+git fetch --no-tags https://github.com/GridCastIO/quicquic-go.git refs/records/codex/reno-handshake-1696-handoff-smoke
+test "$(git rev-parse FETCH_HEAD)" = 3640e01612790b55f0a7df28dccbc651231a1d1b
+git show FETCH_HEAD:reno-handshake-handoff-smoke.tar.gz > reno-handshake-handoff-smoke.tar.gz
+printf '%s  %s\n' 90fbe9ca39210c1913f605eac7e686328f7fccabab1af1f76b18bc68920c935a reno-handshake-handoff-smoke.tar.gz | sha256sum -c
 ```
