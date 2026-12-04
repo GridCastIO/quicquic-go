@@ -16,7 +16,7 @@ import (
 const disableClientHelloScramblingEnv = "QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING"
 
 // The baseCryptoStream is used by the cryptoStream and the initialCryptoStream.
-// This allows us to implement different logic for PopCryptoFrame for the two streams.
+// This allows us to implement different receive-window limits and PopCryptoFrame logic for the two streams.
 type baseCryptoStream struct {
 	queue frameSorter
 
@@ -30,9 +30,9 @@ func newCryptoStream() *cryptoStream {
 	return &cryptoStream{baseCryptoStream{queue: *newFrameSorter()}}
 }
 
-func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
+func (s *baseCryptoStream) handleCryptoFrame(f *wire.CryptoFrame, maxBufferSize protocol.ByteCount) error {
 	highestOffset := f.Offset + protocol.ByteCount(len(f.Data))
-	maxOffset := min(s.queue.ReadPos()+protocol.MaxCryptoStreamBufferSize, protocol.MaxByteCount)
+	maxOffset := min(s.queue.ReadPos()+maxBufferSize, protocol.MaxByteCount)
 	if highestOffset > maxOffset {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.CryptoBufferExceeded,
@@ -96,6 +96,10 @@ type cryptoStream struct {
 	baseCryptoStream
 }
 
+func (s *cryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
+	return s.handleCryptoFrame(f, protocol.MaxCryptoStreamBufferSize)
+}
+
 type clientHelloCut struct {
 	start protocol.ByteCount
 	end   protocol.ByteCount
@@ -107,6 +111,10 @@ type initialCryptoStream struct {
 	scramble bool
 	end      protocol.ByteCount
 	cuts     [2]clientHelloCut
+}
+
+func (s *initialCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
+	return s.handleCryptoFrame(f, protocol.MaxInitialCryptoStreamBufferSize)
 }
 
 func newInitialCryptoStream(isClient bool) *initialCryptoStream {
