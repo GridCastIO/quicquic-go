@@ -12,13 +12,17 @@ import (
 func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, path protocol.PathID, pn protocol.PacketNumber) (bool, error) {
 	if path == 0 && (level == protocol.Encryption0RTT || level == protocol.Encryption1RTT) {
 		if level == protocol.Encryption1RTT && c.receivedPacketHandler.NeedsAckFrequencyScan(pn) {
-			if request := c.firstAckFrequencyRequest(data); request != nil {
+			if request, _ := c.scanAckRangePacket(data, level); request != nil {
 				return false, c.receivedPacketHandler.DeferAckFrequencyAtCapacity(request)
 			}
 		}
 		allow, needsAckEliciting := c.receivedPacketHandler.AckRangeAdmission(pn)
 		if !allow {
-			return false, nil
+			// CLOSE and malformed frames end processing before this packet
+			// enters the history. Let the normal handler determine the cause.
+			if _, terminal := c.scanAckRangePacket(data, level); !terminal {
+				return false, nil
+			}
 		}
 		if needsAckEliciting {
 			ok, err := c.packetCanReleaseAckRange(data, level)
@@ -57,28 +61,26 @@ func (c *Conn) packetCanReleaseAckRange(data []byte, level protocol.EncryptionLe
 	return false, nil
 }
 
-// At a full pre-request history, only the transition to negotiated behavior
-// needs room to preserve all previous ranges. Parse frame boundaries without
-// applying them; ordinary, terminal and malformed packets retain normal processing.
-func (c *Conn) firstAckFrequencyRequest(data []byte) *wire.AckFrequencyFrame {
-	var request *wire.AckFrequencyFrame
+// At full history, identify a first request or a packet that will terminate
+// normal frame processing. Parsing frame boundaries here has no side effects.
+func (c *Conn) scanAckRangePacket(data []byte, level protocol.EncryptionLevel) (request *wire.AckFrequencyFrame, terminal bool) {
 	for len(data) > 0 {
-		typ, n, err := c.frameParser.ParseType(data, protocol.Encryption1RTT)
-		if err == io.EOF {
+		typ, n, err := c.frameParser.ParseType(data, level)
+		if err == io.EOF { // only PADDING remains
 			break
 		}
 		if err != nil {
-			return nil
+			return nil, true
 		}
 		data = data[n:]
-		frame, n, err := c.parseAdmissionFrame(typ, data, protocol.Encryption1RTT)
+		frame, n, err := c.parseAdmissionFrame(typ, data, level)
 		if err != nil || typ == wire.FrameTypeConnectionClose || typ == wire.FrameTypeApplicationClose {
-			return nil
+			return nil, true
 		}
 		if typ == wire.FrameTypeAckFrequency && request == nil {
 			request = frame.(*wire.AckFrequencyFrame)
 		}
 		data = data[n:]
 	}
-	return request
+	return request, false
 }

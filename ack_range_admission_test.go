@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"io"
 	"slices"
 	"testing"
 	"time"
@@ -158,4 +159,74 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501)
 	require.NoError(t, err)
 	require.True(t, allowed, "a retransmitted first request can now activate the policy")
+}
+
+func TestAckRangePressureRemoteClose(t *testing.T) {
+	for _, app := range []bool{false, true} {
+		name := "transport"
+		if app {
+			name = "application"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newServerTestConnection(t, ctrl, nil, false, connectionOptUnpacker(unpacker))
+			c := tc.conn
+			c.peerParams = &wire.TransportParameters{MaxBidiStreamNum: 1}
+			c.streamsMap.HandleTransportParameters(c.peerParams)
+			stream, err := c.OpenStream()
+			require.NoError(t, err)
+			now := monotime.Now()
+			require.NoError(t, stream.receiveStr.handleStreamFrame(&wire.StreamFrame{Data: []byte("received before close"), Fin: true}, now))
+
+			h := tc.receivedPacketHandler()
+			h.EnableAckFrequency(time.Millisecond, c.rttStats)
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{AckElicitingThreshold: 1000, RequestMaxAckDelay: time.Second}))
+			for i := range protocol.MaxNumAckRanges {
+				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			}
+			const pn protocol.PacketNumber = 500
+			receive := func(data []byte) error {
+				p := getShortHeaderPacket(t, tc.remoteAddr, tc.srcConnID, pn, data)
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), p.rcvTime, p.data).Return(pn, protocol.PacketNumberLen2, protocol.KeyPhaseOne, data, nil)
+				processed, err := c.handleOnePacket(p, 0)
+				require.False(t, processed)
+				return err
+			}
+
+			closeFrame := &wire.ConnectionCloseFrame{IsApplicationError: app, ReasonPhrase: "done"}
+			if app {
+				closeFrame.ErrorCode = 7
+			}
+			b, err := closeFrame.Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			// A decoded ACK for an unsent packet preceding CLOSE has its ordinary
+			// transport error. Admission cannot terminate at the first CLOSE it sees.
+			earlier := receive(append([]byte{2, 1, 0, 0, 0}, b...))
+			var te *TransportError
+			require.ErrorAs(t, earlier, &te)
+			require.Equal(t, ProtocolViolation, te.ErrorCode)
+			require.False(t, te.Remote)
+
+			err = receive(append([]byte{0, 1}, b...)) // PADDING and PING, then CLOSE.
+			if app {
+				var ae *ApplicationError
+				require.ErrorAs(t, err, &ae)
+				require.True(t, ae.Remote)
+				require.EqualValues(t, 7, ae.ErrorCode)
+				require.Equal(t, "done", ae.ErrorMessage)
+			} else {
+				require.ErrorAs(t, err, &te)
+				require.True(t, te.Remote)
+				require.Equal(t, NoError, te.ErrorCode)
+				require.Equal(t, "done", te.ErrorMessage)
+			}
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			c.handleCloseError(&closeError{err: err})
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, "received before close", string(got))
+			require.Zero(t, c.UnprocessedPacketDropsV1())
+		})
+	}
 }
