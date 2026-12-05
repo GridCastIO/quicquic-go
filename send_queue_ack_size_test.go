@@ -4,6 +4,7 @@ package quic
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -106,16 +107,23 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 		// The one-shot request must report packet 0 even though ordinary history is full.
 		h.QueueImmediateAck()
 		require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+		// Join the two lowest retained ranges so the one-shot and all ordinary
+		// ranges fit in the same ACK. Packet 0 still requires the one-shot.
+		require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, start, false))
 		pto := c.rttStats.PTO(true)
 		var writes [][]byte
 		var elapsed []time.Duration
 		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
 			writes = append(writes, bytes.Clone(b))
 			elapsed = append(elapsed, monotime.Now().Sub(start))
-			if len(writes) <= 3 {
+			switch len(writes) {
+			case 1, 2, 3:
 				return testutils.SendMsgSizeErr
+			case 4:
+				return nil
+			default:
+				return errors.New("unexpected write after ACK acceptance")
 			}
-			return nil
 		}).AnyTimes()
 		done := make(chan error, 1)
 		go func() { done <- c.run() }()
@@ -133,28 +141,24 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 		time.Sleep(pto)
 		synctest.Wait()
 		parser := wire.NewFrameParser(false, false, true)
-		ackWrites := 0
-		for i, b := range writes {
+		require.Len(t, writes, 4)
+		for _, b := range writes {
 			hdr, _, _, _, err := wire.ParseShortHeader(b, c.connIDManager.Get().Len())
 			require.NoError(t, err)
 			payload := b[hdr : len(b)-7] // transparent test sealer's tag
 			typ, n, err := parser.ParseType(payload, protocol.Encryption1RTT)
 			require.NoError(t, err)
-			if !typ.IsAckFrameType() {
-				require.GreaterOrEqual(t, i, 4)
-				continue
-			}
-			ackWrites++
+			require.True(t, typ.IsAckFrameType())
 			require.LessOrEqual(t, len(b), 1200)
 			ack, _, err := parser.ParseAckFrame(typ, payload[n:], protocol.Encryption1RTT, protocol.Version1)
 			require.NoError(t, err)
 			require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 			require.True(t, ack.AcksPacket(0))
-			for j := 1; j < protocol.MaxNumAckRanges; j++ {
+			require.True(t, ack.AcksPacket(5))
+			for j := 0; j < protocol.MaxNumAckRanges; j++ {
 				require.True(t, ack.AcksPacket(protocol.PacketNumber(4+2*j)))
 			}
 		}
-		require.Equal(t, 4, ackWrites)
 	})
 }
 

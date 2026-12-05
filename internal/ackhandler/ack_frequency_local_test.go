@@ -568,7 +568,9 @@ func TestAckFrequencyFreshFeedbackAroundPeerConfirmation(t *testing.T) {
 			}
 			selectAck := func(at monotime.Time) *wire.AckFrame { return h.GetAckFrame(protocol.Encryption1RTT, at, true) }
 			receive(1, start)
-			require.NotNil(t, selectAck(start))
+			carrier := selectAck(start)
+			require.NotNil(t, carrier)
+			require.Equal(t, []wire.AckRange{{Smallest: 1, Largest: 1}}, carrier.AckRanges)
 			h.TakeAckSubmission(7).Uncertain(start)
 			receive(4, pto.Add(-30*time.Millisecond))
 			ordinary := selectAck(pto.Add(-5 * time.Millisecond))
@@ -581,7 +583,9 @@ func TestAckFrequencyFreshFeedbackAroundPeerConfirmation(t *testing.T) {
 			confirm := func(at monotime.Time) {
 				t.Helper()
 				require.True(t, h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, at))
-				h.IgnorePacketsBelow(2)
+				// Exercise a cumulative watermark beyond packet 4. Only packet 1
+				// was covered by carrier 7, so packet 4 must survive settlement.
+				h.IgnorePacketsBelow(5)
 				h.GetAlarmTimeout() // settle the old receipt before processing the next event
 			}
 			if tc.proofFirst {
