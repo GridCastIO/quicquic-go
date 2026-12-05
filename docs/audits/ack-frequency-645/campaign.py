@@ -51,8 +51,77 @@ def remaining(limit=None):
     return seconds if limit is None else min(seconds, limit)
 
 
+# Run only fixed /usr/sbin/ip under a new process group. The isolated
+# system interpreter reads no repo or scratch code. Keep its direct child
+# unreaped until group cleanup so its PID/group number cannot be recycled.
+PRIVILEGED_TIMEOUT = """import os, select, signal, sys, time
+deadline = int(sys.argv[1])
+if time.monotonic_ns() >= deadline:
+    sys.exit(124)
+args = sys.argv[2:]
+def owned(name):
+    return name.startswith(("a645s-", "a645r-")) and name[6:].isascii() and name[6:].isdecimal()
+local = len(args) >= 3 and args[0] == "-n" and owned(args[1]) and args[2] in ("addr", "link")
+if local and "netns" in args:
+    local = owned(args[-1])
+named = len(args) >= 3 and args[0] == "netns" and owned(args[2])
+manage = named and len(args) == 3 and args[1] in ("add", "pids", "del")
+inside = named and len(args) >= 5 and args[1] == "exec"
+admin = inside and (args[3:5] in (["/usr/sbin/tc","qdisc"], ["/usr/sbin/tc","filter"],
+                                    ["/usr/sbin/tc","-j"], ["/usr/sbin/ethtool","-K"])
+                    or (args[3:6] == ["/usr/sbin/sysctl","-q","-w"] and len(args)==7
+                        and args[6].startswith("net.ipv4.ping_group_range=")))
+drop = inside and args[3:10] == ["/usr/bin/setpriv", "--reuid", os.environ.get("SUDO_UID"),
+                                "--regid", os.environ.get("SUDO_GID"), "--clear-groups", "--no-new-privs"]
+if not (local or manage or admin or drop):
+    sys.exit(125)
+cancel = {signal.SIGHUP, signal.SIGTERM, signal.SIGINT}
+old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, cancel)
+target = "/usr/sbin/ip"
+pid = os.posix_spawn(target, [target, *args], os.environ, setpgroup=0,
+                     setsigmask=old_mask, setsigdef=cancel)
+def interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+try:
+    fd = os.pidfd_open(pid)
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    for sig in cancel:
+        signal.signal(sig, interrupted)
+    signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    result = 124
+    while (millis := (deadline - time.monotonic_ns()) // 1_000_000) > 0:
+        if poll.poll(millis):
+            status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            result = status.si_status if status.si_code == os.CLD_EXITED else 128 + status.si_status
+            break
+finally:
+    signal.pthread_sigmask(signal.SIG_BLOCK, cancel)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os.waitpid(pid, os.WNOHANG)
+sys.exit(result)
+"""
+
+
+def supervised(args, deadline):
+    argv = list(map(str, args))
+    if argv[0] == "/usr/sbin/ip":
+        if deadline is None:
+            raise RuntimeError("network operation needs a campaign deadline")
+        return ["/usr/bin/sudo", "-n", "/usr/bin/python3", "-I", "-S", "-B", "-c",
+                PRIVILEGED_TIMEOUT, str(math.floor(deadline * 1e9)), *argv[1:]]
+    return argv
+
+
 def run(*args, **kwargs):
-    return subprocess.run(list(map(str, args)), check=True, timeout=remaining(kwargs.pop("timeout", None)), **kwargs)
+    timeout = remaining(kwargs.pop("timeout", None))
+    end = _deadline
+    if timeout is not None:
+        end = min(end if end is not None else math.inf, time.monotonic() + timeout)
+    return subprocess.run(supervised(args, end), check=True, timeout=timeout, **kwargs)
 
 
 def output(*args, **kwargs):
@@ -60,7 +129,7 @@ def output(*args, **kwargs):
 
 
 def ip_control(*args):
-    return ["sudo", "-n", "/usr/sbin/ip", *map(str, args)]
+    return ["/usr/sbin/ip", *map(str, args)]
 
 
 def ns_admin(name, *args):
@@ -121,8 +190,9 @@ def topology(hard_deadline, receipt):
         for name in (sender, receiver):
             try:
                 run(*ip_control("netns", "add", name))
-            except subprocess.TimeoutExpired:
-                custody[name] = "creation timed out; ownership unconfirmed"
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, subprocess.TimeoutExpired) or exc.returncode in (124, 137):
+                    custody[name] = "creation timed out; ownership unconfirmed"
                 raise
             owned.append(name)
             custody[name] = "owned"
@@ -131,6 +201,7 @@ def topology(hard_deadline, receipt):
         configure(receiver, "feedback", RECEIVER, 2, 100)
         yield sender, receiver
     finally:
+        initiating_error = sys.exc_info()[1]
         failures = []
         with until(hard_deadline):
             for name in reversed(owned):
@@ -143,7 +214,9 @@ def topology(hard_deadline, receipt):
                     custody[name] = f"release unconfirmed: {exc}"
                     failures.append(name)
         if failures:
-            raise CleanupError(f"namespace release unconfirmed: {failures}")
+            receipt["cleanup_error"] = f"namespace release unconfirmed: {failures}"
+            if initiating_error is None:
+                raise CleanupError(receipt["cleanup_error"])
 
 
 def queues(sender, receiver):
@@ -218,7 +291,7 @@ def calibration(sender, receiver, source, hard_deadline, receipt):
     ]:
         n = math.ceil(3 * rate * 1e6 * 1.5 / (8 * (size + 42)))
         ready = source.parent / f"calibration-ready-{name}-{size}"
-        p = subprocess.Popen(ns_user(dst, sys.executable, source, "udp-rx", address, n, ready),
+        p = subprocess.Popen(supervised(ns_user(dst, sys.executable, source, "udp-rx", address, n, ready), _deadline),
                              stdout=subprocess.PIPE, text=True, start_new_session=True)
         try:
             wait_ready(ready, p, 12)
@@ -240,10 +313,11 @@ def process(name, role, mode, root, slot, expected):
     argv = ns_user(name, "/usr/bin/env", "GOMAXPROCS=4", "QUIC_GO_DISABLE_GSO=true",
                    "QUIC_GO_DISABLE_ECN=true", root/"transfer", role, mode, root, slot, expected)
     with (slot/(role+".json")).open("w") as result, (slot/(role+".log")).open("w") as log:
-        return subprocess.Popen(argv, stdout=result, stderr=log, start_new_session=True)
+        return subprocess.Popen(supervised(argv, _deadline), stdout=result, stderr=log, start_new_session=True)
 
 
 def stop(p, hard_deadline, receipt, label):
+    initiating_error = sys.exc_info()[1]
     custody = receipt.setdefault("child_cleanup", {})
     with until(hard_deadline):
         try:
@@ -257,7 +331,9 @@ def stop(p, hard_deadline, receipt, label):
             custody[label] = "joined"
         except (OSError, subprocess.SubprocessError) as exc:
             custody[label] = f"join unconfirmed: {exc}"
-            raise CleanupError(f"{label} join unconfirmed") from exc
+            receipt.setdefault("child_cleanup_errors", {})[label] = str(exc)
+            if initiating_error is None:
+                raise CleanupError(f"{label} join unconfirmed") from exc
 
 
 def transfer(root, record, expected, hard_deadline):
@@ -268,7 +344,7 @@ def transfer(root, record, expected, hard_deadline):
         output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
         record["initial_queues"] = queues(sender,receiver)
         deadline = time.monotonic() + remaining(SLOT_LIMIT)
-        with contextlib.ExitStack() as children:
+        with until(deadline), contextlib.ExitStack() as children:
             s = process(sender, "sender", record["arm"], root, slot, expected)
             children.callback(stop, s, hard_deadline, record, "sender")
             wait_ready(slot/"ready", s, 10)
