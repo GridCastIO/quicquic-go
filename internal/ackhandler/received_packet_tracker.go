@@ -363,14 +363,26 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 			h.logger.Debugf("Sending ACK because the ACK timer expired.")
 		}
 	}
+	f := h.frequency
+	if f != nil && f.local.socket != nil && !f.local.regularFeedback {
+		// Freeze the carrier's exact wire coverage until proof or PTO.
+		// Subsequent regular ACKs keep reusing the other frame.
+		h.lastAck, f.savedAck = f.savedAck, h.lastAck
+		f.local.regularFeedback = true
+	}
 	ack := h.receivedPacketTracker.GetAckFrame()
 	if ack == nil {
 		return nil
 	}
-	ack.DelayTime = max(0, now.Sub(h.largestObservedRcvdTime))
-	if h.frequency != nil {
-		h.frequencyAckSent(now)
+	if f != nil {
+		if f.local.regularFeedback {
+			h.includeImmediateBelow(ack)
+			f.noteAck(now, ack.LargestAcked())
+		} else {
+			h.frequencyAckSent(now)
+		}
 	}
+	ack.DelayTime = max(0, now.Sub(h.largestObservedRcvdTime))
 	h.ackQueued = false
 	h.ackAlarm = 0
 	h.ackElicitingPacketsReceivedSinceLastAck = 0

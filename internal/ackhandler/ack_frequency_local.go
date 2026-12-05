@@ -19,6 +19,7 @@ type localAckReport struct {
 	lowestSincePack protocol.PacketNumber
 	immediate       bool
 	displacedRange  bool
+	regularFeedback bool
 }
 
 // AckSubmission identifies a single ACK handed to the UDP writer. A fresh
@@ -88,11 +89,17 @@ func (h *ReceivedPacketHandler) AckSubmissionCoveredBy(ack *wire.AckFrame) bool 
 }
 
 // NeedsAckSubmissionPing reserves a byte before selection, since an outstanding
-// writer may publish an indeterminate result during packing. After selection
-// only a retry needs a PING in an otherwise ACK-only packet.
+// writer may publish an indeterminate result during packing.
 func (h *ReceivedPacketHandler) NeedsAckSubmissionPing() bool {
 	f := h.appDataPackets.frequency
-	return f != nil && (f.retryPing || f.local.socket != nil)
+	return f != nil && (f.retryPing || f.local.socket != nil || !f.probeAt.IsZero())
+}
+
+// SelectedAckSubmissionNeedsPing requests peer proof for a PTO retry. Regular
+// feedback sent while an older report awaits proof keeps its usual wire shape.
+func (h *ReceivedPacketHandler) SelectedAckSubmissionNeedsPing() bool {
+	f := h.appDataPackets.frequency
+	return f != nil && f.retryPing && f.local.socket == nil
 }
 
 // When the socket outcome is indeterminate, the next regular ACK can
@@ -144,15 +151,21 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 		state := socket.state.Load()
 		switch {
 		case !socket.peerAt.IsZero():
-			accepted, at = true, socket.peerAt
+			accepted = true
+			if state >= ackWriteAccepted {
+				at = socket.at
+			}
 		case state < ackWriteAccepted:
 			return false
 		case state == ackWriteIndeterminate:
 			if pending.retryAt.IsZero() {
 				pending.retryAt = socket.at.Add(f.rtt.PTO(true))
 			}
-			if now.IsZero() || now.Before(h.pendingAckDeadline()) {
+			if now.IsZero() {
 				return false
+			}
+			if now.Before(pending.retryAt) {
+				return h.hasNewAck && h.due(now)
 			}
 			f.retryPing = true
 			at = now
@@ -174,6 +187,13 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			// Finish their split report now that the one-shot reached the
 			// socket and the next ACK has room for the displaced range.
 			h.hasNewAck, h.ackQueued = true, true
+		} else if pending.regularFeedback && !h.hasNewAck {
+			// A regular copy could also have been suppressed. Give newer
+			// feedback its own protected report on the original PTO if
+			// another packet doesn't elicit one sooner.
+			h.hasNewAck = true
+			h.ackAlarm = pending.retryAt
+			f.probeAt = pending.retryAt
 		}
 	}
 	*pending = localAckReport{}

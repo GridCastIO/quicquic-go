@@ -29,10 +29,12 @@ type ackFrequencyReceiver struct {
 	immediateReport  bool
 	retryPing        bool
 	immediateBelow   protocol.PacketNumber // one-shot carrier older than ordinary history
+	savedAck         *wire.AckFrame        // reused only when regular feedback overlaps an indeterminate write
+	probeAt          monotime.Time
 }
 
 func (f *ackFrequencyReceiver) protectsRanges() bool {
-	return f != nil && (f.active || f.drainingRanges || f.immediateReport || !f.local.packedAt.IsZero())
+	return f != nil && (f.active || f.drainingRanges || f.immediateReport || !f.local.packedAt.IsZero() || !f.probeAt.IsZero())
 }
 
 // Draft-14 §6.2 asks for feedback when a gap first becomes large enough for
@@ -178,9 +180,16 @@ func (h *appDataReceivedPacketTracker) wouldPinLastReportedRange(pn protocol.Pac
 }
 
 func (h *appDataReceivedPacketTracker) lastReportCovers(r interval) bool {
-	ranges := h.lastAck.AckRanges
+	ranges := h.protectedAck().AckRanges
 	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].Smallest <= r.Start })
 	return i < len(ranges) && r.End <= ranges[i].Largest
+}
+
+func (h *appDataReceivedPacketTracker) protectedAck() *wire.AckFrame {
+	if h.frequency.local.regularFeedback {
+		return h.frequency.savedAck
+	}
+	return h.lastAck
 }
 
 func (h *receivedPacketHistory) extendsRange(pn protocol.PacketNumber) bool {
@@ -280,9 +289,14 @@ func (h *appDataReceivedPacketTracker) applyConfirmedBelow() {
 func (h *appDataReceivedPacketTracker) frequencyAckSent(now monotime.Time) {
 	f := h.frequency
 	if !f.protectsRanges() {
-		f.lastAckTime = now
-		f.largestReported = h.lastAck.LargestAcked()
+		f.noteAck(now, h.lastAck.LargestAcked())
 		return
+	}
+	if !f.probeAt.IsZero() {
+		// A pre-request follow-up stays protected on a failed write.
+		f.immediateReport = f.immediateReport || !f.active
+		f.retryPing = !now.Before(f.probeAt)
+		f.probeAt = 0
 	}
 	var retireBelow protocol.PacketNumber
 	ranges := h.packetHistory.ranges
@@ -297,10 +311,16 @@ func (h *appDataReceivedPacketTracker) frequencyAckSent(now monotime.Time) {
 	f.immediateReport = false
 }
 
+func (f *ackFrequencyReceiver) noteAck(at monotime.Time, largest protocol.PacketNumber) {
+	if f.lastAckTime.IsZero() || f.lastAckTime.Before(at) {
+		f.lastAckTime = at
+	}
+	f.largestReported = max(f.largestReported, largest)
+}
+
 func (h *appDataReceivedPacketTracker) finishFrequencyAck(at monotime.Time, retireBelow protocol.PacketNumber) {
 	f := h.frequency
-	f.lastAckTime = at
-	f.largestReported = h.lastAck.LargestAcked()
+	f.noteAck(at, h.protectedAck().LargestAcked())
 	f.drainingRanges = false
 	// Keep the newest half under range pressure, and preserve any arrivals
 	// since packing that the just-submitted carrier could not have reported.

@@ -12,6 +12,117 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAckFrequencyPeerProofUsesLocalSendTimeAfterIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		callbackFirst bool
+	}{
+		{"peer proof first", false}, {"socket callback first", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewReceivedPacketHandler(utils.DefaultLogger)
+			rtt := utils.NewRTTStats()
+			rtt.UpdateRTT(100*time.Millisecond, 0)
+			h.EnableAckFrequency(time.Millisecond, rtt)
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: 25 * time.Millisecond, AckElicitingThreshold: 15}))
+			packed := monotime.Now()
+			h.QueueImmediateAck()
+			require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, packed, true))
+			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, packed, true))
+			receipt := h.TakeAckSubmission(7)
+			localSend := packed
+			if tc.callbackFirst {
+				localSend = packed.Add(40 * time.Millisecond)
+				receipt.Uncertain(localSend)
+			}
+			h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, packed.Add(80*time.Millisecond))
+			require.Zero(t, h.GetAlarmTimeout())
+			if !tc.callbackFirst {
+				receipt.Uncertain(packed.Add(90 * time.Millisecond))
+			}
+			// At one SRTT the regular delay still applies. Just after one
+			// SRTT the post-idle rule expedites the pending feedback.
+			at := localSend.Add(100 * time.Millisecond)
+			require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, at, true))
+			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, at, true))
+			at = at.Add(time.Millisecond)
+			require.NoError(t, h.ReceivedPacket(3, protocol.ECNNon, protocol.Encryption1RTT, at, true))
+			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, at, true))
+		})
+	}
+}
+
+func TestAckFrequencyRegularFeedbackKeepsCarrierEligible(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	rtt := utils.NewRTTStats()
+	h.EnableAckFrequency(time.Millisecond, rtt)
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+	now := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2+4*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	}
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	h.TakeAckSubmission(7).Uncertain(now)
+	probeAt := now.Add(rtt.PTO(true))
+	packets := []protocol.PacketNumber{1, 255, 256, 257, 258, 259, 260, 261, 262, 263}
+	for i, pn := range packets {
+		now = now.Add(10 * time.Millisecond)
+		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+		ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+		require.NotNil(t, ack)
+		require.True(t, ack.AcksPacket(pn))
+		require.False(t, h.SelectedAckSubmissionNeedsPing())
+		require.Nil(t, h.TakeAckSubmission(protocol.PacketNumber(8+i)), "regular feedback must preserve the first carrier")
+		require.Equal(t, probeAt, h.GetAlarmTimeout())
+	}
+	// The peer proves only the first report, after ten later sends. Its
+	// watermark may advance through the newer range, which still needs proof.
+	h.IgnorePacketsBelow(264)
+	h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, now)
+	require.Equal(t, probeAt, h.GetAlarmTimeout())
+	require.False(t, h.IsPotentiallyDuplicate(300, protocol.Encryption1RTT))
+	allow, _ := h.AckRangeAdmission(300)
+	require.True(t, allow, "the first report freed its covered ranges")
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, probeAt.Add(-time.Nanosecond), true))
+	probe := h.GetAckFrame(protocol.Encryption1RTT, probeAt, true)
+	require.NotNil(t, probe)
+	require.True(t, h.SelectedAckSubmissionNeedsPing(), "an idle confirmation retry elicits proof")
+	for _, pn := range packets {
+		require.True(t, probe.AcksPacket(pn), "old proof must preserve packet %d", pn)
+	}
+	require.False(t, probe.AcksPacket(6), "submitted ranges below the confirmed watermark were retired")
+	h.TakeAckSubmission(18).Complete(true, probeAt)
+	require.Zero(t, h.GetAlarmTimeout())
+}
+
+func TestAckFrequencyOlderProofKeepsRegularFeedbackTime(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	rtt := utils.NewRTTStats()
+	rtt.UpdateRTT(100*time.Millisecond, 0)
+	h.EnableAckFrequency(time.Millisecond, rtt)
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: 25 * time.Millisecond, AckElicitingThreshold: 15}))
+	start := monotime.Now()
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
+	h.TakeAckSubmission(7).Uncertain(start)
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, start.Add(80*time.Millisecond), true))
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start.Add(105*time.Millisecond), true))
+	h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, start.Add(110*time.Millisecond))
+	h.GetAlarmTimeout()
+	// More than one SRTT since the proven carrier, but only 45 ms since
+	// regular feedback. A new packet follows its negotiated deadline.
+	at := start.Add(150 * time.Millisecond)
+	require.NoError(t, h.ReceivedPacket(3, protocol.ECNNon, protocol.Encryption1RTT, at, true))
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, at, true))
+	ack := h.GetAckFrame(protocol.Encryption1RTT, at.Add(25*time.Millisecond), true)
+	require.NotNil(t, ack)
+	require.True(t, ack.AcksPacket(2))
+	require.True(t, ack.AcksPacket(3))
+	require.False(t, h.SelectedAckSubmissionNeedsPing())
+	require.NotNil(t, h.TakeAckSubmission(9))
+}
+
 func TestAckFrequencyIndeterminateSocketReport(t *testing.T) {
 	for _, outcome := range []string{"peer before callback", "peer after callback", "retry accepted", "retry confirmed"} {
 		t.Run(outcome, func(t *testing.T) {
