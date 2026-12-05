@@ -255,6 +255,10 @@ func (h *appDataReceivedPacketTracker) includeImmediateBelow(ack *wire.AckFrame)
 	if pn == protocol.InvalidPacketNumber {
 		return protocol.InvalidPacketNumber
 	}
+	if n := len(ack.AckRanges); n > 0 && ack.AckRanges[n-1].Smallest == pn+1 {
+		ack.AckRanges[n-1].Smallest = pn
+		return protocol.InvalidPacketNumber
+	}
 	omitted := protocol.InvalidPacketNumber
 	if len(ack.AckRanges) == protocol.MaxNumAckRanges {
 		omitted = ack.LowestAcked()

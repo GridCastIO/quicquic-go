@@ -55,10 +55,36 @@ func TestAckFrequencyImmediateCarrierBeforeFullHistory(t *testing.T) {
 		ack.Truncate(1200, protocol.Version1)
 		require.True(t, ack.AcksPacket(0))
 		require.True(t, ack.AcksPacket(130))
+		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+		require.Equal(t, wire.AckRange{Smallest: 0, Largest: 0}, ack.AckRanges[len(ack.AckRanges)-1])
+		require.Equal(t, wire.AckRange{Smallest: 6, Largest: 6}, ack.AckRanges[len(ack.AckRanges)-2])
 		h.TakeAckSubmission().Complete(accepted, now)
 	}
 	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
 	require.True(t, h.IsPotentiallyDuplicate(0, protocol.Encryption1RTT))
+}
+
+func TestAckFrequencyImmediateCarrierJoinsLateRange(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
+	now := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, now, false))
+	}
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	// Before the writer runs, close one gap and extend the oldest live
+	// range until it touches the retained one-shot carrier.
+	for _, pn := range []protocol.PacketNumber{5, 3, 2, 1} {
+		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, false))
+	}
+	require.True(t, h.CanFitAppDataAck(150, now, protocol.Version1))
+	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, ack)
+	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges-1)
+	require.Equal(t, wire.AckRange{Smallest: 0, Largest: 6}, ack.AckRanges[len(ack.AckRanges)-1])
+	_, err := ack.Append(nil, protocol.Version1)
+	require.NoError(t, err)
 }
 
 func TestAckFrequencyLateNonElicitingRangeAtCapacity(t *testing.T) {
@@ -218,10 +244,13 @@ func TestAckFrequencyLocalImmediateAckBeforeFirstRequest(t *testing.T) {
 		}
 		token, err := sent.RegisterLocalPacket(PacketContext{}, now, pn-1, ack.LargestAcked(), nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 100)
 		require.NoError(t, err)
-		outcome := LocalPacketUnsubmitted
-		if pn == 2 {
+		var outcome LocalPacketOutcome
+		switch pn {
+		case 1:
+			outcome = LocalPacketUnsubmitted
+		case 2:
 			outcome = LocalPacketUncertain
-		} else if pn == 3 {
+		case 3:
 			outcome = LocalPacketAccepted
 		}
 		require.NoError(t, sent.CompleteLocalPacket(token, outcome, now))
