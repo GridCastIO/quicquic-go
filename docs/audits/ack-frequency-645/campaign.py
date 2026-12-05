@@ -31,8 +31,8 @@ _deadline = None
 
 @contextlib.contextmanager
 def until(deadline):
-    # The coordinator is single-threaded. Child processes receive no clock
-    # authority; bounded parent waits own their lifetimes.
+    # The coordinator and its privileged process supervisors use the same
+    # absolute monotonic deadline for the current work or cleanup phase.
     global _deadline
     prior = _deadline
     _deadline = deadline
