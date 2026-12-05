@@ -1178,6 +1178,7 @@ func TestPackerSolicitsProofOfAmbiguousAck(t *testing.T) {
 	frame := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 25, Largest: 25}, {Smallest: 19, Largest: 20}, {Smallest: 7, Largest: 9}}}
 	tp.packer.acks = sizedAckSource{tp.ackFramer, frame}
 	tp.packer.needsAckSubmissionPing = func() bool { return true }
+	tp.packer.selectedAckNeedsPing = func() bool { return true }
 	now := monotime.Now()
 	limit := frame.Length(protocol.Version1)
 	pack := func(size protocol.ByteCount) payload {
@@ -1201,6 +1202,50 @@ func TestPackerSolicitsProofOfAmbiguousAck(t *testing.T) {
 	require.Same(t, frame, pl.ack)
 	require.Equal(t, []ackhandler.StreamFrame{data}, pl.streamFrames)
 	require.Empty(t, pl.frames, "STREAM already solicits peer feedback")
+}
+
+func TestPackerKeepsRegularAckSeparateFromProofRetry(t *testing.T) {
+	config := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
+	require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+	c := newConfiguredEmissionTestConnection(t, false, config).conn
+	h := &c.receivedPacketHandler
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+	pack := func(at monotime.Time, largest protocol.PacketNumber) (*packetBuffer, []ackhandler.Frame) {
+		t.Helper()
+		buf := getPacketBuffer()
+		t.Cleanup(buf.Release)
+		receipt, err := c.emission.appendPacket(buf, 1200, false, protocol.ECNNon, at)
+		require.NoError(t, err)
+		hdr, _, _, _, err := wire.ParseShortHeader(buf.Data, c.connIDManager.Get().Len())
+		require.NoError(t, err)
+		payload := buf.Data[hdr : len(buf.Data)-7] // transparent fixture tag
+		parser := wire.NewFrameParser(false, false, true)
+		typ, n, err := parser.ParseType(payload, protocol.Encryption1RTT)
+		require.NoError(t, err)
+		require.True(t, typ.IsAckFrameType())
+		ack, _, err := parser.ParseAckFrame(typ, payload[n:], protocol.Encryption1RTT, protocol.Version1)
+		require.NoError(t, err)
+		require.Equal(t, largest, ack.LargestAcked())
+		return buf, receipt.frames
+	}
+
+	now := monotime.Now()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	first, frames := pack(now, 0)
+	require.Empty(t, frames)
+	require.NotNil(t, first.ackReport)
+	first.uncertainAckReport()
+	retryAt := h.GetAlarmTimeout()
+	regularAt := now.Add(time.Millisecond)
+	require.True(t, retryAt.After(regularAt))
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, regularAt, true))
+	regular, frames := pack(regularAt, 1)
+	require.Nil(t, regular.ackReport, "regular feedback leaves the earlier carrier eligible for proof")
+	require.Empty(t, frames, "regular feedback does not solicit an extra peer ACK")
+	retry, frames := pack(retryAt, 1)
+	require.NotNil(t, retry.ackReport)
+	require.Len(t, frames, 1)
+	require.IsType(t, &wire.PingFrame{}, frames[0].Frame)
 }
 
 // A control-only announcement packs a PING with any queued ACK and reads no
