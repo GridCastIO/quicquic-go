@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """One registered issue #645 Linux namespace campaign. All endpoint traffic stays inside its namespaces."""
 import contextlib
-import analyze
 import hashlib
 import json
 import math
@@ -13,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import types
 
 ORDERS = [
     ("ordinary", "local16", "negotiated"),
@@ -25,14 +25,38 @@ SENDER = "198.18.64.1"
 RECEIVER = "198.18.64.2"
 TIME_LIMIT = 6 * 3600
 SLOT_LIMIT = 300
+CLEANUP_RESERVE = 60
+_deadline = None
+
+
+@contextlib.contextmanager
+def until(deadline):
+    # The coordinator is single-threaded. Child processes receive no clock
+    # authority; bounded parent waits own their lifetimes.
+    global _deadline
+    prior = _deadline
+    _deadline = deadline
+    try:
+        yield
+    finally:
+        _deadline = prior
+
+
+def remaining(limit=None):
+    if _deadline is None:
+        return limit
+    seconds = _deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("campaign deadline reached")
+    return seconds if limit is None else min(seconds, limit)
 
 
 def run(*args, **kwargs):
-    return subprocess.run(list(map(str, args)), check=True, **kwargs)
+    return subprocess.run(list(map(str, args)), check=True, timeout=remaining(kwargs.pop("timeout", None)), **kwargs)
 
 
-def output(*args):
-    return run(*args, capture_output=True, text=True).stdout
+def output(*args, **kwargs):
+    return run(*args, capture_output=True, text=True, **kwargs).stdout
 
 
 def ip_control(*args):
@@ -88,26 +112,38 @@ def configure(name, dev, addr, rate, incoming):
 
 
 @contextlib.contextmanager
-def topology():
+def topology(hard_deadline, receipt):
     sender = f"a645s-{os.getpid()}"
     receiver = f"a645r-{os.getpid()}"
     owned = []
+    custody = receipt["namespace_cleanup"] = {}
     try:
         for name in (sender, receiver):
-            run(*ip_control("netns", "add", name))
+            try:
+                run(*ip_control("netns", "add", name))
+            except subprocess.TimeoutExpired:
+                custody[name] = "creation timed out; ownership unconfirmed"
+                raise
             owned.append(name)
+            custody[name] = "owned"
         run(*ip_control("-n", sender, "link", "add", "bulk", "type", "veth", "peer", "name", "feedback", "netns", receiver))
         configure(sender, "bulk", SENDER, 100, 2)
         configure(receiver, "feedback", RECEIVER, 2, 100)
         yield sender, receiver
     finally:
-        for name in reversed(owned):
-            try:
-                if output(*ip_control("netns", "pids", name)).strip():
-                    raise CleanupError(f"unexpected surviving process in owned {name}")
-                run(*ip_control("netns", "del", name))
-            except subprocess.SubprocessError as exc:
-                raise CleanupError(f"failed to release owned {name}") from exc
+        failures = []
+        with until(hard_deadline):
+            for name in reversed(owned):
+                try:
+                    if output(*ip_control("netns", "pids", name)).strip():
+                        raise CleanupError("process remained in namespace")
+                    run(*ip_control("netns", "del", name))
+                    custody[name] = "released"
+                except (OSError, subprocess.SubprocessError, CleanupError) as exc:
+                    custody[name] = f"release unconfirmed: {exc}"
+                    failures.append(name)
+        if failures:
+            raise CleanupError(f"namespace release unconfirmed: {failures}")
 
 
 def queues(sender, receiver):
@@ -121,12 +157,12 @@ def queues(sender, receiver):
     return result
 
 
-def udp_rx(addr, total):
+def udp_rx(addr, total, ready):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
     s.bind((addr, 54644))
     s.settimeout(1.5)
-    print("ready", flush=True)
+    ready.touch(exist_ok=False)
     first = last = None
     count = 0
     while count < total:
@@ -159,7 +195,18 @@ def udp_tx(addr, length, rate):
         s.sendto(body, (addr, 54644))
 
 
-def calibration(sender, receiver, source):
+def wait_ready(path, process, seconds):
+    readiness_deadline = time.monotonic() + remaining(seconds)
+    while not path.is_file():
+        if process.poll() is not None:
+            raise RuntimeError("worker exited before ready")
+        delay = readiness_deadline - time.monotonic()
+        if delay <= 0:
+            raise TimeoutError("worker readiness timed out")
+        time.sleep(min(.02, delay))
+
+
+def calibration(sender, receiver, source, hard_deadline, receipt):
     output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
     ping = output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 5, "-i", ".2", RECEIVER))
     avg = float(re.search(r"= [\d.]+/([\d.]+)/", ping)[1])
@@ -170,19 +217,18 @@ def calibration(sender, receiver, source):
         ("reverse", receiver, sender, SENDER, 64, 2),
     ]:
         n = math.ceil(3 * rate * 1e6 * 1.5 / (8 * (size + 42)))
-        p = subprocess.Popen(ns_user(dst, sys.executable, source, "udp-rx", address, n),
-                             stdout=subprocess.PIPE, text=True)
+        ready = source.parent / f"calibration-ready-{name}-{size}"
+        p = subprocess.Popen(ns_user(dst, sys.executable, source, "udp-rx", address, n, ready),
+                             stdout=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            if p.stdout.readline().strip() != "ready":
-                raise RuntimeError("calibration receiver failed")
+            wait_ready(ready, p, 12)
             run(*ns_user(src, sys.executable, source, "udp-tx", address, size, rate), timeout=12)
-            data = json.loads(p.communicate(timeout=12)[0])
+            data = json.loads(p.communicate(timeout=remaining(12))[0])
             if p.returncode != 0:
                 raise RuntimeError("calibration receiver exit")
         finally:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
+            stop(p, hard_deadline, receipt, f"{name}-{size}")
+            p.stdout.close()
         data.update(direction=name, size=size, nominal_mbit=rate)
         report["udp"].append(data)
     report["queues"] = queues(sender, receiver)
@@ -190,40 +236,44 @@ def calibration(sender, receiver, source):
 
 
 def process(name, role, mode, root, slot, expected):
+    remaining()
     argv = ns_user(name, "/usr/bin/env", "GOMAXPROCS=4", "QUIC_GO_DISABLE_GSO=true",
                    "QUIC_GO_DISABLE_ECN=true", root/"transfer", role, mode, root, slot, expected)
     with (slot/(role+".json")).open("w") as result, (slot/(role+".log")).open("w") as log:
         return subprocess.Popen(argv, stdout=result, stderr=log, start_new_session=True)
 
 
-def stop(p):
-    if p.poll() is None:
-        os.killpg(p.pid, signal.SIGTERM)
+def stop(p, hard_deadline, receipt, label):
+    custody = receipt.setdefault("child_cleanup", {})
+    with until(hard_deadline):
         try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=remaining(5))
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait(timeout=remaining())
+            custody[label] = "joined"
+        except (OSError, subprocess.SubprocessError) as exc:
+            custody[label] = f"join unconfirmed: {exc}"
+            raise CleanupError(f"{label} join unconfirmed") from exc
 
 
-def transfer(root, record, expected):
+def transfer(root, record, expected, hard_deadline):
     slot = root / f"slot-{record['index']:02d}"
     slot.mkdir()
-    with topology() as (sender,receiver):
+    with topology(hard_deadline, record) as (sender,receiver):
         # Warm neighbor resolution consistently for every slot.
         output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
         record["initial_queues"] = queues(sender,receiver)
-        deadline = time.monotonic() + SLOT_LIMIT
+        deadline = time.monotonic() + remaining(SLOT_LIMIT)
         with contextlib.ExitStack() as children:
             s = process(sender, "sender", record["arm"], root, slot, expected)
-            children.callback(stop,s)
-            ready_deadline = time.monotonic() + 10
-            while not (slot/"ready").exists():
-                if s.poll() is not None or time.monotonic() >= ready_deadline:
-                    raise RuntimeError("sender listener not ready")
-                time.sleep(.02)
+            children.callback(stop, s, hard_deadline, record, "sender")
+            wait_ready(slot/"ready", s, 10)
             r = process(receiver, "receiver", record["arm"], root, slot, expected)
-            children.callback(stop,r)
+            children.callback(stop, r, hard_deadline, record, "receiver")
             record["receiver_exit"] = r.wait(timeout=max(0, deadline-time.monotonic()))
             record["sender_exit"] = s.wait(timeout=max(0, deadline-time.monotonic()))
         record["final_queues"] = queues(sender,receiver)
@@ -240,27 +290,46 @@ def prepare(root):
     return sha(root/"payload.bin")
 
 
-def dispatch(root, commit, binary_sha, driver_sha, expected):
+def verified_sources(root, driver_sha, analyzer_sha):
+    driver = pathlib.Path(__file__).resolve()
+    if driver != root/"campaign.py" or sha(driver) != driver_sha:
+        raise ValueError("executing campaign driver does not match registration")
+    path = root/"analyze.py"
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != analyzer_sha:
+        raise ValueError("campaign analyzer does not match registration")
+    # Load the verified source bytes so Python's import path and bytecode
+    # caches cannot silently select another implementation of check_wire.
+    analyzer = types.ModuleType("ack645_verified_analysis")
+    exec(compile(source, str(path), "exec"), analyzer.__dict__)
+    return driver, analyzer
+
+
+def dispatch(root, commit, binary_sha, driver_sha, analyzer_sha, expected):
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("candidate SHA")
-    if sha(root/"transfer") != binary_sha or sha(root/"campaign.py") != driver_sha or sha(root/"payload.bin") != expected:
+    driver, analyzer = verified_sources(root, driver_sha, analyzer_sha)
+    if sha(root/"transfer") != binary_sha or sha(root/"payload.bin") != expected:
         raise ValueError("registration digest mismatch")
     if os.geteuid() == 0 or root.stat().st_uid != os.getuid():
         raise RuntimeError("invoke as the unprivileged scratch owner")
     for name in ("key.pem", "cert.pem", "payload.bin", "transfer"):
         if not os.access(root/name, os.X_OK if name=="transfer" else os.R_OK):
             raise RuntimeError(f"fixture owner cannot access {name}")
+    kernel = output("/usr/bin/uname", "-smr", timeout=10).strip()
+    tc = output("/usr/sbin/tc", "-V", timeout=10).strip()
     path = root/"campaign.json"
-    with path.open("x") as f: # never reset, redispatch, or replace a charged slot
-        print("{}", file=f)
     start = time.monotonic()
-    rec = dict(candidate=commit, binary=binary_sha, driver=driver_sha, payload=expected,
-               start_epoch=time.time(), kernel=output("uname","-smr").strip(),
-               tc=output("tc","-V").strip(), ceiling_seconds=TIME_LIMIT, attempts=[])
-    persist(path, rec)
+    hard_deadline = start + TIME_LIMIT
+    work_deadline = hard_deadline - CLEANUP_RESERVE
+    rec = dict(candidate=commit, binary=binary_sha, driver=driver_sha, analyzer=analyzer_sha,
+               payload=expected, start_epoch=time.time(), kernel=kernel, tc=tc,
+               ceiling_seconds=TIME_LIMIT, attempts=[], calibration_custody={})
+    with path.open("x") as f:
+        print(json.dumps(rec, indent=2), file=f)
     try:
-        with topology() as (sender,receiver):
-            rec["calibration"] = calibration(sender,receiver,root/"campaign.py")
+        with until(work_deadline), topology(hard_deadline, rec["calibration_custody"]) as (sender,receiver):
+            rec["calibration"] = calibration(sender,receiver,driver,hard_deadline,rec["calibration_custody"])
             persist(path, rec)
             cal = rec["calibration"]
             if not (570 <= cal["mean_rtt_ms"] <= 660):
@@ -273,14 +342,15 @@ def dispatch(root, commit, binary_sha, driver_sha, expected):
                 raise RuntimeError("calibration propagation-storage drop")
         for block,order in enumerate(ORDERS,1):
             for arm in order:
-                if time.monotonic()-start > TIME_LIMIT-SLOT_LIMIT-60:
+                if work_deadline-time.monotonic() < SLOT_LIMIT:
                     raise RuntimeError("insufficient remaining wall time")
                 receipt = dict(index=len(rec["attempts"])+1, block=block, arm=arm, start_epoch=time.time())
                 rec["attempts"].append(receipt)
                 persist(path,rec)
                 try:
-                    transfer(root,receipt,expected)
-                except (subprocess.TimeoutExpired,RuntimeError,subprocess.SubprocessError) as e:
+                    with until(work_deadline):
+                        transfer(root,receipt,expected,hard_deadline)
+                except (OSError, RuntimeError, subprocess.SubprocessError, CleanupError) as e:
                     receipt["error"]=str(e)
                 finally:
                     receipt["end_epoch"]=time.time()
@@ -289,10 +359,13 @@ def dispatch(root, commit, binary_sha, driver_sha, expected):
                     raise RuntimeError("incomplete endpoint, retaining the charged slot")
                 slot=root/f"slot-{receipt['index']:02d}"
                 tx,rx=(json.loads((slot/name).read_text()) for name in ("sender.json","receiver.json"))
-                if rx["SHA256"]!=expected or rx["Bytes"]!=2**30 or len(rx["ProbeNS"])!=64 or not analyze.check_wire(tx,rx,arm):
+                if rx["SHA256"]!=expected or rx["Bytes"]!=2**30 or len(rx["ProbeNS"])!=64 or not analyzer.check_wire(tx,rx,arm):
                     raise RuntimeError("endpoint evidence mismatch, retaining the charged slot")
                 if any(receipt["final_queues"][k]["drops"] for k in ("forward_delay","reverse_delay")):
                     raise RuntimeError("unexpected propagation storage loss")
+    except BaseException as exc:
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+        raise
     finally:
         rec["end_epoch"]=time.time()
         rec["elapsed_seconds"]=time.monotonic()-start
@@ -306,7 +379,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, terminate)
     if what=="udp-rx":
-        udp_rx(args[0],int(args[1]))
+        udp_rx(args[0],int(args[1]),pathlib.Path(args[2]))
     elif what=="udp-tx":
         udp_tx(args[0],int(args[1]),int(args[2]))
     elif what=="prepare":

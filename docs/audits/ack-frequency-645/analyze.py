@@ -38,10 +38,61 @@ def check_wire(sender, receiver, arm):
         tuple(f[k] for k in ("Sequence","WireThreshold","DelayNS","Reordering")) in sent for f in fr)
 
 
+def slot_observations(root, receipt, expected, row):
+    # Preserve each available artifact even when its peer, queue or terminal
+    # ledger write was interrupted. Only complete slots can enter contrasts.
+    errors = []
+    index = row["slot"]
+    for role in ("sender", "receiver"):
+        path = root/f"slot-{index:02d}"/f"{role}.json"
+        try:
+            row[role] = read(path)
+        except (FileNotFoundError, json.JSONDecodeError):
+            errors.append(f"{role} observation unavailable")
+        if row[role+"_exit"] != 0:
+            errors.append(f"{role} exit unconfirmed or nonzero")
+    if receipt.get("error"):
+        errors.append(receipt["error"])
+    drops = row["queue_drops"] = {}
+    before = receipt.get("initial_queues", {})
+    after = receipt.get("final_queues", {})
+    for direction in ("forward_service", "reverse_service", "forward_delay", "reverse_delay"):
+        first = before.get(direction, {}).get("drops")
+        last = after.get(direction, {}).get("drops")
+        if first is None or last is None:
+            errors.append(f"{direction} queue counter unavailable")
+        else:
+            drops[direction] = last-first
+    if any(drops.get(d, 0) for d in ("forward_delay", "reverse_delay")):
+        errors.append("propagation-storage loss")
+    try:
+        sender, receiver = row["sender"], row["receiver"]
+        valid = sender["Role"]=="sender" and receiver["Role"]=="receiver" and all(
+            e["Arm"]==row["arm"] and e["Controller"]=="bbrv3" for e in (sender,receiver))
+        ns = receiver["ProbeNS"]
+        row["delivery_verified"] = valid and receiver["SHA256"]==expected and receiver["Bytes"]==1024*MIB and receiver["ElapsedNS"]>0
+        row["probes_complete"] = len(ns)==64 and all(v>0 for v in ns)
+        row["wire_verified"] = check_wire(sender,receiver,row["arm"])
+        if row["delivery_verified"]:
+            row["goodput_mbit"] = receiver["Bytes"]*8e3/receiver["ElapsedNS"]
+        if row["probes_complete"]:
+            row["p95_ms"] = sorted(ns)[math.ceil(.95*len(ns))-1]/1e6
+        row["ack_only_per_gib"] = receiver["Trace"]["ACKOnlyPackets"]
+        if not all(row[k] for k in ("delivery_verified","probes_complete","wire_verified")) or row["ack_only_per_gib"]<=0:
+            errors.append("endpoint verification failed")
+    except (KeyError, TypeError, ValueError):
+        errors.append("endpoint observation incomplete")
+    if errors:
+        row["error"] = "; ".join(errors)
+    else:
+        row["status"] = "eligible"
+
+
 def summarize(root):
     ledger=read(root/"campaign.json")
     result=dict(candidate=ledger["candidate"],binary_sha256=ledger["binary"],driver_sha256=ledger["driver"],
-                payload_sha256=ledger["payload"],kernel=ledger["kernel"],tc=ledger["tc"],
+                analyzer_sha256=ledger.get("analyzer"),payload_sha256=ledger["payload"],kernel=ledger["kernel"],tc=ledger["tc"],
+                campaign_error=ledger.get("error"),
                 calibration=ledger.get("calibration"),start_epoch=ledger["start_epoch"],end_epoch=ledger.get("end_epoch"),
                 elapsed_seconds=ledger.get("elapsed_seconds"),runs=[],contrasts={})
     orders=[(i,a) for i,triplet in enumerate(ORDERS,1) for a in triplet]
@@ -53,24 +104,11 @@ def summarize(root):
         row=dict(slot=i,block=block,arm=arm,status="incomplete",sender_exit=receipt.get("sender_exit"),
                  receiver_exit=receipt.get("receiver_exit"))
         result["runs"].append(row)
-        if receipt.get("error") or row["sender_exit"]!=0 or row["receiver_exit"]!=0:
-            row["error"]=receipt.get("error","endpoint exit");continue
-        d=root/f"slot-{i:02d}"
-        sender,receiver=read(d/"sender.json"),read(d/"receiver.json")
-        valid=sender["Role"]=="sender" and receiver["Role"]=="receiver" and all(e["Arm"]==arm and e["Controller"]=="bbrv3" for e in (sender,receiver))
-        ns=receiver["ProbeNS"]
-        good=valid and receiver["SHA256"]==ledger["payload"] and receiver["Bytes"]==1024*MIB and receiver["ElapsedNS"]>0
-        samples=len(ns)==64 and all(v>0 for v in ns)
-        row.update(delivery_verified=good,probes_complete=samples,wire_verified=check_wire(sender,receiver,arm),
-                   receiver=receiver,sender=sender)
-        row["queue_drops"]={k:v["drops"]-receipt["initial_queues"][k]["drops"] for k,v in receipt["final_queues"].items()}
-        if not (good and samples and row["wire_verified"]) or any(row["queue_drops"][k] for k in ("forward_delay","reverse_delay")):
-            row["error"]="verification mismatch";continue
-        row.update(status="eligible",goodput_mbit=receiver["Bytes"]*8e3/receiver["ElapsedNS"],
-                   p95_ms=sorted(ns)[math.ceil(.95*len(ns))-1]/1e6,ack_only_per_gib=receiver["Trace"]["ACKOnlyPackets"])
-        if row["ack_only_per_gib"]<=0:raise ValueError("missing ACK-only observations")
-        data[block,arm]=row
-    complete=len(data)==15 and ledger["elapsed_seconds"]<=ledger["ceiling_seconds"]
+        slot_observations(root,receipt,ledger["payload"],row)
+        if row["status"]=="eligible":
+            data[block,arm]=row
+    elapsed=ledger.get("elapsed_seconds")
+    complete=len(data)==15 and not ledger.get("error") and elapsed is not None and elapsed<=ledger["ceiling_seconds"]
     metrics=("ack_only_per_gib","goodput_mbit","p95_ms")
     if complete:
         for a,b in (("negotiated","ordinary"),("local16","ordinary"),("negotiated","local16")):
