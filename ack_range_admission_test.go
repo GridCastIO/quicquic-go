@@ -164,6 +164,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	receipt := h.TakeAckSubmission()
 	require.NotNil(t, receipt)
 	receipt.Complete(true, now)
+	require.False(t, h.IsPotentiallyDuplicateOnPath(0, 501))
 	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501)
 	require.NoError(t, err)
 	require.True(t, allowed, "a retransmitted first request can now activate the policy")
@@ -312,4 +313,46 @@ func TestAckRangePressureFirstFeedbackOnSocket(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAckRangeAdmissionKeepsReceiptAtPacketBoundary(t *testing.T) {
+	c := newEmissionTestConnection(t, false).conn
+	h := &c.receivedPacketHandler
+	h.EnableAckFrequency(time.Millisecond, c.rttStats)
+	now := monotime.Now()
+	// The incoming packet also acknowledges an earlier ACK for packet 0.
+	c.sentPacketHandler.SentPacket(now, 0, 0, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
+	fillProtectedAckRanges(t, h)
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	report := h.TakeAckSubmission()
+	require.NotNil(t, report)
+
+	const pn protocol.PacketNumber = 1
+	require.False(t, h.IsPotentiallyDuplicateOnPath(0, pn))
+	written := make(chan struct{})
+	go func() {
+		report.Complete(true, now)
+		close(written)
+	}()
+	<-written // writer finishes after duplicate detection and before admission
+	ack := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}
+	payload, err := ack.Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	payload, err = (&wire.DatagramFrame{Data: []byte("late")}).Append(payload, protocol.Version1)
+	require.NoError(t, err)
+	allowed, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, pn)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	_, _, err = c.handleUnpackedShortHeaderPacket(c.connIDManager.Get(), pn, payload, protocol.ECNNon, now, nil)
+	require.NoError(t, err)
+	msg, err := c.ReceiveDatagram(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "late", string(msg))
+
+	// The next duplicate check can retire the submitted half of the old
+	// history. The next ACK must still include the newly delivered packet.
+	require.True(t, h.IsPotentiallyDuplicateOnPath(0, 3))
+	next := h.GetAckFrame(protocol.Encryption1RTT, now, false)
+	require.NotNil(t, next)
+	require.True(t, next.AcksPacket(pn))
 }

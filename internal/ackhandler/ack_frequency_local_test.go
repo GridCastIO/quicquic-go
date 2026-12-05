@@ -35,6 +35,7 @@ func TestAckFrequencyOrdinaryReportAwaitsSocket(t *testing.T) {
 		receipt.Complete(accepted, -now)
 		receipt.Complete(!accepted, now)
 	}
+	require.False(t, received.IsPotentiallyDuplicateOnPath(0, 133))
 	allow, _ := received.AckRangeAdmission(133)
 	require.True(t, allow)
 	require.Nil(t, received.GetAckFrame(protocol.Encryption1RTT, now, true))
@@ -239,6 +240,7 @@ func TestAckFrequencyUnsubmittedACKRetriesEveryRange(t *testing.T) {
 	token, err = sent.RegisterLocalPacket(PacketContext{}, now, 1, ack.LargestAcked(), nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 200)
 	require.NoError(t, err)
 	require.NoError(t, sent.CompleteLocalPacket(token, LocalPacketAccepted, now))
+	require.False(t, received.IsPotentiallyDuplicateOnPath(0, 130))
 	allow, _ = received.AckRangeAdmission(130)
 	require.True(t, allow)
 	require.Nil(t, selectAck())

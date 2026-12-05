@@ -125,14 +125,13 @@ func (h *appDataReceivedPacketTracker) updateFrequencyAlarm() {
 }
 
 // AckRangeAdmission runs before processing an authenticated, nonduplicate Application Data
-// packet. At capacity, processing another disjoint packet would discard an unreported
+// packet. Duplicate detection settled any socket receipt for this packet. Leave a
+// later completion pending until the packet has been processed and recorded.
+// At capacity, processing another disjoint packet would discard an unreported
 // range. With only non-eliciting packets pending, reserve the last slot for a packet that
 // can elicit an ACK, so that the peer can release the pressure.
 func (h *ReceivedPacketHandler) AckRangeAdmission(pn protocol.PacketNumber) (allow, needsAckEliciting bool) {
 	tr := &h.appDataPackets
-	if tr.frequency != nil {
-		tr.readyForLocalAck()
-	}
 	ranges := tr.packetHistory.ranges
 	if !tr.frequency.protectsRanges() || len(ranges) < protocol.MaxNumAckRanges-1 {
 		return true, false
@@ -197,7 +196,7 @@ func (h *receivedPacketHistory) extendsRange(pn protocol.PacketNumber) bool {
 // follows the ordinary history policy, even when the endpoint advertised min_ack_delay.
 func (h *ReceivedPacketHandler) NeedsAckFrequencyScan(pn protocol.PacketNumber) bool {
 	tr := &h.appDataPackets
-	// Duplicate detection already settled any native receipt before this
+	// Duplicate detection already settled any submission receipt before this
 	// admission, so the ranges and cutoff here belong to the same state.
 	return tr.frequency != nil && !tr.frequency.protectsRanges() && len(tr.packetHistory.ranges) == protocol.MaxNumAckRanges && !tr.packetHistory.extendsRange(pn)
 }

@@ -39,6 +39,7 @@ func expectQueuedAck(t *testing.T, buf *packetBuffer, end int) func(accepted boo
 	return func(accepted bool) {
 		t.Helper()
 		require.Len(t, wake, 1)
+		require.False(t, received.IsPotentiallyDuplicateOnPath(0, 130))
 		allow, _ := received.AckRangeAdmission(130)
 		require.Equal(t, accepted, allow)
 		retry := received.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true)
