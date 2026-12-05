@@ -623,11 +623,12 @@ func TestAckFrequencySizeRefusalKeepsFreshDeadline(t *testing.T) {
 	start := monotime.Now()
 	h.QueueImmediateAck()
 	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, start, true))
-	for pn := range protocol.PacketNumber(2) {
-		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
-		h.TakeAckSubmission(pn).SizeRefused(start)
-	}
-	require.Equal(t, start.Add(rtt.PTO(true)), h.GetAlarmTimeout())
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
+	h.TakeAckSubmission(0).SizeRefused(start)
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
+	refusedAt := start.Add(time.Millisecond)
+	h.TakeAckSubmission(1).SizeRefused(refusedAt)
+	require.Equal(t, refusedAt.Add(rtt.PTO(true)), h.GetAlarmTimeout())
 	arrival := start.Add(5 * time.Millisecond)
 	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, arrival, false))
 	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, arrival, true))
