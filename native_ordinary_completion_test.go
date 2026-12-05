@@ -59,6 +59,53 @@ func TestNativeOrdinaryAcceptedCompletion(t *testing.T) {
 	}
 }
 
+func TestNativeOrdinaryRetriesUnsubmittedAckFrequencyReport(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		conf := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
+		require.NoError(t, conf.ConfigureAckFrequencyV1(true, 0))
+		tc := newConfiguredEmissionTestConnection(t, false, conf)
+		c := tc.conn
+		var writes [][]byte
+		endpoint := startNativeEndpoint(endpointTestNative{send: func(data []byte) (int, error) {
+			if bytes.Equal(data, []byte("occupy native")) {
+				time.Sleep(110 * time.Millisecond)
+			} else {
+				writes = append(writes, bytes.Clone(data))
+			}
+			return len(data), nil
+		}}, 100*time.Millisecond, nil)
+		defer func() { <-endpoint.stop() }()
+		blocker, err := endpoint.attach(nativeTestBlockerID)
+		require.NoError(t, err)
+		require.NoError(t, endpoint.offer(blocker, 0, endpointTestRequest(nativeTestBlockerID, "occupy native")))
+		synctest.Wait()
+		require.NoError(t, c.useNativeOrdinary(endpoint, nativeProbePeer, packetInfo{}))
+		require.NoError(t, c.receivedPacketHandler.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+		now := monotime.Now()
+		for i := range protocol.MaxNumAckRanges {
+			require.NoError(t, c.receivedPacketHandler.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+		}
+		c.scheduleSending()
+		stop := runNativeOrdinaryTestConnection(t, tc, nil)
+		defer stop()
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		require.NoError(t, c.ctx.Err())
+		require.Len(t, writes, 1)
+		headerLen, pn, _, _, err := wire.ParseShortHeader(writes[0], c.connIDManager.Get().Len())
+		require.NoError(t, err)
+		require.EqualValues(t, 1, pn, "the first ACK carrier expired before socket submission")
+		parser := wire.NewFrameParser(false, false, true)
+		typ, n, err := parser.ParseType(writes[0][headerLen:], protocol.Encryption1RTT)
+		require.NoError(t, err)
+		require.True(t, typ.IsAckFrameType())
+		ack, _, err := parser.ParseAckFrame(typ, writes[0][headerLen+n:], protocol.Encryption1RTT, protocol.Version1)
+		require.NoError(t, err)
+		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+		require.True(t, ack.AcksPacket(0))
+	})
+}
+
 // The wrapper deliberately declines the concrete-handler span preflight while
 // keeping the same real recovery owner and ordered scalar completion behavior.
 type nativeOrdinarySuffixScalar struct {

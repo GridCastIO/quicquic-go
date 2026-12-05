@@ -60,6 +60,7 @@ type localCompletionOwner struct {
 const localRegistrationChunkSize = 8
 
 type localCompletions struct {
+	ackReport        *localAckReport
 	owner            localCompletionOwner
 	closed           bool
 	nextRegistration uint8

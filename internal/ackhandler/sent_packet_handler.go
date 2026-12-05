@@ -418,6 +418,11 @@ func (h *sentPacketHandler) initializeSentPacket(p *packet, local *localRegistra
 	if local != nil {
 		local.packet = p
 		local.epoch.owner.live++
+		if p.LargestAcked != protocol.InvalidPacketNumber && level == protocol.Encryption1RTT {
+			if report := h.local.ackReport; report != nil && !report.packedAt.IsZero() && report.carrier == nil {
+				report.carrier = local
+			}
+		}
 	}
 	p.SendTime, p.EncryptionLevel = now, level
 	p.StreamFrames, p.ackTargets = streams, targets

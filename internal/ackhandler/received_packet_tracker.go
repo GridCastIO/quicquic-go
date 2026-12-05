@@ -151,6 +151,9 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 			if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
 				f.lowestUnreported = pn
 			}
+			if report := f.local; report != nil && !report.packedAt.IsZero() && (report.lowestSincePack == protocol.InvalidPacketNumber || pn < report.lowestSincePack) {
+				report.lowestSincePack = pn
+			}
 			h.applyConfirmedBelow()
 		}
 		ce := ecn == protocol.ECNCE
@@ -228,8 +231,11 @@ func (h *appDataReceivedPacketTracker) IgnoreBelow(pn protocol.PacketNumber) {
 }
 
 func (h *appDataReceivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
-	if h.frequency.protectsRanges() {
-		h.applyConfirmedBelow()
+	if h.frequency != nil {
+		h.readyForLocalAck()
+		if h.frequency.protectsRanges() {
+			h.applyConfirmedBelow()
+		}
 	}
 	return h.receivedPacketTracker.IsPotentiallyDuplicate(pn)
 }
@@ -339,6 +345,9 @@ func (h *appDataReceivedPacketTracker) takes(now monotime.Time, onlyIfQueued boo
 }
 
 func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueued bool) *wire.AckFrame {
+	if h.frequency != nil && !h.readyForLocalAck() {
+		return nil
+	}
 	if onlyIfQueued && !h.ackQueued {
 		if !h.due(now) {
 			return nil
@@ -363,4 +372,9 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 	return ack
 }
 
-func (h *appDataReceivedPacketTracker) GetAlarmTimeout() monotime.Time { return h.ackAlarm }
+func (h *appDataReceivedPacketTracker) GetAlarmTimeout() monotime.Time {
+	if h.frequency != nil && !h.readyForLocalAck() {
+		return 0
+	}
+	return h.ackAlarm
+}

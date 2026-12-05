@@ -18,7 +18,7 @@ func TestAckFrequencyReceiverThresholdAndDeadline(t *testing.T) {
 	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
 	now := monotime.Now()
 	// The advertisement alone retains the ordinary every-second-packet rule.
-	for pn := protocol.PacketNumber(0); pn < 2; pn++ {
+	for pn := range protocol.PacketNumber(2) {
 		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
 		require.Equal(t, pn == 1, h.GetAckFrame(protocol.Encryption1RTT, now, true) != nil)
 	}
