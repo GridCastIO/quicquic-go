@@ -102,17 +102,17 @@ func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
 	for _, tcCase := range []struct {
 		name    string
 		payload []byte
-		admit   bool
+		want    packetAdmission
 	}{
-		{"padding", []byte{0, 0}, false},
-		{"ack then padding", append(slices.Clone(ack), 0), false},
-		{"ack then ping", append(slices.Clone(ack), 1), true},
-		{"connection close", []byte{0x1c, 0, 0, 0}, true},
+		{"padding", []byte{0, 0}, packetRefused},
+		{"ack then padding", append(slices.Clone(ack), 0), packetRefusedAfterACK},
+		{"ack then ping", append(slices.Clone(ack), 1), packetAdmitted},
+		{"connection close", []byte{0x1c, 0, 0, 0}, packetAdmitted},
 	} {
 		t.Run(tcCase.name, func(t *testing.T) {
-			ok, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800, monotime.Now())
+			got, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800, monotime.Now())
 			require.NoError(t, err)
-			require.Equal(t, tcCase.admit, ok == packetAdmitted)
+			require.Equal(t, tcCase.want, got)
 		})
 	}
 	// A bad ACK body must preserve the normal parser error, not be mistaken
