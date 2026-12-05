@@ -142,7 +142,7 @@ func TestAckFrequencyTraceSnapshots(t *testing.T) {
 	params := &wire.TransportParameters{MinAckDelay: &minDelay}
 	var recorder events.Recorder
 	c := &Conn{qlogger: &recorder}
-	c.qlogTransportParameters(params, protocol.PerspectiveServer, false)
+	c.qlogTransportParameters(params, protocol.PerspectiveServer)
 	recorded := recorder.Events(qlog.ParametersSet{})[0].(qlog.ParametersSet)
 	require.Equal(t, minDelay, *recorded.MinAckDelay)
 	*recorded.MinAckDelay = 0
