@@ -51,37 +51,44 @@ func TestPicoquicOrdinaryControl(t *testing.T) {
 			defer cancel()
 			dir, err := os.MkdirTemp(root, role+"-") //nolint:usetesting // Retain peer evidence after the test process exits.
 			require.NoError(t, err)
-			ca, caKey, err := tools.GenerateCA()
-			require.NoError(t, err)
-			// OpenSSL treats an empty issuer/subject leaf as self-issued. Give
-			// this independent-peer CA a distinct name before issuing its leaf.
-			ca.Subject = pkix.Name{CommonName: "R1 independent peer control CA"}
-			ca.RawSubject = nil
-			caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, ca.PublicKey, caKey)
-			require.NoError(t, err)
-			ca, err = x509.ParseCertificate(caDER)
-			require.NoError(t, err)
-			leaf, leafKey, err := tools.GenerateLeafCert(ca, caKey)
-			require.NoError(t, err)
-			key, err := x509.MarshalPKCS8PrivateKey(leafKey)
-			require.NoError(t, err)
-			for name, data := range map[string][]byte{
-				"cert.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
-				"ca.pem":   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}),
-				"key.pem":  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}),
-			} {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
-			}
 			conf := &quic.Config{Versions: []quic.Version{quic.Version1}, MaxIdleTimeout: 5 * time.Second}
-			roots := x509.NewCertPool()
-			roots.AddCert(ca)
+			clientTLS, serverTLS := picoquicControlTLS(t, dir)
 			if role == "client" {
-				testOrdinaryPicoquicServer(t, ctx, binary, dir, payload, conf, &tls.Config{ServerName: "localhost", RootCAs: roots, NextProtos: []string{http09.NextProto}})
+				testOrdinaryPicoquicServer(t, ctx, binary, dir, payload, conf, clientTLS)
 			} else {
-				testOrdinaryPicoquicClient(t, ctx, binary, dir, payload, conf, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.Raw}, PrivateKey: leafKey}}, NextProtos: []string{http09.NextProto}})
+				testOrdinaryPicoquicClient(t, ctx, binary, dir, payload, conf, serverTLS)
 			}
 		})
 	}
+}
+
+func picoquicControlTLS(t *testing.T, dir string) (client, server *tls.Config) {
+	t.Helper()
+	ca, caKey, err := tools.GenerateCA()
+	require.NoError(t, err)
+	// OpenSSL treats an empty issuer/subject leaf as self-issued. Give
+	// this independent-peer CA a distinct name before issuing its leaf.
+	ca.Subject = pkix.Name{CommonName: "R1 independent peer control CA"}
+	ca.RawSubject = nil
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, ca.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err = x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	leaf, leafKey, err := tools.GenerateLeafCert(ca, caKey)
+	require.NoError(t, err)
+	key, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	require.NoError(t, err)
+	for name, data := range map[string][]byte{
+		"cert.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}),
+		"ca.pem":   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}),
+		"key.pem":  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}),
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	return &tls.Config{ServerName: "localhost", RootCAs: roots, NextProtos: []string{http09.NextProto}},
+		&tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.Raw}, PrivateKey: leafKey}}, NextProtos: []string{http09.NextProto}}
 }
 
 func testOrdinaryPicoquicServer(t *testing.T, ctx context.Context, binary, dir string, payload []byte, conf *quic.Config, tlsConf *tls.Config) {
@@ -134,7 +141,12 @@ func testOrdinaryPicoquicClient(t *testing.T, ctx context.Context, binary, dir s
 	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConf, conf)
 	require.NoError(t, err)
 	defer listener.Close()
-	peer := startOrdinaryPeer(t, ctx, binary, dir, "-n", "localhost", "-a", http09.NextProto, "-t", filepath.Join(dir, "ca.pem"), "-o", dir, "-v", "00000001", "127.0.0.1", strconv.Itoa(listener.Addr().(*net.UDPAddr).Port), "/r1-control.bin")
+	servePicoquicClient(t, ctx, listener, listener.Addr().(*net.UDPAddr), binary, dir, payload)
+}
+
+func servePicoquicClient(t *testing.T, ctx context.Context, listener *quic.Listener, dialAddr *net.UDPAddr, binary, dir string, payload []byte) {
+	t.Helper()
+	peer := startOrdinaryPeer(t, ctx, binary, dir, "-n", "localhost", "-a", http09.NextProto, "-t", filepath.Join(dir, "ca.pem"), "-o", dir, "-v", "00000001", "127.0.0.1", strconv.Itoa(dialAddr.Port), "/r1-control.bin")
 	conn, err := listener.Accept(ctx)
 	require.NoError(t, err)
 	defer conn.CloseWithError(0, "")
