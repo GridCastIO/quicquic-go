@@ -1544,7 +1544,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, nil
 	}
 
-	if admitted, err := c.admitDatagramPacket(data, protocol.Encryption1RTT); err != nil {
+	if admitted, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
@@ -1699,7 +1699,7 @@ func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagr
 		return false, nil
 	}
 
-	if admitted, err := c.admitDatagramPacket(packet.data, packet.encryptionLevel); err != nil {
+	if admitted, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)

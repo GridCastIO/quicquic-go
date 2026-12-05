@@ -1,0 +1,113 @@
+package quic
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
+	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
+
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+)
+
+func TestAckRangePressureBeforeDatagramDelivery(t *testing.T) {
+	for _, level := range []protocol.EncryptionLevel{protocol.Encryption0RTT, protocol.Encryption1RTT} {
+		t.Run(level.String(), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newServerTestConnection(t, ctrl, &Config{EnableDatagrams: true}, false, connectionOptUnpacker(unpacker))
+			tc.conn.peerParams = &wire.TransportParameters{}
+			tracker := tc.receivedPacketHandler()
+			tracker.EnableAckFrequency(time.Millisecond, tc.conn.rttStats)
+			require.NoError(t, tracker.HandleAckFrequency(&wire.AckFrequencyFrame{
+				AckElicitingThreshold: 1000,
+				RequestMaxAckDelay:    time.Second,
+			}))
+			// The 1-RTT policy request can overtake reordered 0-RTT packets
+			// from the same application packet number space.
+			now := monotime.Now()
+			require.NoError(t, tracker.ReceivedPacket(1000, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			for i := range protocol.MaxNumAckRanges - 1 {
+				require.NoError(t, tracker.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, level, now, true))
+			}
+
+			receive := func(pn protocol.PacketNumber) bool {
+				t.Helper()
+				data := []byte{0x31, 1, 'x'} // DATAGRAM with explicit length.
+				packet := receivedPacket{remoteAddr: tc.remoteAddr, rcvTime: now, buffer: getPacketBuffer()}
+				packet.buffer.Split() // one sibling view still owns this coalesced datagram
+				var processed bool
+				var err error
+				if level == protocol.Encryption0RTT {
+					hdr := &wire.Header{Type: protocol.PacketType0RTT, DestConnectionID: tc.conn.handshakeDestConnID, SrcConnectionID: tc.conn.handshakeDestConnID}
+					packet.data = []byte{0xc0}
+					unpacker.EXPECT().UnpackLongHeader(hdr, packet.data).Return(&unpackedPacket{
+						hdr:             &wire.ExtendedHeader{Header: *hdr, PacketNumber: pn, PacketNumberLen: protocol.PacketNumberLen2},
+						encryptionLevel: level, data: data,
+					}, nil)
+					processed, err = tc.conn.handleLongHeaderPacket(packet, hdr, 0)
+				} else {
+					packet.data, err = wire.AppendShortHeader(nil, tc.srcConnID, pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero)
+					require.NoError(t, err)
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), now, packet.data).Return(pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, data, nil)
+					processed, err = tc.conn.handleShortHeaderPacket(packet, true, 0)
+				}
+				require.NoError(t, err)
+				require.Equal(t, 1, packet.buffer.refCount)
+				packet.buffer.Release()
+				return processed
+			}
+
+			require.False(t, receive(800))
+			require.EqualValues(t, 1, tc.conn.UnprocessedPacketDropsV1())
+			require.Zero(t, tc.conn.datagramQueue.receiveQueueLen(), "refusal must precede DATAGRAM delivery")
+			ack := tracker.GetAckFrame(protocol.Encryption1RTT, now, true)
+			require.NotNil(t, ack)
+			require.True(t, ack.AcksPacket(0))
+			require.True(t, ack.AcksPacket(1000))
+			require.False(t, ack.AcksPacket(800))
+
+			require.True(t, receive(802), "a new packet can be processed after reporting pending ranges")
+			got, err := tc.conn.ReceiveDatagram(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, []byte("x"), got)
+		})
+	}
+}
+
+func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
+	tc := newServerTestConnection(t, nil, nil, false)
+	h := tc.receivedPacketHandler()
+	h.EnableAckFrequency(time.Millisecond, tc.conn.rttStats)
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{AckElicitingThreshold: 1000, RequestMaxAckDelay: time.Second}))
+	for i := range protocol.MaxNumAckRanges - 1 {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, monotime.Now(), false))
+	}
+	// The wire encoding acknowledges PN 0, with a zero ACK delay and no gaps.
+	ack := []byte{0, 2, 0, 0, 0, 0}
+	for _, tcCase := range []struct {
+		name    string
+		payload []byte
+		admit   bool
+	}{
+		{"padding", []byte{0, 0}, false},
+		{"ack then padding", append(slices.Clone(ack), 0), false},
+		{"ack then ping", append(slices.Clone(ack), 1), true},
+		{"connection close", []byte{0x1c, 0, 0, 0}, true},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			ok, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800)
+			require.NoError(t, err)
+			require.Equal(t, tcCase.admit, ok)
+		})
+	}
+	// A bad ACK body must preserve the normal parser error, not be mistaken
+	// for an ACK-only packet that can be quietly dropped.
+	_, err := tc.conn.admitReceivedPacket([]byte{2}, protocol.Encryption1RTT, 0, 800)
+	var frameErr *TransportError
+	require.ErrorAs(t, err, &frameErr)
+	require.Equal(t, FrameEncodingError, frameErr.ErrorCode)
+}
