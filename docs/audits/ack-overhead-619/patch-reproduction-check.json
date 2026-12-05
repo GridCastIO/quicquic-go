@@ -1,0 +1,25 @@
+[
+  {
+    "patch": "wiremux-measurement-v2.patch",
+    "base": "e11aaafa47c64e556267587e45e3df76ce5f4d31",
+    "patch_sha256": "7f0556a20003509251c18ebd3daf26d3737bb696bbe67d7f89a7c7f4fb46b1fe",
+    "applied_matches_executed_source": true,
+    "files": {
+      "internal/nativequic/endpoint.go": "0b7f7a113c3c39b0fbdc57fc06cf65d88de2aefb711598e4438731e9e1398ba2",
+      "internal/nativequic/ack619_measurement.go": "2736261ba9bad77075a037bb518720cb82b167efca99f42b8cdd2a2761080e9e",
+      "internal/nativequic/ack619_measurement_test.go": "eace9e098abbf1d0cbd18afb3fde815dcb7f84f8137beb9c65220123f7e0d041"
+    },
+    "private_check_path": "/Volumes/data/experiments/ack-overhead-619/patch-check-qr5kgzvi"
+  },
+  {
+    "patch": "physical-fixture-619.patch",
+    "base": "ac57fb5418b9fc5dcf5088ca377f71d421bb633d",
+    "patch_sha256": "645c76f801baaa844e6fdaf381a9024a339fac6bd8f5f5e3e088e5beb1043901",
+    "applied_matches_executed_source": true,
+    "files": {
+      "scripts/wiremux-impairment/physical.py": "207185ffd7755334faafefd083721ba9055de449395a5d1f40bc6910b7753d68",
+      "scripts/wiremux-impairment/mac_process.py": "052339a38086859466a77aa26f0f565cc93fb79da6673509226f25157b15e188"
+    },
+    "private_check_path": "/Volumes/data/experiments/ack-overhead-619/patch-check-4k6wu7ob"
+  }
+]

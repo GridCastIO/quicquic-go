@@ -1,0 +1,140 @@
+{
+  "attempt_id": "coexist-lm-p1-reno",
+  "topology": {
+    "profile": "gridcast-coexistence",
+    "linux_interface": "enp97s0",
+    "mac_interface": "en8",
+    "linux_ip": "192.0.2.50",
+    "mac_ip": "192.0.2.110",
+    "linux_mac": "02:00:00:00:00:50",
+    "mac_mac": "02:00:00:00:01:10",
+    "router_ip": "192.0.2.112",
+    "router_mac": "02:00:00:00:01:03",
+    "endpoint_mac": "02:47:43:17:06:02",
+    "transit_mac": "02:47:43:17:06:03",
+    "allocation_reference": "allocation-1500.json#run-20261101T005317.497241000Z",
+    "seed": 972001
+  },
+  "commands": {
+    "gridcast": {
+      "argv": [
+        "/home/OPERATOR/gridcast-bbr-release-20261030/bin/gridcast",
+        "send",
+        "/home/OPERATOR/gridcast-bbr-release-20261030/payload/2147483648.bin",
+        "--listen=55030",
+        "--interface=data",
+        "--state-dir=/home/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/sender-state",
+        "--timeout=10m",
+        "--quic-controller=reno",
+        "--quic-ack=default"
+      ],
+      "sha256": "941c3ddd0a6b5647bcb626cd678f68b4b8da1729dad08b822719e855f1c46dcf",
+      "inputs": [
+        {
+          "path": "/home/OPERATOR/gridcast-bbr-release-20261030/payload/2147483648.bin",
+          "sha256": "f7e1e6df828ac172ecdfa61bb80c36ebcfd729ba9022bb6a194b37421e09b0b8"
+        }
+      ]
+    },
+    "router": {
+      "argv": [
+        "/home/OPERATOR/.local/share/infra/wmi-source-builds/5922ad798c8a4e762c5e10ab0252f6826f27d9b2/router-linux-amd64",
+        "-config",
+        "@stage@/router.json",
+        "-output",
+        "/home/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/router.json"
+      ],
+      "sha256": "e567d99e92376f5aad99c6b7900423bff59a2931e50892e66e6e127f1a636818",
+      "inputs": [
+        {
+          "path": "@stage@/router.json",
+          "sha256": "owner-generated"
+        }
+      ]
+    },
+    "competitor": {
+      "argv": [
+        "/home/OPERATOR/.local/share/infra/wmi-source-builds/6ab370c509401be628dd5a90b2bf538da9c4a141/competitor-linux-amd64",
+        "-role",
+        "send",
+        "-config",
+        "@stage@/competitor.json",
+        "-local",
+        "10.204.1.3:55031",
+        "-peer",
+        "192.0.2.110:55031",
+        "-cert",
+        "/home/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign.pem",
+        "-key",
+        "/home/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign-key.pem",
+        "-output",
+        "/home/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/competitor.json"
+      ],
+      "sha256": "41dcd43735d0cd8c9a956567eff29d156ecec1e5c8081511fd28230d2373fa97",
+      "inputs": [
+        {
+          "path": "@stage@/competitor.json",
+          "sha256": "owner-generated"
+        },
+        {
+          "path": "/home/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign.pem",
+          "sha256": "1551042d7815d9af2a6dff038da8094c0b0291d3be2349fcc904d5eb89b55346"
+        },
+        {
+          "path": "/home/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign-key.pem",
+          "sha256": "0279238b7ee6aaa667fe0dd83bace95e046c0ac915da2565c82c686b8e1fba41"
+        }
+      ]
+    }
+  },
+  "mac_commands": {
+    "gridcast": {
+      "argv": [
+        "/Users/OPERATOR/gridcast-bbr-release-20261030/bin/gridcast",
+        "receive",
+        "@invitation@",
+        "--direct=10.204.1.2:55030",
+        "--interface=en8",
+        "--state-dir=/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/receiver-state",
+        "--destination=/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/published",
+        "--timeout=10m",
+        "--quic-controller=reno",
+        "--quic-ack=default"
+      ],
+      "sha256": "f8539c3fb8d07863a26f08249e684c80a72f373ea0f8c70731aef32598b2be93",
+      "inputs": []
+    },
+    "competitor": {
+      "argv": [
+        "/Users/OPERATOR/.local/share/infra/wmi-source-builds/6ab370c509401be628dd5a90b2bf538da9c4a141/competitor-darwin-arm64",
+        "-role",
+        "receive",
+        "-config",
+        "@stage@/competitor.json",
+        "-local",
+        "192.0.2.110:55031",
+        "-cert",
+        "/Users/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign.pem",
+        "-key",
+        "/Users/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign-key.pem",
+        "-output",
+        "/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/competitor.json"
+      ],
+      "sha256": "1abd2ef9356aac6a71b144a616be1fbfb12511ba7d9bd08e93142029209d32e9",
+      "inputs": [
+        {
+          "path": "@stage@/competitor.json",
+          "sha256": "owner-generated"
+        },
+        {
+          "path": "/Users/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign.pem",
+          "sha256": "1551042d7815d9af2a6dff038da8094c0b0291d3be2349fcc904d5eb89b55346"
+        },
+        {
+          "path": "/Users/OPERATOR/.local/share/infra/wmi-release-preparation/1706-20261031/campaign-key.pem",
+          "sha256": "0279238b7ee6aaa667fe0dd83bace95e046c0ac915da2565c82c686b8e1fba41"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1030 @@
+{
+  "samples": 1173,
+  "start_unix_ns": 1796453669250083676,
+  "end_unix_ns": 1796459542089567886,
+  "rows": [
+    {
+      "id": "07-r1-u100-rtt40-ordinary",
+      "covered_intervals": 0,
+      "full_trial_bracketed": false
+    },
+    {
+      "id": "09-r1-u10-rtt40-ordinary",
+      "covered_intervals": 0,
+      "full_trial_bracketed": false
+    },
+    {
+      "id": "10-r1-u4-rtt40-ordinary",
+      "covered_intervals": 12,
+      "full_trial_bracketed": false,
+      "covered_seconds": 60.12950110435486,
+      "mean_host_busy_fraction": 0.10365805157988249,
+      "maximum_sample_host_busy_fraction": 0.15081162702906759,
+      "maximum_sample_any_logical_core_busy_fraction": 1.0,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 9.88503081409658,
+          "io_time_fraction": 0.006053520254383777
+        },
+        "nvme1n1": {
+          "read_mib_s": 3.716831386506873,
+          "write_mib_s": 6.954826072869797,
+          "io_time_fraction": 0.04314193769020593
+        }
+      }
+    },
+    {
+      "id": "11-r1-u2-rtt40-ordinary",
+      "covered_intervals": 23,
+      "full_trial_bracketed": true,
+      "covered_seconds": 115.24930310249329,
+      "mean_host_busy_fraction": 0.07772861832702678,
+      "maximum_sample_host_busy_fraction": 0.13081156303371497,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8629032258064516,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.388998609486934e-05,
+          "write_mib_s": 18.018136863032144,
+          "io_time_fraction": 0.00757459423281477
+        },
+        "nvme1n1": {
+          "read_mib_s": 17.10774088249912,
+          "write_mib_s": 8.861441675093403,
+          "io_time_fraction": 0.06574704139051707
+        }
+      }
+    },
+    {
+      "id": "12-r1-u2-rtt40-ack16",
+      "covered_intervals": 20,
+      "full_trial_bracketed": true,
+      "covered_seconds": 100.21556496620178,
+      "mean_host_busy_fraction": 0.03331223482774849,
+      "maximum_sample_host_busy_fraction": 0.053134028388393414,
+      "maximum_sample_any_logical_core_busy_fraction": 0.4618556701030928,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.8978510983297415e-05,
+          "write_mib_s": 9.939543983761254,
+          "io_time_fraction": 0.005707700182559634
+        },
+        "nvme1n1": {
+          "read_mib_s": 1.7710132415621764,
+          "write_mib_s": 7.259274925206044,
+          "io_time_fraction": 0.01961703124472575
+        }
+      }
+    },
+    {
+      "id": "13-r1-u100-rtt600-ordinary",
+      "covered_intervals": 25,
+      "full_trial_bracketed": true,
+      "covered_seconds": 125.27368974685669,
+      "mean_host_busy_fraction": 0.038986925666601106,
+      "maximum_sample_host_busy_fraction": 0.06266842138246538,
+      "maximum_sample_any_logical_core_busy_fraction": 0.5483870967741935,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.117814650061507e-05,
+          "write_mib_s": 16.521649503987778,
+          "io_time_fraction": 0.007247887414290154
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.6838754806276548,
+          "write_mib_s": 5.97448051297662,
+          "io_time_fraction": 0.011982013465919797
+        }
+      }
+    },
+    {
+      "id": "14-r1-u10-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.2618556022644,
+      "mean_host_busy_fraction": 0.03949239841594607,
+      "maximum_sample_host_busy_fraction": 0.09796174349325808,
+      "maximum_sample_any_logical_core_busy_fraction": 0.7789046653144016,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.2480089720383975e-05,
+          "write_mib_s": 17.13436908225479,
+          "io_time_fraction": 0.006760608651434956
+        },
+        "nvme1n1": {
+          "read_mib_s": 1.6429864292167013,
+          "write_mib_s": 12.745033049406345,
+          "io_time_fraction": 0.023155176934452737
+        }
+      }
+    },
+    {
+      "id": "15-r1-u4-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25595426559448,
+      "mean_host_busy_fraction": 0.05196607234739977,
+      "maximum_sample_host_busy_fraction": 0.12751593160451763,
+      "maximum_sample_any_logical_core_busy_fraction": 0.694,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.248666852195621e-05,
+          "write_mib_s": 8.616389405294395,
+          "io_time_fraction": 0.00518894013972158
+        },
+        "nvme1n1": {
+          "read_mib_s": 31.63405416414497,
+          "write_mib_s": 5.49235309779548,
+          "io_time_fraction": 0.04899408632247423
+        }
+      }
+    },
+    {
+      "id": "16-r1-u2-rtt600-ordinary",
+      "covered_intervals": 32,
+      "full_trial_bracketed": true,
+      "covered_seconds": 160.33829760551453,
+      "mean_host_busy_fraction": 0.07952065748549164,
+      "maximum_sample_host_busy_fraction": 0.1383782422563586,
+      "maximum_sample_any_logical_core_busy_fraction": 0.912,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 2.4362846937785096e-05,
+          "write_mib_s": 12.86533032392934,
+          "io_time_fraction": 0.00527028940644909
+        },
+        "nvme1n1": {
+          "read_mib_s": 74.11127469818712,
+          "write_mib_s": 59.6356662567855,
+          "io_time_fraction": 0.23140124564935263
+        }
+      }
+    },
+    {
+      "id": "17-r1-u2-rtt600-ack16",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25725173950195,
+      "mean_host_busy_fraction": 0.11667421956196855,
+      "maximum_sample_host_busy_fraction": 0.12444108571068707,
+      "maximum_sample_any_logical_core_busy_fraction": 0.905241935483871,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.248767387537874e-05,
+          "write_mib_s": 17.139749560842116,
+          "io_time_fraction": 0.00687699678064124
+        },
+        "nvme1n1": {
+          "read_mib_s": 85.5153331292103,
+          "write_mib_s": 77.60348873807627,
+          "io_time_fraction": 0.3537852178675452
+        }
+      }
+    },
+    {
+      "id": "18-r2-u2-rtt600-ack16",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.26285886764526,
+      "mean_host_busy_fraction": 0.10272406298186396,
+      "maximum_sample_host_busy_fraction": 0.1321940185976376,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8433734939759037,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.247701602993119e-05,
+          "write_mib_s": 10.59996061075776,
+          "io_time_fraction": 0.005654210893390295
+        },
+        "nvme1n1": {
+          "read_mib_s": 47.614202025374695,
+          "write_mib_s": 30.226739367619672,
+          "io_time_fraction": 0.11916255004654128
+        }
+      }
+    },
+    {
+      "id": "19-r2-u2-rtt600-ordinary",
+      "covered_intervals": 32,
+      "full_trial_bracketed": true,
+      "covered_seconds": 160.37875175476074,
+      "mean_host_busy_fraction": 0.09931050859777864,
+      "maximum_sample_host_busy_fraction": 0.14876085042143666,
+      "maximum_sample_any_logical_core_busy_fraction": 0.906,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.579089969174311,
+          "write_mib_s": 6.724589694323931,
+          "io_time_fraction": 0.0063100741952355505
+        },
+        "nvme1n1": {
+          "read_mib_s": 13.337448821521845,
+          "write_mib_s": 35.84164999301991,
+          "io_time_fraction": 0.06497621517672482
+        }
+      }
+    },
+    {
+      "id": "20-r2-u4-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.27954006195068,
+      "mean_host_busy_fraction": 0.09438102098163477,
+      "maximum_sample_host_busy_fraction": 0.1138641951957632,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8649193548387096,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0018837421535304094,
+          "write_mib_s": 8.66422928075048,
+          "io_time_fraction": 0.03348887851012261
+        },
+        "nvme1n1": {
+          "read_mib_s": 5.920979146788029,
+          "write_mib_s": 1.5107115839196121,
+          "io_time_fraction": 0.03592381506164854
+        }
+      }
+    },
+    {
+      "id": "21-r2-u10-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25838780403137,
+      "mean_host_busy_fraction": 0.07018597639997275,
+      "maximum_sample_host_busy_fraction": 0.10065466448445172,
+      "maximum_sample_any_logical_core_busy_fraction": 0.7927565392354124,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.005619099891127074,
+          "write_mib_s": 8.575018583426012,
+          "io_time_fraction": 0.005554792906904575
+        },
+        "nvme1n1": {
+          "read_mib_s": 5.485352720220163,
+          "write_mib_s": 1.8249859352831528,
+          "io_time_fraction": 0.03771771930325567
+        }
+      }
+    },
+    {
+      "id": "22-r2-u100-rtt600-ordinary",
+      "covered_intervals": 25,
+      "full_trial_bracketed": true,
+      "covered_seconds": 125.26665043830872,
+      "mean_host_busy_fraction": 0.012688660689270671,
+      "maximum_sample_host_busy_fraction": 0.017712962383426175,
+      "maximum_sample_any_logical_core_busy_fraction": 0.25303643724696356,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0002806342123994189,
+          "write_mib_s": 16.540403445977482,
+          "io_time_fraction": 0.0070812719449321725
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.028463316693131117,
+          "io_time_fraction": 0.00029529521984374363
+        }
+      }
+    },
+    {
+      "id": "23-r2-u2-rtt40-ack16",
+      "covered_intervals": 20,
+      "full_trial_bracketed": true,
+      "covered_seconds": 100.21241855621338,
+      "mean_host_busy_fraction": 0.011930368006283124,
+      "maximum_sample_host_busy_fraction": 0.0140092976504586,
+      "maximum_sample_any_logical_core_busy_fraction": 0.07926829268292683,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 9.933671275411898,
+          "io_time_fraction": 0.0190791015489193
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "24-r2-u2-rtt40-ordinary",
+      "covered_intervals": 23,
+      "full_trial_bracketed": true,
+      "covered_seconds": 115.24550008773804,
+      "mean_host_busy_fraction": 0.010779701985000044,
+      "maximum_sample_host_busy_fraction": 0.015945472736368184,
+      "maximum_sample_any_logical_core_busy_fraction": 0.3501006036217304,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.14395526522946495,
+          "write_mib_s": 17.945883092769744,
+          "io_time_fraction": 0.009380085418505015
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "25-r2-u4-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.22343158721924,
+      "mean_host_busy_fraction": 0.014534718267555822,
+      "maximum_sample_host_busy_fraction": 0.023688344329249135,
+      "maximum_sample_any_logical_core_busy_fraction": 0.08113590263691683,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0038609289896120347,
+          "write_mib_s": 9.678966819943978,
+          "io_time_fraction": 0.050976481146505416
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.00412079921006669,
+          "write_mib_s": 0.01057996570736818,
+          "io_time_fraction": 0.0015965284083570995
+        }
+      }
+    },
+    {
+      "id": "26-r2-u10-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.22606492042542,
+      "mean_host_busy_fraction": 0.014278527496644265,
+      "maximum_sample_host_busy_fraction": 0.019055405320420098,
+      "maximum_sample_any_logical_core_busy_fraction": 0.1460446247464503,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 9.859351696714457,
+          "io_time_fraction": 0.006053610320578392
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "27-r2-u100-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.2247474193573,
+      "mean_host_busy_fraction": 0.014295992082082208,
+      "maximum_sample_host_busy_fraction": 0.018115714912555633,
+      "maximum_sample_any_logical_core_busy_fraction": 0.24643584521384929,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.711885429504615e-05,
+          "write_mib_s": 19.57753740658642,
+          "io_time_fraction": 0.007811647853590829
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "28-r3-u100-rtt40-ordinary",
+      "covered_intervals": 20,
+      "full_trial_bracketed": true,
+      "covered_seconds": 100.21363377571106,
+      "mean_host_busy_fraction": 0.014071588872620265,
+      "maximum_sample_host_busy_fraction": 0.017494179095085268,
+      "maximum_sample_any_logical_core_busy_fraction": 0.08384458077709611,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.8982092464294265e-05,
+          "write_mib_s": 10.012465173711627,
+          "io_time_fraction": 0.005867467435212083
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "29-r3-u10-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.21487331390381,
+      "mean_host_busy_fraction": 0.01472513523297465,
+      "maximum_sample_host_busy_fraction": 0.01800894150242428,
+      "maximum_sample_any_logical_core_busy_fraction": 0.2073170731707317,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.7115115292041443e-05,
+          "write_mib_s": 9.863508465885023,
+          "io_time_fraction": 0.03643759086462659
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "30-r3-u4-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.2168481349945,
+      "mean_host_busy_fraction": 0.01379041429823532,
+      "maximum_sample_host_busy_fraction": 0.018114346814265048,
+      "maximum_sample_any_logical_core_busy_fraction": 0.08333333333333333,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.7118489876561726e-05,
+          "write_mib_s": 9.609369066612803,
+          "io_time_fraction": 0.005559934503712153
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "31-r3-u2-rtt40-ordinary",
+      "covered_intervals": 23,
+      "full_trial_bracketed": true,
+      "covered_seconds": 115.24830341339111,
+      "mean_host_busy_fraction": 0.011380295813580486,
+      "maximum_sample_host_busy_fraction": 0.021206055298386088,
+      "maximum_sample_any_logical_core_busy_fraction": 0.28830645161290325,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.00806597456441975,
+          "write_mib_s": 17.89798169789794,
+          "io_time_fraction": 0.0160083291453813
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "32-r3-u2-rtt40-ack16",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.21889901161194,
+      "mean_host_busy_fraction": 0.01523113736847383,
+      "maximum_sample_host_busy_fraction": 0.07083307214943897,
+      "maximum_sample_any_logical_core_busy_fraction": 0.4334677419354839,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.017670984751901733,
+          "write_mib_s": 19.525087057483248,
+          "io_time_fraction": 0.04475330149778225
+        },
+        "nvme1n1": {
+          "read_mib_s": 3.7529251371782637,
+          "write_mib_s": 0.012588101770651958,
+          "io_time_fraction": 0.017728723819409726
+        }
+      }
+    },
+    {
+      "id": "33-r3-u100-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.28433418273926,
+      "mean_host_busy_fraction": 0.1725154887080171,
+      "maximum_sample_host_busy_fraction": 0.37752525252525254,
+      "maximum_sample_any_logical_core_busy_fraction": 1.0,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 17.220235445041194,
+          "write_mib_s": 17.871044696488443,
+          "io_time_fraction": 0.04151616581219575
+        },
+        "nvme1n1": {
+          "read_mib_s": 35.05823807184319,
+          "write_mib_s": 32.846486237814545,
+          "io_time_fraction": 0.12027869956818936
+        }
+      }
+    },
+    {
+      "id": "34-r3-u10-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.27564096450806,
+      "mean_host_busy_fraction": 0.17374757671796823,
+      "maximum_sample_host_busy_fraction": 0.23512603974855548,
+      "maximum_sample_any_logical_core_busy_fraction": 1.0,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.04459203876136715,
+          "write_mib_s": 8.724130117437848,
+          "io_time_fraction": 0.060578582118468685
+        },
+        "nvme1n1": {
+          "read_mib_s": 29.261710334640384,
+          "write_mib_s": 19.12200339640797,
+          "io_time_fraction": 0.10756723238737013
+        }
+      }
+    },
+    {
+      "id": "35-r3-u4-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.27433133125305,
+      "mean_host_busy_fraction": 0.23665956658426357,
+      "maximum_sample_host_busy_fraction": 0.31442773387713485,
+      "maximum_sample_any_logical_core_busy_fraction": 0.9481037924151696,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.01581725104017501,
+          "write_mib_s": 8.69884159938315,
+          "io_time_fraction": 0.04430052051639318
+        },
+        "nvme1n1": {
+          "read_mib_s": 20.890401581973574,
+          "write_mib_s": 39.53492132011185,
+          "io_time_fraction": 0.1097152473938985
+        }
+      }
+    },
+    {
+      "id": "36-r3-u2-rtt600-ordinary",
+      "covered_intervals": 32,
+      "full_trial_bracketed": true,
+      "covered_seconds": 160.34986877441406,
+      "mean_host_busy_fraction": 0.24150647443561418,
+      "maximum_sample_host_busy_fraction": 0.2935657686212361,
+      "maximum_sample_any_logical_core_busy_fraction": 0.998003992015968,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 4.872637848430463e-05,
+          "write_mib_s": 6.476812364295942,
+          "io_time_fraction": 0.017819041937997434
+        },
+        "nvme1n1": {
+          "read_mib_s": 8.400995034449231,
+          "write_mib_s": 82.44592279956719,
+          "io_time_fraction": 0.15879680813811356
+        }
+      }
+    },
+    {
+      "id": "37-r3-u2-rtt600-ack16",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.26483058929443,
+      "mean_host_busy_fraction": 0.3153702508492217,
+      "maximum_sample_host_busy_fraction": 0.4860924611548053,
+      "maximum_sample_any_logical_core_busy_fraction": 0.988,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0038979774746006803,
+          "write_mib_s": 8.576691520061596,
+          "io_time_fraction": 0.04810879182572934
+        },
+        "nvme1n1": {
+          "read_mib_s": 5.496357974816327,
+          "write_mib_s": 96.25701970311701,
+          "io_time_fraction": 0.2241620632445633
+        }
+      }
+    },
+    {
+      "id": "38-r4-u2-rtt600-ack16",
+      "covered_intervals": 25,
+      "full_trial_bracketed": true,
+      "covered_seconds": 125.27636957168579,
+      "mean_host_busy_fraction": 0.23437752578761578,
+      "maximum_sample_host_busy_fraction": 0.2931461601981833,
+      "maximum_sample_any_logical_core_busy_fraction": 0.9478957915831663,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0539132171960385,
+          "write_mib_s": 16.54216346940445,
+          "io_time_fraction": 0.05876617595609582
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.5666071210521052,
+          "write_mib_s": 52.75712244820052,
+          "io_time_fraction": 0.23038657451300026
+        }
+      }
+    },
+    {
+      "id": "39-r4-u2-rtt600-ordinary",
+      "covered_intervals": 32,
+      "full_trial_bracketed": true,
+      "covered_seconds": 160.36214113235474,
+      "mean_host_busy_fraction": 0.09969423469177834,
+      "maximum_sample_host_busy_fraction": 0.1864951768488746,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8172690763052208,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.09315947333734574,
+          "write_mib_s": 12.886897518504975,
+          "io_time_fraction": 0.03159685362071676
+        },
+        "nvme1n1": {
+          "read_mib_s": 23.59485691733687,
+          "write_mib_s": 14.53056207338221,
+          "io_time_fraction": 0.11225789157796962
+        }
+      }
+    },
+    {
+      "id": "40-r4-u4-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25947451591492,
+      "mean_host_busy_fraction": 0.1443240877980932,
+      "maximum_sample_host_busy_fraction": 0.182949279502317,
+      "maximum_sample_any_logical_core_busy_fraction": 0.9759519038076152,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0023061226316024343,
+          "write_mib_s": 17.138115619515155,
+          "io_time_fraction": 0.06448771715897281
+        },
+        "nvme1n1": {
+          "read_mib_s": 111.41926977421267,
+          "write_mib_s": 98.44769164131648,
+          "io_time_fraction": 0.34744513235580954
+        }
+      }
+    },
+    {
+      "id": "41-r4-u10-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.27085185050964,
+      "mean_host_busy_fraction": 0.2800998958924904,
+      "maximum_sample_host_busy_fraction": 0.41077247460226185,
+      "maximum_sample_any_logical_core_busy_fraction": 0.9158316633266533,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0038315708970549423,
+          "write_mib_s": 8.6138692855539,
+          "io_time_fraction": 0.3293338876559011
+        },
+        "nvme1n1": {
+          "read_mib_s": 66.32784323099526,
+          "write_mib_s": 82.47978670402718,
+          "io_time_fraction": 0.3161390247456084
+        }
+      }
+    },
+    {
+      "id": "42-r4-u100-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.2686619758606,
+      "mean_host_busy_fraction": 0.25743124998537287,
+      "maximum_sample_host_busy_fraction": 0.31221374045801525,
+      "maximum_sample_any_logical_core_busy_fraction": 0.9658634538152611,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 8.54827626974749,
+          "io_time_fraction": 0.02593078688786436
+        },
+        "nvme1n1": {
+          "read_mib_s": 63.645339512136104,
+          "write_mib_s": 73.8575871751045,
+          "io_time_fraction": 0.19469076963873022
+        }
+      }
+    },
+    {
+      "id": "43-r4-u2-rtt40-ack16",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.23960828781128,
+      "mean_host_busy_fraction": 0.22197086805369554,
+      "maximum_sample_host_busy_fraction": 0.26943333967891364,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8634538152610441,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.712226488307169e-05,
+          "write_mib_s": 9.79709729485105,
+          "io_time_fraction": 0.00637604536744712
+        },
+        "nvme1n1": {
+          "read_mib_s": 16.636324812678108,
+          "write_mib_s": 13.195310463612085,
+          "io_time_fraction": 0.09314973137967936
+        }
+      }
+    },
+    {
+      "id": "44-r4-u2-rtt40-ordinary",
+      "covered_intervals": 22,
+      "full_trial_bracketed": true,
+      "covered_seconds": 110.25173139572144,
+      "mean_host_busy_fraction": 0.13889119890041757,
+      "maximum_sample_host_busy_fraction": 0.17684582833322807,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8383233532934131,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.5425790457285375e-05,
+          "write_mib_s": 9.321760669198031,
+          "io_time_fraction": 0.005523755612781859
+        },
+        "nvme1n1": {
+          "read_mib_s": 22.24673574775881,
+          "write_mib_s": 20.534476265842137,
+          "io_time_fraction": 0.10792712860302034
+        }
+      }
+    },
+    {
+      "id": "45-r4-u4-rtt40-ordinary",
+      "covered_intervals": 22,
+      "full_trial_bracketed": true,
+      "covered_seconds": 110.24235606193542,
+      "mean_host_busy_fraction": 0.14407472676776792,
+      "maximum_sample_host_busy_fraction": 0.18756319514661274,
+      "maximum_sample_any_logical_core_busy_fraction": 0.929718875502008,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.006838413535455354,
+          "write_mib_s": 18.718022869056956,
+          "io_time_fraction": 0.007692091818437728
+        },
+        "nvme1n1": {
+          "read_mib_s": 18.739241410479064,
+          "write_mib_s": 37.07640981849462,
+          "io_time_fraction": 0.09991124188198497
+        }
+      }
+    },
+    {
+      "id": "46-r4-u10-rtt40-ordinary",
+      "covered_intervals": 20,
+      "full_trial_bracketed": true,
+      "covered_seconds": 100.21708059310913,
+      "mean_host_busy_fraction": 0.14014287230910807,
+      "maximum_sample_host_busy_fraction": 0.17475973697521496,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8877755511022044,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.897424046283809e-05,
+          "write_mib_s": 9.942391147240055,
+          "io_time_fraction": 0.005857278337501216
+        },
+        "nvme1n1": {
+          "read_mib_s": 1.2583077991315168,
+          "write_mib_s": 6.791747918856633,
+          "io_time_fraction": 0.03231995349460915
+        }
+      }
+    },
+    {
+      "id": "47-r4-u100-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.22908401489258,
+      "mean_host_busy_fraction": 0.07873578316497527,
+      "maximum_sample_host_busy_fraction": 0.17789859653559237,
+      "maximum_sample_any_logical_core_busy_fraction": 0.8423153692614771,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.06240757843740499,
+          "write_mib_s": 9.867819229685908,
+          "io_time_fraction": 0.007193864339172626
+        },
+        "nvme1n1": {
+          "read_mib_s": 1.9177673179325618,
+          "write_mib_s": 3.4343891333056864,
+          "io_time_fraction": 0.01697148130477418
+        }
+      }
+    },
+    {
+      "id": "48-r5-u100-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.23261404037476,
+      "mean_host_busy_fraction": 0.04625184417651729,
+      "maximum_sample_host_busy_fraction": 0.05517198091890535,
+      "maximum_sample_any_logical_core_busy_fraction": 0.42828282828282827,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.712198822344389e-05,
+          "write_mib_s": 9.84086631943812,
+          "io_time_fraction": 0.005834735221301374
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0015961636637536762,
+          "io_time_fraction": 0.003886609802237564
+        }
+      }
+    },
+    {
+      "id": "49-r5-u10-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.23381161689758,
+      "mean_host_busy_fraction": 0.0491851536597891,
+      "maximum_sample_host_busy_fraction": 0.07301467820850584,
+      "maximum_sample_any_logical_core_busy_fraction": 0.4024144869215292,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.7112334204797225e-05,
+          "write_mib_s": 19.52022443991293,
+          "io_time_fraction": 0.0077356727072707765
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0015589718102872337,
+          "io_time_fraction": 0.0042191826281500035
+        }
+      }
+    },
+    {
+      "id": "50-r5-u4-rtt40-ordinary",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.2347960472107,
+      "mean_host_busy_fraction": 0.06308642064838738,
+      "maximum_sample_host_busy_fraction": 0.12289731358272658,
+      "maximum_sample_any_logical_core_busy_fraction": 0.5050709939148073,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.10004769379520172,
+          "write_mib_s": 9.672444384124292,
+          "io_time_fraction": 0.00736468088957025
+        },
+        "nvme1n1": {
+          "read_mib_s": 2.953990961498389,
+          "write_mib_s": 0.9265830449050427,
+          "io_time_fraction": 0.010453205123466373
+        }
+      }
+    },
+    {
+      "id": "51-r5-u2-rtt40-ordinary",
+      "covered_intervals": 22,
+      "full_trial_bracketed": true,
+      "covered_seconds": 110.23668694496155,
+      "mean_host_busy_fraction": 0.01064262952203376,
+      "maximum_sample_host_busy_fraction": 0.013200075429002452,
+      "maximum_sample_any_logical_core_busy_fraction": 0.07272727272727272,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 9.500814159646518,
+          "io_time_fraction": 0.005578934258334303
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.21427461757244004,
+          "io_time_fraction": 0.0011340451135646976
+        }
+      }
+    },
+    {
+      "id": "52-r5-u2-rtt40-ack16",
+      "covered_intervals": 21,
+      "full_trial_bracketed": true,
+      "covered_seconds": 105.22110438346863,
+      "mean_host_busy_fraction": 0.01236096539632898,
+      "maximum_sample_host_busy_fraction": 0.016270337922403004,
+      "maximum_sample_any_logical_core_busy_fraction": 0.15492957746478872,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.7129399849589396e-05,
+          "write_mib_s": 19.602148397298542,
+          "io_time_fraction": 0.007546282544052902
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "53-r5-u100-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25906944274902,
+      "mean_host_busy_fraction": 0.012435367917273572,
+      "maximum_sample_host_busy_fraction": 0.015486864380211926,
+      "maximum_sample_any_logical_core_busy_fraction": 0.21052631578947367,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 3.2483524036284866e-05,
+          "write_mib_s": 17.135545517746333,
+          "io_time_fraction": 0.006735485451664504
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "54-r5-u10-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.26094150543213,
+      "mean_host_busy_fraction": 0.012334550304796806,
+      "maximum_sample_host_busy_fraction": 0.015350739226171752,
+      "maximum_sample_any_logical_core_busy_fraction": 0.13552361396303902,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 8.627310239098144,
+          "io_time_fraction": 0.005371659420389682
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "55-r5-u4-rtt600-ordinary",
+      "covered_intervals": 24,
+      "full_trial_bracketed": true,
+      "covered_seconds": 120.25926613807678,
+      "mean_host_busy_fraction": 0.012382895161775964,
+      "maximum_sample_host_busy_fraction": 0.016028663020931547,
+      "maximum_sample_any_logical_core_busy_fraction": 0.0835030549898167,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 8.573118069549098,
+          "io_time_fraction": 0.005421650527951767
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "56-r5-u2-rtt600-ordinary",
+      "covered_intervals": 32,
+      "full_trial_bracketed": true,
+      "covered_seconds": 160.33864164352417,
+      "mean_host_busy_fraction": 0.007790470225027166,
+      "maximum_sample_host_busy_fraction": 0.011290929619872036,
+      "maximum_sample_any_logical_core_busy_fraction": 0.192,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.03164710934459916,
+          "write_mib_s": 6.1488815197885565,
+          "io_time_fraction": 0.004453093549559769
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    },
+    {
+      "id": "57-r5-u2-rtt600-ack16",
+      "covered_intervals": 25,
+      "full_trial_bracketed": true,
+      "covered_seconds": 125.27430129051208,
+      "mean_host_busy_fraction": 0.01112142686929729,
+      "maximum_sample_host_busy_fraction": 0.015452952952952953,
+      "maximum_sample_any_logical_core_busy_fraction": 0.2404040404040404,
+      "disk_summary": {
+        "nvme0n1": {
+          "read_mib_s": 0.0002182433512597143,
+          "write_mib_s": 16.48734753162478,
+          "io_time_fraction": 0.007111995033804904
+        },
+        "nvme1n1": {
+          "read_mib_s": 0.0,
+          "write_mib_s": 0.0,
+          "io_time_fraction": 0.0
+        }
+      }
+    }
+  ],
+  "limitations": [
+    "Whole-host counters include this campaign and unrelated background activity. AMD host has homogeneous cores; logical-core residency does not distinguish independent physical capacity.",
+    "Collector began after the earliest corrected trials; uncovered intervals remain unavailable.",
+    "Block-device counters include background work and may reflect cache writeback; they are not application storage-stage timings."
+  ]
+}

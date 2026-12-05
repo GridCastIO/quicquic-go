@@ -1,0 +1,8 @@
+Go 1.27.4, Darwin arm64, Apple M4 Max; process-local recorder callback benchmark only.
+Command: GOTOOLCHAIN=local go test ./internal/nativequic -run '^(TestACK619AttributionAndProducerJoin|TestNativeAckThresholdReno|TestNativeAckThresholdRefusesOtherSender|TestNativeAckThresholdCapabilityAbsent)$' -bench '^BenchmarkACK619Recorder$' -benchtime=1s -count=1
+PASS
+BenchmarkACK619Recorder-16: 46664766 iterations, 26.28 ns/op, 0 B/op, 0 allocs/op
+This excludes QUIC event construction and does not establish whole-transfer overhead.
+
+Linux amd64, linux-host, Go 1.27.4, AMD Ryzen AI Max+ 395:
+Same four pure attribution/configuration checks passed. BenchmarkACK619Recorder-32: 34096482 iterations, 34.92 ns/op, 0 B/op, 0 allocs/op.

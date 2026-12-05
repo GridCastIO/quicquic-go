@@ -1,0 +1,361 @@
+{
+  "issue": 619,
+  "attempts": [
+    {
+      "id": "B-01-r1-reno-ack16",
+      "venue": "B",
+      "repeat": 1,
+      "controller": "reno",
+      "ack": "default",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-01-r1-reno-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-01-r1-reno-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-01-r1-reno-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-02-r1-reno-ordinary",
+      "venue": "B",
+      "repeat": 1,
+      "controller": "reno",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-02-r1-reno-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-02-r1-reno-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-02-r1-reno-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-03-r1-bbrv3-ordinary",
+      "venue": "B",
+      "repeat": 1,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-03-r1-bbrv3-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-03-r1-bbrv3-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-03-r1-bbrv3-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-04-r1-bbrv3-ack16",
+      "venue": "B",
+      "repeat": 1,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": true,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-04-r1-bbrv3-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-04-r1-bbrv3-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-04-r1-bbrv3-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-05-r2-reno-ordinary",
+      "venue": "B",
+      "repeat": 2,
+      "controller": "reno",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-05-r2-reno-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-05-r2-reno-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-05-r2-reno-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-06-r2-bbrv3-ordinary",
+      "venue": "B",
+      "repeat": 2,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-06-r2-bbrv3-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-06-r2-bbrv3-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-06-r2-bbrv3-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-07-r2-bbrv3-ack16",
+      "venue": "B",
+      "repeat": 2,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": true,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-07-r2-bbrv3-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-07-r2-bbrv3-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-07-r2-bbrv3-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-08-r2-reno-ack16",
+      "venue": "B",
+      "repeat": 2,
+      "controller": "reno",
+      "ack": "default",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-08-r2-reno-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-08-r2-reno-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-08-r2-reno-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-09-r3-bbrv3-ordinary",
+      "venue": "B",
+      "repeat": 3,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-09-r3-bbrv3-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-09-r3-bbrv3-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-09-r3-bbrv3-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-10-r3-bbrv3-ack16",
+      "venue": "B",
+      "repeat": 3,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": true,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-10-r3-bbrv3-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-10-r3-bbrv3-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-10-r3-bbrv3-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-11-r3-reno-ack16",
+      "venue": "B",
+      "repeat": 3,
+      "controller": "reno",
+      "ack": "default",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-11-r3-reno-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-11-r3-reno-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-11-r3-reno-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-12-r3-reno-ordinary",
+      "venue": "B",
+      "repeat": 3,
+      "controller": "reno",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-12-r3-reno-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-12-r3-reno-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-12-r3-reno-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-13-r4-bbrv3-ack16",
+      "venue": "B",
+      "repeat": 4,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": true,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-13-r4-bbrv3-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-13-r4-bbrv3-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-13-r4-bbrv3-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-14-r4-reno-ack16",
+      "venue": "B",
+      "repeat": 4,
+      "controller": "reno",
+      "ack": "default",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-14-r4-reno-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-14-r4-reno-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-14-r4-reno-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-15-r4-reno-ordinary",
+      "venue": "B",
+      "repeat": 4,
+      "controller": "reno",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-15-r4-reno-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-15-r4-reno-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-15-r4-reno-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-16-r4-bbrv3-ordinary",
+      "venue": "B",
+      "repeat": 4,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-16-r4-bbrv3-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-16-r4-bbrv3-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-16-r4-bbrv3-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-17-r5-reno-ack16",
+      "venue": "B",
+      "repeat": 5,
+      "controller": "reno",
+      "ack": "default",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-17-r5-reno-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-17-r5-reno-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-17-r5-reno-ack16/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-18-r5-reno-ordinary",
+      "venue": "B",
+      "repeat": 5,
+      "controller": "reno",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-18-r5-reno-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-18-r5-reno-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-18-r5-reno-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-19-r5-bbrv3-ordinary",
+      "venue": "B",
+      "repeat": 5,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": false,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-19-r5-bbrv3-ordinary.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-19-r5-bbrv3-ordinary/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-19-r5-bbrv3-ordinary/fixture-stop"
+      ]
+    },
+    {
+      "id": "B-20-r5-bbrv3-ack16",
+      "venue": "B",
+      "repeat": 5,
+      "controller": "bbrv3",
+      "ack": "conservative",
+      "probe": true,
+      "file_bytes": 2147483648,
+      "fixture_command": [
+        "task",
+        "wiremux-impairment:physical-session",
+        "MANIFEST=/Users/OPERATOR/ack619-ab-20261205/registration/B-20-r5-bbrv3-ack16.json",
+        "READY=/Users/OPERATOR/ack619-ab-20261205/attempts/B-20-r5-bbrv3-ack16/fixture-ready.json",
+        "STOP=/Users/OPERATOR/ack619-ab-20261205/attempts/B-20-r5-bbrv3-ack16/fixture-stop"
+      ]
+    }
+  ],
+  "pending_attempt_ids": [
+    "B-01-r1-reno-ack16",
+    "B-02-r1-reno-ordinary",
+    "B-03-r1-bbrv3-ordinary",
+    "B-04-r1-bbrv3-ack16",
+    "B-05-r2-reno-ordinary",
+    "B-06-r2-bbrv3-ordinary",
+    "B-07-r2-bbrv3-ack16",
+    "B-08-r2-reno-ack16",
+    "B-09-r3-bbrv3-ordinary",
+    "B-10-r3-bbrv3-ack16",
+    "B-11-r3-reno-ack16",
+    "B-12-r3-reno-ordinary",
+    "B-13-r4-bbrv3-ack16",
+    "B-14-r4-reno-ack16",
+    "B-15-r4-reno-ordinary",
+    "B-16-r4-bbrv3-ordinary",
+    "B-17-r5-reno-ack16",
+    "B-18-r5-reno-ordinary",
+    "B-19-r5-bbrv3-ordinary",
+    "B-20-r5-bbrv3-ack16"
+  ],
+  "payloads": {
+    "2147483648": "f7e1e6df828ac172ecdfa61bb80c36ebcfd729ba9022bb6a194b37421e09b0b8"
+  },
+  "allocation": {
+    "router_ip": "192.0.2.103",
+    "run_id": "run-20261205T072532.538803000Z"
+  },
+  "credentials": {
+    "cert_sha256": "5d2f0c3d65609be171bc0b761ae06db13132e0848df5538169e3d3ceca1676ec",
+    "key_sha256": "464a042c179c0aa97d0073d800a9408e7cf6d4f1bfb8fa7db20e129ef4493900"
+  },
+  "budget_start_epoch": 1796452320.0,
+  "budget_max_seconds": 21600,
+  "budget_max_attempts": 48
+}

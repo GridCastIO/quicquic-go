@@ -1,0 +1,158 @@
+package nativequic
+
+// Frozen measurement-only diagnostics for quicquic-go issue #619. This file
+// and the tracer hook are never intended for a released wiremux build.
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	quicgo "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/qlogwriter"
+)
+
+type ack619Bin struct {
+	SentPackets, SentQUICBytes, ReceivedPackets, ReceivedQUICBytes                           uint64
+	ACKOnlyPackets, ACKOnlyQUICBytes, PiggybackACKPackets, ACKFrames                         uint64
+	SentDatagramFrames, SentDatagramBytes, SentStreamFrames, SentStreamBytes                 uint64
+	ReceivedDatagramFrames, ReceivedDatagramBytes, ReceivedStreamFrames, ReceivedStreamBytes uint64
+	LossDeclarations, PTOExpiries                                                            uint64
+	RTTSamples, RTTSumNS, RTTMaxNS, CWNDMax                                                  uint64
+	ACKPacketNumberAdvance                                                                   map[uint64]uint64
+}
+
+type ack619Trace struct {
+	sync.Mutex
+	Path         string
+	Start        time.Time
+	Bins         map[int64]*ack619Bin
+	Client       bool
+	Controller   string
+	ACKThreshold int
+	producers    int
+	lastACK      uint64
+	haveACK      bool
+	lastPTO      uint32
+}
+
+func ack619Factory(controller string, threshold int) func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace {
+	dir := os.Getenv("ACK619_TRACE_DIR")
+	if dir == "" {
+		return nil
+	}
+	return func(_ context.Context, client bool, cid quicgo.ConnectionID) qlogwriter.Trace {
+		return &ack619Trace{Path: filepath.Join(dir, fmt.Sprintf("%d-%s.json", os.Getpid(), cid)), Start: time.Now(), Client: client, Controller: controller, ACKThreshold: threshold, Bins: make(map[int64]*ack619Bin)}
+	}
+}
+
+func (t *ack619Trace) AddProducer() qlogwriter.Recorder {
+	t.Lock()
+	defer t.Unlock()
+	t.producers++
+	return t
+}
+func (*ack619Trace) SupportsSchemas(s string) bool { return s == qlog.EventSchema }
+func (t *ack619Trace) Close() error {
+	t.Lock()
+	defer t.Unlock()
+	t.producers--
+	if t.producers != 0 {
+		return nil
+	}
+	f, err := os.OpenFile(t.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ACK619 trace:", err)
+		return err
+	}
+	err = json.NewEncoder(f).Encode(t)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+func (t *ack619Trace) RecordEvent(event qlogwriter.Event) {
+	t.Lock()
+	defer t.Unlock()
+	sec := int64(time.Since(t.Start) / time.Second)
+	b := t.Bins[sec]
+	if b == nil {
+		b = &ack619Bin{ACKPacketNumberAdvance: make(map[uint64]uint64)}
+		t.Bins[sec] = b
+	}
+	switch e := event.(type) {
+	case qlog.PacketSent:
+		b.SentPackets++
+		b.SentQUICBytes += uint64(e.Raw.Length)
+		ack, other := false, false
+		for _, f := range e.Frames {
+			switch frame := f.Frame.(type) {
+			case *qlog.AckFrame:
+				ack = true
+				b.ACKFrames++
+				if len(frame.AckRanges) > 0 {
+					pn := uint64(frame.AckRanges[0].Largest)
+					if t.haveACK && pn >= t.lastACK {
+						delta := pn - t.lastACK
+						if delta > 1024 {
+							delta = 1025
+						}
+						b.ACKPacketNumberAdvance[delta]++
+					}
+					t.lastACK = pn
+					t.haveACK = true
+				}
+			case *qlog.DatagramFrame:
+				other = true
+				b.SentDatagramFrames++
+				b.SentDatagramBytes += uint64(frame.Length)
+			case *qlog.StreamFrame:
+				other = true
+				b.SentStreamFrames++
+				b.SentStreamBytes += uint64(frame.Length)
+			default:
+				other = true
+			}
+		}
+		if ack && !other {
+			b.ACKOnlyPackets++
+			b.ACKOnlyQUICBytes += uint64(e.Raw.Length)
+		} else if ack {
+			b.PiggybackACKPackets++
+		}
+	case qlog.PacketReceived:
+		b.ReceivedPackets++
+		b.ReceivedQUICBytes += uint64(e.Raw.Length)
+		for _, f := range e.Frames {
+			switch frame := f.Frame.(type) {
+			case *qlog.DatagramFrame:
+				b.ReceivedDatagramFrames++
+				b.ReceivedDatagramBytes += uint64(frame.Length)
+			case *qlog.StreamFrame:
+				b.ReceivedStreamFrames++
+				b.ReceivedStreamBytes += uint64(frame.Length)
+			}
+		}
+	case qlog.PacketLost:
+		b.LossDeclarations++
+	case qlog.PTOCountUpdated:
+		if e.PTOCount > t.lastPTO {
+			b.PTOExpiries += uint64(e.PTOCount - t.lastPTO)
+		}
+		t.lastPTO = e.PTOCount
+	case qlog.MetricsUpdated:
+		if e.LatestRTT > 0 {
+			b.RTTSamples++
+			b.RTTSumNS += uint64(e.LatestRTT)
+			b.RTTMaxNS = max(b.RTTMaxNS, uint64(e.LatestRTT))
+		}
+		if e.CongestionWindow > 0 {
+			b.CWNDMax = max(b.CWNDMax, uint64(e.CongestionWindow))
+		}
+	}
+}

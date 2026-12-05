@@ -1,0 +1,245 @@
+{
+  "rows": [
+    {
+      "id": "A-01-r1-reno-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 46,
+        "seconds": 30,
+        "mean_mbit_s": 1333.6825333333334,
+        "min_mbit_s": 302.3592,
+        "max_mbit_s": 1710.5088,
+        "coefficient_of_variation": 0.3040394298398286
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-02-r1-reno-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 68,
+        "seconds": 30,
+        "mean_mbit_s": 1537.9871466666666,
+        "min_mbit_s": 1410.5168,
+        "max_mbit_s": 1658.6856,
+        "coefficient_of_variation": 0.03777620524564856
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-03-r1-bbrv3-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 54,
+        "seconds": 30,
+        "mean_mbit_s": 1542.8019199999999,
+        "min_mbit_s": 1468.4296,
+        "max_mbit_s": 1620.4672,
+        "coefficient_of_variation": 0.024537188624929648
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-05-r1-bbrv3-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 22,
+        "seconds": 30,
+        "mean_mbit_s": 1584.6594133333333,
+        "min_mbit_s": 1489.0656,
+        "max_mbit_s": 1683.5544,
+        "coefficient_of_variation": 0.02717807993919602
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-06-r2-reno-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 43,
+        "seconds": 30,
+        "mean_mbit_s": 1540.4493866666667,
+        "min_mbit_s": 1378.916,
+        "max_mbit_s": 1680.7384,
+        "coefficient_of_variation": 0.04147701102015924
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-07-r2-bbrv3-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 62,
+        "seconds": 30,
+        "mean_mbit_s": 1530.4701866666667,
+        "min_mbit_s": 1448.524,
+        "max_mbit_s": 1609.4144,
+        "coefficient_of_variation": 0.023860674996055934
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-08-r2-bbrv3-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 13,
+        "seconds": 30,
+        "mean_mbit_s": 1550.9923733333333,
+        "min_mbit_s": 1337.1776,
+        "max_mbit_s": 1639.6424,
+        "coefficient_of_variation": 0.04302105918045532
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-09-r2-reno-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 43,
+        "seconds": 30,
+        "mean_mbit_s": 1622.4081866666666,
+        "min_mbit_s": 1275.7096,
+        "max_mbit_s": 1715.5424,
+        "coefficient_of_variation": 0.05451538384088834
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-10-r3-bbrv3-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 40,
+        "seconds": 30,
+        "mean_mbit_s": 1569.9584266666666,
+        "min_mbit_s": 1494.196,
+        "max_mbit_s": 1610.4616,
+        "coefficient_of_variation": 0.015027836402798398
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-11-r3-bbrv3-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 18,
+        "seconds": 30,
+        "mean_mbit_s": 1601.98016,
+        "min_mbit_s": 1289.024,
+        "max_mbit_s": 1652.9304,
+        "coefficient_of_variation": 0.03860699409275102
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-12-r3-reno-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 59,
+        "seconds": 30,
+        "mean_mbit_s": 1581.34152,
+        "min_mbit_s": 1500.576,
+        "max_mbit_s": 1688.7464,
+        "coefficient_of_variation": 0.031143080410783845
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-13-r3-reno-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 21,
+        "seconds": 30,
+        "mean_mbit_s": 1600.3586133333333,
+        "min_mbit_s": 1525.8408,
+        "max_mbit_s": 1661.572,
+        "coefficient_of_variation": 0.021992749657884808
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-14-r4-bbrv3-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 7,
+        "seconds": 30,
+        "mean_mbit_s": 1552.5394133333334,
+        "min_mbit_s": 1461.9,
+        "max_mbit_s": 1646.5592,
+        "coefficient_of_variation": 0.03348197303649924
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-15-r4-reno-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 17,
+        "seconds": 30,
+        "mean_mbit_s": 1574.3651733333334,
+        "min_mbit_s": 1369.104,
+        "max_mbit_s": 1667.5208,
+        "coefficient_of_variation": 0.046994109443787846
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-16-r4-reno-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 33,
+        "seconds": 30,
+        "mean_mbit_s": 1591.63488,
+        "min_mbit_s": 1509.6664,
+        "max_mbit_s": 1664.5552,
+        "coefficient_of_variation": 0.0240390358640393
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-17-r4-bbrv3-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 42,
+        "seconds": 30,
+        "mean_mbit_s": 1536.23624,
+        "min_mbit_s": 1465.7984,
+        "max_mbit_s": 1594.516,
+        "coefficient_of_variation": 0.017298149298063847
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-18-r5-reno-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 26,
+        "seconds": 30,
+        "mean_mbit_s": 1680.844,
+        "min_mbit_s": 1575.7632,
+        "max_mbit_s": 1753.268,
+        "coefficient_of_variation": 0.02072998056821153
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-19-r5-reno-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 20,
+        "seconds": 30,
+        "mean_mbit_s": 1590.69416,
+        "min_mbit_s": 1541.496,
+        "max_mbit_s": 1655.2272,
+        "coefficient_of_variation": 0.01661744086067229
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-20-r5-bbrv3-ordinary",
+      "least_variable_30_second_window": {
+        "start_second": 45,
+        "seconds": 30,
+        "mean_mbit_s": 1530.51008,
+        "min_mbit_s": 1361.448,
+        "max_mbit_s": 1617.4664,
+        "coefficient_of_variation": 0.03417833984947071
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    },
+    {
+      "id": "A-21-r5-bbrv3-ack16",
+      "least_variable_30_second_window": {
+        "start_second": 64,
+        "seconds": 30,
+        "mean_mbit_s": 1578.0972533333334,
+        "min_mbit_s": 1388.6576,
+        "max_mbit_s": 1651.2144,
+        "coefficient_of_variation": 0.04228740705692078
+      },
+      "steady_useful_delivery": "unverified: activity and DATAGRAM frame bytes do not certify a steady unique useful-delivery rate"
+    }
+  ],
+  "method": "Contiguous 30-second windows of received DATAGRAM frame payload bins, excluding the first/last active bin; report minimum population CV. No acceptance cutoff is introduced. Encoded/frame payload is not verified unique useful bytes."
+}

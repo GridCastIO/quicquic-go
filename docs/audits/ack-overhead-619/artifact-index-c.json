@@ -1,0 +1,41 @@
+{
+  "issue": 619,
+  "artifacts": [
+    {
+      "class": "private raw metadata",
+      "path": "/Volumes/data/experiments/ack-overhead-619/snapshots/20261205T083234Z.tar.gz",
+      "bytes": 3611205,
+      "sha256": "c4d5367f0dd165fa223dfc2013824d30fd9926d44996416a94b72ebca105f76f",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    },
+    {
+      "class": "private raw metadata",
+      "path": "/Volumes/data/experiments/ack-overhead-619/host-context-c.jsonl",
+      "bytes": 9784897,
+      "sha256": "bd4c12df0d75554bf2d83cfba1882913a2da5be1a2578328912f28ea63ee2732",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    },
+    {
+      "class": "private cleanup receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/cleanup-c.json",
+      "bytes": 8019,
+      "sha256": "328d92a09e55d3a0fa829461b90329cd2057a40424129c1e07ac499e8aa3f635",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    }
+  ],
+  "payload": {
+    "bytes": 1073741824,
+    "sha256": "497254f622c0c942c864d9cfa2a3c6c635a639b69bd150cbd4d6fac338d2a987",
+    "recipe": "random.Random(619).randbytes(1024*1024), repeated 1024 times; no compression"
+  },
+  "summary": "results-c.json",
+  "sources": [
+    "run-c.py",
+    "collect-c.py",
+    "summarize-c.py",
+    "summarize-linux-host.py",
+    "wiremux-measurement-v2.patch"
+  ],
+  "exclusions": "packet-limit-attempts.json and queue-correction.md",
+  "privacy": "Generated payloads and working states are excluded. Public-safe summaries preserve metrics; the private metadata archive preserves original process/trace/queue observations."
+}

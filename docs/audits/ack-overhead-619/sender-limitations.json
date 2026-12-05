@@ -1,0 +1,276 @@
+{
+  "arms": {
+    "C-rtt40-u100-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 530,
+      "stop": {
+        "none": 0,
+        "unknown": 478,
+        "missing": 0,
+        "pacing": 28,
+        "application": 21,
+        "congestion": 3
+      },
+      "limitation": {
+        "none": 468,
+        "unknown": 0,
+        "missing": 0,
+        "application": 53,
+        "ProbeRTT": 9
+      }
+    },
+    "C-rtt40-u10-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 530,
+      "stop": {
+        "none": 0,
+        "unknown": 472,
+        "missing": 0,
+        "pacing": 31,
+        "application": 26,
+        "congestion": 1
+      },
+      "limitation": {
+        "none": 466,
+        "unknown": 0,
+        "missing": 0,
+        "application": 49,
+        "ProbeRTT": 15
+      }
+    },
+    "C-rtt40-u4-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 547,
+      "stop": {
+        "none": 0,
+        "unknown": 495,
+        "missing": 0,
+        "pacing": 26,
+        "application": 19,
+        "congestion": 7
+      },
+      "limitation": {
+        "none": 475,
+        "unknown": 0,
+        "missing": 0,
+        "application": 63,
+        "ProbeRTT": 9
+      }
+    },
+    "C-rtt40-u2-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 566,
+      "stop": {
+        "none": 0,
+        "unknown": 502,
+        "missing": 0,
+        "application": 31,
+        "congestion": 20,
+        "pacing": 13
+      },
+      "limitation": {
+        "none": 455,
+        "unknown": 0,
+        "missing": 0,
+        "application": 80,
+        "ProbeRTT": 31
+      }
+    },
+    "C-rtt40-u2-ack16": {
+      "eligible_runs": 5,
+      "snapshots": 530,
+      "stop": {
+        "none": 0,
+        "unknown": 482,
+        "missing": 0,
+        "application": 24,
+        "pacing": 20,
+        "congestion": 4
+      },
+      "limitation": {
+        "none": 461,
+        "unknown": 0,
+        "missing": 0,
+        "application": 61,
+        "ProbeRTT": 8
+      }
+    },
+    "C-rtt600-u100-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 582,
+      "stop": {
+        "none": 0,
+        "unknown": 435,
+        "missing": 0,
+        "application": 35,
+        "pacing": 8,
+        "congestion": 92,
+        "local": 12
+      },
+      "limitation": {
+        "none": 42,
+        "unknown": 0,
+        "missing": 0,
+        "application": 412,
+        "ProbeRTT": 128
+      }
+    },
+    "C-rtt600-u10-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 581,
+      "stop": {
+        "none": 0,
+        "unknown": 417,
+        "missing": 0,
+        "application": 44,
+        "pacing": 10,
+        "local": 21,
+        "congestion": 89
+      },
+      "limitation": {
+        "none": 34,
+        "unknown": 0,
+        "missing": 0,
+        "application": 421,
+        "ProbeRTT": 126
+      }
+    },
+    "C-rtt600-u4-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 585,
+      "stop": {
+        "none": 0,
+        "unknown": 433,
+        "missing": 0,
+        "application": 33,
+        "pacing": 15,
+        "local": 17,
+        "congestion": 87
+      },
+      "limitation": {
+        "none": 47,
+        "unknown": 0,
+        "missing": 0,
+        "application": 411,
+        "ProbeRTT": 127
+      }
+    },
+    "C-rtt600-u2-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 793,
+      "stop": {
+        "none": 0,
+        "unknown": 443,
+        "missing": 0,
+        "application": 179,
+        "congestion": 123,
+        "pacing": 13,
+        "local": 35
+      },
+      "limitation": {
+        "none": 27,
+        "unknown": 0,
+        "missing": 0,
+        "application": 603,
+        "ProbeRTT": 163
+      }
+    },
+    "C-rtt600-u2-ack16": {
+      "eligible_runs": 5,
+      "snapshots": 597,
+      "stop": {
+        "none": 0,
+        "unknown": 356,
+        "missing": 0,
+        "application": 50,
+        "local": 127,
+        "congestion": 53,
+        "pacing": 11
+      },
+      "limitation": {
+        "none": 43,
+        "unknown": 0,
+        "missing": 0,
+        "application": 438,
+        "ProbeRTT": 116
+      }
+    },
+    "A-bbrv3-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 504,
+      "stop": {
+        "none": 0,
+        "unknown": 469,
+        "missing": 0,
+        "application": 22,
+        "congestion": 12,
+        "local": 1
+      },
+      "limitation": {
+        "none": 186,
+        "unknown": 0,
+        "missing": 0,
+        "application": 313,
+        "ProbeRTT": 5
+      }
+    },
+    "A-bbrv3-ack16": {
+      "eligible_runs": 5,
+      "snapshots": 495,
+      "stop": {
+        "none": 0,
+        "unknown": 421,
+        "missing": 0,
+        "application": 58,
+        "congestion": 16
+      },
+      "limitation": {
+        "none": 182,
+        "unknown": 0,
+        "missing": 0,
+        "application": 310,
+        "ProbeRTT": 3
+      }
+    },
+    "B-bbrv3-ordinary": {
+      "eligible_runs": 5,
+      "snapshots": 1088,
+      "stop": {
+        "none": 0,
+        "unknown": 868,
+        "missing": 0,
+        "pacing": 160,
+        "congestion": 22,
+        "application": 38
+      },
+      "limitation": {
+        "none": 811,
+        "unknown": 0,
+        "missing": 0,
+        "application": 227,
+        "ProbeRTT": 50
+      }
+    },
+    "B-bbrv3-ack16": {
+      "eligible_runs": 5,
+      "snapshots": 1094,
+      "stop": {
+        "none": 0,
+        "unknown": 927,
+        "missing": 0,
+        "pacing": 109,
+        "congestion": 19,
+        "application": 39
+      },
+      "limitation": {
+        "none": 816,
+        "unknown": 0,
+        "missing": 0,
+        "application": 219,
+        "ProbeRTT": 59
+      }
+    }
+  },
+  "semantics": "Last recorded BBR diagnostic message per populated one-second bin. stop is the latest send opportunity stop reason; limitation is the marker a newly registered packet would carry. Counts are biased snapshots, not all send opportunities, elapsed-time fractions or causal limitation attribution. Explicit none/unknown/missing values are retained.",
+  "elapsed_time_attribution": "unavailable"
+}

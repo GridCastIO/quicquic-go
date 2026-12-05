@@ -1,0 +1,26 @@
+import copy,unittest
+import physical,physical_test
+
+class ACK619FixtureTests(unittest.TestCase):
+ def marked(self,cc,ack,probe):
+  m=physical_test.manifest()
+  for group,index,prefix in [('commands',7,'/home/OPERATOR'),('mac_commands',8,'/Users/OPERATOR')]:
+   e=m[group]['gridcast'];e['argv'][index]='--quic-controller='+cc;e['argv'][index+1]='--quic-ack='+ack;e['ack619']={'trace_dir':prefix+'/ack619-ab-20261205/attempts/one/trace','probe':probe}
+  return m
+ def test_four_registered_arms(self):
+  for cc,ack,probe in [('reno','default',False),('reno','conservative',False),('bbrv3','conservative',False),('bbrv3','conservative',True)]:
+   m=self.marked(cc,ack,probe);physical.validate_manifest(m)
+   for group in ('commands','mac_commands'):
+    env=physical.ack619_environment(m[group]['gridcast']);self.assertEqual(env['GRIDCAST_ACK16_PROBE'],'1' if probe else '0');self.assertEqual(set(env),{'GRIDCAST_ACK16_PROBE','ACK619_TRACE_DIR','GOMAXPROCS'})
+ def test_mismatched_peer_probe_refused(self):
+  m=self.marked('bbrv3','conservative',False);m['commands']['gridcast']['ack619']['probe']=True
+  with self.assertRaises(ValueError):physical.validate_manifest(m)
+ def test_unmarked_new_policy_refused(self):
+  m=self.marked('reno','conservative',False)
+  for group in ('commands','mac_commands'):del m[group]['gridcast']['ack619']
+  with self.assertRaises(ValueError):physical.validate_manifest(m)
+ def test_unregistered_environment_and_paths_refused(self):
+  for value in [{'trace_dir':'/etc/trace','probe':False},{'trace_dir':None,'probe':False},{'trace_dir':'/Users/OPERATOR/ack619-ab-20261205/attempts/../trace','probe':False},{'trace_dir':'/Users/OPERATOR/ack619-ab-20261205/attempts/one/trace','probe':False,'LD_PRELOAD':'x'}]:
+   m=self.marked('reno','default',False);m['commands']['gridcast']['ack619']=value
+   with self.assertRaises(ValueError):physical.validate_manifest(m)
+if __name__=='__main__':unittest.main()

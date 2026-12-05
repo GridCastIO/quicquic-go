@@ -1,0 +1,10 @@
+{
+  "gridcast-probe-linux": {
+    "bytes": 38378008,
+    "sha256": "8f935c97525c8de519b9cd4a28505d7b562f43c09a2a936b7241fd2230e60b19"
+  },
+  "gridcast-probe-darwin": {
+    "bytes": 38063026,
+    "sha256": "6f1ae84d55790fc93b3877e3a5a46b28f4761f09df59d631bf6d42ce9684fe85"
+  }
+}

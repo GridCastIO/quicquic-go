@@ -1,0 +1,63 @@
+"""Darwin child custody: NOTE_EXIT observation, wait4 resources, serialized signals."""
+import errno
+from contextlib import closing
+import os
+import select
+import signal
+import subprocess
+import threading
+import time
+
+
+class Child:
+    def __init__(self, argv, stdout, stderr, env):
+        self.lock=threading.Lock();self.done=threading.Event();self.returncode=None;self.usage=None;self.error=None
+        self.started_ns=time.time_ns();self.started=time.monotonic()
+        self.pid=os.posix_spawn(argv[0],argv,env,file_actions=[(os.POSIX_SPAWN_OPEN,0,'/dev/null',os.O_RDONLY,0),(os.POSIX_SPAWN_DUP2,stdout.fileno(),1),(os.POSIX_SPAWN_DUP2,stderr.fileno(),2)])
+        self.thread=threading.Thread(target=self.reap)
+        try:self.thread.start()
+        except BaseException:
+            os.kill(self.pid,signal.SIGKILL);os.waitpid(self.pid,0)
+            raise
+
+    def reap(self):
+        try:
+            with closing(select.kqueue()) as queue:
+                event=select.kevent(self.pid,filter=select.KQ_FILTER_PROC,flags=select.KQ_EV_ADD|select.KQ_EV_ONESHOT,fflags=select.KQ_NOTE_EXIT)
+                try:
+                    events=queue.control([event],1,None)
+                    for observed in events:
+                        if observed.flags & select.KQ_EV_ERROR and observed.data not in (0,errno.ESRCH):raise OSError(observed.data,'process exit observation failed')
+                except OSError as error:
+                    if error.errno!=errno.ESRCH:raise
+                # A zombie cannot have its PID reused. Reap and update state
+                # under the same lock used by signal(), removing the kill race.
+                with self.lock:
+                    _,status,self.usage=os.wait4(self.pid,0)
+                    self.ended=time.monotonic();self.ended_ns=time.time_ns()
+                    self.returncode=os.waitstatus_to_exitcode(status)
+        except BaseException as error:
+            self.error=error
+        finally:self.done.set()
+
+    def poll(self):
+        with self.lock:return self.returncode
+
+    def signal(self, sig):
+        with self.lock:
+            if self.returncode is None:
+                try:os.kill(self.pid,sig)
+                except ProcessLookupError:pass
+
+    def terminate(self):self.signal(signal.SIGTERM)
+    def kill(self):self.signal(signal.SIGKILL)
+
+    def wait(self, timeout=None):
+        if not self.done.wait(timeout):raise subprocess.TimeoutExpired('owned Mac child',timeout)
+        self.thread.join()
+        if self.error:raise RuntimeError('child completion/resource observation failed') from self.error
+        return self.returncode
+
+    def receipt(self):
+        self.wait()
+        return dict(pid=self.pid,start_unix_ns=self.started_ns,end_unix_ns=self.ended_ns,start_monotonic=self.started,end_monotonic=self.ended,elapsed_seconds=self.ended-self.started,exit=self.returncode,cpu_seconds=self.usage.ru_utime+self.usage.ru_stime,maxrss_bytes=self.usage.ru_maxrss)

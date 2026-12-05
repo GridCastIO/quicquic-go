@@ -1,0 +1,23 @@
+# Initial review dispositions — PR #1701 / issue #619
+
+Initial RAS run `20261205T111437-8437ff128f4a1c0c0a66ef16` reviewed `20fed59cc8966b1812498a92c44d97950b31efb4`. All four configured R1 reviewers completed. One R2 adjudicator (`agy-neon`) failed structured-delivery plan verification with `plan_drift (native_selected)`; that failure is disclosed, not hidden or treated as a clean adjudication. RAS nevertheless produced a completed synthesis. The panel was not narrowed and no review was posted to GitHub.
+
+The agent inspected the source, retained measurements and accepted contract independently. Findings concern report accuracy, available observation coverage, publication copies and reproduction metadata; none authorizes another transfer or a maintained framework.
+
+| Cluster | Disposition | Obligation, evidence and smallest in-scope resolution |
+| --- | --- | --- |
+| C-001 | fix-now | Activity duration was insufficiently endpoint-scoped. The metric uses received frame bytes, so sender values measure reverse control, not forward-bulk gaps. Scope the ≥93-bin minimum to receivers and explain the sender statistic. |
+| C-002 | reject — duplicate | Same available stop/limitation omission and owner as C-008; resolved by that correction, not a separate semantic failure. |
+| C-003 | fix-now | Add the absolute historical/current CPU baselines and absence of a B untraced control to prevent a misleading ratio comparison. This is cheap factual disclosure within the historical-attribution requirement. |
+| C-004 | fix-now | Calibration source imports different staging filenames. Correct the archival checkpoint link and document both v1/v2 mappings and separate v2 delay setup; preserve frozen calibration logic and verify by source, without traffic. |
+| C-005 | fix-now | Scope the B in-range mean comparison to the Linux sender; disclose the two downward Mac receiver excursions. |
+| C-006 | fix-now | Name constrained ordinary as the CPU comparator and give ample-control context. Neither comparison establishes an intrinsic receiver CPU cost. |
+| C-007 | fix-now | The repository is public. Use consistently anonymized publication copies for identifying machine bindings and derived paths; preserve canonical originals and hashes privately, label the difference and do not claim erasure of earlier candidate/registration history. No credential contents or invitations are published. |
+| C-008 | fix-now | The pinned typed diagnostic retains `stop` and `limitation`; they were omitted from summaries. Decode existing snapshots for all 14 BBR sender arms, retaining sample totals and explicit none/unknown/missing values. Independent token-based recount matches the summary histograms. Counts remain snapshots, not operation totals or elapsed-time attribution. |
+| C-009 | reject — duplicate | Same calibration filename mapping invariant/owner as C-004; addressed together. |
+| C-010 | fix-now | Network/process custody is verified separately from pending native authentication. State permission-file removal and its receipt as pending until actual absence/receipt verification. Expiry is not removal. |
+| C-011 | fix-now | Activity duration does not certify rate stability. Publish existing contiguous-window variation, retain whole-file comparisons and label steady unique useful delivery unverified. No retrospective stability cutoff, exclusion or new trial is introduced. |
+
+No prior accepted fix at these owners had a later behaviorally distinct counterexample; the duplicate reviewer observations are the same cases. No representation mismatch or boundary expansion is needed. Standard JSON/plist/CommonMark parsers and typed qlog facts remain owners. Histograms and delivery-window analysis are bounded observation aids over closed retained inputs, not universal protocol parsers or new product gates.
+
+Verification is limited to the accepted report/source checks, independent retained-bin recount, immutable scientific values, consistent publication substitutions/provenance, AST/JSON/relative-file-link checks, and private archive restoration. The original operational ceilings are closed and unchanged. After exact-head verification, the one allowed full-panel replacement review will evaluate the corrected report; no automatic fixer is used.

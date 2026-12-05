@@ -1,0 +1,46 @@
+{
+  "issue": 1719,
+  "receipts": [
+    {
+      "id": "coexist-lm-p1-reno",
+      "path": "/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-reno/linux-archive/gridcast-process.json",
+      "receipt_sha256": "431bfac5a281740a72719a18b1454e78b363d25b7ea618558f8eaa28a4758e5c",
+      "cpu_seconds": 26.568150000000003,
+      "elapsed_seconds": 230.01964130531996,
+      "binary_sha256": "941c3ddd0a6b5647bcb626cd678f68b4b8da1729dad08b822719e855f1c46dcf",
+      "exit": 0,
+      "status": "joined"
+    },
+    {
+      "id": "coexist-lm-p1-bbrv3",
+      "path": "/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p1-bbrv3/linux-archive/gridcast-process.json",
+      "receipt_sha256": "e8717729e5e88d35c7c127db7273622afd3f5bb479943aebfe31767080b070ed",
+      "cpu_seconds": 39.894735,
+      "elapsed_seconds": 218.68244343996048,
+      "binary_sha256": "941c3ddd0a6b5647bcb626cd678f68b4b8da1729dad08b822719e855f1c46dcf",
+      "exit": 0,
+      "status": "joined"
+    },
+    {
+      "id": "coexist-lm-p2-reno",
+      "path": "/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p2-reno/linux-archive/gridcast-process.json",
+      "receipt_sha256": "077ac640f1d03d549be56a13edcdb5f13f7b69a9f3e14c6bc066487418301545",
+      "cpu_seconds": 25.867714000000003,
+      "elapsed_seconds": 226.80787907447666,
+      "binary_sha256": "941c3ddd0a6b5647bcb626cd678f68b4b8da1729dad08b822719e855f1c46dcf",
+      "exit": 0,
+      "status": "joined"
+    },
+    {
+      "id": "coexist-lm-p2-bbrv3",
+      "path": "/Users/OPERATOR/gridcast-bbr-release-20261030/attempts/coexist-lm-p2-bbrv3/linux-archive/gridcast-process.json",
+      "receipt_sha256": "116564193471064468a88217e756038803255aa423ada9cf239380cf39339eb8",
+      "cpu_seconds": 39.82466,
+      "elapsed_seconds": 218.0254590883851,
+      "binary_sha256": "941c3ddd0a6b5647bcb626cd678f68b4b8da1729dad08b822719e855f1c46dcf",
+      "exit": 0,
+      "status": "joined"
+    }
+  ],
+  "interpretation": "Verified original native combined user/system CPU totals, not controller-stage attribution. Current issue #619 sources differ from these historical deployment-policy arms."
+}

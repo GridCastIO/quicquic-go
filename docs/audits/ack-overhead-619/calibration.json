@@ -1,0 +1,746 @@
+[
+  {
+    "rtt_ms": 40,
+    "up_mbit": 100,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 20.0,
+      "limit_packets": 334,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 20.0,
+      "limit_packets": 334,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=81.1 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=40.9 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=40.7 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 402ms\nrtt min/avg/max/mdev = 40.690/54.245/81.118/19.001 ms\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18202800,
+      "packets": 13002,
+      "payload_mbit_per_second": 97.0816
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18204200,
+      "packets": 13003,
+      "payload_mbit_per_second": 97.08906666666667
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d86:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 334,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 11690371547625421494,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 37732048,
+        "packets": 26174,
+        "drops": 5683341,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d87:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 334,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 12125603674362252216,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 37732224,
+        "packets": 26176,
+        "drops": 5622830,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ]
+  },
+  {
+    "rtt_ms": 40,
+    "up_mbit": 10,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 20.0,
+      "limit_packets": 334,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 10,
+      "delay_ms": 20.0,
+      "limit_packets": 34,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=80.6 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=40.8 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=40.8 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 401ms\nrtt min/avg/max/mdev = 40.812/54.092/80.618/18.756 ms\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18204200,
+      "packets": 13003,
+      "payload_mbit_per_second": 97.08906666666667
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 1820000,
+      "packets": 1300,
+      "payload_mbit_per_second": 9.706666666666665
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d88:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 334,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 7347720871588752176,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 37732044,
+        "packets": 26174,
+        "drops": 5772013,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d89:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 34,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 1250000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 7783262055766439326,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 3774566,
+        "packets": 2627,
+        "drops": 5719595,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ]
+  },
+  {
+    "rtt_ms": 40,
+    "up_mbit": 4,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 20.0,
+      "limit_packets": 334,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 4,
+      "delay_ms": 20.0,
+      "limit_packets": 14,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=80.4 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=40.3 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=40.2 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 401ms\nrtt min/avg/max/mdev = 40.240/53.639/80.428/18.942 ms\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18204200,
+      "packets": 13003,
+      "payload_mbit_per_second": 97.08906666666667
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 728000,
+      "packets": 520,
+      "payload_mbit_per_second": 3.8826666666666667
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8a:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 334,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 12833757917535730355,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 37731958,
+        "packets": 26173,
+        "drops": 5737998,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8b:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 14,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 792895372155996627,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 1510626,
+        "packets": 1057,
+        "drops": 5665293,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ]
+  },
+  {
+    "rtt_ms": 40,
+    "up_mbit": 2,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 20.0,
+      "limit_packets": 334,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 2,
+      "delay_ms": 20.0,
+      "limit_packets": 7,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=81.8 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=41.3 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=41.3 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 402ms\nrtt min/avg/max/mdev = 41.272/54.778/81.772/19.087 ms\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18202800,
+      "packets": 13002,
+      "payload_mbit_per_second": 97.0816
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 364000,
+      "packets": 260,
+      "payload_mbit_per_second": 1.9413333333333334
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8c:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 334,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 6476876044233690024,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 37732134,
+        "packets": 26175,
+        "drops": 5668460,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8d:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 7,
+          "delay": {
+            "delay": 0.02,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 14016601094007112448,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 755018,
+        "packets": 533,
+        "drops": 5725177,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 0,
+        "qlen": 0
+      }
+    ]
+  },
+  {
+    "rtt_ms": 600,
+    "up_mbit": 100,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 300.0,
+      "limit_packets": 5000,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 300.0,
+      "limit_packets": 5000,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=1201 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=998 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=790 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 410ms\nrtt min/avg/max/mdev = 790.454/996.425/1200.874/167.556 ms, pipe 3\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18204200,
+      "packets": 13003,
+      "payload_mbit_per_second": 97.08906666666667
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18202800,
+      "packets": 13002,
+      "payload_mbit_per_second": 97.0816
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8e:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 5000,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 17598925034090641783,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 40959400,
+        "packets": 28414,
+        "drops": 5756077,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 3540,
+        "qlen": 6
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d8f:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 5000,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 9345684959663570362,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 38264978,
+        "packets": 26549,
+        "drops": 5638767,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 2698024,
+        "qlen": 1872
+      }
+    ]
+  },
+  {
+    "rtt_ms": 600,
+    "up_mbit": 10,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 300.0,
+      "limit_packets": 5000,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 10,
+      "delay_ms": 300.0,
+      "limit_packets": 500,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=1202 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=1000 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=792 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 410ms\nrtt min/avg/max/mdev = 791.927/997.853/1201.703/167.296 ms, pipe 3\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18202800,
+      "packets": 13002,
+      "payload_mbit_per_second": 97.0816
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 1821400,
+      "packets": 1301,
+      "payload_mbit_per_second": 9.714133333333335
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d90:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 5000,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 7299111823285090866,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 40959400,
+        "packets": 28414,
+        "drops": 5778349,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 3540,
+        "qlen": 6
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d91:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 500,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 1250000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 15783632430129301691,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 3832902,
+        "packets": 2671,
+        "drops": 5707371,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 266812,
+        "qlen": 186
+      }
+    ]
+  },
+  {
+    "rtt_ms": 600,
+    "up_mbit": 4,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 300.0,
+      "limit_packets": 5000,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 4,
+      "delay_ms": 300.0,
+      "limit_packets": 200,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=1202 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=1000 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=793 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 409ms\nrtt min/avg/max/mdev = 792.521/998.130/1201.579/167.004 ms, pipe 3\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18204200,
+      "packets": 13003,
+      "payload_mbit_per_second": 97.08906666666667
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 728000,
+      "packets": 520,
+      "payload_mbit_per_second": 3.8826666666666667
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d92:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 5000,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 13987972200083219969,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 40959240,
+        "packets": 28412,
+        "drops": 5739983,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 1180,
+        "qlen": 2
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d93:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 200,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 2890701515023800141,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 1534354,
+        "packets": 1077,
+        "drops": 5734995,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 108192,
+        "qlen": 76
+      }
+    ]
+  },
+  {
+    "rtt_ms": 600,
+    "up_mbit": 2,
+    "forward_profile": {
+      "rate_mbit": 100,
+      "delay_ms": 300.0,
+      "limit_packets": 5000,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "reverse_profile": {
+      "rate_mbit": 2,
+      "delay_ms": 300.0,
+      "limit_packets": 100,
+      "mtu": 1500,
+      "queue_note": "netem FIFO limit includes packets awaiting propagation delay; not a separate service FIFO plus unlimited delay line"
+    },
+    "ping": "PING 198.18.61.2 (198.18.61.2) 56(84) bytes of data.\n64 bytes from 198.18.61.2: icmp_seq=1 ttl=64 time=1202 ms\n64 bytes from 198.18.61.2: icmp_seq=2 ttl=64 time=1000 ms\n64 bytes from 198.18.61.2: icmp_seq=3 ttl=64 time=792 ms\n\n--- 198.18.61.2 ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 411ms\nrtt min/avg/max/mdev = 792.027/997.912/1202.200/167.456 ms, pipe 3\n",
+    "forward_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 18202800,
+      "packets": 13002,
+      "payload_mbit_per_second": 97.0816
+    },
+    "reverse_calibration": {
+      "payload_bytes_1_to_2_5_seconds": 364000,
+      "packets": 260,
+      "payload_mbit_per_second": 1.9413333333333334
+    },
+    "forward_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d94:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 5000,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 12500000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 1433670740931047434,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 40959240,
+        "packets": 28412,
+        "drops": 5798671,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 590,
+        "qlen": 1
+      }
+    ],
+    "reverse_final_qdisc": [
+      {
+        "kind": "netem",
+        "handle": "8d95:",
+        "root": true,
+        "refcnt": 33,
+        "options": {
+          "limit": 100,
+          "delay": {
+            "delay": 0.3,
+            "jitter": 0,
+            "correlation": 0
+          },
+          "rate": {
+            "rate": 250000,
+            "packetoverhead": 0,
+            "cellsize": 0,
+            "celloverhead": 0
+          },
+          "seed": 5979794923158491751,
+          "ecn": false,
+          "gap": 0
+        },
+        "bytes": 770094,
+        "packets": 547,
+        "drops": 5724011,
+        "overlimits": 0,
+        "requeues": 0,
+        "backlog": 53396,
+        "qlen": 38
+      }
+    ]
+  }
+]
