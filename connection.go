@@ -3534,11 +3534,11 @@ func (c *Conn) DatagramReceiveDropsV1() uint64 {
 // refused before frame handling because their DATAGRAMs exceed the remaining
 // receive-queue capacity. With negotiated ACK frequency, it also counts
 // authenticated packets refused to preserve unreported ACK ranges when the
-// bounded receive history fills. A standalone ACK can still confirm submission
-// of an earlier report while its own carrier is refused. The count excludes
-// packets released because the connection has closed. Dropped packets receive
-// no acknowledgment, so the peer's loss detection sees them. The count never
-// decreases, is safe to call concurrently, and keeps its value after close.
+// bounded receive history fills. Recovery still processes a standalone 1-RTT ACK
+// while its own carrier is refused. The count excludes packets released because
+// the connection has closed. Dropped packets receive no acknowledgment, so the
+// peer's loss detection sees them. The count never decreases, is safe to call
+// concurrently, and keeps its value after close.
 func (c *Conn) UnprocessedPacketDropsV1() uint64 {
 	return c.unprocessedPacketDrops.Load()
 }

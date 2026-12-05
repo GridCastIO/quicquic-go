@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
@@ -93,6 +95,7 @@ func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
 		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, monotime.Now(), false))
 	}
 	// The wire encoding acknowledges PN 0, with a zero ACK delay and no gaps.
+	tc.conn.sentPacketHandler.SentPacket(monotime.Now(), 0, protocol.InvalidPacketNumber, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
 	ack := []byte{0, 2, 0, 0, 0, 0}
 	for _, tcCase := range []struct {
 		name    string
@@ -451,4 +454,85 @@ func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
 	require.NotNil(t, next)
 	require.True(t, next.AcksPacket(306))
 	require.False(t, next.AcksPacket(304))
+}
+
+func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
+	for _, ranges := range []int{protocol.MaxNumAckRanges - 1, protocol.MaxNumAckRanges} {
+		t.Run(fmt.Sprint(ranges), func(t *testing.T) {
+			config := &Config{DisablePathMTUDiscovery: true}
+			require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+			c := newServerTestConnection(t, nil, config, false).conn
+			h := &c.receivedPacketHandler
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+			now := monotime.Now()
+			for i := range ranges {
+				// An eliciting arrival is allowed to occupy the last slot.
+				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, i == protocol.MaxNumAckRanges-1))
+			}
+			c.sentPacketHandler.SentPacket(now, 0, protocol.InvalidPacketNumber, nil, []ackhandler.Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 100, false, false)
+			ack, err := (&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}).Append([]byte{0}, protocol.Version1)
+			require.NoError(t, err)
+			const incoming protocol.PacketNumber = 300
+			require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
+			admitted, err := c.admitReceivedPacket(append(ack, 0), protocol.Encryption1RTT, 0, incoming, now.Add(5*time.Millisecond))
+			require.NoError(t, err)
+			require.False(t, admitted)
+			require.Equal(t, 5*time.Millisecond, c.rttStats.LatestRTT())
+			require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
+		})
+	}
+}
+
+func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
+	for _, ranges := range []int{protocol.MaxNumAckRanges - 1, protocol.MaxNumAckRanges} {
+		t.Run(fmt.Sprint(ranges), func(t *testing.T) {
+			config := &Config{DisablePathMTUDiscovery: true}
+			require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+			c := newServerTestConnection(t, nil, config, false).conn
+			h := &c.receivedPacketHandler
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+			now := monotime.Now()
+			for i := range ranges {
+				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4*i+2), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			}
+			report := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+			require.NotNil(t, report)
+			for pn := range protocol.PacketNumber(3) {
+				largest := protocol.InvalidPacketNumber
+				if pn == 1 {
+					largest = report.LargestAcked()
+				}
+				c.sentPacketHandler.SentPacket(now, pn, largest, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
+			}
+			receipt := h.TakeAckSubmission(1)
+			require.NotNil(t, receipt)
+			receipt.Uncertain(now)
+
+			incoming := protocol.PacketNumber(500)
+			if ranges == protocol.MaxNumAckRanges {
+				// At 64 ranges, either side of the last fully reported range
+				// is also reserved after the preceding ranges were extended.
+				for i := range protocol.MaxNumAckRanges/2 - 1 {
+					require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4*i+1), protocol.ECNNon, protocol.Encryption1RTT, now, false))
+				}
+				incoming = 4*(protocol.MaxNumAckRanges/2-1) + 1
+			}
+			for _, ackRanges := range [][]wire.AckRange{
+				{{Smallest: 2, Largest: 2}, {Smallest: 0, Largest: 0}}, // gap at report carrier 1
+				{{Smallest: 1, Largest: 1}},
+			} {
+				require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
+				allow, needsEliciting := h.AckRangeAdmission(incoming)
+				require.True(t, allow)
+				require.True(t, needsEliciting, "a gapped ACK must leave the reservation in place")
+				payload, err := (&wire.AckFrame{AckRanges: ackRanges}).Append(nil, protocol.Version1)
+				require.NoError(t, err)
+				admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, now)
+				require.NoError(t, err)
+				require.False(t, admitted)
+				incoming += 2
+			}
+			require.True(t, h.IsPotentiallyDuplicateOnPath(0, 3), "validated coverage must release the reported ranges")
+		})
+	}
 }
