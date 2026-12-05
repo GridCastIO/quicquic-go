@@ -155,7 +155,7 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 			require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 			require.True(t, ack.AcksPacket(0))
 			require.True(t, ack.AcksPacket(5))
-			for j := 0; j < protocol.MaxNumAckRanges; j++ {
+			for j := range protocol.MaxNumAckRanges {
 				require.True(t, ack.AcksPacket(protocol.PacketNumber(4+2*j)))
 			}
 		}
