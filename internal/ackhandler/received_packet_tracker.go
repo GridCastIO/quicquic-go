@@ -147,15 +147,23 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 	}
 	var expediteCE bool
 	if f := h.frequency; f != nil {
-		if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
-			f.lowestUnreported = pn
+		if f.protectsRanges() {
+			if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
+				f.lowestUnreported = pn
+			}
+			h.applyConfirmedBelow()
 		}
-		h.applyConfirmedBelow()
 		ce := ecn == protocol.ECNCE
 		expediteCE = ce && (!f.previousCE || f.request.AckElicitingThreshold == 1)
 		f.previousCE = ce
 	}
 	if !ackEliciting {
+		// Expedite feedback already owed for ack-eliciting data without
+		// creating an ACK-only exchange in response to an ACK-only packet.
+		if f := h.frequency; f != nil && f.active && expediteCE && h.hasNewAck {
+			h.ackQueued = true
+			h.ackAlarm = 0
+		}
 		return nil
 	}
 	h.ackElicitingPacketsReceivedSinceLastAck++
@@ -210,7 +218,7 @@ func (h *appDataReceivedPacketTracker) setThresholdAlarm() {
 // IgnoreBelow sets a lower limit for acknowledging packets.
 // Packets with packet numbers smaller than p will not be acked.
 func (h *appDataReceivedPacketTracker) IgnoreBelow(pn protocol.PacketNumber) {
-	if f := h.frequency; f != nil {
+	if f := h.frequency; f.protectsRanges() {
 		// The ACK that confirms this watermark may itself be in a late packet
 		// that has passed duplicate detection but hasn't entered the history yet.
 		f.confirmedBelow = max(f.confirmedBelow, pn)
@@ -220,7 +228,7 @@ func (h *appDataReceivedPacketTracker) IgnoreBelow(pn protocol.PacketNumber) {
 }
 
 func (h *appDataReceivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
-	if h.frequency != nil {
+	if h.frequency.protectsRanges() {
 		h.applyConfirmedBelow()
 	}
 	return h.receivedPacketTracker.IsPotentiallyDuplicate(pn)
