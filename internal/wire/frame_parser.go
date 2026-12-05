@@ -58,7 +58,7 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		valid := ft.isValidRFC9000() ||
 			(p.supportsDatagrams && ft.IsDatagramFrameType()) ||
 			(p.supportsResetStreamAt && ft == FrameTypeResetStreamAt) ||
-			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck)) ||
+			(p.supportsAckFrequency && ft.isAckFrequencyFrameType()) ||
 			(p.supportsMultipath && ft.IsMultipathFrameType())
 		if !valid {
 			return 0, parsed, &qerr.TransportError{
@@ -69,7 +69,7 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		}
 		if !ft.isAllowedAtEncLevel(encLevel) {
 			code := qerr.FrameEncodingError
-			if ft.IsMultipathFrameType() {
+			if ft.IsMultipathFrameType() || ft.isAckFrequencyFrameType() {
 				code = qerr.ProtocolViolation
 			}
 			return 0, parsed, &qerr.TransportError{

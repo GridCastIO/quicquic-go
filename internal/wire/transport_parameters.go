@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/netip"
 	"slices"
 	"time"
@@ -52,7 +51,7 @@ const (
 	// When removing support for this codepoint, increment transportParameterMarshalingVersion
 	// to prevent 0-RTT resumption with tickets that remember it.
 	legacyResetStreamAtParameterID transportParameterID = 0x17f7586d2cb571
-	// https://datatracker.ietf.org/doc/draft-ietf-quic-ack-frequency/11/
+	// draft-ietf-quic-ack-frequency-14
 	minAckDelayParameterID transportParameterID = 0xff04de1b
 	// draft-ietf-quic-multipath-21
 	initialMaxPathIDParameterID transportParameterID = 0x3e
@@ -127,6 +126,7 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 	p.MaxDatagramFrameSize = protocol.InvalidByteCount
 	p.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
 	p.InitialMaxPathID = nil
+	p.MinAckDelay = nil
 
 	for len(b) > 0 {
 		paramIDInt, l, err := quicvarint.Parse(b)
@@ -247,7 +247,10 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 	if p.MinAckDelay != nil && *p.MinAckDelay > p.MaxAckDelay {
 		return fmt.Errorf("min_ack_delay (%s) is greater than max_ack_delay (%s)", *p.MinAckDelay, p.MaxAckDelay)
 	}
-	if !fromSessionTicket {
+	if fromSessionTicket {
+		// Draft-14 section 3 requires a new advertisement on each connection.
+		p.MinAckDelay = nil
+	} else {
 		if sentBy == protocol.PerspectiveServer && !readOriginalDestinationConnectionID {
 			return errors.New("missing original_destination_connection_id")
 		}
@@ -362,10 +365,7 @@ func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID tr
 	case maxDatagramFrameSizeParameterID:
 		p.MaxDatagramFrameSize = protocol.ByteCount(val)
 	case minAckDelayParameterID:
-		mad := time.Duration(val) * time.Microsecond
-		if mad < 0 {
-			mad = math.MaxInt64
-		}
+		mad := ackDelayFromMicroseconds(val)
 		p.MinAckDelay = &mad
 	default:
 		return fmt.Errorf("TransportParameter BUG: transport parameter %d not found", paramID)

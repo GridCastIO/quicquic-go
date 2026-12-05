@@ -670,6 +670,21 @@ func TestFrameParserAckFrequencyWireID(t *testing.T) {
 	})
 }
 
+func TestFrameParserAckFrequencyRequires1RTT(t *testing.T) {
+	parser := NewFrameParser(false, false, true)
+	for _, typ := range []FrameType{FrameTypeAckFrequency, FrameTypeImmediateAck} {
+		for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake, protocol.Encryption0RTT} {
+			t.Run(fmt.Sprintf("%#x/%s", typ, level), func(t *testing.T) {
+				_, _, err := parser.ParseType(encodeVarInt(uint64(typ)), level)
+				var transportErr *qerr.TransportError
+				require.ErrorAs(t, err, &transportErr)
+				require.Equal(t, qerr.ProtocolViolation, transportErr.ErrorCode)
+				require.Equal(t, uint64(typ), transportErr.FrameType)
+			})
+		}
+	}
+}
+
 func TestFrameParserAckFrequencyUnsupported(t *testing.T) {
 	parser := NewFrameParser(true, true, false)
 

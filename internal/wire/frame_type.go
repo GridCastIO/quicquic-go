@@ -32,7 +32,7 @@ const (
 	FrameTypeHandshakeDone      FrameType = 0x1e
 	// https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
 	FrameTypeResetStreamAt FrameType = 0x24
-	// https://datatracker.ietf.org/doc/draft-ietf-quic-ack-frequency/11/
+	// draft-ietf-quic-ack-frequency-14
 	FrameTypeAckFrequency FrameType = 0xaf
 	FrameTypeImmediateAck FrameType = 0x1f
 
@@ -76,8 +76,12 @@ func (t FrameType) IsMultipathFrameType() bool {
 	return t.IsPathAckFrameType() || (t >= FrameTypePathAbandon && t <= FrameTypePathCIDsBlocked)
 }
 
+func (t FrameType) isAckFrequencyFrameType() bool {
+	return t == FrameTypeAckFrequency || t == FrameTypeImmediateAck
+}
+
 func (t FrameType) isAllowedAtEncLevel(encLevel protocol.EncryptionLevel) bool {
-	if t.IsMultipathFrameType() {
+	if t.IsMultipathFrameType() || t.isAckFrequencyFrameType() {
 		return encLevel == protocol.Encryption1RTT
 	}
 	//nolint:exhaustive
