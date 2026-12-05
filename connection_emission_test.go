@@ -310,7 +310,12 @@ func newJumboRefusalEmission(t *testing.T, controller ...string) *testConnection
 	t.Helper()
 	config := &Config{InitialPacketSize: 1232, EnableDatagrams: true}
 	tc := newConfiguredEmissionTestConnection(t, false, config)
-	c := tc.conn
+	setJumboRefusalEmission(t, tc.conn, controller...)
+	return tc
+}
+
+func setJumboRefusalEmission(t *testing.T, c *Conn, controller ...string) {
+	t.Helper()
 	c.packetCeiling = 8972
 	if len(controller) > 0 {
 		require.Equal(t, "bbrv3", controller[0])
@@ -331,5 +336,4 @@ func newJumboRefusalEmission(t *testing.T, controller ...string) *testConnection
 	}
 	c.sentPacketHandler.SetMaxDatagramSize(c.maxPacketSize())
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(c.maxPacketSize())))
-	return tc
 }

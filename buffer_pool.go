@@ -8,6 +8,8 @@ import (
 
 type packetBuffer struct {
 	Data []byte
+	// Only an ordinary send buffer carrying a protected ACK owns a receipt.
+	ackReport *queuedAckReport
 
 	// refCount counts live packet views and active parsing holds on Data.
 	// It doesn't support concurrent use.
@@ -54,6 +56,9 @@ func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
 func (b *packetBuffer) putBack() {
+	if b.ackReport != nil {
+		b.finishAckReport(false)
+	}
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
 		bufferPool.Put(b)
 		return

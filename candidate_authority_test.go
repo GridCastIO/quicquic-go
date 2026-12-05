@@ -204,7 +204,7 @@ type deniedWriteConn struct {
 	authority *connAuthority
 }
 
-func (c *deniedWriteConn) writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) error {
+func (c *deniedWriteConn) writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, _ *packetBuffer) error {
 	c.authority.state.Store(authorityClosing)
 	if !permit.allows() {
 		return errSubmissionDenied

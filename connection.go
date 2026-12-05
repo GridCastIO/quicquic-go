@@ -3163,6 +3163,10 @@ func (c *Conn) initPacketEmission(packer *packetPacker) {
 		shortSegments: shortGSOSegmentsEnabled(),
 		refusals:      refusals,
 	}
+	if c.config.ackFrequency.enabled {
+		c.emission.ackReportSource = &c.receivedPacketHandler
+		c.emission.ackReportWake = c.sendingScheduled
+	}
 	// Darwin has no wire GSO, so its confirmed ordinary primary Reno uses the
 	// software constructor that Linux uses when GSO is unavailable (#1589).
 	c.emission.softwareSegments = runtime.GOOS == "linux" || runtime.GOOS == "darwin"

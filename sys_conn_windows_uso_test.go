@@ -88,6 +88,16 @@ func (c *oobRecordingConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, i
 	return len(b), len(oob), nil
 }
 
+func TestWindowsConnSegmentedWrapperByteCount(t *testing.T) {
+	for _, count := range []int{0, 2, 7} {
+		fixture := &windowsECNMessageFixture{n: count}
+		c := &windowsConn{OOBCapablePacketConn: fixture, cap: connCapabilities{GSO: true}}
+		n, err := c.WritePacket(make([]byte, 7), &net.UDPAddr{}, nil, 4, protocol.ECNUnsupported)
+		require.NoError(t, err)
+		require.Equal(t, count, n)
+	}
+}
+
 // A segmented send must carry exactly the documented UDP_SEND_MSG_SIZE
 // control message (ws2def.h WSACMSGHDR: SIZE_T cmsg_len, INT cmsg_level, INT
 // cmsg_type, data at WSA_CMSGDATA_ALIGN(sizeof(WSACMSGHDR)); payload one

@@ -334,18 +334,14 @@ func (c *windowsConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte,
 		oob = appendExternalECN(oob, udpAddr, ecn)
 	}
 	n, _, err := c.WriteMsgUDP(b, oob, udpAddr)
-	if c.managed && err == nil && n == 0 {
-		// Go overlapped native success can report zero despite complete delivery.
-		// Do not normalize nonzero short writes, errors, or wrapper callbacks.
-		n = len(b)
-	}
-	if err == nil && gsoSize > 0 {
-		// Winsock reports zero transferred bytes on send completions that
-		// carry UDP_SEND_MSG_SIZE (observed on Server 2025 for segmented
-		// and single-packet submissions alike). A UDP send is
-		// all-or-nothing, so success means the whole buffer was accepted;
-		// report it, preserving the rawConn byte-count contract.
-		n = len(b)
+	if err == nil && n == 0 {
+		// Native overlapped managed sends and Winsock UDP_SEND_MSG_SIZE
+		// completions can report zero for a complete write. Preserve wrapper
+		// results and nonzero short counts for exact submission accounting.
+		_, native := c.OOBCapablePacketConn.(*net.UDPConn)
+		if c.managed || (gsoSize > 0 && native) {
+			n = len(b)
+		}
 	}
 	return n, err
 }
