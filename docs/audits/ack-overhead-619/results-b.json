@@ -11155,7 +11155,7 @@
   "limitations": [
     "CPU and useful whole-file goodput cover the whole focal command; the competitor is backlogged during its fixed 60-second warmup plus 60-second measurement window, not necessarily the entire file.",
     "Router service counters are shared model IP-byte accounting, not focal-only physical-wire traffic. Whole-lifetime queue counters are separate from the explicitly clipped subwindow.",
-    "Offered ACK-only/piggyback/frame counters are qlog observations; exact application repair and duplicate-useful-delivery counters are unavailable.",
+    "Offered ACK-only/piggyback/frame counters are qlog observations; exact application repair and duplicate-useful-delivery counters are unavailable. Sent STREAM frame totals include repeat sends; retransmitted STREAM bytes cannot be isolated from the retained counters.",
     "Nearest-rank ceil(0.95*N) defines reported competitor control p95. Peer clock uncertainty and fixed-window reconciliation are retained.",
     "The current build, instrumentation and dependencies differ from the historical GridCast CPU observation #1719; current factorial contrasts cannot uniquely attribute that historical difference."
   ]

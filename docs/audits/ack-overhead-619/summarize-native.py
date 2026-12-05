@@ -78,7 +78,7 @@ def cells(rows):
   result[key]=c
  return result
 if __name__=='__main__':
- rows=summarize_a(pathlib.Path(sys.argv[1]));result={'dataset':{'bytes':17179869184,'sha256':'ded1d5a24a8f7ba84fc14bba73f2523d96a85f06451a19a5b9b00629e6af4c2b'},'rows':rows,'cells':cells(rows),'limitations':['Whole-file goodput and native child CPU cover establishment and publication; transport data span is reported separately.','Trace counts are offered QUIC traffic, not exact physical-wire bytes.','Stream frame bytes include repeated transport sends; application DATAGRAM repair and duplicate useful-delivery counters are unavailable.','BBR phase/pacing are sampled; bandwidth estimate is unavailable.','Host per-core residency is context, not exclusive scheduling evidence.']}
+ rows=summarize_a(pathlib.Path(sys.argv[1]));result={'dataset':{'bytes':17179869184,'sha256':'ded1d5a24a8f7ba84fc14bba73f2523d96a85f06451a19a5b9b00629e6af4c2b'},'rows':rows,'cells':cells(rows),'limitations':['Whole-file goodput and native child CPU cover establishment and publication; transport data span is reported separately.','Trace counts are offered QUIC traffic, not exact physical-wire bytes.','Sent STREAM frame totals include repeat sends; retransmitted STREAM bytes cannot be isolated from the retained counters. Application DATAGRAM repair and duplicate useful-delivery counters are separately unavailable.','BBR phase/pacing are sampled; bandwidth estimate is unavailable.','Host per-core residency is context, not exclusive scheduling evidence.']}
  output=json.dumps(result,indent=2)+'\n'
  if len(sys.argv)>2:pathlib.Path(sys.argv[2]).write_text(output)
  else:print(output)

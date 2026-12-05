@@ -19038,9 +19038,9 @@
   },
   "limitations": [
     "CPU timings have centisecond resolution from native time; wall time includes startup/publication.",
-    "Trace packet counts are offered before bottleneck drops; qdisc byte counts are departed. Approximate departed ACK-only bounds subtract all admitted non-ACK-only traffic from departed bytes for the lower bound, and use admitted ACK-only traffic for the upper bound. Header/coalescing/ARP/sample-endpoint differences prevent exact wire attribution.",
+    "Trace packet counts are offered before bottleneck drops; qdisc byte counts are departed. Approximate departed ACK-only bounds treat all estimated offered non-ACK-only bytes as potential departures for the lower bound and cap ACK-only departures at estimated offered ACK-only bytes for the upper bound. Header/coalescing/ARP/sample-endpoint differences prevent exact wire attribution.",
     "RTT means are weighted by qlog metric events, not independent RTT samples.",
     "One-second phase snapshots can miss short ProbeRTT episodes; bandwidth estimates are not exposed.",
-    "DATAGRAM/stream frame bytes are transport observations, not unique application delivery or exact repair/duplicate counts."
+    "DATAGRAM/stream frame bytes are transport observations, not unique application delivery or exact repair/duplicate counts. Sent STREAM frame totals include repeat sends; retransmitted STREAM bytes cannot be isolated from the retained counters."
   ]
 }

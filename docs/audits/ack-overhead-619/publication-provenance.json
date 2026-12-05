@@ -17,7 +17,7 @@
     {
       "file": "README.md",
       "canonical_sha256": "fdda337c858734933781615c853569b2b0ddb98d8c645850f863134b47bbd252",
-      "publication_sha256": "e1f264dadbb2ac1815fb79ec897eef41c4e0640cfec6a9e0d45cba0911aff28c"
+      "publication_sha256": "8513841d032df493791dfda98d24a47221664321666747f64e3bf41d6ba7e46d"
     },
     {
       "file": "ab-execution-registration.md",
@@ -107,7 +107,7 @@
     {
       "file": "results-a.md",
       "canonical_sha256": "92dbd270db704939a7ed2e809dfd1be3238a24db6a17624a9c9b63a7ed0094de",
-      "publication_sha256": "f4114df735a04abbb91d32b5400f4229836c81d9b9370520dd9555bb8bb5ea4e"
+      "publication_sha256": "2434dc215eb586b6720a8f6ba2d42caf01d54a98bb4cf79c474c74f13feca109"
     },
     {
       "file": "run-a.py",
@@ -127,7 +127,7 @@
     {
       "file": "summarize-b.py",
       "canonical_sha256": "32a153d4ab66eaeb9104a27e0630b75e4d55f942d01eb292f4c5f685b3c731d7",
-      "publication_sha256": "1870ed1179f1528804fc6f3436c78d28626341c02bfc8c62a2e1a75aa8e2093b"
+      "publication_sha256": "5fda789441e3dd4a7e3f54f7905123a3212c33c71c53d3a9d230615f37ab5a98"
     },
     {
       "file": "v2-registration.md",

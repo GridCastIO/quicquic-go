@@ -19,7 +19,7 @@
   "excluded_C": 6,
   "eligible_untraced_controls": 2,
   "all_main_verified": true,
-  "all_effective_trace_configurations_match": true,
+  "all_trace_declarations_match_registered_arms": true,
   "all_C_delay_storage_drops_zero": true,
   "all_native_application_exits_zero": true,
   "all_native_receiver_samplers_joined_and_bracket_child": true,
@@ -50,8 +50,8 @@
     "plot-results.py",
     "run-c.py"
   ],
-  "relative_file_links_resolved": 76,
+  "relative_file_links_resolved": 80,
   "patch_reproduction": "patch-reproduction-check.json",
   "native_private_restore": "artifact-index.json",
-  "qualification": "Example-level measurement only; missing bandwidth estimates, exact repair/duplicate counters and untraced production CPU attribution remain unavailable."
+  "qualification": "Example-level measurement only; missing bandwidth estimates, isolated retransmitted STREAM bytes, exact repair/duplicate counters and untraced production CPU attribution remain unavailable."
 }

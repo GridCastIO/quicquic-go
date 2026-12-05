@@ -7204,7 +7204,7 @@
   "limitations": [
     "Whole-file goodput and native child CPU cover establishment and publication; transport data span is reported separately.",
     "Trace counts are offered QUIC traffic, not exact physical-wire bytes.",
-    "Stream frame bytes include repeated transport sends; application DATAGRAM repair and duplicate useful-delivery counters are unavailable.",
+    "Sent STREAM frame totals include repeat sends; retransmitted STREAM bytes cannot be isolated from the retained counters. Application DATAGRAM repair and duplicate useful-delivery counters are separately unavailable.",
     "BBR phase/pacing are sampled; bandwidth estimate is unavailable.",
     "Host per-core residency is context, not exclusive scheduling evidence."
   ]
