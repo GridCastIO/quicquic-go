@@ -88,13 +88,27 @@ func (c *oobRecordingConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, i
 	return len(b), len(oob), nil
 }
 
-func TestWindowsConnSegmentedWrapperByteCount(t *testing.T) {
-	for _, count := range []int{0, 2, 7} {
-		fixture := &windowsECNMessageFixture{n: count}
-		c := &windowsConn{OOBCapablePacketConn: fixture, cap: connCapabilities{GSO: true}}
-		n, err := c.WritePacket(make([]byte, 7), &net.UDPAddr{}, nil, 4, protocol.ECNUnsupported)
-		require.NoError(t, err)
-		require.Equal(t, count, n)
+func TestWindowsConnWrapperByteCount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		segment uint16
+		count   int
+		err     error
+		want    int
+	}{
+		{"segmented zero success", 4, 0, nil, 7},
+		{"segmented short", 4, 2, nil, 2},
+		{"segmented full", 4, 7, nil, 7},
+		{"segmented refusal", 4, 0, windows.WSAEMSGSIZE, 0},
+		{"scalar zero", 0, 0, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &windowsECNMessageFixture{n: tc.count, writeErr: tc.err}
+			c := &windowsConn{OOBCapablePacketConn: fixture, cap: connCapabilities{GSO: true}}
+			n, err := c.WritePacket(make([]byte, 7), &net.UDPAddr{}, nil, tc.segment, protocol.ECNUnsupported)
+			require.Equal(t, tc.err, err)
+			require.Equal(t, tc.want, n)
+		})
 	}
 }
 

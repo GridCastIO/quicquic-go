@@ -335,11 +335,11 @@ func (c *windowsConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte,
 	}
 	n, _, err := c.WriteMsgUDP(b, oob, udpAddr)
 	if err == nil && n == 0 {
-		// Native overlapped managed sends and Winsock UDP_SEND_MSG_SIZE
-		// completions can report zero for a complete write. Preserve wrapper
-		// results and nonzero short counts for exact submission accounting.
+		// Go's native WSASendMsg may complete synchronously with a zero
+		// count, including through a wrapper forwarding UDP_SEND_MSG_SIZE.
+		// Preserve unsegmented callback counts when the socket owner is unknown.
 		_, native := c.OOBCapablePacketConn.(*net.UDPConn)
-		if c.managed || (gsoSize > 0 && native) {
+		if c.managed || native || gsoSize > 0 {
 			n = len(b)
 		}
 	}
