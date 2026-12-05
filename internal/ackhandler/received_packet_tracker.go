@@ -199,12 +199,20 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 			return nil
 		}
 		// No ACK queued, but we'll need to acknowledge the packet after max_ack_delay.
-		h.ackAlarm = rcvTime.Add(h.maxAckDelay)
+		h.setAckAlarm(rcvTime.Add(h.maxAckDelay))
 		if h.logger.Debug() {
 			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", h.maxAckDelay)
 		}
 	}
 	return nil
+}
+
+// A newly scheduled ACK must respect any earlier deadline for proving a report.
+func (h *appDataReceivedPacketTracker) setAckAlarm(deadline monotime.Time) {
+	if f := h.frequency; f != nil && !f.probeAt.IsZero() {
+		deadline = min(deadline, f.probeAt)
+	}
+	h.ackAlarm = deadline
 }
 
 // setThresholdAlarm times the alarm from the oldest unacknowledged
@@ -215,7 +223,7 @@ func (h *appDataReceivedPacketTracker) setThresholdAlarm() {
 	if h.ackElicitingPacketsReceivedSinceLastAck >= 2 {
 		delay = min(delay, ackGroupMaxDelay)
 	}
-	h.ackAlarm = h.oldestUnackedRcvdTime.Add(delay)
+	h.setAckAlarm(h.oldestUnackedRcvdTime.Add(delay))
 	if h.logger.Debug() {
 		h.logger.Debugf("\tSetting ACK timer to %s after the oldest unacknowledged packet", delay)
 	}
