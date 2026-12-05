@@ -5,6 +5,7 @@ import (
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
 // localAckReport holds one selected ACK until its socket write completes. Native
@@ -13,6 +14,7 @@ type localAckReport struct {
 	carrier         *localRegistration
 	socket          *AckSubmission
 	packedAt        monotime.Time
+	retryAt         monotime.Time
 	retireBelow     protocol.PacketNumber
 	lowestSincePack protocol.PacketNumber
 	immediate       bool
@@ -22,8 +24,10 @@ type localAckReport struct {
 // AckSubmission identifies a single ACK handed to the UDP writer. A fresh
 // receipt prevents a delayed completion from settling a different ACK.
 type AckSubmission struct {
-	state atomic.Uint32
-	at    monotime.Time
+	state  atomic.Uint32
+	at     monotime.Time
+	pn     protocol.PacketNumber
+	peerAt monotime.Time // connection-owned
 }
 
 const (
@@ -31,31 +35,79 @@ const (
 	ackWriteCompleting
 	ackWriteAccepted
 	ackWriteFailed
+	ackWriteIndeterminate
 )
 
 // Complete publishes the socket outcome from the writer to the connection.
 // The first outcome wins. at is the nonzero socket completion time.
 func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
+	if accepted {
+		s.complete(ackWriteAccepted, at)
+	} else {
+		s.complete(ackWriteFailed, at)
+	}
+}
+
+// Uncertain records a wrapper return that supplies no evidence of submission.
+func (s *AckSubmission) Uncertain(at monotime.Time) {
+	s.complete(ackWriteIndeterminate, at)
+}
+
+func (s *AckSubmission) complete(state uint32, at monotime.Time) {
 	if !s.state.CompareAndSwap(ackWritePending, ackWriteCompleting) {
 		return
 	}
 	s.at = at
-	if accepted {
-		s.state.Store(ackWriteAccepted)
-	} else {
-		s.state.Store(ackWriteFailed)
-	}
+	s.state.Store(state)
 }
 
 // TakeAckSubmission binds the selected protected ACK to its ordinary UDP
 // packet. It returns nil for other ACKs or if the selection already has an owner.
-func (h *ReceivedPacketHandler) TakeAckSubmission() *AckSubmission {
+func (h *ReceivedPacketHandler) TakeAckSubmission(pn protocol.PacketNumber) *AckSubmission {
 	f := h.appDataPackets.frequency
 	if f == nil || f.local.packedAt.IsZero() || f.local.carrier != nil || f.local.socket != nil {
 		return nil
 	}
-	f.local.socket = new(AckSubmission)
+	f.local.socket = &AckSubmission{pn: pn}
 	return f.local.socket
+}
+
+// AcknowledgeAckSubmission records validated application-space peer evidence.
+// Settle it after the incoming carrier has been processed and recorded.
+func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at monotime.Time) {
+	if h.AckSubmissionCoveredBy(ack) {
+		h.appDataPackets.frequency.local.socket.peerAt = at
+	}
+}
+
+// AckSubmissionCoveredBy checks exact carrier coverage without settling or
+// mutating receive history while an incoming packet is being admitted.
+func (h *ReceivedPacketHandler) AckSubmissionCoveredBy(ack *wire.AckFrame) bool {
+	f := h.appDataPackets.frequency
+	return f != nil && f.local.socket != nil && f.local.socket.peerAt.IsZero() && ack.AcksPacket(f.local.socket.pn)
+}
+
+// NeedsAckSubmissionPing reserves a byte before selection, since an outstanding
+// writer may publish an indeterminate result during packing. After selection
+// only a retry needs a PING in an otherwise ACK-only packet.
+func (h *ReceivedPacketHandler) NeedsAckSubmissionPing() bool {
+	f := h.appDataPackets.frequency
+	return f != nil && (f.retryPing || f.local.socket != nil)
+}
+
+// When the socket outcome is indeterminate, the next regular ACK can
+// carry the retained ranges. Idle retries wait one application-space PTO.
+func (h *appDataReceivedPacketTracker) pendingAckDeadline() monotime.Time {
+	pending := &h.frequency.local
+	if !pending.retryAt.IsZero() && h.hasNewAck {
+		if h.ackQueued {
+			return pending.packedAt
+		}
+		if !h.ackAlarm.IsZero() {
+			return min(pending.retryAt, h.ackAlarm)
+		}
+	}
+	return pending.retryAt
 }
 
 // TrackLocalAckSubmission connects the native packet registration owner to the
@@ -72,7 +124,7 @@ func (h *ReceivedPacketHandler) TrackLocalAckSubmission(sent LocalSentPacketHand
 // selecting another ACK. A selection with no registration was discarded during
 // construction. An unsubmitted registration can be retried even after recovery
 // disposed of its packet. Neither case ever advertised the selected ranges.
-func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
+func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool {
 	f := h.frequency
 	if f == nil || f.local.packedAt.IsZero() {
 		return true
@@ -90,16 +142,30 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
 		accepted = r.acked || r.outcome == LocalPacketAccepted
 	} else if socket := pending.socket; socket != nil {
 		state := socket.state.Load()
-		if state < ackWriteAccepted {
+		switch {
+		case !socket.peerAt.IsZero():
+			accepted, at = true, socket.peerAt
+		case state < ackWriteAccepted:
 			return false
+		case state == ackWriteIndeterminate:
+			if pending.retryAt.IsZero() {
+				pending.retryAt = socket.at.Add(f.rtt.PTO(true))
+			}
+			if now.IsZero() || now.Before(h.pendingAckDeadline()) {
+				return false
+			}
+			f.retryPing = true
+			at = now
+		default:
+			accepted = state == ackWriteAccepted
+			at = socket.at
 		}
-		accepted = state == ackWriteAccepted
-		at = socket.at
 	}
 	if !accepted {
 		h.hasNewAck, h.ackQueued = true, true
 		f.immediateReport = f.immediateReport || pending.immediate
 	} else {
+		f.retryPing = false
 		f.lowestUnreported = pending.lowestSincePack
 		f.immediateBelow = protocol.InvalidPacketNumber
 		h.finishFrequencyAck(at, pending.retireBelow)

@@ -27,6 +27,7 @@ type ackFrequencyReceiver struct {
 	rangesAtLastAck  int
 	drainingRanges   bool
 	immediateReport  bool
+	retryPing        bool
 	immediateBelow   protocol.PacketNumber // one-shot carrier older than ordinary history
 }
 
@@ -225,7 +226,7 @@ func (h *ReceivedPacketHandler) CanFitAppDataAck(maxSize protocol.ByteCount, now
 	if tr.frequency == nil {
 		return true
 	}
-	if !tr.readyForLocalAck() {
+	if !tr.readyForLocalAck(now) {
 		return false
 	}
 	if !tr.frequency.protectsRanges() || !tr.hasNewAck {

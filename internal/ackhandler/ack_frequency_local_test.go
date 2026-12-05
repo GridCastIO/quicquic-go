@@ -12,6 +12,97 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAckFrequencyIndeterminateSocketReport(t *testing.T) {
+	for _, outcome := range []string{"peer before callback", "peer after callback", "retry accepted", "retry confirmed"} {
+		t.Run(outcome, func(t *testing.T) {
+			h := NewReceivedPacketHandler(utils.DefaultLogger)
+			rtt := utils.NewRTTStats()
+			h.EnableAckFrequency(time.Millisecond, rtt)
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+			now := monotime.Now()
+			for i := range protocol.MaxNumAckRanges {
+				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2+4*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			}
+			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+			require.False(t, h.NeedsAckSubmissionPing())
+			first := h.TakeAckSubmission(7)
+			require.NotNil(t, first)
+			confirm := func(pn protocol.PacketNumber) {
+				h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: pn, Largest: pn}}}, now)
+			}
+			if outcome == "peer before callback" {
+				confirm(7)
+			}
+			first.Uncertain(now)
+			// This packet extends a range after the first report was packed.
+			require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, now, false))
+			switch outcome {
+			case "peer after callback":
+				confirm(7)
+			case "retry accepted", "retry confirmed":
+				confirm(8)
+				deadline := now.Add(rtt.PTO(true))
+				require.Equal(t, deadline, h.GetAlarmTimeout())
+				require.False(t, h.CanFitAppDataAck(1200, now, protocol.Version1))
+				require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, deadline.Add(-time.Nanosecond), false))
+				require.True(t, h.NeedsAckSubmissionPing())
+				now = deadline
+				require.True(t, h.CanFitAppDataAck(1200, now, protocol.Version1))
+				ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+				require.NotNil(t, ack)
+				require.True(t, ack.AcksPacket(1))
+				for i := range protocol.MaxNumAckRanges {
+					require.True(t, ack.AcksPacket(protocol.PacketNumber(2+4*i)))
+				}
+				require.True(t, h.NeedsAckSubmissionPing())
+				retry := h.TakeAckSubmission(9)
+				require.NotNil(t, retry)
+				if outcome == "retry accepted" {
+					retry.Complete(true, now)
+				} else {
+					retry.Uncertain(now)
+					confirm(7) // the first carrier never contained packet 1
+					require.Equal(t, now.Add(rtt.PTO(true)), h.GetAlarmTimeout())
+					require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+					confirm(9)
+				}
+			}
+			require.Zero(t, h.GetAlarmTimeout())
+			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+			require.False(t, h.NeedsAckSubmissionPing())
+			require.False(t, h.IsPotentiallyDuplicate(300, protocol.Encryption1RTT))
+			allow, _ := h.AckRangeAdmission(300)
+			require.True(t, allow)
+			require.NoError(t, h.ReceivedPacket(300, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+			require.NotNil(t, ack)
+			if outcome == "peer before callback" || outcome == "peer after callback" {
+				require.True(t, ack.AcksPacket(1), "the original carrier did not contain this late arrival")
+			}
+		})
+	}
+}
+
+func TestAckFrequencyIndeterminateWritePreservesNegotiatedDeadline(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 15}))
+	now := monotime.Now()
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	h.TakeAckSubmission(1).Uncertain(now)
+	now = now.Add(5 * time.Millisecond)
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	deadline := now.Add(time.Millisecond)
+	require.Equal(t, deadline, h.GetAlarmTimeout())
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, deadline.Add(-time.Nanosecond), true))
+	ack := h.GetAckFrame(protocol.Encryption1RTT, deadline, true)
+	require.NotNil(t, ack)
+	require.True(t, ack.AcksPacket(1))
+	require.True(t, ack.AcksPacket(2))
+}
+
 func TestAckFrequencyOrdinaryReportAwaitsSocket(t *testing.T) {
 	received := NewReceivedPacketHandler(utils.DefaultLogger)
 	received.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
@@ -24,9 +115,9 @@ func TestAckFrequencyOrdinaryReportAwaitsSocket(t *testing.T) {
 		ack := received.GetAckFrame(protocol.Encryption1RTT, now, true)
 		require.NotNil(t, ack)
 		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
-		receipt := received.TakeAckSubmission()
+		receipt := received.TakeAckSubmission(0)
 		require.NotNil(t, receipt)
-		require.Nil(t, received.TakeAckSubmission())
+		require.Nil(t, received.TakeAckSubmission(0))
 		require.Nil(t, received.GetAckFrame(protocol.Encryption1RTT, now, false))
 		allow, _ := received.AckRangeAdmission(133)
 		require.False(t, allow)
@@ -59,7 +150,7 @@ func TestAckFrequencyImmediateCarrierBeforeFullHistory(t *testing.T) {
 		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 		require.Equal(t, wire.AckRange{Smallest: 0, Largest: 0}, ack.AckRanges[len(ack.AckRanges)-1])
 		require.Equal(t, wire.AckRange{Smallest: 6, Largest: 6}, ack.AckRanges[len(ack.AckRanges)-2])
-		h.TakeAckSubmission().Complete(accepted, now)
+		h.TakeAckSubmission(0).Complete(accepted, now)
 	}
 	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
 	require.True(t, h.IsPotentiallyDuplicate(0, protocol.Encryption1RTT))
@@ -115,7 +206,7 @@ func TestAckFrequencyActivationReportsDisplacedRangeAfterSubmission(t *testing.T
 				reported[pn] = got
 			}
 		}
-		receipt := h.TakeAckSubmission()
+		receipt := h.TakeAckSubmission(0)
 		require.NotNil(t, receipt)
 		require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 		receipt.Complete(accepted, now)
@@ -131,7 +222,7 @@ func TestAckFrequencyActivationReportsDisplacedRangeAfterSubmission(t *testing.T
 	for pn, first := range reported {
 		require.Equal(t, pn%4 == 0 || pn == 5, first || ack.AcksPacket(protocol.PacketNumber(pn)), "submitted coverage, packet %d", pn)
 	}
-	h.TakeAckSubmission().Complete(true, now)
+	h.TakeAckSubmission(0).Complete(true, now)
 	require.Zero(t, h.GetAlarmTimeout())
 	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
 }
@@ -145,7 +236,7 @@ func TestAckFrequencyLateNonElicitingRangeAtCapacity(t *testing.T) {
 		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2+4*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
 	}
 	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-	receipt := h.TakeAckSubmission()
+	receipt := h.TakeAckSubmission(0)
 	require.NotNil(t, receipt)
 	allow, needsEliciting := h.AckRangeAdmission(1)
 	require.True(t, allow)

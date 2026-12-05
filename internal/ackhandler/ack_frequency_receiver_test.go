@@ -17,7 +17,7 @@ import (
 func submitFrequencyAck(h *ReceivedPacketHandler, at monotime.Time, onlyIfQueued bool) *wire.AckFrame {
 	ack := h.GetAckFrame(protocol.Encryption1RTT, at, onlyIfQueued)
 	if ack != nil {
-		if receipt := h.TakeAckSubmission(); receipt != nil {
+		if receipt := h.TakeAckSubmission(0); receipt != nil {
 			receipt.Complete(true, at)
 			h.GetAlarmTimeout()
 		}
