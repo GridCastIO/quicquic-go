@@ -124,6 +124,9 @@ func (h *appDataReceivedPacketTracker) updateFrequencyAlarm() {
 		h.ackAlarm = 0
 	} else if count > 0 {
 		h.ackAlarm = h.oldestUnackedRcvdTime.Add(h.frequency.request.RequestMaxAckDelay)
+		if probeAt := h.frequency.probeAt; !probeAt.IsZero() {
+			h.ackAlarm = min(h.ackAlarm, probeAt)
+		}
 	}
 }
 

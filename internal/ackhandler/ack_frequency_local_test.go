@@ -123,6 +123,33 @@ func TestAckFrequencyOlderProofKeepsRegularFeedbackTime(t *testing.T) {
 	require.NotNil(t, h.TakeAckSubmission(9))
 }
 
+func TestAckFrequencyNewArrivalKeepsEarlierProofDeadline(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	rtt := utils.NewRTTStats()
+	h.EnableAckFrequency(time.Millisecond, rtt)
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: 25 * time.Millisecond, AckElicitingThreshold: 15}))
+	start := monotime.Now()
+	probeAt := start.Add(rtt.PTO(true))
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
+	h.TakeAckSubmission(7).Uncertain(start)
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, probeAt.Add(-30*time.Millisecond), true))
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, probeAt.Add(-5*time.Millisecond), true))
+	h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, probeAt.Add(-4*time.Millisecond))
+	require.Equal(t, probeAt, h.GetAlarmTimeout())
+
+	// The new packet's 25 ms delay expires after the existing proof probe.
+	require.NoError(t, h.ReceivedPacket(3, protocol.ECNNon, protocol.Encryption1RTT, probeAt.Add(-time.Millisecond), true))
+	require.Equal(t, probeAt, h.GetAlarmTimeout())
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, probeAt.Add(-time.Nanosecond), true))
+	ack := h.GetAckFrame(protocol.Encryption1RTT, probeAt, true)
+	require.NotNil(t, ack)
+	require.True(t, ack.AcksPacket(2))
+	require.True(t, ack.AcksPacket(3))
+	require.True(t, h.SelectedAckSubmissionNeedsPing())
+}
+
 func TestAckFrequencyIndeterminateSocketReport(t *testing.T) {
 	for _, outcome := range []string{"peer before callback", "peer after callback", "retry accepted", "retry confirmed"} {
 		t.Run(outcome, func(t *testing.T) {
