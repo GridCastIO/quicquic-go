@@ -111,3 +111,51 @@ func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
 	require.ErrorAs(t, err, &frameErr)
 	require.Equal(t, FrameEncodingError, frameErr.ErrorCode)
 }
+
+func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
+	conn := newServerTestConnection(t, nil, &Config{EnableDatagrams: true}, false).conn
+	conn.frameParser = *wire.NewFrameParser(true, false, true)
+	h := &conn.receivedPacketHandler
+	h.EnableAckFrequency(time.Millisecond, conn.rttStats)
+	now := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, false))
+	}
+	// The STREAM payload contains the ACK_FREQUENCY type bytes but no such frame.
+	stream, err := (&wire.StreamFrame{StreamID: 2, Data: []byte{0x40, 0xaf}, DataLenPresent: true}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	ordinary := append(slices.Clone(stream), 0x31, 1, 'd')
+	for _, level := range []protocol.EncryptionLevel{protocol.Encryption1RTT, protocol.Encryption0RTT} {
+		allowed, err := conn.admitReceivedPacket(ordinary, level, 0, 500)
+		require.NoError(t, err)
+		require.True(t, allowed, "advertising preserves ordinary admission at capacity")
+	}
+
+	request := &wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 15}
+	mixed, err := request.Append(slices.Clone(ordinary), protocol.Version1)
+	require.NoError(t, err)
+	// A terminal packet cannot add another receive range. Leave close and
+	// malformed-frame ordering to the ordinary frame handler.
+	for _, suffix := range [][]byte{{0x1c, 0, 0, 0}, {2}} {
+		allowed, err := conn.admitReceivedPacket(append(slices.Clone(mixed), suffix...), protocol.Encryption1RTT, 0, 500)
+		require.NoError(t, err)
+		require.True(t, allowed)
+	}
+	invalid, err := (&wire.AckFrequencyFrame{RequestMaxAckDelay: 0}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	_, err = conn.admitReceivedPacket(invalid, protocol.Encryption1RTT, 0, 500)
+	var refused *TransportError
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, ProtocolViolation, refused.ErrorCode)
+
+	allowed, err := conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 500)
+	require.NoError(t, err)
+	require.False(t, allowed, "refuse the entire first-request carrier before STREAM or DATAGRAM delivery")
+	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, ack)
+	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+	require.False(t, ack.AcksPacket(500))
+	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501)
+	require.NoError(t, err)
+	require.True(t, allowed, "a retransmitted first request can now activate the policy")
+}

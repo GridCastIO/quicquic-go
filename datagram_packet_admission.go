@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
 // admitDatagramPacket runs after authentication and duplicate detection, before
@@ -32,16 +33,9 @@ func (c *Conn) admitDatagramPacket(data []byte, encLevel protocol.EncryptionLeve
 			return false, err
 		}
 		data = data[n:]
-		switch {
-		case typ.IsDatagramFrameType():
-			_, n, err = c.frameParser.ParseDatagramFrame(typ, data, c.version)
+		_, n, err = c.parseAdmissionFrame(typ, data, encLevel)
+		if typ.IsDatagramFrameType() {
 			count++
-		case typ.IsStreamFrameType():
-			n, err = c.frameParser.SkipStreamFrame(typ, data, c.version)
-		case typ.IsAckFrameType():
-			_, n, err = c.frameParser.ParseAckFrame(typ, data, encLevel, c.version)
-		default:
-			_, n, err = c.frameParser.ParseLessCommonFrame(typ, data, c.version)
 		}
 		if err != nil {
 			return false, err
@@ -49,4 +43,20 @@ func (c *Conn) admitDatagramPacket(data []byte, encLevel protocol.EncryptionLeve
 		data = data[n:]
 	}
 	return count <= room, nil
+}
+
+// parseAdmissionFrame advances across one frame without mutating connection
+// state. STREAM frames need only their length and never borrow a pooled frame.
+func (c *Conn) parseAdmissionFrame(typ wire.FrameType, data []byte, level protocol.EncryptionLevel) (wire.Frame, int, error) {
+	switch {
+	case typ.IsDatagramFrameType():
+		return c.frameParser.ParseDatagramFrame(typ, data, c.version)
+	case typ.IsStreamFrameType():
+		n, err := c.frameParser.SkipStreamFrame(typ, data, c.version)
+		return nil, n, err
+	case typ.IsAckFrameType():
+		return c.frameParser.ParseAckFrame(typ, data, level, c.version)
+	default:
+		return c.frameParser.ParseLessCommonFrame(typ, data, c.version)
+	}
 }
