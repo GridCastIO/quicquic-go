@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Negotiated ACK frequency.** Single-path connections can opt into IETF draft-14 with `Config.ConfigureAckFrequencyV1(enabled, maxPacketsPerAck)`. A cap of zero enables receive support, while caps of 2, 4, 8, and 16 also let the sender request less frequent ACKs. Validation targets wire behavior, loss recovery, and the declared constrained-uplink workload. Applications select the extension per connection. [Usage and interoperability](docs/usage.md#negotiated-ack-frequency) · [Issue #645](https://github.com/GridCastIO/quicquic-go/issues/645)
+- **qlog transport parameters.** `qlog.ParametersSet` gains `MinAckDelay *time.Duration`. The trace includes `min_ack_delay` in milliseconds when the transport parameter is present, including an explicitly advertised zero. Callers using positional `ParametersSet` literals must switch to keyed fields. [Migration guidance](docs/usage.md#migrate-to-quicquic-go)
 
 ## v0.64.0 — 2026-12-02
 
