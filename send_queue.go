@@ -77,11 +77,20 @@ type queuedAckReport struct {
 }
 
 func (b *packetBuffer) finishAckReport(accepted bool) {
-	r := b.ackReport
+	b.ackReport.receipt.Complete(accepted, monotime.Now())
+	b.wakeAckReportOwner()
+}
+
+func (b *packetBuffer) uncertainAckReport() {
+	b.ackReport.receipt.Uncertain(monotime.Now())
+	b.wakeAckReportOwner()
+}
+
+func (b *packetBuffer) wakeAckReportOwner() {
+	wake := b.ackReport.wake
 	b.ackReport = nil
-	r.receipt.Complete(accepted, monotime.Now())
 	select {
-	case r.wake <- struct{}{}:
+	case wake <- struct{}{}:
 	default:
 	}
 }

@@ -1172,6 +1172,37 @@ func TestPackerPreservesNegotiatedAckWhenSpaceIsLimited(t *testing.T) {
 	}
 }
 
+func TestPackerSolicitsProofOfAmbiguousAck(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+	frame := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 25, Largest: 25}, {Smallest: 19, Largest: 20}, {Smallest: 7, Largest: 9}}}
+	tp.packer.acks = sizedAckSource{tp.ackFramer, frame}
+	tp.packer.needsAckSubmissionPing = func() bool { return true }
+	now := monotime.Now()
+	limit := frame.Length(protocol.Version1)
+	pack := func(size protocol.ByteCount) payload {
+		return tp.packer.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, size, true, true, false, false, now, protocol.Version1, nil)
+	}
+	require.Nil(t, pack(limit).ack, "room for the complete protected report and its PING is required")
+	for _, counter := range []int{0, protocol.MaxNonAckElicitingAcks} {
+		tp.packer.numNonAckElicitingAcks = counter
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, true).Return(frame)
+		pl := pack(limit + 1)
+		require.Same(t, frame, pl.ack)
+		require.Len(t, pl.frames, 1)
+		require.IsType(t, &wire.PingFrame{}, pl.frames[0].Frame)
+		require.Equal(t, limit+1, pl.length)
+	}
+	tp.framer.EXPECT().HasData().Return(true)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, false).Return(frame)
+	data := ackhandler.StreamFrame{Frame: &wire.StreamFrame{Data: []byte("application data")}}
+	expectAppendFrames(tp.framer, nil, []ackhandler.StreamFrame{data})
+	pl := tp.packer.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil)
+	require.Same(t, frame, pl.ack)
+	require.Equal(t, []ackhandler.StreamFrame{data}, pl.streamFrames)
+	require.Empty(t, pl.frames, "STREAM already solicits peer feedback")
+}
+
 // A control-only announcement packs a PING with any queued ACK and reads no
 // payload: the framer (whose mock expects nothing), retransmissions and DATAGRAMs
 // stay queued.

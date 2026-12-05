@@ -348,6 +348,13 @@ func (c *windowsConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte,
 
 func (c *windowsConn) capabilities() connCapabilities { return c.cap }
 
+// WritePacket preserves the ambiguous count from an ordinary Windows
+// WriteMsgUDP wrapper. Native and segmented successes are normalized above.
+func (c *windowsConn) scalarZeroMayHaveSubmitted(addr net.Addr) bool {
+	_, ok := addr.(*net.UDPAddr)
+	return ok
+}
+
 func inspectReadBuffer(c syscall.RawConn) (int, error) {
 	var size int
 	var serr error

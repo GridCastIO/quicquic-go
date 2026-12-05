@@ -3166,6 +3166,7 @@ func (c *Conn) initPacketEmission(packer *packetPacker) {
 	if c.config.ackFrequency.enabled {
 		c.emission.ackReportSource = &c.receivedPacketHandler
 		c.emission.ackReportWake = c.sendingScheduled
+		packer.needsAckSubmissionPing = c.receivedPacketHandler.NeedsAckSubmissionPing
 	}
 	// Darwin has no wire GSO, so its confirmed ordinary primary Reno uses the
 	// software constructor that Linux uses when GSO is unavailable (#1589).

@@ -332,17 +332,17 @@ func (e *packetEmission) appendPacketProtected(buf *packetBuffer, maxSize protoc
 	if err := e.registerPacket(p, ecn, now); err != nil {
 		return nativePacketReceipt{}, err
 	}
-	e.bindOrdinaryAck(buf, p.Ack)
+	e.bindOrdinaryAck(buf, &p)
 	return nativePacketReceipt{frames: p.Frames, size: size}, nil
 }
 
 // Recovery registration stays on the connection goroutine. Only the carrier's
 // submission fact crosses into the asynchronous ordinary UDP send path.
-func (e *packetEmission) bindOrdinaryAck(buf *packetBuffer, ack *wire.AckFrame) {
-	if e.ackReportSource == nil || ack == nil || e.local != nil {
+func (e *packetEmission) bindOrdinaryAck(buf *packetBuffer, p *shortHeaderPacket) {
+	if e.ackReportSource == nil || p.Ack == nil || e.local != nil {
 		return
 	}
-	if receipt := e.ackReportSource.TakeAckSubmission(); receipt != nil {
+	if receipt := e.ackReportSource.TakeAckSubmission(p.PacketNumber); receipt != nil {
 		buf.ackReport = &queuedAckReport{receipt: receipt, wake: e.ackReportWake, end: len(buf.Data)}
 	}
 }
@@ -601,7 +601,7 @@ func (e *packetEmission) maybeSendAckOnlyPacket(now monotime.Time, confirmed boo
 		buf.Release()
 		return false, err
 	}
-	e.bindOrdinaryAck(buf, p.Ack)
+	e.bindOrdinaryAck(buf, &p)
 	e.handoff(buf, 0, ecn, sendMetadata{}, nil)
 	return true, nil
 }
@@ -735,7 +735,7 @@ func (e *packetEmission) sendCoalesced(packet *coalescedPacket, ecn protocol.ECN
 		); err != nil {
 			return err
 		}
-		e.bindOrdinaryAck(packet.buffer, p.Ack)
+		e.bindOrdinaryAck(packet.buffer, p)
 	}
 	if p := packet.shortHdrPacket; p != nil && p.Context.PathID != 0 {
 		e.noteRegistration(*p)

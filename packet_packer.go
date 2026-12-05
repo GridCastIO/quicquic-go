@@ -138,11 +138,12 @@ type packetPacker struct {
 
 	token []byte
 
-	pnManager     packetNumberManager
-	framer        frameSource
-	ackFrequency  *ackhandler.AckFrequencySender
-	acks          ackFrameSource
-	datagramQueue *datagramQueue
+	pnManager              packetNumberManager
+	framer                 frameSource
+	ackFrequency           *ackhandler.AckFrequencySender
+	needsAckSubmissionPing func() bool
+	acks                   ackFrameSource
+	datagramQueue          *datagramQueue
 	// holdDatagrams keeps a frame that doesn't fit queued, since another path or a
 	// fresh packet may carry it. Emission alone drops one once no path can. It is
 	// set only with path admission; ordinary connections discard as before.
@@ -868,7 +869,7 @@ func (p *packetPacker) maybeGetAppDataPacket(
 			return payload{}
 		}
 		// the packet only contains an ACK
-		if *count >= protocol.MaxNonAckElicitingAcks {
+		if p.shouldPingAck(*count) {
 			ping := &wire.PingFrame{}
 			pl.frames = append(pl.frames, ackhandler.Frame{Frame: ping})
 			pl.length += ping.Length(v)
@@ -882,6 +883,10 @@ func (p *packetPacker) maybeGetAppDataPacket(
 	return pl
 }
 
+func (p *packetPacker) shouldPingAck(consecutive int) bool {
+	return consecutive >= protocol.MaxNonAckElicitingAcks || (p.needsAckSubmissionPing != nil && p.needsAckSubmissionPing())
+}
+
 func (p *packetPacker) composeNextPacket(
 	route *pathRoute,
 	acks ackhandler.AckCarriage,
@@ -891,10 +896,10 @@ func (p *packetPacker) composeNextPacket(
 	v protocol.Version,
 	streamStorage []ackhandler.StreamFrame,
 ) payload {
-	// Only ACK selection reserves the periodic PING byte. Application data
+	// Only ACK selection reserves the periodic or receipt-probe PING byte. Application data
 	// is itself ACK-eliciting and can use the full payload capacity.
 	maxAckSize := maxPayloadSize
-	if ackAllowed && *p.pingCount(route) >= protocol.MaxNonAckElicitingAcks {
+	if ackAllowed && p.shouldPingAck(*p.pingCount(route)) {
 		maxAckSize--
 	}
 	carrier := carrierOf(route)

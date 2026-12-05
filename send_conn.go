@@ -92,8 +92,12 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
 	ai := c.remoteAddrInfo.Load()
 	n, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
-	if carrier != nil && carrier.ackReport != nil && err == nil && n == len(p) {
-		carrier.finishAckReport(true)
+	if carrier != nil && carrier.ackReport != nil && err == nil {
+		if n == len(p) {
+			carrier.finishAckReport(true)
+		} else if n == 0 && gsoSize == 0 && scalarZeroMayHaveSubmitted(c.rawConn, ai.addr) {
+			carrier.uncertainAckReport()
+		}
 	}
 	// Only a write with a segment size can fail for GSO. Without one, the
 	// fallback below would resend p as empty pieces and never shorten it.
@@ -130,6 +134,17 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		return nil
 	}
 	return err
+}
+
+// These decorators forward scalar writes to the selected socket. Managed
+// checked singleton writes already turn a short result into an error.
+func scalarZeroMayHaveSubmitted(conn rawConn, addr net.Addr) bool {
+	conn = packetIOConn(conn)
+	if e, ok := conn.(*externalPacketConn); ok {
+		conn = e.rawConn
+	}
+	reporter, ok := conn.(interface{ scalarZeroMayHaveSubmitted(net.Addr) bool })
+	return ok && reporter.scalarZeroMayHaveSubmitted(addr)
 }
 
 func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) (int, error) {
