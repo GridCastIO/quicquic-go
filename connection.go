@@ -1544,7 +1544,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, nil
 	}
 
-	if admitted, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn); err != nil {
+	if admitted, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn, p.rcvTime); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
@@ -1699,7 +1699,7 @@ func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagr
 		return false, nil
 	}
 
-	if admitted, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber); err != nil {
+	if admitted, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber, p.rcvTime); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
@@ -2605,12 +2605,15 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	if h, ok := c.sentPacketHandler.(pathAckReceiver); ok && c.pathCredit != nil {
 		// A BBR path context trains its RTT and delivery rate only from an ACK
 		// its own path carried.
-		acked1RTTPacket, err = h.ReceivedPathAck(frame, encLevel, c.lastPacketReceivedTime, c.ingressPath)
+		acked1RTTPacket, err = h.ReceivedPathAck(frame, encLevel, rcvTime, c.ingressPath)
 	} else {
-		acked1RTTPacket, err = c.sentPacketHandler.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
+		acked1RTTPacket, err = c.sentPacketHandler.ReceivedAck(frame, encLevel, rcvTime)
 	}
 	if err != nil {
 		return err
+	}
+	if c.config.ackFrequency.enabled && encLevel == protocol.Encryption1RTT && !frame.HasPathID {
+		c.receivedPacketHandler.AcknowledgeAckSubmission(frame, rcvTime)
 	}
 	if c.pathCredit != nil {
 		c.pathCredit.notePMTU()
@@ -3530,8 +3533,9 @@ func (c *Conn) DatagramReceiveDropsV1() uint64 {
 // and counted. Configured jumbo receivers also count authenticated packets
 // refused before frame handling because their DATAGRAMs exceed the remaining
 // receive-queue capacity. With negotiated ACK frequency, it also counts
-// authenticated packets dropped before processing to preserve unreported
-// ACK ranges when the bounded receive history fills. The count excludes
+// authenticated packets refused to preserve unreported ACK ranges when the
+// bounded receive history fills. A standalone ACK can still confirm submission
+// of an earlier report while its own carrier is refused. The count excludes
 // packets released because the connection has closed. Dropped packets receive
 // no acknowledgment, so the peer's loss detection sees them. The count never
 // decreases, is safe to call concurrently, and keeps its value after close.

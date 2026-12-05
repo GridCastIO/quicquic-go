@@ -72,7 +72,7 @@ func TestAckRangePressureBeforeDatagramDelivery(t *testing.T) {
 			require.True(t, ack.AcksPacket(0))
 			require.True(t, ack.AcksPacket(1000))
 			require.False(t, ack.AcksPacket(800))
-			receipt := tracker.TakeAckSubmission()
+			receipt := tracker.TakeAckSubmission(0)
 			require.NotNil(t, receipt)
 			receipt.Complete(true, now)
 
@@ -105,14 +105,14 @@ func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
 		{"connection close", []byte{0x1c, 0, 0, 0}, true},
 	} {
 		t.Run(tcCase.name, func(t *testing.T) {
-			ok, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800)
+			ok, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800, monotime.Now())
 			require.NoError(t, err)
 			require.Equal(t, tcCase.admit, ok)
 		})
 	}
 	// A bad ACK body must preserve the normal parser error, not be mistaken
 	// for an ACK-only packet that can be quietly dropped.
-	_, err := tc.conn.admitReceivedPacket([]byte{2}, protocol.Encryption1RTT, 0, 800)
+	_, err := tc.conn.admitReceivedPacket([]byte{2}, protocol.Encryption1RTT, 0, 800, monotime.Now())
 	var frameErr *TransportError
 	require.ErrorAs(t, err, &frameErr)
 	require.Equal(t, FrameEncodingError, frameErr.ErrorCode)
@@ -132,7 +132,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	require.NoError(t, err)
 	ordinary := append(slices.Clone(stream), 0x31, 1, 'd')
 	for _, level := range []protocol.EncryptionLevel{protocol.Encryption1RTT, protocol.Encryption0RTT} {
-		allowed, err := conn.admitReceivedPacket(ordinary, level, 0, 500)
+		allowed, err := conn.admitReceivedPacket(ordinary, level, 0, 500, now)
 		require.NoError(t, err)
 		require.True(t, allowed, "advertising preserves ordinary admission at capacity")
 	}
@@ -143,29 +143,29 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	// A terminal packet cannot add another receive range. Leave close and
 	// malformed-frame ordering to the ordinary frame handler.
 	for _, suffix := range [][]byte{{0x1c, 0, 0, 0}, {2}} {
-		allowed, err := conn.admitReceivedPacket(append(slices.Clone(mixed), suffix...), protocol.Encryption1RTT, 0, 500)
+		allowed, err := conn.admitReceivedPacket(append(slices.Clone(mixed), suffix...), protocol.Encryption1RTT, 0, 500, now)
 		require.NoError(t, err)
 		require.True(t, allowed)
 	}
 	invalid, err := (&wire.AckFrequencyFrame{RequestMaxAckDelay: 0}).Append(nil, protocol.Version1)
 	require.NoError(t, err)
-	_, err = conn.admitReceivedPacket(invalid, protocol.Encryption1RTT, 0, 500)
+	_, err = conn.admitReceivedPacket(invalid, protocol.Encryption1RTT, 0, 500, now)
 	var refused *TransportError
 	require.ErrorAs(t, err, &refused)
 	require.Equal(t, ProtocolViolation, refused.ErrorCode)
 
-	allowed, err := conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 500)
+	allowed, err := conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 500, now)
 	require.NoError(t, err)
 	require.False(t, allowed, "refuse the entire first-request carrier before STREAM or DATAGRAM delivery")
 	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
 	require.NotNil(t, ack)
 	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 	require.False(t, ack.AcksPacket(500))
-	receipt := h.TakeAckSubmission()
+	receipt := h.TakeAckSubmission(0)
 	require.NotNil(t, receipt)
 	receipt.Complete(true, now)
 	require.False(t, h.IsPotentiallyDuplicateOnPath(0, 501))
-	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501)
+	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501, now)
 	require.NoError(t, err)
 	require.True(t, allowed, "a retransmitted first request can now activate the policy")
 }
@@ -324,7 +324,7 @@ func TestAckRangeAdmissionKeepsReceiptAtPacketBoundary(t *testing.T) {
 	c.sentPacketHandler.SentPacket(now, 0, 0, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
 	fillProtectedAckRanges(t, h)
 	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-	report := h.TakeAckSubmission()
+	report := h.TakeAckSubmission(1)
 	require.NotNil(t, report)
 
 	const pn protocol.PacketNumber = 1
@@ -340,7 +340,7 @@ func TestAckRangeAdmissionKeepsReceiptAtPacketBoundary(t *testing.T) {
 	require.NoError(t, err)
 	payload, err = (&wire.DatagramFrame{Data: []byte("late")}).Append(payload, protocol.Version1)
 	require.NoError(t, err)
-	allowed, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, pn)
+	allowed, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, pn, now)
 	require.NoError(t, err)
 	require.True(t, allowed)
 	_, _, err = c.handleUnpackedShortHeaderPacket(c.connIDManager.Get(), pn, payload, protocol.ECNNon, now, nil)
@@ -355,4 +355,100 @@ func TestAckRangeAdmissionKeepsReceiptAtPacketBoundary(t *testing.T) {
 	next := h.GetAckFrame(protocol.Encryption1RTT, now, false)
 	require.NotNil(t, next)
 	require.True(t, next.AcksPacket(pn))
+}
+
+func TestAckRangeAdmissionRequiresPeerAckOfReportCarrier(t *testing.T) {
+	config := &Config{DisablePathMTUDiscovery: true}
+	require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+	c := newServerTestConnection(t, nil, config, false).conn
+	h := &c.receivedPacketHandler
+	now := monotime.Now()
+	fillProtectedAckRanges(t, h)
+	report := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, report)
+	const carrier protocol.PacketNumber = 1
+	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake, protocol.Encryption1RTT} {
+		for pn := range protocol.PacketNumber(3) {
+			largest := protocol.InvalidPacketNumber
+			if level == protocol.Encryption1RTT && pn == carrier {
+				largest = report.LargestAcked()
+			}
+			c.sentPacketHandler.SentPacket(now, pn, largest, nil, nil, level, protocol.ECNNon, 50, false, false)
+		}
+	}
+	receipt := h.TakeAckSubmission(carrier)
+	require.NotNil(t, receipt)
+	receipt.Uncertain(now)
+
+	covering := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: carrier, Largest: carrier}}}
+	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
+		require.NoError(t, c.handleAckFrame(covering, level, now))
+	}
+	// A valid 1-RTT ACK has a gap at the carrier. Another covers the
+	// carrier but also acknowledges an unsent packet and fails validation.
+	require.NoError(t, c.handleAckFrame(&wire.AckFrame{AckRanges: []wire.AckRange{
+		{Smallest: 2, Largest: 2}, {Smallest: 0, Largest: 0},
+	}}, protocol.Encryption1RTT, now))
+	require.ErrorIs(t, c.handleAckFrame(&wire.AckFrame{AckRanges: []wire.AckRange{
+		{Smallest: carrier, Largest: 3},
+	}}, protocol.Encryption1RTT, now), &TransportError{ErrorCode: ProtocolViolation})
+	require.False(t, h.IsPotentiallyDuplicateOnPath(0, 3), "the unconfirmed report cannot advance the duplicate floor")
+
+	// The current packet passed duplicate detection before its ACK is
+	// handled. Its packet number must still be recorded after confirmation.
+	const incoming protocol.PacketNumber = 127
+	require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
+	require.NoError(t, c.handleAckFrame(covering, protocol.Encryption1RTT, now))
+	allow, _ := h.AckRangeAdmission(300)
+	require.False(t, allow, "peer confirmation leaves history intact during frame processing")
+	require.NoError(t, h.ReceivedPacketOnPath(0, incoming, protocol.ECNNon, now, true))
+	require.True(t, h.IsPotentiallyDuplicateOnPath(0, 3), "the accepted report releases old ranges at the next packet boundary")
+	next := h.GetAckFrame(protocol.Encryption1RTT, now, false)
+	require.NotNil(t, next)
+	require.True(t, next.AcksPacket(incoming))
+}
+
+func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
+	config := &Config{EnableDatagrams: true, DisablePathMTUDiscovery: true}
+	require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+	ctrl := gomock.NewController(t)
+	unpacker := NewMockUnpacker(ctrl)
+	tc := newServerTestConnection(t, ctrl, config, false, connectionOptUnpacker(unpacker))
+	c := tc.conn
+	c.peerParams = &wire.TransportParameters{}
+	h := &c.receivedPacketHandler
+	fillProtectedAckRanges(t, h)
+	now := monotime.Now()
+	report := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, report)
+	c.sentPacketHandler.SentPacket(now, 0, report.LargestAcked(), nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 50, false, false)
+	receipt := h.TakeAckSubmission(0)
+	require.NotNil(t, receipt)
+	receipt.Uncertain(now)
+
+	receive := func(pn protocol.PacketNumber, payload []byte) bool {
+		t.Helper()
+		p := getShortHeaderPacket(t, tc.remoteAddr, tc.srcConnID, pn, payload)
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), p.rcvTime, p.data).Return(pn, protocol.PacketNumberLen2, protocol.KeyPhaseOne, payload, nil)
+		processed, err := c.handleOnePacket(p, 0)
+		require.NoError(t, err)
+		return processed
+	}
+	ack, err := (&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}).Append([]byte{0}, protocol.Version1)
+	require.NoError(t, err)
+	ack = append(ack, 0) // pure ACK, with PADDING on both sides
+	message, err := (&wire.DatagramFrame{DataLenPresent: true, Data: []byte("delivered")}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	require.False(t, receive(300, append(slices.Clone(ack), message...)))
+	require.False(t, receive(302, message))
+	require.Zero(t, c.datagramQueue.receiveQueueLen())
+	require.False(t, receive(304, ack), "the disjoint confirmation packet consumes no receive range")
+	require.True(t, receive(306, message), "validated peer feedback releases room for the next packet")
+	data, err := c.ReceiveDatagram(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "delivered", string(data))
+	next := h.GetAckFrame(protocol.Encryption1RTT, now, false)
+	require.NotNil(t, next)
+	require.True(t, next.AcksPacket(306))
+	require.False(t, next.AcksPacket(304))
 }
