@@ -1550,10 +1550,18 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, nil
 	}
 
-	if admitted, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn, p.rcvTime); err != nil {
+	if admission, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn, p.rcvTime); err != nil {
 		return false, err
-	} else if !admitted {
-		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
+	} else if admission != packetAdmitted {
+		var ackCarrier *qlog.PacketHeader
+		if admission == packetRefusedAfterACK && c.qlogger != nil {
+			ackCarrier = &qlog.PacketHeader{
+				PacketType:       qlog.PacketType1RTT,
+				PacketNumber:     pn,
+				DestConnectionID: destConnID,
+			}
+		}
+		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, ackCarrier)
 		return false, nil
 	}
 
@@ -1705,10 +1713,10 @@ func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagr
 		return false, nil
 	}
 
-	if admitted, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber, p.rcvTime); err != nil {
+	if admission, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber, p.rcvTime); err != nil {
 		return false, err
-	} else if !admitted {
-		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
+	} else if admission != packetAdmitted {
+		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, nil)
 		return false, nil
 	}
 
@@ -2405,21 +2413,26 @@ func (c *Conn) unprocessedPacketDropped(p receivedPacket) {
 	if c.qlogger != nil && wire.IsLongHeaderPacket(p.data[0]) {
 		checksum = qlog.CalculateDatagramPayloadChecksum(p.data)
 	}
-	c.recordUnprocessedPacketDrop(p.Size(), checksum)
+	c.recordUnprocessedPacketDrop(p.Size(), checksum, nil)
 }
 
 // recordUnprocessedPacketDrop also serves authenticated admission. Its checksum
 // must be captured before unpacking changes or slices the UDP datagram buffer.
-func (c *Conn) recordUnprocessedPacketDrop(size protocol.ByteCount, datagramPayloadChecksum qlog.DatagramPayloadChecksum) {
+func (c *Conn) recordUnprocessedPacketDrop(size protocol.ByteCount, datagramPayloadChecksum qlog.DatagramPayloadChecksum, ackCarrier *qlog.PacketHeader) {
 	c.unprocessedPacketDrops.Add(1)
 	if c.qlogger == nil {
 		return
 	}
-	c.qlogger.RecordEvent(qlog.PacketDropped{
+	event := qlog.PacketDropped{
 		Raw:                     qlog.RawInfo{Length: int(size)},
 		DatagramPayloadChecksum: datagramPayloadChecksum,
 		Trigger:                 qlog.PacketDropDOSPrevention,
-	})
+	}
+	if ackCarrier != nil {
+		event.Header = *ackCarrier
+		event.RecoveryACKProcessed = true
+	}
+	c.qlogger.RecordEvent(event)
 }
 
 // closePacketAdmission seals and drains ordinary input. Only the run goroutine,

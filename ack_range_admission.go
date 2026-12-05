@@ -8,27 +8,35 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
+type packetAdmission uint8
+
+const (
+	packetRefused packetAdmission = iota
+	packetAdmitted
+	packetRefusedAfterACK
+)
+
 // admitReceivedPacket runs after authentication and duplicate detection, while
 // refusing a packet can still preserve both frame delivery and ACK history.
-func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, path protocol.PathID, pn protocol.PacketNumber, rcvTime monotime.Time) (bool, error) {
+func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, path protocol.PathID, pn protocol.PacketNumber, rcvTime monotime.Time) (packetAdmission, error) {
 	if path == 0 && (level == protocol.Encryption0RTT || level == protocol.Encryption1RTT) {
 		if level == protocol.Encryption1RTT && c.receivedPacketHandler.NeedsAckFrequencyScan(pn) {
 			scan, _ := c.scanAckRangePacket(data, level, false)
 			if request := scan.request; request != nil {
 				if err := c.receivedPacketHandler.DeferAckFrequencyAtCapacity(request); err != nil {
-					return false, err
+					return packetRefused, err
 				}
 				// This carrier is unprocessed, so it will not wake the sender
 				// through the run loop's usual received-packet path.
 				c.scheduleSending()
-				return false, nil
+				return packetRefused, nil
 			}
 		}
 		allow, needsAckEliciting := c.receivedPacketHandler.AckRangeAdmission(pn)
 		if !allow || needsAckEliciting {
 			scan, err := c.scanAckRangePacket(data, level, needsAckEliciting)
 			if err != nil && needsAckEliciting {
-				return false, err
+				return packetRefused, err
 			}
 			// At full capacity, leave CLOSE and parse errors to the normal
 			// frame handler so an earlier frame retains its usual effect.
@@ -38,18 +46,23 @@ func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, 
 					// packet cannot occupy another receive range.
 					progress, err := c.processAckFrame(ack, level, rcvTime)
 					if err != nil {
-						return false, err
+						return packetRefused, err
 					}
 					if progress {
 						c.recordReceiveActivity(rcvTime)
 					}
 					c.scheduleSending()
+					return packetRefusedAfterACK, nil
 				}
-				return false, nil
+				return packetRefused, nil
 			}
 		}
 	}
-	return c.admitDatagramPacket(data, level)
+	admitted, err := c.admitDatagramPacket(data, level)
+	if !admitted {
+		return packetRefused, err
+	}
+	return packetAdmitted, nil
 }
 
 type ackRangePacket struct {
