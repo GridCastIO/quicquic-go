@@ -220,6 +220,50 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 					require.True(t, alarm.After(now))
 				default:
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+					h.TakeAckSubmission(2).SizeRefused(now)
+					deadline := now.Add(utils.NewRTTStats().PTO(true))
+					require.Equal(t, deadline, h.GetAlarmTimeout())
+					require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, deadline.Add(-time.Nanosecond), false))
+				}
+			})
+		})
+	}
+}
+
+func TestSendQueueSmallAckSizeRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		segment uint16
+		length  int
+		paced   bool
+	}{
+		{"scalar", 0, 100, true},
+		{"non-jumbo segments", 1200, 2401, true},
+		{"jumbo segments with short tail", 2000, 4001, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				raw := NewMockRawConn(gomock.NewController(t))
+				raw.EXPECT().LocalAddr()
+				peer := &net.UDPAddr{}
+				q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil)
+				buf := getLargePacketBuffer()
+				buf.Data = buf.Data[:tc.length]
+				h, _ := bindQueuedAck(t, buf, tc.length)
+				now := monotime.Now()
+				pto := utils.NewRTTStats().PTO(true)
+				buf.ackReport.receipt.SizeRefused(now)
+				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				buf.ackReport.receipt = h.TakeAckSubmission(1)
+				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tc.segment, protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
+				q.Send(buf, tc.segment, protocol.ECNNon, sendMetadata{})
+				startAndFinishQueue(t, q, nil)
+				if tc.paced {
+					require.Equal(t, now.Add(pto), h.GetAlarmTimeout())
+				} else {
+					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+					h.TakeAckSubmission(2).SizeRefused(now)
+					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				}
 			})
 		})

@@ -81,10 +81,10 @@ func (b *packetBuffer) finishAckReport(accepted bool) {
 	b.wakeAckReportOwner()
 }
 
-// refuseSmallAck records only a refusal attributable to the datagram carrying
-// the ACK. In a segmented write the receipt identifies that datagram by offset.
-func (b *packetBuffer) refuseSmallAck(start, length int, gsoSize uint16, err error) {
-	if b == nil || b.ackReport == nil || !isSendMsgSizeErr(err) {
+// failAckWrite settles only the ACK carrier in this socket attempt. An
+// unattempted segment keeps its receipt until buffer release.
+func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error) {
+	if b == nil || b.ackReport == nil || errors.Is(err, errSubmissionDenied) {
 		return
 	}
 	end := b.ackReport.end - start
@@ -92,12 +92,13 @@ func (b *packetBuffer) refuseSmallAck(start, length int, gsoSize uint16, err err
 		return
 	}
 	if gsoSize != 0 {
-		size := int(gsoSize)
-		length = min(size, length-(end-1)/size*size)
+		length = int(gsoSize) // whole-train errors cannot establish a short tail caused the refusal
 	}
-	if length <= protocol.MaxPacketBufferSize {
+	if length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err) {
 		b.ackReport.receipt.SizeRefused(monotime.Now())
 		b.wakeAckReportOwner()
+	} else {
+		b.finishAckReport(false)
 	}
 }
 
@@ -291,7 +292,7 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
 		if err != nil {
-			e.buf.refuseSmallAck(0, len(e.buf.Data), e.gsoSize, err)
+			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, err)
 		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}
@@ -379,7 +380,11 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 			accepted, err := bs.sendBatch(bufs, remaining[0].ecn)
 			clear(bufs)
 			h.bufsScratch = bufs[:0]
-			if accepted < 0 || accepted > len(remaining) {
+			valid := accepted >= 0 && accepted <= len(remaining)
+			if ackIndex >= 0 && (!valid || (err != nil && ackIndex >= accepted)) {
+				remaining[ackIndex].buf.finishAckReport(false)
+			}
+			if !valid {
 				// Invalid progress cannot identify a safe remainder to retry.
 				if err != nil {
 					return err

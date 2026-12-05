@@ -643,3 +643,70 @@ func TestAckFrequencySizeRefusalKeepsFreshDeadline(t *testing.T) {
 	h.TakeAckSubmission(2).Complete(true, deadline)
 	require.Zero(t, h.GetAlarmTimeout())
 }
+
+func TestAckFrequencyRefusedCoverageDisplacedDuringWait(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	rtt := utils.NewRTTStats()
+	h.EnableAckFrequency(time.Millisecond, rtt)
+	start := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, start, false))
+	}
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+	require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, start, false))
+	selectAck := func(at monotime.Time) *wire.AckFrame {
+		ack := h.GetAckFrame(protocol.Encryption1RTT, at, true)
+		require.NotNil(t, ack)
+		return ack
+	}
+	for pn := range protocol.PacketNumber(2) {
+		ack := selectAck(start)
+		require.True(t, ack.AcksPacket(0) && ack.AcksPacket(4))
+		h.TakeAckSubmission(pn).SizeRefused(start)
+	}
+	require.Equal(t, start.Add(rtt.PTO(true)), h.GetAlarmTimeout())
+	at := start.Add(time.Millisecond)
+	require.NoError(t, h.ReceivedPacket(200, protocol.ECNNon, protocol.Encryption1RTT, at, true))
+	at = h.GetAlarmTimeout()
+	ack := selectAck(at)
+	require.True(t, ack.AcksPacket(200) && ack.AcksPacket(0))
+	require.False(t, ack.AcksPacket(4))
+	h.TakeAckSubmission(2).Complete(true, at)
+	for _, accepted := range []bool{false, true} {
+		ack := selectAck(at)
+		for pn := protocol.PacketNumber(4); pn <= 6; pn++ {
+			require.True(t, ack.AcksPacket(pn))
+		}
+		receipt := h.TakeAckSubmission(3)
+		require.NotNil(t, receipt)
+		receipt.Complete(accepted, at)
+	}
+	require.Zero(t, h.GetAlarmTimeout())
+}
+
+func TestAckFrequencyPeerProofOfSizeRefusal(t *testing.T) {
+	for _, proofFirst := range []bool{true, false} {
+		h := NewReceivedPacketHandler(utils.DefaultLogger)
+		rtt := utils.NewRTTStats()
+		h.EnableAckFrequency(time.Millisecond, rtt)
+		now := monotime.Now()
+		h.QueueImmediateAck()
+		require.NoError(t, h.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+		h.TakeAckSubmission(1).SizeRefused(now)
+		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+		receipt := h.TakeAckSubmission(2)
+		proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 2, Largest: 2}}}
+		if proofFirst {
+			require.True(t, h.AcknowledgeAckSubmission(proof, now))
+		}
+		receipt.SizeRefused(now)
+		require.False(t, h.AcknowledgeAckSubmission(proof, now))
+		deadline := now.Add(rtt.PTO(true))
+		require.Equal(t, deadline, h.GetAlarmTimeout())
+		ack := h.GetAckFrame(protocol.Encryption1RTT, deadline, true)
+		require.NotNil(t, ack)
+		require.True(t, ack.AcksPacket(4))
+	}
+}
