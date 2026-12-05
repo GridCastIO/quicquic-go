@@ -1,0 +1,57 @@
+{
+  "main_counts": {
+    "C": 50,
+    "A": 20,
+    "B": 20
+  },
+  "main_verified_bytes": 440234147840,
+  "main_cells": {
+    "C": 10,
+    "A": 4,
+    "B": 4
+  },
+  "repetitions_each": 5,
+  "charged": {
+    "C": 57,
+    "AB": 41,
+    "whole": 98
+  },
+  "excluded_C": 6,
+  "eligible_untraced_controls": 2,
+  "all_main_verified": true,
+  "all_trace_declarations_match_registered_arms": true,
+  "all_C_delay_storage_drops_zero": true,
+  "all_native_application_exits_zero": true,
+  "all_native_receiver_samplers_joined_and_bracket_child": true,
+  "all_B_windows_reconciled": true,
+  "all_B_custodies_released": true,
+  "A_steady_useful_delivery": "unverified; receiver activity duration is not rate stability",
+  "minimum_A_receiver_activity_bins": 93,
+  "python_AST_parsed": [
+    "observe-io-a.py",
+    "calibrate-c-v2.py",
+    "factorial-contrasts.py",
+    "validate-delay-c.py",
+    "summarize-b.py",
+    "run-a.py",
+    "summarize-c.py",
+    "generate-b-manifests.py",
+    "calibrate-c.py",
+    "analyze-a-delivery.py",
+    "summarize-host.py",
+    "run-b-one.py",
+    "run-b-remaining.py",
+    "collect-native.py",
+    "validate-results.py",
+    "summarize-native.py",
+    "mac-worker.py",
+    "summarize-linux-host.py",
+    "collect-c.py",
+    "plot-results.py",
+    "run-c.py"
+  ],
+  "relative_file_links_resolved": 80,
+  "patch_reproduction": "patch-reproduction-check.json",
+  "native_private_restore": "artifact-index.json",
+  "qualification": "Example-level measurement only; missing bandwidth estimates, isolated retransmitted STREAM bytes, exact repair/duplicate counters and untraced production CPU attribution remain unavailable."
+}

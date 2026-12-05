@@ -1,0 +1,91 @@
+diff --git i/scripts/wiremux-impairment/mac_process.py w/scripts/wiremux-impairment/mac_process.py
+index 12a2cd9..733760d 100644
+--- i/scripts/wiremux-impairment/mac_process.py
++++ w/scripts/wiremux-impairment/mac_process.py
+@@ -12,7 +12,7 @@ import socket
+ import subprocess
+ import time
+ 
+-from physical import MAC_IP, validate, receiver_command, validate_manifest, validate_competitor_config
++from physical import ack619_environment, MAC_IP, validate, receiver_command, validate_manifest, validate_competitor_config
+ from mac_child import Child
+ 
+ 
+@@ -114,7 +114,7 @@ def serve(root, manifest, seconds=600):
+                             validate_competitor_config(cfg)
+                             if argv[4] not in {item['path'] for item in entry.get('inputs',[])}:raise ValueError('competitor configuration is unpinned')
+                         stdout=(root/(role+'-stdout.txt')).open('xb');stderr=(root/(role+'-stderr.txt')).open('xb');streams.extend([stdout,stderr])
+-                        child=Child(argv,stdout=stdout,stderr=stderr,env={'HOME':str(pathlib.Path.home()),'PATH':'/usr/bin:/bin','LANG':'C'})
++                        child=Child(argv,stdout=stdout,stderr=stderr,env={**{'HOME':str(pathlib.Path.home()),'PATH':'/usr/bin:/bin','LANG':'C'},**(ack619_environment(entry) if role=='gridcast' else {})})
+                         children[role]=child;receipts[role]=dict(pid=child.pid,start_monotonic=time.monotonic(),sha256=entry['sha256'])
+                         reply=dict(role=role,pid=child.pid)
+                     conn.sendall(json.dumps(reply).encode())
+diff --git i/scripts/wiremux-impairment/physical.py w/scripts/wiremux-impairment/physical.py
+index ec647a0..ab28b9b 100644
+--- i/scripts/wiremux-impairment/physical.py
++++ w/scripts/wiremux-impairment/physical.py
+@@ -188,6 +188,18 @@ class PhysicalTopology(Topology):
+         return snapshot
+ 
+ 
++# Frozen issue #619 measurement adapter, not intended for maintained rollout.
++def ack619_environment(entry):
++    value=entry.get('ack619')
++    if value is None:return {}
++    if not isinstance(value,dict) or set(value)!={'trace_dir','probe'} or type(value['probe']) is not bool or not isinstance(value['trace_dir'],str):raise ValueError('invalid issue #619 measurement settings')
++    trace=pathlib.PurePosixPath(value['trace_dir'])
++    roots=('/home/OPERATOR/ack619-ab-20261205','/Users/OPERATOR/ack619-ab-20261205')
++    if not trace.is_absolute() or '..' in trace.parts or not any(str(trace).startswith(root+'/attempts/') for root in roots) or trace.name!='trace':raise ValueError('invalid issue #619 trace directory')
++    if value['probe'] and '--quic-controller=bbrv3' not in entry['argv']:raise ValueError('issue #619 probe requires BBRv3')
++    return {'ACK619_TRACE_DIR':str(trace),'GRIDCAST_ACK16_PROBE':'1' if value['probe'] else '0','GOMAXPROCS':'4'}
++
++
+ def admitted_command(role, entry, spec):
+     """Closed role grammar followed by exact argv/hash admission at execution."""
+     validate(spec)
+@@ -203,17 +215,18 @@ def admitted_command(role, entry, spec):
+         if len(argv) != 15 or argv[1::2] != ['-role','-config','-local','-peer','-cert','-key','-output'] or argv[2] != 'send' or argv[6] != COMPETITOR+':55031' or argv[8] != MAC_IP+':55031':
+             raise ValueError('competitor invocation differs from the fixed Reno sender')
+     elif role == 'gridcast':
+-        if len(argv) != 9 or argv[1] != 'send' or argv[3:5] != ['--listen=55030','--interface=data'] or not argv[5].startswith('--state-dir=/') or argv[6] != '--timeout=10m' or argv[7] not in ('--quic-controller=reno','--quic-controller=bbrv3') or argv[8] != ('--quic-ack=default' if argv[7]=='--quic-controller=reno' else '--quic-ack=conservative'):
++        if len(argv) != 9 or argv[1] != 'send' or argv[3:5] != ['--listen=55030','--interface=data'] or not argv[5].startswith('--state-dir=/') or argv[6] != '--timeout=10m' or argv[7] not in ('--quic-controller=reno','--quic-controller=bbrv3') or argv[8] not in (('--quic-ack=default','--quic-ack=conservative') if entry.get('ack619') is not None and argv[7]=='--quic-controller=reno' else (('--quic-ack=default',) if argv[7]=='--quic-controller=reno' else ('--quic-ack=conservative',))):
+             raise ValueError('GridCast invocation differs from the registered deployment-policy sender')
+     else:
+         raise ValueError('unadmitted physical worker role')
++    if role=='gridcast':ack619_environment(entry)
+     return argv
+ 
+ 
+ def receiver_command(role, entry, invitation):
+     argv = entry['argv'][:]
+     if role == 'gridcast':
+-        if len(argv) != 10 or argv[1:3] != ['receive','@invitation@'] or argv[3:5] != ['--direct=10.204.1.2:55030','--interface=en8'] or not argv[5].startswith('--state-dir=/') or not argv[6].startswith('--destination=/') or argv[7] != '--timeout=10m' or argv[8] not in ('--quic-controller=reno','--quic-controller=bbrv3') or argv[9] != ('--quic-ack=default' if argv[8]=='--quic-controller=reno' else '--quic-ack=conservative'):
++        if len(argv) != 10 or argv[1:3] != ['receive','@invitation@'] or argv[3:5] != ['--direct=10.204.1.2:55030','--interface=en8'] or not argv[5].startswith('--state-dir=/') or not argv[6].startswith('--destination=/') or argv[7] != '--timeout=10m' or argv[8] not in ('--quic-controller=reno','--quic-controller=bbrv3') or argv[9] not in (('--quic-ack=default','--quic-ack=conservative') if entry.get('ack619') is not None and argv[8]=='--quic-controller=reno' else (('--quic-ack=default',) if argv[8]=='--quic-controller=reno' else ('--quic-ack=conservative',))):
+             raise ValueError('unregistered Mac GridCast receiver')
+         if not isinstance(invitation,str) or not invitation or len(invitation)>4096 or '\0' in invitation or '\n' in invitation:
+             raise ValueError('one fresh invitation required')
+@@ -223,6 +236,7 @@ def receiver_command(role, entry, invitation):
+             raise ValueError('unregistered Mac Reno receiver')
+     else:
+         raise ValueError('unsupported Mac receiver role')
++    if role=='gridcast':ack619_environment(entry)
+     return argv
+ 
+ 
+@@ -245,6 +259,8 @@ def validate_manifest(manifest,allow_generated=False):
+         receiver_command(role,entry,'source-validation-placeholder')
+         if not re.fullmatch('[0-9a-f]{64}',entry['sha256']):raise ValueError('missing Mac executable digest')
+     if linux['gridcast']['argv'][7]!=mac['gridcast']['argv'][8]:raise ValueError('application controller arms differ')
++    if linux['gridcast']['argv'][8]!=mac['gridcast']['argv'][9]:raise ValueError('application ACK arms differ')
++    if ack619_environment(linux['gridcast']).get('GRIDCAST_ACK16_PROBE')!=ack619_environment(mac['gridcast']).get('GRIDCAST_ACK16_PROBE'):raise ValueError('application probe arms differ')
+     input_digest(linux['router'],linux['router']['argv'][2],allow_generated)
+     if coexist:
+         l,m=linux['competitor'],mac['competitor']
+@@ -401,6 +417,7 @@ def guarded_worker(owner,role,entry,argv,uid,caller,guard,competitor_config):
+                         os.write(writefd,b'1');os.close(writefd)
+                         os.set_inheritable(fd,True)
+                         env={'HOME':caller.pw_dir,'USER':caller.pw_name,'PATH':'/usr/bin:/bin','LANG':'C'}
++                        if role=='gridcast':env.update(ack619_environment(entry))
+                         caps='+net_raw' if role=='router' else '-all'
+                         os.execve('/usr/bin/setpriv',['setpriv','--reuid',str(uid),'--regid',str(caller.pw_gid),'--init-groups','--no-new-privs','--bounding-set=-all'+(',+net_raw' if role=='router' else ''),'--inh-caps='+caps,'--ambient-caps='+caps,'--','/proc/self/fd/'+str(fd),*argv[1:]],env)
+                     except BaseException:os._exit(125)

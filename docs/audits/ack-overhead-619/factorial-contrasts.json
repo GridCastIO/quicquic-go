@@ -1,0 +1,281 @@
+{
+  "venues": {
+    "A": {
+      "complete_repeats": 5,
+      "peers": {
+        "sender": {
+          "ordinary_minus_ack16_under_reno": {
+            "n": 5,
+            "mean": 0.41969498749999906,
+            "median": 0.5052955624999989,
+            "min": 0.03447656249999831,
+            "max": 0.7132243749999994
+          },
+          "ordinary_minus_ack16_under_bbrv3": {
+            "n": 5,
+            "mean": 0.46308998749999936,
+            "median": 0.45148587500000126,
+            "min": 0.20419993749999854,
+            "max": 0.7494890624999986
+          },
+          "bbrv3_minus_reno_under_ordinary": {
+            "n": 5,
+            "mean": 0.4437568250000005,
+            "median": 0.4895014375000013,
+            "min": 0.21442506250000015,
+            "max": 0.7287694375000004
+          },
+          "bbrv3_minus_reno_under_ack16": {
+            "n": 5,
+            "mean": 0.4003618250000002,
+            "median": 0.4845759375000007,
+            "min": -0.24873099999999937,
+            "max": 0.723449500000001
+          },
+          "controller_by_ack_interaction": {
+            "n": 5,
+            "mean": 0.043395000000000294,
+            "median": 0.07798018750000146,
+            "min": -0.5090244375000008,
+            "max": 0.4631995
+          },
+          "deployment_bbr_ordinary_minus_reno_ack16": {
+            "n": 5,
+            "mean": 0.8634518124999996,
+            "median": 0.9276494374999995,
+            "min": 0.24894506249999893,
+            "max": 1.2340649999999993
+          },
+          "averaged_controller_contrast": {
+            "n": 5,
+            "mean": 0.4220593250000004,
+            "median": 0.46893728125000056,
+            "min": -0.017131249999999376,
+            "max": 0.6066726875000006
+          },
+          "averaged_ack_contrast": {
+            "n": 5,
+            "mean": 0.4413924874999992,
+            "median": 0.45871215624999895,
+            "min": 0.2660763124999983,
+            "max": 0.6273923124999987
+          },
+          "deployment_cpu_ratio": {
+            "n": 5,
+            "mean": 1.068720280478065,
+            "median": 1.0741095474629339,
+            "min": 1.018725323360362,
+            "max": 1.0982889733868695
+          }
+        },
+        "receiver": {
+          "ordinary_minus_ack16_under_reno": {
+            "n": 5,
+            "mean": 0.5669788374999996,
+            "median": 0.5814107499999981,
+            "min": 0.4631845625000004,
+            "max": 0.6300405624999996
+          },
+          "ordinary_minus_ack16_under_bbrv3": {
+            "n": 5,
+            "mean": 0.5704192875000004,
+            "median": 0.553424187500001,
+            "min": 0.3356588125000002,
+            "max": 0.7514041250000005
+          },
+          "bbrv3_minus_reno_under_ordinary": {
+            "n": 5,
+            "mean": -0.12727198749999963,
+            "median": -0.07910037500000122,
+            "min": -0.4238775625000013,
+            "max": -0.003206062499998552
+          },
+          "bbrv3_minus_reno_under_ack16": {
+            "n": 5,
+            "mean": -0.13071243750000044,
+            "median": -0.12949581250000186,
+            "min": -0.2835256250000011,
+            "max": 0.04298537500000066
+          },
+          "controller_by_ack_interaction": {
+            "n": 5,
+            "mean": 0.0034404500000007943,
+            "median": 0.002383500000000538,
+            "min": -0.29438174999999944,
+            "max": 0.2044252499999999
+          },
+          "deployment_bbr_ordinary_minus_reno_ack16": {
+            "n": 5,
+            "mean": 0.43970685,
+            "median": 0.4625156249999982,
+            "min": 0.20616299999999832,
+            "max": 0.5964095625000017
+          },
+          "averaged_controller_contrast": {
+            "n": 5,
+            "mean": -0.12899221250000004,
+            "median": -0.10913493749999859,
+            "min": -0.2766866875000016,
+            "max": 0.010376312500000928
+          },
+          "averaged_ack_contrast": {
+            "n": 5,
+            "mean": 0.5686990625,
+            "median": 0.5860332500000007,
+            "min": 0.46437631250000067,
+            "max": 0.6664074374999993
+          },
+          "deployment_cpu_ratio": {
+            "n": 5,
+            "mean": 1.0393612448612526,
+            "median": 1.0415186665040834,
+            "min": 1.0183283433457022,
+            "max": 1.0537282678316615
+          }
+        }
+      }
+    },
+    "B": {
+      "complete_repeats": 5,
+      "peers": {
+        "sender": {
+          "ordinary_minus_ack16_under_reno": {
+            "n": 5,
+            "mean": -1.2760022,
+            "median": 0.006099500000001257,
+            "min": -5.059972000000002,
+            "max": 0.5902875000000023
+          },
+          "ordinary_minus_ack16_under_bbrv3": {
+            "n": 5,
+            "mean": 1.5469775000000006,
+            "median": 0.13601850000000226,
+            "min": -0.7303865000000016,
+            "max": 5.001573499999999
+          },
+          "bbrv3_minus_reno_under_ordinary": {
+            "n": 5,
+            "mean": 2.8346779000000004,
+            "median": 2.745877,
+            "min": -1.7623500000000014,
+            "max": 7.2692595
+          },
+          "bbrv3_minus_reno_under_ack16": {
+            "n": 5,
+            "mean": 0.011698200000000014,
+            "median": 0.18980750000000057,
+            "min": -2.7922860000000007,
+            "max": 2.615957999999999
+          },
+          "controller_by_ack_interaction": {
+            "n": 5,
+            "mean": 2.8229797000000003,
+            "median": 2.465598,
+            "min": -1.320674000000004,
+            "max": 10.061545500000001
+          },
+          "deployment_bbr_ordinary_minus_reno_ack16": {
+            "n": 5,
+            "mean": 1.5586757000000007,
+            "median": 2.2092874999999985,
+            "min": -1.1720624999999991,
+            "max": 3.833885500000001
+          },
+          "averaged_controller_contrast": {
+            "n": 5,
+            "mean": 1.4231880500000003,
+            "median": 1.8759425000000007,
+            "min": -1.1020129999999995,
+            "max": 2.6809174999999996
+          },
+          "averaged_ack_contrast": {
+            "n": 5,
+            "mean": 0.13548765000000032,
+            "median": -0.029199250000001342,
+            "min": -1.2523149999999994,
+            "max": 1.9579430000000002
+          },
+          "deployment_cpu_ratio": {
+            "n": 5,
+            "mean": 1.0701928773855973,
+            "median": 1.0931569521367346,
+            "min": 0.9492574151603356,
+            "max": 1.1799381550893102
+          }
+        },
+        "receiver": {
+          "ordinary_minus_ack16_under_reno": {
+            "n": 5,
+            "mean": 2.786638199999996,
+            "median": 0.6805259999999933,
+            "min": -4.457717500000001,
+            "max": 10.53285799999999
+          },
+          "ordinary_minus_ack16_under_bbrv3": {
+            "n": 5,
+            "mean": 2.028008700000001,
+            "median": 3.0623435000000043,
+            "min": -7.016287500000004,
+            "max": 10.788652499999998
+          },
+          "bbrv3_minus_reno_under_ordinary": {
+            "n": 5,
+            "mean": -3.332955599999997,
+            "median": -3.7967919999999964,
+            "min": -6.794964499999992,
+            "max": 2.116372500000004
+          },
+          "bbrv3_minus_reno_under_ack16": {
+            "n": 5,
+            "mean": -2.5743261000000017,
+            "median": -1.4464570000000094,
+            "min": -7.991754,
+            "max": -0.0756370000000004
+          },
+          "controller_by_ack_interaction": {
+            "n": 5,
+            "mean": -0.758629499999995,
+            "median": -2.7309585,
+            "min": -4.675403999999986,
+            "max": 10.108126500000004
+          },
+          "deployment_bbr_ordinary_minus_reno_ack16": {
+            "n": 5,
+            "mean": -0.546317400000001,
+            "median": 0.9427829999999986,
+            "min": -8.254509499999998,
+            "max": 5.1500594999999905
+          },
+          "averaged_controller_contrast": {
+            "n": 5,
+            "mean": -2.9536408499999993,
+            "median": -2.937690749999998,
+            "min": -4.457262499999999,
+            "max": -1.4411162500000003
+          },
+          "averaged_ack_contrast": {
+            "n": 5,
+            "mean": 2.4073234499999985,
+            "median": 5.400045499999997,
+            "min": -5.737002500000003,
+            "max": 8.564687249999995
+          },
+          "deployment_cpu_ratio": {
+            "n": 5,
+            "mean": 0.9924388639668605,
+            "median": 1.0155887908388772,
+            "min": 0.8661681497457109,
+            "max": 1.0890487881174875
+          }
+        }
+      }
+    }
+  },
+  "historical_1719_attribution": "unattributed",
+  "limitations": [
+    "Contrasts include the complete instrumented application commands and induced timing/recovery effects, not isolated controller functions.",
+    "Both peers change controller and local ACK policy together as registered. One-ended feedback effects are not separately identified.",
+    "Means, medians and repeat ranges are descriptive; ranges are not confidence intervals. Observer and host-state costs are not corrected.",
+    "Current sources/dependencies differ from the historical receipts; no fraction of the old 1.502/1.540 CPU ratios is assigned."
+  ]
+}

@@ -1,0 +1,140 @@
+{
+  "publication": "Role-anonymized copies; no assertion of byte identity between anonymized copies and executed canonical files. No claim of deleting earlier candidate or registration history.",
+  "canonical_archive": {
+    "path": "/Volumes/data/experiments/ack-overhead-619/native-archives/canonical-final-report.tar.gz",
+    "bytes": 485423,
+    "sha256": "fdad7e0eef5a06e457c1672fbb8984fc9e9977041965c3e5c49ea1dd9dd6ad95",
+    "privacy": "Private canonical report/source/registration snapshot, excluding this later provenance manifest and Python caches."
+  },
+  "classes_replaced": [
+    "local account home prefixes",
+    "SSH machine aliases",
+    "physical LAN and Thunderbolt address bindings mapped to documentation ranges",
+    "hardware and lease MAC bindings mapped to locally administered examples",
+    "derived provider/credential paths"
+  ],
+  "changed_copies": [
+    {
+      "file": "README.md",
+      "canonical_sha256": "fdda337c858734933781615c853569b2b0ddb98d8c645850f863134b47bbd252",
+      "publication_sha256": "8513841d032df493791dfda98d24a47221664321666747f64e3bf41d6ba7e46d"
+    },
+    {
+      "file": "ab-execution-registration.md",
+      "canonical_sha256": "1ea396dc5c4baafbe6cbc3b2f66492441cb3570ce15cd32149cd8cfe467a913c",
+      "publication_sha256": "a352a53d14153189183e5672785685ee0e68bb6dd694c51df1d38fe9342f62ca"
+    },
+    {
+      "file": "ab-preparation.md",
+      "canonical_sha256": "59ec1b09dadbfd3108251293de3874244e4be32ddf29a6a06f6d8fc85352cc85",
+      "publication_sha256": "dee74144892cc3dbda6c3696ee71ca755b4ee3f00eb8e2c3e122098a76033c28"
+    },
+    {
+      "file": "ack619_fixture_test.py.txt",
+      "canonical_sha256": "f996df704b155369c75f21b4dc145cd4419987eb16333e4726c2471906b4cb41",
+      "publication_sha256": "0fd6679880a8cf8c5ed2193a233ee5647c3d9e45931c62602a7ff49a752d9a06"
+    },
+    {
+      "file": "artifact-index-c.json",
+      "canonical_sha256": "9f9fbe721fab338a42cf64340eca492ab1a0f6da673c1acc012de18c552780b6",
+      "publication_sha256": "9185e775e65e1d63934ea4ba101b2a3bfbe71445dedf3d27e6aba674a948d8b7"
+    },
+    {
+      "file": "artifact-index.json",
+      "canonical_sha256": "e49794ef221d3f0a0b586a83c0cc92e368b07884abc55029eedbaef4e2e9aae9",
+      "publication_sha256": "e94b062e93b3fc9f6e94aade2c2a78c4973c09218abbd881db4c1f66b23b40c7"
+    },
+    {
+      "file": "b-manifest-settings.json",
+      "canonical_sha256": "db3861dbfb79ad369d896adfbbeeb28f1d52169f02d8d409c0f424ea258b847b",
+      "publication_sha256": "b3c5bce40f5687a9f0f11012cc8aa03ea1b95662ad01e0c548cafa49582fcd27"
+    },
+    {
+      "file": "b-registration.json",
+      "canonical_sha256": "d2b997ae13b9e90d9d3c31e3ba14f5a2b0a458367ea20e43d950d477ac6df6f7",
+      "publication_sha256": "ff5f18dc03b5bbeb2c4856e348138d66988b5ea3e6c210c9600cd5d8fd516512"
+    },
+    {
+      "file": "calibration-comment.md",
+      "canonical_sha256": "a3c59b4c8b41af35532ee51a7c75fe311bb1d6dd0df7239beb8d5870388dc691",
+      "publication_sha256": "2ccf620bed03505a9a6e5f31aebf3c69c86bcdbdf6dab4d65b2847ccc875ee61"
+    },
+    {
+      "file": "collect-c.py",
+      "canonical_sha256": "5902a36d6b50c8bcc73ef72604ae079dd2ec4637c8db22c39be62293f24fa337",
+      "publication_sha256": "58bd2597d21ba641078cb7ef953098160d9f155bd93fd4efb68271397ac16a64"
+    },
+    {
+      "file": "collect-native.py",
+      "canonical_sha256": "fd2e747ce6e2fd631f2af15ad8fa9c8aa84346397605dedfb48d4957dad6cf38",
+      "publication_sha256": "273df90007a8c8dabee1c68e8cfe913108c08baf7abc52f87ed8bda555158acc"
+    },
+    {
+      "file": "execution-registration.md",
+      "canonical_sha256": "18f47cef58d132d3dea55293054e3b59c71cf6b7408ee43cb6a6b0dc15120f0b",
+      "publication_sha256": "d76143037c855e83597810d567a9c4cbcc7fd4fa461ce582f0e01579ecebdfa0"
+    },
+    {
+      "file": "historical-cpu-receipts.json",
+      "canonical_sha256": "7b650fa2566f208e88d6baf11bca57ab14edc7ce8052f261286a6be026b9ba86",
+      "publication_sha256": "ccaed7609726c83ce5aba4fb3165427c8f890be8ca2c344b2d3e463a0af5aefb"
+    },
+    {
+      "file": "physical-fixture-619.patch",
+      "canonical_sha256": "645c76f801baaa844e6fdaf381a9024a339fac6bd8f5f5e3e088e5beb1043901",
+      "publication_sha256": "cebc922d830c2c6861df7dacdf65ef8e1c66a1978a76bd31ad20ddb034fa1f59"
+    },
+    {
+      "file": "physical-manifest-template.json",
+      "canonical_sha256": "742ac9aec4bf9fdd1ed62f44dfaa1f5ed1a4fd550dcbfd4cb5f957b495f4c675",
+      "publication_sha256": "706058c19a0354777eb19dca5950bfa9f7ab19ab0421d262c6e1ec0556c70ac5"
+    },
+    {
+      "file": "preparation-checkpoint.md",
+      "canonical_sha256": "48819274cef4e883d23d3a477d0b900ff060db30ea9ba09a5401d11844a5cf1a",
+      "publication_sha256": "63c0bef2f042f8635d1f663c7fd48ed73804a8dda9f4f922fb3e210e0f4654b4"
+    },
+    {
+      "file": "preparation.md",
+      "canonical_sha256": "f6704f095d988e53cd07832a98e9a35f5695db20e7fcc70c7e26547e61b0e883",
+      "publication_sha256": "068c0848ad53baf048a04a4e84f87a4c95f6df577043e776a09dd37bb52273aa"
+    },
+    {
+      "file": "recorder-checks.txt",
+      "canonical_sha256": "cbdfac4271eb2a33b6fed0bf03c751f120e6742078ae709509a0cdec4e528ed8",
+      "publication_sha256": "e29b137f65fa903105b3beefd052cee6b97120b70ab40f5702069b82ea8170d4"
+    },
+    {
+      "file": "results-a.md",
+      "canonical_sha256": "92dbd270db704939a7ed2e809dfd1be3238a24db6a17624a9c9b63a7ed0094de",
+      "publication_sha256": "2434dc215eb586b6720a8f6ba2d42caf01d54a98bb4cf79c474c74f13feca109"
+    },
+    {
+      "file": "run-a.py",
+      "canonical_sha256": "6d57480747c13177a11ef5fa9b9adafc6f7aa42c10f18ce203d5a097c91e106b",
+      "publication_sha256": "d11d50329af9881520cdbef409122b54119378942f289a31011125cbcac5f00b"
+    },
+    {
+      "file": "run-b-one.py",
+      "canonical_sha256": "5a7752b6f4b739e5e857fad8eaddebf737be4133d48d61fb39f003e23bfe91c0",
+      "publication_sha256": "5be3673ac04a61eb2324b4b1a7d59440cae16a0a0f93205f51a11c38d638cdbf"
+    },
+    {
+      "file": "run-b-remaining.py",
+      "canonical_sha256": "88286858a491b0a5539633b47ca2cd6635e65399ca2079cb16acd39f15dada04",
+      "publication_sha256": "851caa04e31dce60f79a57d0e9e6a0ce0a12ecf8dc99b40a7fe710bbe3b75885"
+    },
+    {
+      "file": "summarize-b.py",
+      "canonical_sha256": "32a153d4ab66eaeb9104a27e0630b75e4d55f942d01eb292f4c5f685b3c731d7",
+      "publication_sha256": "5fda789441e3dd4a7e3f54f7905123a3212c33c71c53d3a9d230615f37ab5a98"
+    },
+    {
+      "file": "v2-registration.md",
+      "canonical_sha256": "56d29f8560ec4be3d97a52df5c4630435279797f494ca1565548d0a9966b5246",
+      "publication_sha256": "d633c01283e315682f03ac1086ee3a62b52af713b0d9b057e1f726b3bbd2d83e"
+    }
+  ],
+  "unchanged_scientific_values": "Rates, CPU, RTT, loss/PTO, cadence/queue/sample counts, dataset SHA-256 and executed binary digests are not anonymized.",
+  "reproduction": "Restore the private canonical archive before exact source/manifest/hash reproduction. The private raw metadata archives stay unchanged. Public analysis accepts restored-root arguments; live transcript examples require the private canonical host bindings and new owner authorization."
+}

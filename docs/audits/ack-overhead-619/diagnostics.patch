@@ -1,0 +1,18 @@
+diff --git i/internal/nativequic/endpoint.go w/internal/nativequic/endpoint.go
+index 50f08199..d66d40d4 100644
+--- i/internal/nativequic/endpoint.go
++++ w/internal/nativequic/endpoint.go
+@@ -897,6 +897,13 @@ func (e *Endpoint) clientQUICConfig() *quicgo.Config {
+ // recorder option, and nil otherwise, so the QUIC module creates no qlog
+ // recorder and skips every qlog event.
+ func (e *Endpoint) tracer() func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace {
++	threshold := 0
++	if e.cfg.QUIC.NativeACK16() {
++		threshold = 16
++	}
++	if trace := ack619Factory(string(e.cfg.QUIC.Controller()), threshold); trace != nil {
++		return trace
++	}
+ 	if !e.readouts.recorder {
+ 		return nil
+ 	}

@@ -1,0 +1,93 @@
+/Volumes/data/experiments/ack-overhead-619/bin/gridcast-probe-v2-linux: go1.27.4
+	path	gridcast.io/gridcast/cmd/gridcast
+	mod	gridcast.io/gridcast	v0.9.1-0.20261205043453-e40292f8f37c	
+	dep	filippo.io/edwards25519	v1.2.0	h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
+	dep	github.com/GrainBin/raptorq-go	v0.1.2	h1:AKYgSjlgjtW7XUfuGOG8mugT2g4FF0iWWdDe7hjRMd8=
+	dep	github.com/GrainBin/wellspring	v0.8.0	h1:eHnvUpU7xS+1M/I7Mev72zKsgkrdb9Arzh4Hqahh7XY=
+	dep	github.com/GridCastIO/quicquic-go	v0.64.0	h1:4sV+RM1eX5V4PPHDsMGqdS/2zEd/gh+xHzS0dNf/bPI=
+	dep	github.com/GridSwarm/codemux	v0.7.1	h1:fM0ZBRFn0RtE6Yz0LEzKvXeEE6VPeEWbILd5twMZwq0=
+	dep	github.com/GridSwarm/wiremux	v0.7.2-0.20261205005413-e11aaafa47c6
+	=>	/Volumes/worktrees/ack-overhead-619-wire/wiremux	(devel)	
+	
+	dep	github.com/dustin/go-humanize	v1.0.1	h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
+	dep	github.com/fxamacker/cbor/v2	v2.10.0	h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=
+	dep	github.com/google/uuid	v1.6.0	h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+	dep	github.com/gtank/ristretto255	v0.2.0	h1:LeOuWr6giplWkkMizx2emfG03SRPJqKt1nfIHLVHQ/0=
+	dep	github.com/pion/dtls/v3	v3.1.16	h1:xZgZsNO24nM3wNGHvmKCt/6J6nwy6KORjFY0YlQGDdA=
+	dep	github.com/pion/logging	v0.2.4	h1:tTew+7cmQ+Mc1pTBLKH2puKsOvhm32dROumOZ655zB8=
+	dep	github.com/pion/stun/v3	v3.1.7	h1:uRXMTlGLf89WgItGNyZ6aR5jMTX0NBbybXADpQCzn+E=
+	dep	github.com/pion/transport/v4	v4.1.3	h1:Qf6b/NJRn8J0yJK/Ac/qq9oY6XcKiWiLf9Kxsi0x05o=
+	dep	github.com/pion/transport/v5	v5.0.0	h1:XWdfCnG6oLaTp07Sr4lbyWVs+MXuaD3eggUsSn6LK90=
+	dep	github.com/remyoudompheng/bigfft	v0.0.0-20230129092748-24d4a6f8daec	h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
+	dep	github.com/the-sarge/cpace	v0.1.3	h1:z8e82+GWaEjsukVfUB9MK9mh1NX8PjtCpcYxloJemJc=
+	dep	github.com/the-sarge/turn/v5	v5.3.2	h1:/CUdvmblA7+/VtMaCp020btRb76Ff6twfj0S0HyXWlQ=
+	dep	github.com/wlynxg/anet	v0.0.5	h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
+	dep	github.com/x448/float16	v0.8.4	h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
+	dep	golang.org/x/crypto	v0.59.0	h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
+	dep	golang.org/x/net	v0.63.0	h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
+	dep	golang.org/x/sys	v0.50.0	h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+	dep	golang.org/x/text	v0.44.0	h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+	dep	modernc.org/libc	v1.73.4	h1:+ra4Ui8ngyt8HDcO1FTDPWlkAh6yOdaO2yAoh8MddQA=
+	dep	modernc.org/mathutil	v1.7.1	h1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=
+	dep	modernc.org/memory	v1.11.0	h1:o4QC8aMQzmcwCK3t3Ux/ZHmwFPzE6hf2Y5LbkRs+hbI=
+	dep	modernc.org/sqlite	v1.53.0	h1:20WG8N9q4ji/dEqGk4uiI0c6OPjSeLTNYGFCc3+7c1M=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=linux
+	build	GOAMD64=v1
+	build	vcs=git
+	build	vcs.revision=e40292f8f37c090a019b5e17e321cb3243e8d626
+	build	vcs.time=2026-12-05T04:34:53Z
+	build	vcs.modified=false
+/Volumes/data/experiments/ack-overhead-619/bin/gridcast-probe-v2-darwin: go1.27.4
+	path	gridcast.io/gridcast/cmd/gridcast
+	mod	gridcast.io/gridcast	v0.9.1-0.20261205043453-e40292f8f37c	
+	dep	filippo.io/edwards25519	v1.2.0	h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
+	dep	github.com/GrainBin/raptorq-go	v0.1.2	h1:AKYgSjlgjtW7XUfuGOG8mugT2g4FF0iWWdDe7hjRMd8=
+	dep	github.com/GrainBin/wellspring	v0.8.0	h1:eHnvUpU7xS+1M/I7Mev72zKsgkrdb9Arzh4Hqahh7XY=
+	dep	github.com/GridCastIO/quicquic-go	v0.64.0	h1:4sV+RM1eX5V4PPHDsMGqdS/2zEd/gh+xHzS0dNf/bPI=
+	dep	github.com/GridSwarm/codemux	v0.7.1	h1:fM0ZBRFn0RtE6Yz0LEzKvXeEE6VPeEWbILd5twMZwq0=
+	dep	github.com/GridSwarm/wiremux	v0.7.2-0.20261205005413-e11aaafa47c6
+	=>	/Volumes/worktrees/ack-overhead-619-wire/wiremux	(devel)	
+	
+	dep	github.com/dustin/go-humanize	v1.0.1	h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
+	dep	github.com/ebitengine/purego	v0.11.3	h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+	dep	github.com/fxamacker/cbor/v2	v2.10.0	h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=
+	dep	github.com/google/uuid	v1.6.0	h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+	dep	github.com/gtank/ristretto255	v0.2.0	h1:LeOuWr6giplWkkMizx2emfG03SRPJqKt1nfIHLVHQ/0=
+	dep	github.com/mattn/go-isatty	v0.0.20	h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=
+	dep	github.com/ncruces/go-strftime	v1.0.0	h1:HMFp8mLCTPp341M/ZnA4qaf7ZlsbTc+miZjCLOFAw7w=
+	dep	github.com/pion/dtls/v3	v3.1.16	h1:xZgZsNO24nM3wNGHvmKCt/6J6nwy6KORjFY0YlQGDdA=
+	dep	github.com/pion/logging	v0.2.4	h1:tTew+7cmQ+Mc1pTBLKH2puKsOvhm32dROumOZ655zB8=
+	dep	github.com/pion/stun/v3	v3.1.7	h1:uRXMTlGLf89WgItGNyZ6aR5jMTX0NBbybXADpQCzn+E=
+	dep	github.com/pion/transport/v4	v4.1.3	h1:Qf6b/NJRn8J0yJK/Ac/qq9oY6XcKiWiLf9Kxsi0x05o=
+	dep	github.com/pion/transport/v5	v5.0.0	h1:XWdfCnG6oLaTp07Sr4lbyWVs+MXuaD3eggUsSn6LK90=
+	dep	github.com/remyoudompheng/bigfft	v0.0.0-20230129092748-24d4a6f8daec	h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
+	dep	github.com/the-sarge/cpace	v0.1.3	h1:z8e82+GWaEjsukVfUB9MK9mh1NX8PjtCpcYxloJemJc=
+	dep	github.com/the-sarge/turn/v5	v5.3.2	h1:/CUdvmblA7+/VtMaCp020btRb76Ff6twfj0S0HyXWlQ=
+	dep	github.com/wlynxg/anet	v0.0.5	h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
+	dep	github.com/x448/float16	v0.8.4	h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
+	dep	golang.org/x/crypto	v0.59.0	h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
+	dep	golang.org/x/net	v0.63.0	h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
+	dep	golang.org/x/sys	v0.50.0	h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+	dep	golang.org/x/text	v0.44.0	h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+	dep	modernc.org/libc	v1.73.4	h1:+ra4Ui8ngyt8HDcO1FTDPWlkAh6yOdaO2yAoh8MddQA=
+	dep	modernc.org/mathutil	v1.7.1	h1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=
+	dep	modernc.org/memory	v1.11.0	h1:o4QC8aMQzmcwCK3t3Ux/ZHmwFPzE6hf2Y5LbkRs+hbI=
+	dep	modernc.org/sqlite	v1.53.0	h1:20WG8N9q4ji/dEqGk4uiI0c6OPjSeLTNYGFCc3+7c1M=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	CGO_ENABLED=1
+	build	CGO_CFLAGS=
+	build	CGO_CPPFLAGS=
+	build	CGO_CXXFLAGS=
+	build	CGO_LDFLAGS=
+	build	GOARCH=arm64
+	build	GOOS=darwin
+	build	GOARM64=v8.0
+	build	vcs=git
+	build	vcs.revision=e40292f8f37c090a019b5e17e321cb3243e8d626
+	build	vcs.time=2026-12-05T04:34:53Z
+	build	vcs.modified=false

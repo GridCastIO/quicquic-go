@@ -1,0 +1,11 @@
+{
+  "mac_root": "/Users/OPERATOR/ack619-ab-20261205",
+  "linux_root": "/home/OPERATOR/ack619-ab-20261205",
+  "router_ip": "192.0.2.103",
+  "allocation_reference": "run-20261205T072532.538803000Z/impairment/allocation.json",
+  "payload_path": "/home/OPERATOR/gridcast-bbr-release-20261030/payload/2147483648.bin",
+  "linux_binary_sha256": "64e2b6a64f976bdd7efe8cf631b432a807a88c4c773627214ae866e194658b30",
+  "mac_binary_sha256": "96ed459be243b6e6cdad8d10c8a9932b9da3d91e9fb33fb881475e1e0aad1d1b",
+  "cert_sha256": "5d2f0c3d65609be171bc0b761ae06db13132e0848df5538169e3d3ceca1676ec",
+  "key_sha256": "464a042c179c0aa97d0073d800a9408e7cf6d4f1bfb8fa7db20e129ef4493900"
+}

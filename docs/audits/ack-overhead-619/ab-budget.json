@@ -1,0 +1,8 @@
+{
+  "issue": 619,
+  "start_epoch": 1796452320.0,
+  "start_utc": "2026-12-05T06:32:00Z",
+  "max_attempts": 48,
+  "max_seconds": 21600,
+  "note": "Original six-hour A/B ceiling, conservatively charging overlapping source preparation; no clock reset at A launch."
+}

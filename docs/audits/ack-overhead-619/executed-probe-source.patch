@@ -1,0 +1,265 @@
+diff --git i/internal/nativequic/endpoint.go w/internal/nativequic/endpoint.go
+index 50f08199..d4930f4c 100644
+--- i/internal/nativequic/endpoint.go
++++ w/internal/nativequic/endpoint.go
+@@ -11,6 +11,7 @@ import (
+ 	"math/big"
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+@@ -286,7 +287,7 @@ func configureNativeAckThreshold(transport any, server, client *quicgo.Config) (
+ 	}
+ 	for _, cfg := range []*quicgo.Config{server, client} {
+ 		sender, ok := any(cfg).(congestionControlV1)
+-		if !ok || sender.CongestionControlV1() != "reno" {
++		if !ok || (sender.CongestionControlV1() != "reno" && os.Getenv("GRIDCAST_ACK16_PROBE") != "1") {
+ 			return 0, nil
+ 		}
+ 	}
+@@ -346,7 +347,7 @@ func (e *Endpoint) prepareTransport(index int, b *routeselection.UnicastBinding,
+ 	if err := ext.ConfigureDialSetupAdmissionV1(e.dialAdmission(nt)); err != nil {
+ 		return nt, err
+ 	}
+-	if e.cfg.QUIC.NativeACK16() {
++	if e.cfg.QUIC.NativeACK16() || os.Getenv("GRIDCAST_ACK16_PROBE") == "1" {
+ 		threshold, err := configureNativeAckThreshold(tr, e.serverConfig, e.clientConfig)
+ 		if err != nil {
+ 			return nt, err
+@@ -897,6 +898,13 @@ func (e *Endpoint) clientQUICConfig() *quicgo.Config {
+ // recorder option, and nil otherwise, so the QUIC module creates no qlog
+ // recorder and skips every qlog event.
+ func (e *Endpoint) tracer() func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace {
++	threshold := 0
++	if e.cfg.QUIC.NativeACK16() || os.Getenv("GRIDCAST_ACK16_PROBE") == "1" {
++		threshold = 16
++	}
++	if trace := ack619Factory(string(e.cfg.QUIC.Controller()), threshold); trace != nil {
++		return trace
++	}
+ 	if !e.readouts.recorder {
+ 		return nil
+ 	}
+--- /dev/null
++++ b/internal/nativequic/ack619_measurement.go
+@@ -0,0 +1,158 @@
++package nativequic
++
++// Frozen measurement-only diagnostics for quicquic-go issue #619. This file
++// and the tracer hook are never intended for a released wiremux build.
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	quicgo "github.com/GridCastIO/quicquic-go"
++	"github.com/GridCastIO/quicquic-go/qlog"
++	"github.com/GridCastIO/quicquic-go/qlogwriter"
++)
++
++type ack619Bin struct {
++	SentPackets, SentQUICBytes, ReceivedPackets, ReceivedQUICBytes                           uint64
++	ACKOnlyPackets, ACKOnlyQUICBytes, PiggybackACKPackets, ACKFrames                         uint64
++	SentDatagramFrames, SentDatagramBytes, SentStreamFrames, SentStreamBytes                 uint64
++	ReceivedDatagramFrames, ReceivedDatagramBytes, ReceivedStreamFrames, ReceivedStreamBytes uint64
++	LossDeclarations, PTOExpiries                                                            uint64
++	RTTSamples, RTTSumNS, RTTMaxNS, CWNDMax                                                  uint64
++	ACKPacketNumberAdvance                                                                   map[uint64]uint64
++}
++
++type ack619Trace struct {
++	sync.Mutex
++	Path         string
++	Start        time.Time
++	Bins         map[int64]*ack619Bin
++	Client       bool
++	Controller   string
++	ACKThreshold int
++	producers    int
++	lastACK      uint64
++	haveACK      bool
++	lastPTO      uint32
++}
++
++func ack619Factory(controller string, threshold int) func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace {
++	dir := os.Getenv("ACK619_TRACE_DIR")
++	if dir == "" {
++		return nil
++	}
++	return func(_ context.Context, client bool, cid quicgo.ConnectionID) qlogwriter.Trace {
++		return &ack619Trace{Path: filepath.Join(dir, fmt.Sprintf("%d-%s.json", os.Getpid(), cid)), Start: time.Now(), Client: client, Controller: controller, ACKThreshold: threshold, Bins: make(map[int64]*ack619Bin)}
++	}
++}
++
++func (t *ack619Trace) AddProducer() qlogwriter.Recorder {
++	t.Lock()
++	defer t.Unlock()
++	t.producers++
++	return t
++}
++func (*ack619Trace) SupportsSchemas(s string) bool { return s == qlog.EventSchema }
++func (t *ack619Trace) Close() error {
++	t.Lock()
++	defer t.Unlock()
++	t.producers--
++	if t.producers != 0 {
++		return nil
++	}
++	f, err := os.OpenFile(t.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++	if err != nil {
++		fmt.Fprintln(os.Stderr, "ACK619 trace:", err)
++		return err
++	}
++	err = json.NewEncoder(f).Encode(t)
++	closeErr := f.Close()
++	if err != nil {
++		return err
++	}
++	return closeErr
++}
++func (t *ack619Trace) RecordEvent(event qlogwriter.Event) {
++	t.Lock()
++	defer t.Unlock()
++	sec := int64(time.Since(t.Start) / time.Second)
++	b := t.Bins[sec]
++	if b == nil {
++		b = &ack619Bin{ACKPacketNumberAdvance: make(map[uint64]uint64)}
++		t.Bins[sec] = b
++	}
++	switch e := event.(type) {
++	case qlog.PacketSent:
++		b.SentPackets++
++		b.SentQUICBytes += uint64(e.Raw.Length)
++		ack, other := false, false
++		for _, f := range e.Frames {
++			switch frame := f.Frame.(type) {
++			case *qlog.AckFrame:
++				ack = true
++				b.ACKFrames++
++				if len(frame.AckRanges) > 0 {
++					pn := uint64(frame.AckRanges[0].Largest)
++					if t.haveACK && pn >= t.lastACK {
++						delta := pn - t.lastACK
++						if delta > 1024 {
++							delta = 1025
++						}
++						b.ACKPacketNumberAdvance[delta]++
++					}
++					t.lastACK = pn
++					t.haveACK = true
++				}
++			case *qlog.DatagramFrame:
++				other = true
++				b.SentDatagramFrames++
++				b.SentDatagramBytes += uint64(frame.Length)
++			case *qlog.StreamFrame:
++				other = true
++				b.SentStreamFrames++
++				b.SentStreamBytes += uint64(frame.Length)
++			default:
++				other = true
++			}
++		}
++		if ack && !other {
++			b.ACKOnlyPackets++
++			b.ACKOnlyQUICBytes += uint64(e.Raw.Length)
++		} else if ack {
++			b.PiggybackACKPackets++
++		}
++	case qlog.PacketReceived:
++		b.ReceivedPackets++
++		b.ReceivedQUICBytes += uint64(e.Raw.Length)
++		for _, f := range e.Frames {
++			switch frame := f.Frame.(type) {
++			case *qlog.DatagramFrame:
++				b.ReceivedDatagramFrames++
++				b.ReceivedDatagramBytes += uint64(frame.Length)
++			case *qlog.StreamFrame:
++				b.ReceivedStreamFrames++
++				b.ReceivedStreamBytes += uint64(frame.Length)
++			}
++		}
++	case qlog.PacketLost:
++		b.LossDeclarations++
++	case qlog.PTOCountUpdated:
++		if e.PTOCount > t.lastPTO {
++			b.PTOExpiries += uint64(e.PTOCount - t.lastPTO)
++		}
++		t.lastPTO = e.PTOCount
++	case qlog.MetricsUpdated:
++		if e.LatestRTT > 0 {
++			b.RTTSamples++
++			b.RTTSumNS += uint64(e.LatestRTT)
++			b.RTTMaxNS = max(b.RTTMaxNS, uint64(e.LatestRTT))
++		}
++		if e.CongestionWindow > 0 {
++			b.CWNDMax = max(b.CWNDMax, uint64(e.CongestionWindow))
++		}
++	}
++}
+--- /dev/null
++++ b/internal/nativequic/ack619_measurement_test.go
+@@ -0,0 +1,57 @@
++package nativequic
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/GridCastIO/quicquic-go/qlog"
++	"github.com/GridSwarm/wiremux/internal/quicsettings"
++)
++
++func TestACK619BBRConservativeProbeOnWire(t *testing.T) {
++	t.Setenv("GRIDCAST_ACK16_PROBE", "1")
++	testNativeACKPolicyOnWire(t, quicsettings.Config{CongestionController: quicsettings.BBRv3, ACKPolicy: quicsettings.ACKConservative}, true)
++}
++
++func TestACK619AttributionAndProducerJoin(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "trace.json")
++	trace := &ack619Trace{Path: p, Start: time.Now(), Bins: make(map[int64]*ack619Bin)}
++	first, second := trace.AddProducer(), trace.AddProducer()
++	first.RecordEvent(qlog.PacketSent{Raw: qlog.RawInfo{Length: 40}, Frames: []qlog.Frame{{Frame: &qlog.AckFrame{}}}})
++	second.RecordEvent(qlog.PacketSent{Raw: qlog.RawInfo{Length: 80}, Frames: []qlog.Frame{{Frame: &qlog.AckFrame{}}, {Frame: &qlog.StreamFrame{Length: 20}}}})
++	second.RecordEvent(qlog.PacketSent{Raw: qlog.RawInfo{Length: 1200}, Frames: []qlog.Frame{{Frame: &qlog.DatagramFrame{Length: 1100}}}})
++	if err := first.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(p); !os.IsNotExist(err) {
++		t.Fatal("trace published before all producers joined")
++	}
++	if err := second.Close(); err != nil {
++		t.Fatal(err)
++	}
++	data, err := os.ReadFile(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var result ack619Trace
++	if err := json.Unmarshal(data, &result); err != nil {
++		t.Fatal(err)
++	}
++	b := result.Bins[0]
++	if b == nil || b.ACKOnlyPackets != 1 || b.ACKOnlyQUICBytes != 40 || b.PiggybackACKPackets != 1 || b.ACKFrames != 2 || b.SentDatagramBytes != 1100 || b.SentStreamBytes != 20 || b.SentQUICBytes != 1320 {
++		t.Fatalf("incorrect frame attribution: %+v", b)
++	}
++}
++
++func BenchmarkACK619Recorder(b *testing.B) {
++	t := &ack619Trace{Start: time.Now(), Bins: make(map[int64]*ack619Bin)}
++	event := qlog.PacketSent{Raw: qlog.RawInfo{Length: 40}, Frames: []qlog.Frame{{Frame: &qlog.AckFrame{}}}}
++	b.ReportAllocs()
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		t.RecordEvent(event)
++	}
++}

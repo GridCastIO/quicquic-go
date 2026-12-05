@@ -1,0 +1,14 @@
+{
+  "gridcast-shipped-linux": {
+    "bytes": 38353967,
+    "sha256": "ed0cc0ba439bd1ae3af43431f7b9a92a550f64083a09aa59ab9189579095cd9e"
+  },
+  "gridcast-observed-linux": {
+    "bytes": 38378376,
+    "sha256": "99d0a725fa71e09aada957323e24a8e56a3ea44a4965c282e037534939bf6278"
+  },
+  "ack619-nativequic.test": {
+    "bytes": 16272609,
+    "sha256": "2996bfbefffa4622826c0d60b1b7c3157dca7098a883663bc8ce2fd05f9c7870"
+  }
+}

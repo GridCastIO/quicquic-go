@@ -1,0 +1,99 @@
+{
+  "issue": 619,
+  "storage": "Durable private storage on mac-receiver, under /Volumes/data/experiments/ack-overhead-619; raw material is excluded from ordinary Git branches and tags.",
+  "privacy": "Original logs/time command lines can contain invitations; native archives include host details and original exports. Keep private. No generated payload, state, credential or executable is published with the report.",
+  "artifacts": [
+    {
+      "class": "private raw metadata",
+      "path": "/Volumes/data/experiments/ack-overhead-619/snapshots/20261205T083234Z.tar.gz",
+      "bytes": 3611205,
+      "sha256": "c4d5367f0dd165fa223dfc2013824d30fd9926d44996416a94b72ebca105f76f",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    },
+    {
+      "class": "private raw metadata",
+      "path": "/Volumes/data/experiments/ack-overhead-619/host-context-c.jsonl",
+      "bytes": 9784897,
+      "sha256": "bd4c12df0d75554bf2d83cfba1882913a2da5be1a2578328912f28ea63ee2732",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    },
+    {
+      "class": "private cleanup receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/cleanup-c.json",
+      "bytes": 8019,
+      "sha256": "328d92a09e55d3a0fa829461b90329cd2057a40424129c1e07ac499e8aa3f635",
+      "retrieval": "Read on mac-receiver; raw logs may contain private invitations. Do not add raw logs, native time command lines or credentials to the ordinary source repository."
+    },
+    {
+      "venue": "A",
+      "path": "/Volumes/data/experiments/ack-overhead-619/native-archives/A-metadata.tar.gz",
+      "bytes": 10208637,
+      "sha256": "aaba9e2a131597664082dcd596a83d93b82cb2ea16215aeb0e28139986b70190",
+      "privacy": "Private original logs, invitations and host records; no payload or working-state trees. Original native exports are preserved inside B."
+    },
+    {
+      "venue": "B",
+      "path": "/Volumes/data/experiments/ack-overhead-619/native-archives/B-metadata.tar.gz",
+      "bytes": 13478521,
+      "sha256": "a40b93be50fb1e55b66f0feb7f809ec0c3db4a8d4dde474f03273420af9d9d9c",
+      "privacy": "Private original logs, invitations and host records; no payload or working-state trees. Original native exports are preserved inside B."
+    },
+    {
+      "class": "private cleanup/restore receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/cleanup-A.json",
+      "bytes": 188,
+      "sha256": "6c6a745ce534c90c3f21b05836c7caf80827e254ae46e90219196146b8e30a1c"
+    },
+    {
+      "class": "private cleanup/restore receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/cleanup-C-source.json",
+      "bytes": 143,
+      "sha256": "5ed1b0b3a89d036038b222fa1c78d308858989f642e950757f95ef276f4a5e54"
+    },
+    {
+      "class": "private cleanup/restore receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/provider-context/B-cleanup-complete.json",
+      "bytes": 4834,
+      "sha256": "cc6d33a0eb6157e803eab33a81a6d8045ee0925f356d6827977312de015e6641"
+    },
+    {
+      "class": "private cleanup/restore receipt",
+      "path": "/Volumes/data/experiments/ack-overhead-619/native-archives/restore-check.json",
+      "bytes": 465,
+      "sha256": "a68b0f60cdcb1feb2ba9a2e9f33867c70546835ca051d027f553cbebea8710b7"
+    },
+    {
+      "path": "/Volumes/data/experiments/ack-overhead-619/native-archives/native-owner-records.tar.gz",
+      "bytes": 322467,
+      "sha256": "cd8ef1dd3fdeafa1fa76f68ca2030e6f06ed9e475e1cad81b864d60141e1dec4",
+      "regular_files": 380,
+      "terminal_custodies_restored_exactly": 20,
+      "class": "private native owner Run Records, including final admission/staging/custody and export receipts",
+      "privacy": "Keep private: operational metadata and original native logs/exports."
+    }
+  ],
+  "datasets": [
+    {
+      "venue": "C",
+      "bytes": 1073741824,
+      "sha256": "497254f622c0c942c864d9cfa2a3c6c635a639b69bd150cbd4d6fac338d2a987",
+      "recipe": "random.Random(619).randbytes(1048576), repeated 1024 times"
+    },
+    {
+      "venue": "A",
+      "bytes": 17179869184,
+      "sha256": "ded1d5a24a8f7ba84fc14bba73f2523d96a85f06451a19a5b9b00629e6af4c2b",
+      "recipe": "same seeded 1 MiB block, repeated 16384 times"
+    },
+    {
+      "venue": "B",
+      "bytes": 2147483648,
+      "sha256": "f7e1e6df828ac172ecdfa61bb80c36ebcfd729ba9022bb6a194b37421e09b0b8",
+      "path": "/Volumes/data/experiments/ack-overhead-619/payload-B-original.bin",
+      "original_unchanged": "linux-host:/home/OPERATOR/gridcast-bbr-release-20261030/payload/2147483648.bin",
+      "recipe": "Retained original historical payload; generator attribution is unavailable. Both retained copies are hash-verified."
+    }
+  ],
+  "restore": "Verify SHA-256, then extract into a new private directory with tarfile data filtering. A: summarize-native.py EXTRACTED-A OUTPUT. B: summarize-b.py --root EXTRACTED-B --budget EXTRACTED-B/ab-campaign.json OUTPUT. C: summarize-c.py EXTRACTED-C OUTPUT. Native restore regenerated identical aggregate cells.",
+  "sources": "See build-reproduction.md, patch-reproduction-check.json, registrations and frozen one-off helpers. New replay requires a new owner-selected finite scope; original helper roots and budgets must not be reused."
+}

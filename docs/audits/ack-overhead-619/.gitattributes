@@ -1,0 +1,10 @@
+# Verbatim frozen records contain literal diff context and native tabular output.
+# Authored reports, JSON and runnable scripts retain normal whitespace checks.
+*.txt -text
+*.patch -text -whitespace
+execution-registration.md -text -whitespace
+ab-preparation.md -text -whitespace
+build-info.txt -text -whitespace
+v2-build-info.txt -text -whitespace
+# Preserve the standard plotting backend’s generated SVG serialization.
+*.svg -text -whitespace
