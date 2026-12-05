@@ -1553,9 +1553,12 @@ func (c *Conn) handleShortHeaderPacket(
 	if admission, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn, p.rcvTime); err != nil {
 		return false, err
 	} else if admission != packetAdmitted {
-		ackCarrier := protocol.InvalidPacketNumber
-		if admission == packetRefusedAfterACK {
-			ackCarrier = pn
+		var ackCarrier *qlog.PacketHeader
+		if admission == packetRefusedAfterACK && c.qlogger != nil {
+			ackCarrier = &qlog.PacketHeader{
+				PacketType: qlog.PacketType1RTT, PacketNumber: pn,
+				DestConnectionID: destConnID, KeyPhaseBit: keyPhase,
+			}
 		}
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, ackCarrier)
 		return false, nil
@@ -1712,7 +1715,7 @@ func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagr
 	if admission, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber, p.rcvTime); err != nil {
 		return false, err
 	} else if admission != packetAdmitted {
-		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, protocol.InvalidPacketNumber)
+		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, nil)
 		return false, nil
 	}
 
@@ -2409,12 +2412,12 @@ func (c *Conn) unprocessedPacketDropped(p receivedPacket) {
 	if c.qlogger != nil && wire.IsLongHeaderPacket(p.data[0]) {
 		checksum = qlog.CalculateDatagramPayloadChecksum(p.data)
 	}
-	c.recordUnprocessedPacketDrop(p.Size(), checksum, protocol.InvalidPacketNumber)
+	c.recordUnprocessedPacketDrop(p.Size(), checksum, nil)
 }
 
 // recordUnprocessedPacketDrop also serves authenticated admission. Its checksum
 // must be captured before unpacking changes or slices the UDP datagram buffer.
-func (c *Conn) recordUnprocessedPacketDrop(size protocol.ByteCount, datagramPayloadChecksum qlog.DatagramPayloadChecksum, ackCarrier protocol.PacketNumber) {
+func (c *Conn) recordUnprocessedPacketDrop(size protocol.ByteCount, datagramPayloadChecksum qlog.DatagramPayloadChecksum, ackCarrier *qlog.PacketHeader) {
 	c.unprocessedPacketDrops.Add(1)
 	if c.qlogger == nil {
 		return
@@ -2424,8 +2427,8 @@ func (c *Conn) recordUnprocessedPacketDrop(size protocol.ByteCount, datagramPayl
 		DatagramPayloadChecksum: datagramPayloadChecksum,
 		Trigger:                 qlog.PacketDropDOSPrevention,
 	}
-	if ackCarrier != protocol.InvalidPacketNumber {
-		event.Header = qlog.PacketHeader{PacketType: qlog.PacketType1RTT, PacketNumber: ackCarrier}
+	if ackCarrier != nil {
+		event.Header = *ackCarrier
 		event.RecoveryACKProcessed = true
 	}
 	c.qlogger.RecordEvent(event)

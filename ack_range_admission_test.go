@@ -1,6 +1,8 @@
 package quic
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/qlogwriter/jsontext"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
@@ -457,7 +460,17 @@ func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
 		require.Equal(t, qlog.PacketDropDOSPrevention, event.(qlog.PacketDropped).Trigger)
 	}
 	require.Empty(t, recorder.Events(qlog.PacketReceived{}))
-	require.Equal(t, protocol.PacketNumber(304), drops[2].(qlog.PacketDropped).Header.PacketNumber)
+	var buf bytes.Buffer
+	require.NoError(t, drops[2].Encode(jsontext.NewEncoder(&buf), time.Time{}))
+	var encoded map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &encoded))
+	header := encoded["header"].(map[string]any)
+	require.Equal(t, "1RTT", header["packet_type"])
+	require.Equal(t, float64(304), header["packet_number"])
+	require.Equal(t, tc.srcConnID.String(), header["dcid"])
+	require.Equal(t, float64(tc.srcConnID.Len()), header["dcil"])
+	require.Equal(t, "dos_prevention", encoded["trigger"])
+	require.Equal(t, map[string]any{"recovery_ack_processed": true}, encoded["details"])
 	require.True(t, receive(306, message), "validated peer feedback releases room for the next packet")
 	data, err := c.ReceiveDatagram(t.Context())
 	require.NoError(t, err)
@@ -515,7 +528,7 @@ func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
 			invalid, err := (&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 1}}}).Append(nil, protocol.Version1)
 			require.NoError(t, err)
 			admitted, err = c.admitReceivedPacket(invalid, protocol.Encryption1RTT, 0, incoming, received)
-			require.Error(t, err)
+			require.ErrorIs(t, err, &TransportError{ErrorCode: ProtocolViolation})
 			require.Equal(t, packetRefused, admitted)
 		})
 	}
