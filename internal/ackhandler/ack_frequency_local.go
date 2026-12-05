@@ -162,6 +162,8 @@ func (h *appDataReceivedPacketTracker) rememberRefusedCoverage() {
 // selecting another ACK. A selection with no registration was discarded during
 // construction. An unsubmitted registration can be retried even after recovery
 // disposed of its packet. Neither case ever advertised the selected ranges.
+// After consecutive small refusals the report waits for its PTO or for fresh
+// feedback to become independently due.
 func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool {
 	f := h.frequency
 	if f == nil || f.local.packedAt.IsZero() {

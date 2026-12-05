@@ -57,9 +57,13 @@ func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
 func (b *packetBuffer) putBack() {
-	if b.ackReport != nil {
-		b.ackReport.receipt.Discarded(monotime.Now())
-		b.wakeAckReportOwner()
+	if report := b.ackReport; report != nil {
+		if !report.failedAt.IsZero() {
+			b.publishFailedAck()
+		} else {
+			report.receipt.Discarded(monotime.Now())
+			b.wakeAckReportOwner()
+		}
 	}
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
 		bufferPool.Put(b)

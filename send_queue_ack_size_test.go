@@ -269,3 +269,20 @@ func TestSendQueueSmallAckSizeRefusal(t *testing.T) {
 		})
 	}
 }
+
+func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
+	raw := NewMockRawConn(gomock.NewController(t))
+	raw.EXPECT().LocalAddr()
+	peer := &net.UDPAddr{}
+	conn := newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger)
+	buf := getLargePacketBuffer()
+	buf.Data = buf.Data[:2000]
+	h, wake := bindQueuedAck(t, buf, len(buf.Data))
+	raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
+	require.ErrorIs(t, conn.writeAuthorized(buf.Data, 0, protocol.ECNNon, submissionPermit{}, buf), testutils.SendMsgSizeErr)
+	require.Empty(t, wake, "the queue still needs to publish its size feedback")
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), false))
+	buf.Release()
+	require.Len(t, wake, 1)
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
+}

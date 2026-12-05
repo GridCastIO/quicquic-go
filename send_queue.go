@@ -74,6 +74,11 @@ type queuedAckReport struct {
 	receipt *ackhandler.AckSubmission
 	wake    chan<- struct{}
 	end     int
+
+	// The writer timestamps a failed attempt. The queue publishes it after
+	// any size feedback, so a woken connection sees its new packet ceiling.
+	failedAt     monotime.Time
+	smallRefusal bool
 }
 
 func (b *packetBuffer) finishAckReport(accepted bool) {
@@ -94,12 +99,18 @@ func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error
 	if gsoSize != 0 {
 		length = int(gsoSize) // whole-train errors cannot establish a short tail caused the refusal
 	}
-	if length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err) {
-		b.ackReport.receipt.SizeRefused(monotime.Now())
-		b.wakeAckReportOwner()
+	b.ackReport.failedAt = monotime.Now()
+	b.ackReport.smallRefusal = length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err)
+}
+
+func (b *packetBuffer) publishFailedAck() {
+	report := b.ackReport
+	if report.smallRefusal {
+		report.receipt.SizeRefused(report.failedAt)
 	} else {
-		b.finishAckReport(false)
+		report.receipt.Complete(false, report.failedAt)
 	}
+	b.wakeAckReportOwner()
 }
 
 func (b *packetBuffer) uncertainAckReport() {
@@ -321,6 +332,9 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		if h.feedback != nil && e.metadata.handshake && e.gsoSize == 0 && e.buf.Len() > protocol.MinInitialPacketSize {
 			h.feedback.publish(e.metadata.pathGeneration)
 		}
+	}
+	if report := e.buf.ackReport; report != nil && !report.failedAt.IsZero() {
+		e.buf.publishFailedAck()
 	}
 	return nil
 }
