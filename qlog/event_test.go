@@ -706,6 +706,17 @@ func TestPacketDropped(t *testing.T) {
 	require.Equal(t, float64(42), ev["datagram_payload_checksum"])
 	require.Contains(t, ev, "header")
 	require.Equal(t, "payload_decrypt_error", ev["trigger"])
+	require.NotContains(t, ev, "details")
+
+	name, ev = testEventEncoding(t, &PacketDropped{
+		Header:               PacketHeader{PacketType: PacketType1RTT, PacketNumber: 304},
+		Trigger:              PacketDropDOSPrevention,
+		RecoveryACKProcessed: true,
+	})
+	require.Equal(t, "transport:packet_dropped", name)
+	require.Equal(t, "dos_prevention", ev["trigger"])
+	require.Equal(t, float64(304), ev["header"].(map[string]any)["packet_number"])
+	require.Equal(t, map[string]any{"recovery_ack_processed": true}, ev["details"])
 }
 
 func TestMetricsUpdated(t *testing.T) {
