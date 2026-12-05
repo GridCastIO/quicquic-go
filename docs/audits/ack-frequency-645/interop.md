@@ -1,6 +1,6 @@
 # ACK Frequency transfer and interoperability results for [issue #645](https://github.com/GridCastIO/quicquic-go/issues/645)
 
-Both independent-peer roles passed on integrated runtime `696843d7b9bb3ac1a1d3b888335e395d6d2d6c0c` (Git tree `9c74f5cd16fa4e6a1a1cc317491bd1fbde475e48`) against picoquic `27cd40d9db0cb01789eee2cb0deff356225230d6`. The test ran with Go 1.27.4 on native Darwin 27.2.0 arm64.
+The Go transfer tests, race-detector tests and both independent-peer roles passed on integrated runtime `696843d7b9bb3ac1a1d3b888335e395d6d2d6c0c` (Git tree `9c74f5cd16fa4e6a1a1cc317491bd1fbde475e48`). All tests ran with Go 1.27.4 on native Darwin 27.2.0 arm64. The independent peer was picoquic `27cd40d9db0cb01789eee2cb0deff356225230d6`.
 
 ## Independent peer
 
@@ -15,14 +15,14 @@ During the Go server transfer, the loopback proxy interrupted the feedback path 
 
 ## Go transfer and loss recovery
 
-The standard and race-detector transfer tests passed on `dc60a28307251537f630d76553debb4a94a16886` (Git tree `035188cc21b2c0ccb453e49c5c99601f2e145ae9`). Two Go endpoints transferred a 1,900,544-byte stream (SHA-256 `0bb5751f85740585403ec622b09cd1a75857d209984958313822c67cae7de89e`) over a simulated 40 ms RTT link, verifying every received byte. The ordinary arm used the default ACK policy. In the negotiated arm the sender selected a cap of 16 and the receiver advertised support. In the lossy scenario the router dropped the 64th qualifying client datagram. In each lossy arm the sender declared exactly one 1-RTT packet lost, and the receiver delivered the original stream within the fixture deadline. The lossless runs had zero declared 1-RTT losses. The counts below are the receiver’s 1-RTT ACK-only packets during each run. [Go transfer test](../../../integrationtests/self/ack_frequency_test.go)
+Two Go endpoints transferred a 1,900,544-byte stream (SHA-256 `0bb5751f85740585403ec622b09cd1a75857d209984958313822c67cae7de89e`) over a simulated 40 ms RTT link, verifying every received byte. The ordinary arm used the default ACK policy. In the negotiated arm the sender selected a cap of 16 and the receiver advertised support. In the lossy scenario the router dropped the 64th qualifying client datagram. In each lossy arm the sender declared exactly one 1-RTT packet lost, and the receiver delivered the original stream within the fixture deadline. The lossless runs had zero declared 1-RTT losses. The counts below are the receiver’s 1-RTT ACK-only packets during each run. [Go transfer test](../../../integrationtests/self/ack_frequency_test.go)
 
 | Go run | Link | Ordinary | Negotiated |
 | --- | --- | ---: | ---: |
-| Standard | Lossless | 176 | 86 |
-| Standard | One dropped packet | 555 | 100 |
-| Race detector | Lossless | 168 | 79 |
-| Race detector | One dropped packet | 545 | 97 |
+| Standard | Lossless | 174 | 81 |
+| Standard | One dropped packet | 555 | 101 |
+| Race detector | Lossless | 169 | 79 |
+| Race detector | One dropped packet | 546 | 95 |
 
 The campaign registration defines the separate workloads for goodput and tail latency on a constrained receiver uplink. [Measurement protocol](registration.md)
 
@@ -53,6 +53,6 @@ The SHA-256 of the native picoquic executable used here was `bd135413eda423f0c1f
 
 | Output | Tested runtime | SHA-256 |
 | --- | --- | --- |
-| functional | `dc60a283` | `ecf2d499dc0b65bb882feb81b033e10324c312fe44b02c1f50e8334a5fcbaa15` |
-| race | `dc60a283` | `30a04a847fe532a5e32079abd0a710f10d15db965f45fc435a6849aa39ae6516` |
+| functional | `696843d7` | `e707944801b3374dfaf039563fa0d7ce55637f9e834becd1ac2788525efdc2db` |
+| race | `696843d7` | `4356c701d6f5bd8557b4793f16469565c08436d86a803d4aec78147050b5c6e6` |
 | interop | `696843d7` | `90a84dc7298a3af8363abeb37814cd8ea2ab50cecc1fbd75253b38a816e99dcc` |
