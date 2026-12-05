@@ -16,7 +16,7 @@ Venue A is prepared as a native Thunderbolt transfer from mac-sender to mac-rece
 
 The 20 B manifests retain the registered 100 Mbit/s shared bottleneck, 100 ms RTT, fixed 1,251,220-IP-byte drop-tail service queues, backlogged Reno competitor, 60-second competitor warmup/measurement windows and 2 GiB focal transfer. Seed is held across the four arms within each repetition. They reuse the existing native owner for process joins, exact route/namespace custody, canonical packet/timing counters, exports and host admission. New app/dependency pins, diagnostics, GOMAXPROCS=4 and fresh test credentials remain differences from the historical CPU observation on GridCast issue #1719; the new comparison isolates policies on the current workload and will not by itself prove the exact historical cause.
 
-Exact private measurement adapter diff:
+Anonymized publication copy of the private measurement adapter diff (example path bindings differ from the executed source; restore the private canonical archive in [publication provenance](publication-provenance.json) for exact reproduction):
 
 ```diff
 diff --git i/scripts/wiremux-impairment/mac_process.py w/scripts/wiremux-impairment/mac_process.py

@@ -27,7 +27,7 @@
     {
       "file": "ab-preparation.md",
       "canonical_sha256": "59ec1b09dadbfd3108251293de3874244e4be32ddf29a6a06f6d8fc85352cc85",
-      "publication_sha256": "87f86e05488f16924ae1efc21f3eb8894acb293fe724630e677b06d09399956c"
+      "publication_sha256": "dee74144892cc3dbda6c3696ee71ca755b4ee3f00eb8e2c3e122098a76033c28"
     },
     {
       "file": "ack619_fixture_test.py.txt",
