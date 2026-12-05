@@ -1556,8 +1556,9 @@ func (c *Conn) handleShortHeaderPacket(
 		var ackCarrier *qlog.PacketHeader
 		if admission == packetRefusedAfterACK && c.qlogger != nil {
 			ackCarrier = &qlog.PacketHeader{
-				PacketType: qlog.PacketType1RTT, PacketNumber: pn,
-				DestConnectionID: destConnID, KeyPhaseBit: keyPhase,
+				PacketType:       qlog.PacketType1RTT,
+				PacketNumber:     pn,
+				DestConnectionID: destConnID,
 			}
 		}
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum, ackCarrier)

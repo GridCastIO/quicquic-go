@@ -466,6 +466,7 @@ func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &encoded))
 	header := encoded["header"].(map[string]any)
 	require.Equal(t, "1RTT", header["packet_type"])
+	require.NotContains(t, header, "key_phase_bit")
 	require.Equal(t, float64(304), header["packet_number"])
 	require.Equal(t, tc.srcConnID.String(), header["dcid"])
 	require.Equal(t, float64(tc.srcConnID.Len()), header["dcil"])
