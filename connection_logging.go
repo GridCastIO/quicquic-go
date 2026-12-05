@@ -250,6 +250,7 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 		MaxUDPPayloadSize:               tp.MaxUDPPayloadSize,
 		AckDelayExponent:                tp.AckDelayExponent,
 		MaxAckDelay:                     tp.MaxAckDelay,
+		MinAckDelay:                     tp.MinAckDelay,
 		ActiveConnectionIDLimit:         tp.ActiveConnectionIDLimit,
 		InitialMaxData:                  tp.InitialMaxData,
 		InitialMaxStreamDataBidiLocal:   tp.InitialMaxStreamDataBidiLocal,

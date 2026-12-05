@@ -261,7 +261,7 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 	if t.server != nil {
 		return nil, errListenerAlreadySet
 	}
-	if err := t.admitMultipath(requested); err != nil {
+	if err := t.admitConnectionConfig(requested); err != nil {
 		return nil, err
 	}
 	if err := t.init(false); err != nil {
@@ -304,7 +304,7 @@ func (t *Transport) DialEarly(ctx context.Context, addr net.Addr, tlsConf *tls.C
 }
 
 func (t *Transport) dial(ctx context.Context, addr net.Addr, host string, tlsConf *tls.Config, conf *Config, use0RTT bool) (*Conn, error) {
-	if err := t.admitMultipath(conf); err != nil {
+	if err := t.admitConnectionConfig(conf); err != nil {
 		return nil, err
 	}
 	if err := t.init(t.isSingleUse); err != nil {

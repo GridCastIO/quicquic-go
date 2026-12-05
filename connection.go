@@ -417,6 +417,7 @@ var newConnection = func(
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
 	s.advertiseMultipath(params)
+	s.advertiseAckFrequency(params)
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	} else {
@@ -554,6 +555,7 @@ var newClientConnection = func(
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
 	s.advertiseMultipath(params)
+	s.advertiseAckFrequency(params)
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	} else {
@@ -603,7 +605,7 @@ func (c *Conn) preSetup() {
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
 		c.config.EnableStreamResetPartialDelivery,
-		false, // ACK_FREQUENCY is not supported yet
+		c.config.ackFrequency.enabled,
 	)
 	c.frameParser.SetMaxStreamDataLen(c.packetCeiling.size())
 	c.rttStats = utils.NewRTTStats()
@@ -1270,6 +1272,9 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 	c.receivedPacketsConfirmed = true
 	c.receivedPacketMx.Unlock()
 	c.cryptoStreamHandler.SetHandshakeConfirmed()
+	if cap := c.config.ackFrequency.maxPacketsPerAck; cap > 0 {
+		c.enableAckFrequencySender(cap)
+	}
 
 	c.startMTUDiscovery(now)
 	return nil
@@ -2271,6 +2276,10 @@ func (c *Conn) handleFrame(
 	case *wire.StopSendingFrame:
 		err = c.streamsMap.HandleStopSendingFrame(frame)
 	case *wire.PingFrame:
+	case *wire.AckFrequencyFrame:
+		err = c.receivedPacketHandler.HandleAckFrequency(frame)
+	case *wire.ImmediateAckFrame:
+		c.receivedPacketHandler.QueueImmediateAck()
 	case *wire.PathChallengeFrame:
 		c.handlePathChallengeFrame(frame)
 		pathChallenge = frame
@@ -3515,10 +3524,12 @@ func (c *Conn) DatagramReceiveDropsV1() uint64 {
 // number fewer than 1,024. A packet refused by that condition is also dropped
 // and counted. Configured jumbo receivers also count authenticated packets
 // refused before frame handling because their DATAGRAMs exceed the remaining
-// receive-queue capacity. The count excludes packets released because the
-// connection has closed. The dropped packets are never acknowledged, so the
-// peer's loss detection sees them. The count never decreases, is safe to call
-// concurrently, and keeps its value after the connection closes.
+// receive-queue capacity. With negotiated ACK frequency, it also counts
+// authenticated packets dropped before processing to preserve unreported
+// ACK ranges when the bounded receive history fills. The count excludes
+// packets released because the connection has closed. Dropped packets receive
+// no acknowledgment, so the peer's loss detection sees them. The count never
+// decreases, is safe to call concurrently, and keeps its value after close.
 func (c *Conn) UnprocessedPacketDropsV1() uint64 {
 	return c.unprocessedPacketDrops.Load()
 }

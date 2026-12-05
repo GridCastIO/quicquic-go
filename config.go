@@ -155,6 +155,7 @@ func populateConfig(config *Config) *Config {
 	}
 	return &Config{
 		congestionControl:                config.congestionControl,
+		ackFrequency:                     config.ackFrequency,
 		GetConfigForClient:               config.GetConfigForClient,
 		Versions:                         versions,
 		HandshakeIdleTimeout:             handshakeIdleTimeout,
