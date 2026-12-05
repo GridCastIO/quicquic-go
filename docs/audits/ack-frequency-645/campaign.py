@@ -35,8 +35,19 @@ def output(*args):
     return run(*args, capture_output=True, text=True).stdout
 
 
-def ns(name, *args):
-    return ["ip", "netns", "exec", name, *map(str, args)]
+def ip_control(*args):
+    return ["sudo", "-n", "/usr/sbin/ip", *map(str, args)]
+
+
+def ns_admin(name, *args):
+    return ip_control("netns", "exec", name, *args)
+
+
+def ns_user(name, *args):
+    # ip needs privilege to enter the namespace; the workload and both
+    # mutable Python workers always run with the original unprivileged UID.
+    return ns_admin(name, "/usr/bin/setpriv", "--reuid", os.getuid(),
+                    "--regid", os.getgid(), "--clear-groups", "--no-new-privs", *args)
 
 
 class CleanupError(Exception):
@@ -55,20 +66,24 @@ def sha(path):
 
 
 def configure(name, dev, addr, rate, incoming):
-    run("ip", "-n", name, "addr", "add", addr + "/30", "dev", dev)
-    run("ip", "-n", name, "link", "set", "lo", "up")
-    run("ip", "-n", name, "link", "set", dev, "mtu", 1500, "up")
-    run(*ns(name, "ethtool", "-K", dev, "gro", "off", "gso", "off", "tso", "off"), stdout=subprocess.DEVNULL)
-    run(*ns(name, "tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "tbf",
+    run(*ip_control("-n", name, "addr", "add", addr + "/30", "dev", dev))
+    run(*ip_control("-n", name, "link", "set", "lo", "up"))
+    # Permit the scratch owner to use ICMP datagram sockets on this private
+    # namespace even when the host defaults to a disabled ping group range.
+    gid = os.getgid()
+    run(*ns_admin(name, "/usr/sbin/sysctl", "-q", "-w", f"net.ipv4.ping_group_range={gid} {gid}"))
+    run(*ip_control("-n", name, "link", "set", dev, "mtu", 1500, "up"))
+    run(*ns_admin(name, "/usr/sbin/ethtool", "-K", dev, "gro", "off", "gso", "off", "tso", "off"), stdout=subprocess.DEVNULL)
+    run(*ns_admin(name, "/usr/sbin/tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "tbf",
             "rate", f"{rate}mbit", "burst", max(1500, rate * 125), "limit", rate * 75000))
-    run("ip", "-n", name, "link", "add", "delay-in", "type", "ifb")
-    run("ip", "-n", name, "link", "set", "delay-in", "up")
-    run(*ns(name, "ethtool", "-K", "delay-in", "gro", "off", "gso", "off", "tso", "off"), stdout=subprocess.DEVNULL)
+    run(*ip_control("-n", name, "link", "add", "delay-in", "type", "ifb"))
+    run(*ip_control("-n", name, "link", "set", "delay-in", "up"))
+    run(*ns_admin(name, "/usr/sbin/ethtool", "-K", "delay-in", "gro", "off", "gso", "off", "tso", "off"), stdout=subprocess.DEVNULL)
     propagation_limit = 1024 + math.ceil(incoming * 1e6 / 8 * .3 / 42 * 4)
-    run(*ns(name, "tc", "qdisc", "add", "dev", "delay-in", "root", "netem",
+    run(*ns_admin(name, "/usr/sbin/tc", "qdisc", "add", "dev", "delay-in", "root", "netem",
             "limit", propagation_limit, "delay", "300ms"))
-    run(*ns(name, "tc", "qdisc", "add", "dev", dev, "clsact"))
-    run(*ns(name, "tc", "filter", "add", "dev", dev, "ingress", "matchall",
+    run(*ns_admin(name, "/usr/sbin/tc", "qdisc", "add", "dev", dev, "clsact"))
+    run(*ns_admin(name, "/usr/sbin/tc", "filter", "add", "dev", dev, "ingress", "matchall",
             "action", "mirred", "egress", "redirect", "dev", "delay-in"))
 
 
@@ -79,18 +94,18 @@ def topology():
     owned = []
     try:
         for name in (sender, receiver):
-            run("ip", "netns", "add", name)
+            run(*ip_control("netns", "add", name))
             owned.append(name)
-        run("ip", "-n", sender, "link", "add", "bulk", "type", "veth", "peer", "name", "feedback", "netns", receiver)
+        run(*ip_control("-n", sender, "link", "add", "bulk", "type", "veth", "peer", "name", "feedback", "netns", receiver))
         configure(sender, "bulk", SENDER, 100, 2)
         configure(receiver, "feedback", RECEIVER, 2, 100)
         yield sender, receiver
     finally:
         for name in reversed(owned):
             try:
-                if output("ip", "netns", "pids", name).strip():
+                if output(*ip_control("netns", "pids", name)).strip():
                     raise CleanupError(f"unexpected surviving process in owned {name}")
-                run("ip", "netns", "del", name)
+                run(*ip_control("netns", "del", name))
             except subprocess.SubprocessError as exc:
                 raise CleanupError(f"failed to release owned {name}") from exc
 
@@ -101,7 +116,7 @@ def queues(sender, receiver):
         ("forward_service", sender, "bulk"), ("reverse_service", receiver, "feedback"),
         ("forward_delay", receiver, "delay-in"), ("reverse_delay", sender, "delay-in"),
     ]:
-        stats = json.loads(output(*ns(n, "tc", "-j", "-s", "-d", "qdisc", "show", "dev", dev)))
+        stats = json.loads(output(*ns_admin(n, "/usr/sbin/tc", "-j", "-s", "-d", "qdisc", "show", "dev", dev)))
         result[key] = next(q for q in stats if q.get("root"))
     return result
 
@@ -145,8 +160,8 @@ def udp_tx(addr, length, rate):
 
 
 def calibration(sender, receiver, source):
-    output(*ns(sender, "ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
-    ping = output(*ns(sender, "ping", "-n", "-c", 5, "-i", ".2", RECEIVER))
+    output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
+    ping = output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 5, "-i", ".2", RECEIVER))
     avg = float(re.search(r"= [\d.]+/([\d.]+)/", ping)[1])
     report = dict(ping=ping, mean_rtt_ms=avg, udp=[])
     for name, src, dst, address, size, rate in [
@@ -155,12 +170,12 @@ def calibration(sender, receiver, source):
         ("reverse", receiver, sender, SENDER, 64, 2),
     ]:
         n = math.ceil(3 * rate * 1e6 * 1.5 / (8 * (size + 42)))
-        p = subprocess.Popen(ns(dst, sys.executable, source, "udp-rx", address, n),
+        p = subprocess.Popen(ns_user(dst, sys.executable, source, "udp-rx", address, n),
                              stdout=subprocess.PIPE, text=True)
         try:
             if p.stdout.readline().strip() != "ready":
                 raise RuntimeError("calibration receiver failed")
-            run(*ns(src, sys.executable, source, "udp-tx", address, size, rate), timeout=12)
+            run(*ns_user(src, sys.executable, source, "udp-tx", address, size, rate), timeout=12)
             data = json.loads(p.communicate(timeout=12)[0])
             if p.returncode != 0:
                 raise RuntimeError("calibration receiver exit")
@@ -174,12 +189,11 @@ def calibration(sender, receiver, source):
     return report
 
 
-def process(name, role, mode, root, slot, expected, uid, gid):
-    env = {**os.environ, "GOMAXPROCS":"4", "QUIC_GO_DISABLE_GSO":"true", "QUIC_GO_DISABLE_ECN":"true"}
-    argv = ns(name, "setpriv", "--reuid", uid, "--regid", gid, "--clear-groups",
-              root/"transfer", role, mode, root, slot, expected)
+def process(name, role, mode, root, slot, expected):
+    argv = ns_user(name, "/usr/bin/env", "GOMAXPROCS=4", "QUIC_GO_DISABLE_GSO=true",
+                   "QUIC_GO_DISABLE_ECN=true", root/"transfer", role, mode, root, slot, expected)
     with (slot/(role+".json")).open("w") as result, (slot/(role+".log")).open("w") as log:
-        return subprocess.Popen(argv, env=env, stdout=result, stderr=log, start_new_session=True)
+        return subprocess.Popen(argv, stdout=result, stderr=log, start_new_session=True)
 
 
 def stop(p):
@@ -192,24 +206,23 @@ def stop(p):
             p.wait()
 
 
-def transfer(root, record, expected, uid, gid):
+def transfer(root, record, expected):
     slot = root / f"slot-{record['index']:02d}"
     slot.mkdir()
-    os.chown(slot, uid, gid)
     with topology() as (sender,receiver):
         # Warm neighbor resolution consistently for every slot.
-        output(*ns(sender, "ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
+        output(*ns_user(sender, "/usr/bin/ping", "-n", "-c", 2, "-i", ".2", RECEIVER))
         record["initial_queues"] = queues(sender,receiver)
         deadline = time.monotonic() + SLOT_LIMIT
         with contextlib.ExitStack() as children:
-            s = process(sender, "sender", record["arm"], root, slot, expected, uid, gid)
+            s = process(sender, "sender", record["arm"], root, slot, expected)
             children.callback(stop,s)
             ready_deadline = time.monotonic() + 10
             while not (slot/"ready").exists():
                 if s.poll() is not None or time.monotonic() >= ready_deadline:
                     raise RuntimeError("sender listener not ready")
                 time.sleep(.02)
-            r = process(receiver, "receiver", record["arm"], root, slot, expected, uid, gid)
+            r = process(receiver, "receiver", record["arm"], root, slot, expected)
             children.callback(stop,r)
             record["receiver_exit"] = r.wait(timeout=max(0, deadline-time.monotonic()))
             record["sender_exit"] = s.wait(timeout=max(0, deadline-time.monotonic()))
@@ -232,13 +245,11 @@ def dispatch(root, commit, binary_sha, driver_sha, expected):
         raise ValueError("candidate SHA")
     if sha(root/"transfer") != binary_sha or sha(root/"campaign.py") != driver_sha or sha(root/"payload.bin") != expected:
         raise ValueError("registration digest mismatch")
-    uid,gid = root.stat().st_uid, root.stat().st_gid
-    if uid == 0 or os.geteuid() != 0:
-        raise RuntimeError("invoke as root with an unprivileged scratch owner")
-    if "SUDO_UID" not in os.environ or int(os.environ["SUDO_UID"])!=uid:
-        raise RuntimeError("unexpected scratch owner")
+    if os.geteuid() == 0 or root.stat().st_uid != os.getuid():
+        raise RuntimeError("invoke as the unprivileged scratch owner")
     for name in ("key.pem", "cert.pem", "payload.bin", "transfer"):
-        run("setpriv","--reuid",uid,"--regid",gid,"--clear-groups","test","-x" if name=="transfer" else "-r",root/name)
+        if not os.access(root/name, os.X_OK if name=="transfer" else os.R_OK):
+            raise RuntimeError(f"fixture owner cannot access {name}")
     path = root/"campaign.json"
     with path.open("x") as f: # never reset, redispatch, or replace a charged slot
         print("{}", file=f)
@@ -268,7 +279,7 @@ def dispatch(root, commit, binary_sha, driver_sha, expected):
                 rec["attempts"].append(receipt)
                 persist(path,rec)
                 try:
-                    transfer(root,receipt,expected,uid,gid)
+                    transfer(root,receipt,expected)
                 except (subprocess.TimeoutExpired,RuntimeError,subprocess.SubprocessError) as e:
                     receipt["error"]=str(e)
                 finally:
@@ -286,7 +297,6 @@ def dispatch(root, commit, binary_sha, driver_sha, expected):
         rec["end_epoch"]=time.time()
         rec["elapsed_seconds"]=time.monotonic()-start
         persist(path,rec)
-        os.chown(path,uid,gid)
 
 
 def main():
