@@ -21,16 +21,29 @@ type localAckReport struct {
 // AckSubmission identifies a single ACK handed to the UDP writer. A fresh
 // receipt prevents a delayed completion from settling a different ACK.
 type AckSubmission struct {
-	completedAt atomic.Int64 // zero while pending, negative on failure
+	state atomic.Uint32
+	at    monotime.Time
 }
+
+const (
+	ackWritePending uint32 = iota
+	ackWriteCompleting
+	ackWriteAccepted
+	ackWriteFailed
+)
 
 // Complete publishes the socket outcome from the writer to the connection.
 // The first outcome wins. at is the nonzero socket completion time.
 func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
-	if !accepted {
-		at = -at
+	if !s.state.CompareAndSwap(ackWritePending, ackWriteCompleting) {
+		return
 	}
-	s.completedAt.CompareAndSwap(0, int64(at))
+	s.at = at
+	if accepted {
+		s.state.Store(ackWriteAccepted)
+	} else {
+		s.state.Store(ackWriteFailed)
+	}
 }
 
 // TakeAckSubmission binds the selected protected ACK to its ordinary UDP
@@ -75,12 +88,12 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
 		}
 		accepted = r.acked || r.outcome == LocalPacketAccepted
 	} else if socket := pending.socket; socket != nil {
-		outcome := monotime.Time(socket.completedAt.Load())
-		if outcome.IsZero() {
+		state := socket.state.Load()
+		if state < ackWriteAccepted {
 			return false
 		}
-		accepted = outcome > 0
-		at = max(outcome, -outcome)
+		accepted = state == ackWriteAccepted
+		at = socket.at
 	}
 	if !accepted {
 		h.hasNewAck, h.ackQueued = true, true
