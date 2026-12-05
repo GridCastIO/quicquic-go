@@ -414,6 +414,9 @@ func (h *sentPacketHandler) Close() {
 	h.appDataPackets = newPacketNumberSpace(0, true)
 	h.lostPackets.Reset()
 	h.ackCarriers.reset()
+	if h.ackFrequency != nil {
+		h.ackFrequency.retired = nil
+	}
 	clear(h.ackedPackets)
 	h.ackedPackets = nil
 	h.alarm = alarmTimer{}

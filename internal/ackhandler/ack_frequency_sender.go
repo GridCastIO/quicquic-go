@@ -18,11 +18,19 @@ type AckFrequencySender struct {
 	minDelay     time.Duration
 	peerMaxDelay time.Duration
 	current      *wire.AckFrequencyFrame
+	retired      []ackFrequencyCarrier
 	lastCheck    monotime.Time
 	outstanding  bool
 	retry        bool
 	applyDelay   bool
 	refresh      bool
+}
+
+// A lost or PTO-retired packet can still be acknowledged. Receipts belong
+// only to the current sequence and do not retain packet/frame storage.
+type ackFrequencyCarrier struct {
+	pn    protocol.PacketNumber
+	local *localRegistration
 }
 
 // EnableAckFrequency binds the policy to the active controller and the live peer
@@ -43,11 +51,27 @@ func (s *AckFrequencySender) AppendRequest(now monotime.Time, available protocol
 		return Frame{}
 	}
 	if s.outstanding {
-		if !s.retry || s.current.Length(v) > available {
+		if !s.retry {
 			return Frame{}
 		}
-		// A loss or local non-submission can race with delivery of the
-		// original packet. Reuse the same logical request until confirmed.
+		request := s.current
+		if len(s.retired) == maxRetiredAckCarriers {
+			// Start a new sequence with the same policy before its receipts
+			// exceed the recovery carrier limit. No PTO bound changes here.
+			if request.SequenceNumber == quicvarint.Max {
+				return Frame{}
+			}
+			next := *request
+			next.SequenceNumber++
+			request = &next
+		}
+		if request.Length(v) > available {
+			return Frame{}
+		}
+		if request != s.current {
+			s.retired = nil
+			s.current = request
+		}
 		s.retry = false
 		s.lastCheck = now
 		return Frame{Frame: s.current, Handler: s}
@@ -89,6 +113,26 @@ func (s *AckFrequencySender) AppendRequest(now monotime.Time, available protocol
 	return Frame{Frame: request, Handler: s}
 }
 
+func (s *AckFrequencySender) retainCarrier(pn protocol.PacketNumber, p *packet) {
+	if !s.outstanding {
+		return
+	}
+	for _, f := range p.Frames {
+		if f.Frame == s.current {
+			s.retired = append(s.retired, ackFrequencyCarrier{pn: pn, local: p.local})
+			return
+		}
+	}
+}
+
+func (s *AckFrequencySender) acknowledgeRetired(ack *wire.AckFrame) {
+	for _, c := range s.retired {
+		if ack.AcksPacket(c.pn) && c.local.acknowledgeRetiredCarrier() {
+			s.OnAcked(s.current)
+		}
+	}
+}
+
 func (s *AckFrequencySender) OnAcked(f wire.Frame) {
 	if f == s.current && s.outstanding {
 		s.outstanding = false
@@ -105,9 +149,12 @@ func (s *AckFrequencySender) OnLost(f wire.Frame) {
 
 // The confirming ACK can itself have used the previous delay. Consume this
 // confirmation after RTT and spurious-loss sampling and before arming the PTO.
-func (s *AckFrequencySender) applyConfirmedDelay() {
-	if s.applyDelay {
-		s.applyDelay = false
-		s.recovery.rttStats.SetMaxAckDelay(s.current.RequestMaxAckDelay)
+func (s *AckFrequencySender) applyConfirmedDelay() bool {
+	if !s.applyDelay {
+		return false
 	}
+	s.applyDelay = false
+	s.retired = nil
+	s.recovery.rttStats.SetMaxAckDelay(s.current.RequestMaxAckDelay)
+	return true
 }

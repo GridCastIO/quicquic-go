@@ -88,6 +88,19 @@ type retiredAckCarrier struct {
 	targets ackTargets
 }
 
+// A late peer receipt can precede the local completion for a retired carrier.
+// Remember the proof for contradiction checking, unless local I/O has already
+// established that the packet was never submitted.
+func (r *localRegistration) acknowledgeRetiredCarrier() bool {
+	if r != nil {
+		if r.outcome == LocalPacketUnsubmitted {
+			return false
+		}
+		r.acked = true
+	}
+	return true
+}
+
 type ackCarrierHistory struct {
 	carriers []retiredAckCarrier
 	limit    int
@@ -143,15 +156,8 @@ func (h *ackCarrierHistory) acknowledgeRetained(ack *wire.AckFrame, now monotime
 			continue // an earlier callback already removed or evicted this carrier
 		}
 		h.carriers = slices.Delete(h.carriers, index, index+1)
-		if expired {
-			continue
+		if !expired && c.local.acknowledgeRetiredCarrier() {
+			c.targets.apply(apply)
 		}
-		if c.local != nil {
-			if c.local.outcome == LocalPacketUnsubmitted {
-				continue
-			}
-			c.local.acked = true
-		}
-		c.targets.apply(apply)
 	}
 }

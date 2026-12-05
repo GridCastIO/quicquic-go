@@ -595,6 +595,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if encLevel == protocol.Encryption1RTT {
 		h.ackCarriers.acknowledge(ack, rcvTime, h.ignorePacketsBelow)
 		h.acknowledgeMTURecoveryProbes(ack)
+		if h.ackFrequency != nil {
+			h.ackFrequency.acknowledgeRetired(ack)
+		}
 	}
 	if h.congestionEvents != nil {
 		h.ExpireDelivery(rcvTime)
@@ -611,6 +614,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.confirmPTOOutcomes(encLevel, witness, rcvTime)
 		if timeThresholdIncreased {
 			h.detectLostPackets(rcvTime, encLevel)
+		}
+		delayConfirmed := h.ackFrequency != nil && h.ackFrequency.applyConfirmedDelay()
+		if delayConfirmed || timeThresholdIncreased {
 			h.setLossDetectionTimer(rcvTime)
 		}
 		localECN := h.local != nil && h.local.ecn != nil
@@ -629,7 +635,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.captureBBRECN(ack, encLevel, priorInFlight)
 		}
 		if h.congestionEvents != nil {
-			if len(h.congestionEvents.event.Acked) > 0 || len(h.congestionEvents.event.Lost) > 0 || priorInFlight != h.bytesInFlight || h.congestionEvents.recovery.needsAckFeedback() || (h.bbrECN != nil && encLevel == protocol.Encryption1RTT) {
+			if delayConfirmed || len(h.congestionEvents.event.Acked) > 0 || len(h.congestionEvents.event.Lost) > 0 || priorInFlight != h.bytesInFlight || h.congestionEvents.recovery.needsAckFeedback() || (h.bbrECN != nil && encLevel == protocol.Encryption1RTT) {
 				h.finishCongestionFeedback()
 			}
 		}
@@ -1677,6 +1683,9 @@ func (h *sentPacketHandler) resetForPacketSize(now monotime.Time, initialMaxData
 func (h *sentPacketHandler) retainAckCarrier(pn protocol.PacketNumber, p *packet, now monotime.Time) {
 	if p.EncryptionLevel != protocol.Encryption1RTT || (p.local != nil && p.local.outcome == LocalPacketUnsubmitted) {
 		return
+	}
+	if h.ackFrequency != nil {
+		h.ackFrequency.retainCarrier(pn, p)
 	}
 	// Saturate the snapshot duration before multiplying. Receipt expiry is an
 	// efficiency bound; forgetting a receipt leaves the capped receive history.

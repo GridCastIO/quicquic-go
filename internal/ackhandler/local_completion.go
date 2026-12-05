@@ -449,6 +449,9 @@ func (h *sentPacketHandler) CloseLocal(now monotime.Time) {
 	h.appDataPackets = newPacketNumberSpace(0, true)
 	h.lostPackets.Reset()
 	h.ackCarriers.reset()
+	if h.ackFrequency != nil {
+		h.ackFrequency.retired = nil
+	}
 	h.numProbesToSend = 0
 	h.ptoMode = SendNone
 	h.congestion.OnPacketsDiscarded()
