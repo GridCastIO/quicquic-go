@@ -1,0 +1,94 @@
+{
+  "candidate": "696843d7b9bb3ac1a1d3b888335e395d6d2d6c0c",
+  "tree": "9c74f5cd16fa4e6a1a1cc317491bd1fbde475e48",
+  "source": "complete git archive at candidate",
+  "toolchain": "go1.27.4",
+  "platform": "linux/amd64",
+  "build": [
+    "go",
+    "build",
+    "-trimpath",
+    "-o",
+    "transfer",
+    "transfer.go"
+  ],
+  "environment": {
+    "GOTOOLCHAIN": "local",
+    "GOWORK": "off",
+    "GOOS": "linux",
+    "GOARCH": "amd64",
+    "CGO_ENABLED": "0"
+  },
+  "binary_sha256": "430a3c6511e6634d23f265d9707897abc5156034df69de12721cd41a33ac5ec2",
+  "source_sha256": "688a137bc0186744dfb13fbde8a054ee0ca3708075feb31553b9dd8c5bda5e8d",
+  "driver_sha256": "3f7ff73cd6cfa8f242806bd01ae6a3396e5b4cbba5058f0ba0c3bc1b1e05d7f4",
+  "analyzer_sha256": "8b4a02629f49834a505b79f5327ac0c4cf9457d4d682a937b01a42a0de5dee62",
+  "payload_sha256": "93dd109eba2da97bbf9a392bd7511456adf3e74ee3104f2711c527cf07c24640",
+  "remote_digest_readback_matched": true,
+  "offline_linux_checks_passed": 10,
+  "go_build_info": {
+    "GoVersion": "go1.27.4",
+    "Path": "command-line-arguments",
+    "Main": {},
+    "Deps": [
+      {
+        "Path": "github.com/GridCastIO/quicquic-go",
+        "Version": "(devel)"
+      },
+      {
+        "Path": "golang.org/x/crypto",
+        "Version": "v0.58.0",
+        "Sum": "h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54="
+      },
+      {
+        "Path": "golang.org/x/net",
+        "Version": "v0.61.0",
+        "Sum": "h1:RR+6j/BTBCrggOLugxa+66R8FvoN6MHlzDlZIbN9YFw="
+      },
+      {
+        "Path": "golang.org/x/sys",
+        "Version": "v0.49.0",
+        "Sum": "h1:XbzkgYJHdqh/8m2Uu0W/dQv8nktxx4BFHp1M0gROTXA="
+      }
+    ],
+    "Settings": [
+      {
+        "Key": "-buildmode",
+        "Value": "exe"
+      },
+      {
+        "Key": "-compiler",
+        "Value": "gc"
+      },
+      {
+        "Key": "-trimpath",
+        "Value": "true"
+      },
+      {
+        "Key": "DefaultGODEBUG",
+        "Value": "tracebacklabels=0,x509sslcertoverrideplatform=0"
+      },
+      {
+        "Key": "CGO_ENABLED",
+        "Value": "0"
+      },
+      {
+        "Key": "GOARCH",
+        "Value": "amd64"
+      },
+      {
+        "Key": "GOOS",
+        "Value": "linux"
+      },
+      {
+        "Key": "GOAMD64",
+        "Value": "v1"
+      }
+    ]
+  },
+  "private_metadata_archive": {
+    "name": "metadata-696843d7.tar.gz",
+    "bytes": 22451,
+    "sha256": "e3a30cb398d4902beeb6e34ccac6157966d2253453e1eb8a5127ab62c5789eb6"
+  }
+}
