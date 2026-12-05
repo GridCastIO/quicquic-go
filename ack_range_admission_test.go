@@ -465,6 +465,9 @@ func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
 			h := &c.receivedPacketHandler
 			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
 			now := monotime.Now()
+			c.idleTimeout = time.Minute
+			c.firstAckElicitingPacketAfterIdleSentTime = now
+			c.keepAlivePingSent = true
 			for i := range ranges {
 				// An eliciting arrival is allowed to occupy the last slot.
 				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, i == protocol.MaxNumAckRanges-1))
@@ -474,11 +477,27 @@ func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
 			require.NoError(t, err)
 			const incoming protocol.PacketNumber = 300
 			require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
-			admitted, err := c.admitReceivedPacket(append(ack, 0), protocol.Encryption1RTT, 0, incoming, now.Add(5*time.Millisecond))
+			received := now.Add(5 * time.Millisecond)
+			payload := append(ack, 0)
+			admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received)
 			require.NoError(t, err)
 			require.False(t, admitted)
 			require.Equal(t, 5*time.Millisecond, c.rttStats.LatestRTT())
+			require.Equal(t, received.Add(c.idleTimeout), c.nextIdleTimeoutTime())
+			require.True(t, c.firstAckElicitingPacketAfterIdleSentTime.IsZero())
+			require.False(t, c.keepAlivePingSent)
 			require.False(t, h.IsPotentiallyDuplicateOnPath(0, incoming))
+
+			// The refused carrier can arrive again. Its repeated ACK must
+			// leave the subsequent keepalive and idle deadline in place.
+			c.firstAckElicitingPacketAfterIdleSentTime = received.Add(time.Millisecond)
+			c.keepAlivePingSent = true
+			deadline := c.nextIdleTimeoutTime()
+			admitted, err = c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received.Add(time.Second))
+			require.NoError(t, err)
+			require.False(t, admitted)
+			require.Equal(t, deadline, c.nextIdleTimeoutTime())
+			require.True(t, c.keepAlivePingSent)
 		})
 	}
 }
@@ -492,12 +511,14 @@ func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
 			h := &c.receivedPacketHandler
 			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
 			now := monotime.Now()
+			c.idleTimeout = time.Minute
+			c.firstAckElicitingPacketAfterIdleSentTime = now
 			for i := range ranges {
 				require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4*i+2), protocol.ECNNon, protocol.Encryption1RTT, now, true))
 			}
 			report := h.GetAckFrame(protocol.Encryption1RTT, now, true)
 			require.NotNil(t, report)
-			for pn := range protocol.PacketNumber(3) {
+			for pn := range protocol.PacketNumber(6) {
 				largest := protocol.InvalidPacketNumber
 				if pn == 1 {
 					largest = report.LargestAcked()
@@ -507,6 +528,9 @@ func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
 			receipt := h.TakeAckSubmission(1)
 			require.NotNil(t, receipt)
 			receipt.Uncertain(now)
+			// Recovery retires packets 0, 1 and 2 by packet threshold. A
+			// later ACK of 1 can still supply the report's first peer proof.
+			require.NoError(t, c.handleAckFrame(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 5, Largest: 5}}}, protocol.Encryption1RTT, now))
 
 			incoming := protocol.PacketNumber(500)
 			if ranges == protocol.MaxNumAckRanges {
@@ -517,7 +541,7 @@ func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
 				}
 				incoming = 4*(protocol.MaxNumAckRanges/2-1) + 1
 			}
-			for _, ackRanges := range [][]wire.AckRange{
+			for i, ackRanges := range [][]wire.AckRange{
 				{{Smallest: 2, Largest: 2}, {Smallest: 0, Largest: 0}}, // gap at report carrier 1
 				{{Smallest: 1, Largest: 1}},
 			} {
@@ -527,9 +551,15 @@ func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
 				require.True(t, needsEliciting, "a gapped ACK must leave the reservation in place")
 				payload, err := (&wire.AckFrame{AckRanges: ackRanges}).Append(nil, protocol.Version1)
 				require.NoError(t, err)
-				admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, now)
+				received := now.Add(time.Duration(i+1) * time.Millisecond)
+				admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received)
 				require.NoError(t, err)
 				require.False(t, admitted)
+				if i == 0 {
+					require.Equal(t, now.Add(c.idleTimeout), c.nextIdleTimeoutTime())
+				} else {
+					require.Equal(t, received.Add(c.idleTimeout), c.nextIdleTimeoutTime())
+				}
 				incoming += 2
 			}
 			require.True(t, h.IsPotentiallyDuplicateOnPath(0, 3), "validated coverage must release the reported ranges")

@@ -73,19 +73,19 @@ func (h *ReceivedPacketHandler) TakeAckSubmission(pn protocol.PacketNumber) *Ack
 	return f.local.socket
 }
 
-// AcknowledgeAckSubmission records validated application-space peer evidence.
-// Settle it after the incoming carrier has been processed and recorded.
-func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at monotime.Time) {
-	if h.AckSubmissionCoveredBy(ack) {
-		h.appDataPackets.frequency.local.socket.peerAt = at
-	}
-}
-
-// AckSubmissionCoveredBy checks exact carrier coverage without settling or
-// mutating receive history while an incoming packet is being admitted.
-func (h *ReceivedPacketHandler) AckSubmissionCoveredBy(ack *wire.AckFrame) bool {
+// AcknowledgeAckSubmission reports whether this validated ACK supplies the first
+// peer proof of submission. Settle the report after processing the incoming packet.
+func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at monotime.Time) bool {
 	f := h.appDataPackets.frequency
-	return f != nil && f.local.socket != nil && f.local.socket.peerAt.IsZero() && ack.AcksPacket(f.local.socket.pn)
+	if f == nil || f.local.socket == nil {
+		return false
+	}
+	socket := f.local.socket
+	if !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
+		return false
+	}
+	socket.peerAt = at
+	return true
 }
 
 // NeedsAckSubmissionPing reserves a byte before selection, since an outstanding

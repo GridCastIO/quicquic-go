@@ -36,8 +36,12 @@ func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, 
 				if ack := scan.standaloneAck; ack != nil {
 					// Recovery can consume peer feedback even when the incoming
 					// packet cannot occupy another receive range.
-					if err := c.handleAckFrame(ack, level, rcvTime); err != nil {
+					progress, err := c.processAckFrame(ack, level, rcvTime)
+					if err != nil {
 						return false, err
+					}
+					if progress {
+						c.recordReceiveActivity(rcvTime)
 					}
 					c.scheduleSending()
 				}

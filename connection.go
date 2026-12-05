@@ -1128,6 +1128,12 @@ func (c *Conn) selectedMTUFinder() *mtuFinder {
 	return c.mtuDiscoverer
 }
 
+func (c *Conn) recordReceiveActivity(rcvTime monotime.Time) {
+	c.lastPacketReceivedTime = rcvTime
+	c.firstAckElicitingPacketAfterIdleSentTime = 0
+	c.keepAlivePingSent = false
+}
+
 func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	startTime := c.lastPacketReceivedTime
 	if t := c.firstAckElicitingPacketAfterIdleSentTime; !t.IsZero() && t.After(startTime) {
@@ -2045,9 +2051,7 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 		c.dropEncryptionLevel(protocol.EncryptionInitial, rcvTime)
 	}
 
-	c.lastPacketReceivedTime = rcvTime
-	c.firstAckElicitingPacketAfterIdleSentTime = 0
-	c.keepAlivePingSent = false
+	c.recordReceiveActivity(rcvTime)
 
 	if packet.hdr.Type == protocol.PacketType0RTT {
 		c.largestRcvdAppData = max(c.largestRcvdAppData, packet.hdr.PacketNumber)
@@ -2096,9 +2100,7 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	rcvTime monotime.Time,
 	log func([]qlog.Frame),
 ) (isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
-	c.lastPacketReceivedTime = rcvTime
-	c.firstAckElicitingPacketAfterIdleSentTime = 0
-	c.keepAlivePingSent = false
+	c.recordReceiveActivity(rcvTime)
 
 	isAckEliciting, isNonProbing, pathChallenge, err := c.handleFrames(data, destConnID, protocol.Encryption1RTT, log, rcvTime)
 	if err != nil {
@@ -2595,6 +2597,13 @@ type pathAckReceiver interface {
 }
 
 func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) error {
+	_, err := c.processAckFrame(frame, encLevel, rcvTime)
+	return err
+}
+
+// processAckFrame reports whether the ACK newly acknowledges a tracked 1-RTT
+// packet or supplies the first peer confirmation of an ACK report.
+func (c *Conn) processAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool, error) {
 	var acked1RTTPacket protocol.ApplicationKeyReceipt
 	var err error
 	finder := c.mtuDiscoverer
@@ -2610,24 +2619,25 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 		acked1RTTPacket, err = c.sentPacketHandler.ReceivedAck(frame, encLevel, rcvTime)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
+	var confirmedReport bool
 	if c.config.ackFrequency.enabled && encLevel == protocol.Encryption1RTT && !frame.HasPathID {
-		c.receivedPacketHandler.AcknowledgeAckSubmission(frame, rcvTime)
+		confirmedReport = c.receivedPacketHandler.AcknowledgeAckSubmission(frame, rcvTime)
 	}
 	if c.pathCredit != nil {
 		c.pathCredit.notePMTU()
 		c.pathCredit.noteAck(frame, rcvTime)
 	}
 	if !acked1RTTPacket.Valid {
-		return nil
+		return confirmedReport, nil
 	}
 	// On the client side: If the packet acknowledged a 1-RTT packet, this confirms the handshake.
 	// This is only possible if the ACK was sent in a 1-RTT packet.
 	// This is an optimization over simply waiting for a HANDSHAKE_DONE frame, see section 4.1.2 of RFC 9001.
 	if c.perspective == protocol.PerspectiveClient && !c.handshakeConfirmed {
 		if err := c.handleHandshakeConfirmed(rcvTime); err != nil {
-			return err
+			return false, err
 		}
 	}
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
@@ -2650,7 +2660,7 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 			}
 		}
 	}
-	return c.cryptoStreamHandler.Set1RTTAcked(acked1RTTPacket, rcvTime)
+	return true, c.cryptoStreamHandler.Set1RTTAcked(acked1RTTPacket, rcvTime)
 }
 
 func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
