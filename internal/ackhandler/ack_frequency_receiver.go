@@ -1,6 +1,7 @@
 package ackhandler
 
 import (
+	"sort"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -26,6 +27,7 @@ type ackFrequencyReceiver struct {
 	rangesAtLastAck  int
 	drainingRanges   bool
 	immediateReport  bool
+	immediateBelow   protocol.PacketNumber // one-shot carrier older than ordinary history
 }
 
 func (f *ackFrequencyReceiver) protectsRanges() bool {
@@ -57,6 +59,7 @@ func (h *ReceivedPacketHandler) EnableAckFrequency(localMinDelay time.Duration, 
 		minDelay: localMinDelay, rtt: rtt,
 		lowestUnreported: protocol.InvalidPacketNumber,
 		largestReported:  protocol.InvalidPacketNumber,
+		immediateBelow:   protocol.InvalidPacketNumber,
 	}
 }
 
@@ -131,13 +134,53 @@ func (h *ReceivedPacketHandler) AckRangeAdmission(pn protocol.PacketNumber) (all
 		tr.readyForLocalAck()
 	}
 	ranges := tr.packetHistory.ranges
-	if !tr.frequency.protectsRanges() || len(ranges) < protocol.MaxNumAckRanges-1 || tr.packetHistory.extendsRange(pn) {
+	if !tr.frequency.protectsRanges() || len(ranges) < protocol.MaxNumAckRanges-1 {
+		return true, false
+	}
+	if tr.packetHistory.extendsRange(pn) {
+		if len(ranges) == protocol.MaxNumAckRanges && !tr.hasNewAck && tr.wouldPinLastReportedRange(pn) {
+			return true, true
+		}
 		return true, false
 	}
 	if len(ranges) == protocol.MaxNumAckRanges {
 		return false, false
 	}
 	return true, !tr.hasNewAck
+}
+
+// While the writer owns a full ACK, at least one old range must either be
+// reclaimable on submission, or have a new eliciting packet to prompt the next
+// report. A non-eliciting arrival that joins two ranges already creates room.
+func (h *appDataReceivedPacketTracker) wouldPinLastReportedRange(pn protocol.PacketNumber) bool {
+	limit := h.frequency.local.retireBelow
+	if limit == 0 || pn > limit {
+		return false
+	}
+	touched := 0
+	wouldPin := false
+	for _, r := range h.packetHistory.ranges {
+		if r.Start > limit+1 {
+			break
+		}
+		adjacent := r.Start == pn+1 || r.End == pn-1
+		if adjacent {
+			touched++
+		}
+		if r.End < limit && h.lastReportCovers(r) {
+			if !adjacent {
+				return false
+			}
+			wouldPin = true
+		}
+	}
+	return wouldPin && touched == 1
+}
+
+func (h *appDataReceivedPacketTracker) lastReportCovers(r interval) bool {
+	ranges := h.lastAck.AckRanges
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].Smallest <= r.Start })
+	return i < len(ranges) && r.End <= ranges[i].Largest
 }
 
 func (h *receivedPacketHistory) extendsRange(pn protocol.PacketNumber) bool {
@@ -190,6 +233,9 @@ func (h *ReceivedPacketHandler) CanFitAppDataAck(maxSize protocol.ByteCount, now
 		return true
 	}
 	rangeCount := len(tr.packetHistory.ranges)
+	if tr.frequency.immediateBelow != protocol.InvalidPacketNumber {
+		rangeCount = min(rangeCount+1, protocol.MaxNumAckRanges)
+	}
 	// Type and range count use one byte, the other fields and each gap / range can use eight.
 	if maxSize >= protocol.ByteCount(2+8*6+16*(rangeCount-1)) {
 		return true
@@ -197,7 +243,25 @@ func (h *ReceivedPacketHandler) CanFitAppDataAck(maxSize protocol.ByteCount, now
 	var ranges [protocol.MaxNumAckRanges]wire.AckRange
 	ack := wire.AckFrame{AckRanges: ranges[:0], DelayTime: max(0, now.Sub(tr.largestObservedRcvdTime))}
 	tr.appendAckRanges(&ack)
+	tr.includeImmediateBelow(&ack)
 	return ack.Length(v) <= maxSize
+}
+
+// Ordinary history can immediately evict a reordered one-shot carrier when all
+// 64 ranges are newer. Include it in the wire budget until the write succeeds.
+// Any range displaced in this ACK stays in receive history.
+func (h *appDataReceivedPacketTracker) includeImmediateBelow(ack *wire.AckFrame) protocol.PacketNumber {
+	pn := h.frequency.immediateBelow
+	if pn == protocol.InvalidPacketNumber {
+		return protocol.InvalidPacketNumber
+	}
+	omitted := protocol.InvalidPacketNumber
+	if len(ack.AckRanges) == protocol.MaxNumAckRanges {
+		omitted = ack.LowestAcked()
+		ack.AckRanges = ack.AckRanges[:len(ack.AckRanges)-1]
+	}
+	ack.AckRanges = append(ack.AckRanges, wire.AckRange{Smallest: pn, Largest: pn})
+	return omitted
 }
 
 func (h *appDataReceivedPacketTracker) applyConfirmedBelow() {
@@ -221,7 +285,8 @@ func (h *appDataReceivedPacketTracker) frequencyAckSent(now monotime.Time) {
 	if (f.active || f.drainingRanges) && len(ranges) >= protocol.MaxNumAckRanges-1 {
 		retireBelow = ranges[len(ranges)-protocol.MaxNumAckRanges/2].Start
 	}
-	f.local = localAckReport{packedAt: now, retireBelow: retireBelow, lowestSincePack: protocol.InvalidPacketNumber, immediate: f.immediateReport}
+	omitted := h.includeImmediateBelow(h.lastAck)
+	f.local = localAckReport{packedAt: now, retireBelow: retireBelow, lowestSincePack: omitted, immediate: f.immediateReport}
 	f.immediateReport = false
 }
 
@@ -233,6 +298,26 @@ func (h *appDataReceivedPacketTracker) finishFrequencyAck(at monotime.Time, reti
 	// Keep the newest half under range pressure, and preserve any arrivals
 	// since packing that the just-submitted carrier could not have reported.
 	f.confirmedBelow = max(f.confirmedBelow, retireBelow)
-	h.applyConfirmedBelow()
+	if cutoff := f.confirmedBelow; f.lowestUnreported != protocol.InvalidPacketNumber && f.lowestUnreported < cutoff {
+		// A late extension can pin the very oldest range. Discard other
+		// reported ranges below the duplicate cutoff and keep every range
+		// with any packet missing from the submitted frame.
+		ranges := h.packetHistory.ranges
+		kept := ranges[:0]
+		for _, r := range ranges {
+			if r.End >= cutoff || !h.lastReportCovers(r) {
+				kept = append(kept, r)
+			}
+		}
+		h.packetHistory.ranges = kept
+		h.packetHistory.deletedBelow = max(h.packetHistory.deletedBelow, cutoff)
+		h.ignoreBelow = max(h.ignoreBelow, cutoff)
+	} else if len(h.packetHistory.ranges) > 0 && h.packetHistory.ranges[0].Start < cutoff {
+		// A previously spared range may now be reported even though the
+		// duplicate cutoff itself did not advance.
+		h.pruneBelow(max(cutoff, h.ignoreBelow))
+	} else {
+		h.deleteBelow(cutoff)
+	}
 	f.rangesAtLastAck = len(h.packetHistory.ranges)
 }

@@ -147,6 +147,9 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 	}
 	var expediteCE bool
 	if f := h.frequency; f != nil {
+		if f.immediateReport && pn < h.packetHistory.deletedBelow {
+			f.immediateBelow = pn
+		}
 		if f.protectsRanges() {
 			if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
 				f.lowestUnreported = pn
@@ -244,6 +247,10 @@ func (h *appDataReceivedPacketTracker) deleteBelow(pn protocol.PacketNumber) {
 	if pn <= h.ignoreBelow {
 		return
 	}
+	h.pruneBelow(pn)
+}
+
+func (h *appDataReceivedPacketTracker) pruneBelow(pn protocol.PacketNumber) {
 	h.ignoreBelow = pn
 	h.packetHistory.DeleteBelow(pn)
 	// A carrier acknowledged on another path can remove the last pending

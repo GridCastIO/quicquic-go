@@ -100,6 +100,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
 		f.immediateReport = f.immediateReport || pending.immediate
 	} else {
 		f.lowestUnreported = pending.lowestSincePack
+		f.immediateBelow = protocol.InvalidPacketNumber
 		h.finishFrequencyAck(at, pending.retireBelow)
 	}
 	*pending = localAckReport{}
