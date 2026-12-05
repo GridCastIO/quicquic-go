@@ -19,6 +19,8 @@ Reno remains default and BBRv3 remains experimental, opt-in and unqualified in t
 
 ## Negotiated ACK frequency
 
+This API is available on the development branch after v0.64.0.
+
 Call `Config.ConfigureAckFrequencyV1(true, 0)` on a bulk receiver to advertise a minimum ACK delay of 1 ms. Call `Config.ConfigureAckFrequencyV1(true, 16)` on its sender to request groups of up to 16 ack-eliciting packets. The sender also advertises receive support. Each direction uses the peer's transport parameters from the current connection. With the zero-value configuration, both endpoints use ordinary ACKs. Selecting the extension together with multipath or a transport-wide `ConfigureAckThresholdV1` policy produces a configuration error, including refusal on a conflicting `GetConfigForClient` selection. [IETF draft-14](https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency-14)
 
 The receiver uses ordinary ACK rules until a valid request arrives. Once active, the wire threshold counts the number of ack-eliciting packets it can leave unacknowledged. A threshold of 15 therefore requests an ACK on packet 16. The requested delay runs from the oldest pending ack-eliciting packet. Reordering, the first CE mark in a run of congestion marks, resumption after idle, and an explicit immediate request can trigger earlier feedback. The advertised minimum constrains what a peer may request. The shipped local receiver policy retains its own two-packet, 1 ms timer and its 2–32 packet threshold.

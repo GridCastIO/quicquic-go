@@ -22,6 +22,10 @@ func toQlogFrame(frame wire.Frame) qlog.Frame {
 		// We use a pool for ACK frames.
 		// Implementations of the tracer interface may hold on to frames, so we need to make a copy here.
 		return qlog.Frame{Frame: toQlogAckFrame(f)}
+	case *wire.AckFrequencyFrame:
+		// Recovery retains the logical request across transmission attempts.
+		request := *f
+		return qlog.Frame{Frame: &request}
 	case *wire.CryptoFrame:
 		return qlog.Frame{
 			Frame: &qlog.CryptoFrame{
@@ -250,7 +254,6 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 		MaxUDPPayloadSize:               tp.MaxUDPPayloadSize,
 		AckDelayExponent:                tp.AckDelayExponent,
 		MaxAckDelay:                     tp.MaxAckDelay,
-		MinAckDelay:                     tp.MinAckDelay,
 		ActiveConnectionIDLimit:         tp.ActiveConnectionIDLimit,
 		InitialMaxData:                  tp.InitialMaxData,
 		InitialMaxStreamDataBidiLocal:   tp.InitialMaxStreamDataBidiLocal,
@@ -260,6 +263,10 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 		InitialMaxStreamsUni:            int64(tp.MaxUniStreamNum),
 		MaxDatagramFrameSize:            tp.MaxDatagramFrameSize,
 		EnableResetStreamAt:             tp.EnableResetStreamAt,
+	}
+	if tp.MinAckDelay != nil {
+		delay := *tp.MinAckDelay
+		ev.MinAckDelay = &delay
 	}
 	if sentBy == c.perspective {
 		ev.Initiator = qlog.InitiatorLocal

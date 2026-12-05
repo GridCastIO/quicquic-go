@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/testdata"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/GridCastIO/quicquic-go/qlog"
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
@@ -49,6 +51,7 @@ func TestAckFrequencyDirectionalAdvertisement(t *testing.T) {
 			defer cancel()
 			var clientEvents, serverEvents events.Recorder
 			config := func(side string, enabled bool, recorder *events.Recorder) *Config {
+				t.Helper()
 				conf := &Config{Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
 					return &events.Trace{Recorder: recorder}
 				}}
@@ -128,6 +131,24 @@ func TestAckFrequencyDirectionalAdvertisement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAckFrequencyTraceSnapshots(t *testing.T) {
+	minDelay := time.Millisecond
+	params := &wire.TransportParameters{MinAckDelay: &minDelay}
+	var recorder events.Recorder
+	c := &Conn{qlogger: &recorder}
+	c.qlogTransportParameters(params, protocol.PerspectiveServer, false)
+	recorded := recorder.Events(qlog.ParametersSet{})[0].(qlog.ParametersSet)
+	require.Equal(t, minDelay, *recorded.MinAckDelay)
+	*recorded.MinAckDelay = 0
+	require.Equal(t, time.Millisecond, *params.MinAckDelay)
+
+	request := &wire.AckFrequencyFrame{SequenceNumber: 2, AckElicitingThreshold: 15, RequestMaxAckDelay: 25 * time.Millisecond}
+	logged := toQlogFrame(request).Frame.(*qlog.AckFrequencyFrame)
+	require.Equal(t, *request, *logged)
+	logged.SequenceNumber = 3
+	require.EqualValues(t, 2, request.SequenceNumber)
 }
 
 func TestAckFrequencyRejectsConflictingModes(t *testing.T) {
