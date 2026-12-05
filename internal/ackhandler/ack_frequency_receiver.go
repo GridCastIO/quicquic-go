@@ -290,7 +290,10 @@ func (h *appDataReceivedPacketTracker) frequencyAckSent(now monotime.Time) {
 		retireBelow = ranges[len(ranges)-protocol.MaxNumAckRanges/2].Start
 	}
 	omitted := h.includeImmediateBelow(h.lastAck)
-	f.local = localAckReport{packedAt: now, retireBelow: retireBelow, lowestSincePack: omitted, immediate: f.immediateReport}
+	f.local = localAckReport{
+		packedAt: now, retireBelow: retireBelow, lowestSincePack: omitted,
+		immediate: f.immediateReport, displacedRange: omitted != protocol.InvalidPacketNumber,
+	}
 	f.immediateReport = false
 }
 

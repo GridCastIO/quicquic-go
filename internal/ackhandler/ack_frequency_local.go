@@ -16,6 +16,7 @@ type localAckReport struct {
 	retireBelow     protocol.PacketNumber
 	lowestSincePack protocol.PacketNumber
 	immediate       bool
+	displacedRange  bool
 }
 
 // AckSubmission identifies a single ACK handed to the UDP writer. A fresh
@@ -102,6 +103,12 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
 		f.lowestUnreported = pending.lowestSincePack
 		f.immediateBelow = protocol.InvalidPacketNumber
 		h.finishFrequencyAck(at, pending.retireBelow)
+		if pending.displacedRange && f.active {
+			// The one-shot and the activating request each elicit feedback.
+			// Finish their split report now that the one-shot reached the
+			// socket and the next ACK has room for the displaced range.
+			h.hasNewAck, h.ackQueued = true, true
+		}
 	}
 	*pending = localAckReport{}
 	if h.ackQueued {

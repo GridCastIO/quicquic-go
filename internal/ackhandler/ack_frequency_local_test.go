@@ -87,6 +87,54 @@ func TestAckFrequencyImmediateCarrierJoinsLateRange(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAckFrequencyActivationReportsDisplacedRangeAfterSubmission(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
+	now := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		pn := protocol.PacketNumber(4 * (i + 1))
+		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, pn == 4))
+	}
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	// The first negotiated request extends the oldest regular range. The
+	// prompt one-shot ACK has room for its own carrier or that range.
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 127}))
+	require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	var reported [257]bool
+	for _, accepted := range []bool{false, true} {
+		ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+		require.NotNil(t, ack)
+		require.Equal(t, protocol.PacketNumber(256), ack.LargestAcked())
+		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+		for pn := range reported {
+			got := ack.AcksPacket(protocol.PacketNumber(pn))
+			require.Equal(t, pn == 0 || (pn >= 8 && pn%4 == 0), got, "prompt ACK, packet %d", pn)
+			if accepted {
+				reported[pn] = got
+			}
+		}
+		receipt := h.TakeAckSubmission()
+		require.NotNil(t, receipt)
+		require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+		receipt.Complete(accepted, now)
+	}
+	// Only the successful socket write releases the second ACK, even if
+	// there is no more network or application activity.
+	require.Equal(t, now, h.GetAlarmTimeout())
+	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	require.NotNil(t, ack)
+	require.Equal(t, protocol.PacketNumber(256), ack.LargestAcked())
+	require.True(t, ack.AcksPacket(4))
+	require.True(t, ack.AcksPacket(5))
+	for pn, first := range reported {
+		require.Equal(t, pn%4 == 0 || pn == 5, first || ack.AcksPacket(protocol.PacketNumber(pn)), "submitted coverage, packet %d", pn)
+	}
+	h.TakeAckSubmission().Complete(true, now)
+	require.Zero(t, h.GetAlarmTimeout())
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
+}
+
 func TestAckFrequencyLateNonElicitingRangeAtCapacity(t *testing.T) {
 	h := NewReceivedPacketHandler(utils.DefaultLogger)
 	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
