@@ -2,8 +2,10 @@ package quic
 
 import (
 	"io"
+	"net"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -227,6 +229,81 @@ func TestAckRangePressureRemoteClose(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "received before close", string(got))
 			require.Zero(t, c.UnprocessedPacketDropsV1())
+		})
+	}
+}
+
+func TestAckRangePressureFirstFeedbackOnSocket(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		request wire.Frame
+		pn      protocol.PacketNumber
+		dropped uint64
+	}{
+		{"defer first ACK_FREQUENCY", &wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 15}, 500, 1},
+		{"report first IMMEDIATE_ACK", &wire.ImmediateAckFrame{}, 1, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer socket.Close()
+			var connIDLen int
+			synctest.Test(t, func(t *testing.T) {
+				config := &Config{DisablePathMTUDiscovery: true}
+				require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+				tc := newConfiguredEmissionTestConnection(t, false, config)
+				c := tc.conn
+				c.peerParams = &wire.TransportParameters{}
+				connIDLen = c.connIDManager.Get().Len()
+				unpacker := NewMockUnpacker(gomock.NewController(t))
+				c.unpacker = unpacker
+				writes := 0
+				tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+					_, err := socket.WriteToUDP(b, socket.LocalAddr().(*net.UDPAddr))
+					writes++
+					return err
+				}).AnyTimes()
+				tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+				now := monotime.Now()
+				for i := range protocol.MaxNumAckRanges {
+					require.NoError(t, c.receivedPacketHandler.ReceivedPacket(protocol.PacketNumber(10+2*i), protocol.ECNNon, protocol.Encryption1RTT, now, false))
+				}
+				done := make(chan error, 1)
+				go func() { done <- c.run() }()
+				defer func() {
+					c.destroy(nil)
+					synctest.Wait()
+					require.NoError(t, <-done)
+				}()
+				synctest.Wait()
+				require.Zero(t, writes)
+
+				data, err := test.request.Append(nil, protocol.Version1)
+				require.NoError(t, err)
+				p := getShortHeaderPacket(t, tc.remoteAddr, tc.srcConnID, test.pn, data)
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), p.rcvTime, p.data).Return(test.pn, protocol.PacketNumberLen2, protocol.KeyPhaseOne, data, nil)
+				c.handlePacket(p)
+				synctest.Wait() // no timer advance, second packet, or external send wakeup
+				require.EqualValues(t, test.dropped, c.UnprocessedPacketDropsV1())
+				require.Positive(t, writes, "the first feedback must reach the socket immediately")
+			})
+
+			require.NoError(t, socket.SetReadDeadline(time.Now().Add(time.Second)))
+			var datagram [1500]byte
+			n, _, err := socket.ReadFromUDP(datagram[:])
+			require.NoError(t, err)
+			frames, err := decodeSchedulingFrames(datagram[:n], connIDLen)
+			require.NoError(t, err)
+			require.NotEmpty(t, frames)
+			ack, ok := frames[0].(*wire.AckFrame)
+			require.True(t, ok)
+			require.Equal(t, test.dropped == 0, ack.AcksPacket(test.pn))
+			if test.dropped > 0 {
+				require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+				for i := range protocol.MaxNumAckRanges {
+					require.True(t, ack.AcksPacket(protocol.PacketNumber(10+2*i)))
+				}
+			}
 		})
 	}
 }

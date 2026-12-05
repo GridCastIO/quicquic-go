@@ -13,7 +13,13 @@ func (c *Conn) admitReceivedPacket(data []byte, level protocol.EncryptionLevel, 
 	if path == 0 && (level == protocol.Encryption0RTT || level == protocol.Encryption1RTT) {
 		if level == protocol.Encryption1RTT && c.receivedPacketHandler.NeedsAckFrequencyScan(pn) {
 			if request, _ := c.scanAckRangePacket(data, level); request != nil {
-				return false, c.receivedPacketHandler.DeferAckFrequencyAtCapacity(request)
+				if err := c.receivedPacketHandler.DeferAckFrequencyAtCapacity(request); err != nil {
+					return false, err
+				}
+				// This carrier is unprocessed, so it will not wake the sender
+				// through the run loop's usual received-packet path.
+				c.scheduleSending()
+				return false, nil
 			}
 		}
 		allow, needsAckEliciting := c.receivedPacketHandler.AckRangeAdmission(pn)
