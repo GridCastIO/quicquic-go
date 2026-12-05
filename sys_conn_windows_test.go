@@ -102,8 +102,9 @@ func TestWindowsConnPacketInfo(t *testing.T) {
 			// Reply through the address the request arrived on.
 			oob := p.info.OOB()
 			require.NotEmpty(t, oob)
-			_, err = conn.WritePacket([]byte("reply"), p.remoteAddr, oob, 0, protocol.ECNUnsupported)
+			written, err := conn.WritePacket([]byte("reply"), p.remoteAddr, oob, 0, protocol.ECNUnsupported)
 			require.NoError(t, err)
+			require.Equal(t, len("reply"), written)
 
 			require.NoError(t, client.SetReadDeadline(time.Now().Add(scaleDuration(5*time.Second))))
 			reply := make([]byte, 100)

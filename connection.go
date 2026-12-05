@@ -417,13 +417,14 @@ var newConnection = func(
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
 	s.advertiseMultipath(params)
+	s.advertiseAckFrequency(params)
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	} else {
 		params.MaxDatagramFrameSize = protocol.InvalidByteCount
 	}
 	if s.qlogger != nil {
-		s.qlogTransportParameters(params, protocol.PerspectiveServer, false)
+		s.qlogTransportParameters(params, protocol.PerspectiveServer)
 	}
 	cs := handshake.NewCryptoSetupServer(
 		clientDestConnID,
@@ -554,13 +555,14 @@ var newClientConnection = func(
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
 	}
 	s.advertiseMultipath(params)
+	s.advertiseAckFrequency(params)
 	if s.config.EnableDatagrams {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
 	} else {
 		params.MaxDatagramFrameSize = protocol.InvalidByteCount
 	}
 	if s.qlogger != nil {
-		s.qlogTransportParameters(params, protocol.PerspectiveClient, false)
+		s.qlogTransportParameters(params, protocol.PerspectiveClient)
 	}
 	cs := handshake.NewCryptoSetupClient(
 		destConnID,
@@ -603,7 +605,7 @@ func (c *Conn) preSetup() {
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
 		c.config.EnableStreamResetPartialDelivery,
-		false, // ACK_FREQUENCY is not supported yet
+		c.config.ackFrequency.enabled,
 	)
 	c.frameParser.SetMaxStreamDataLen(c.packetCeiling.size())
 	c.rttStats = utils.NewRTTStats()
@@ -1126,6 +1128,12 @@ func (c *Conn) selectedMTUFinder() *mtuFinder {
 	return c.mtuDiscoverer
 }
 
+func (c *Conn) recordReceiveActivity(rcvTime monotime.Time) {
+	c.lastPacketReceivedTime = rcvTime
+	c.firstAckElicitingPacketAfterIdleSentTime = 0
+	c.keepAlivePingSent = false
+}
+
 func (c *Conn) idleTimeoutStartTime() monotime.Time {
 	startTime := c.lastPacketReceivedTime
 	if t := c.firstAckElicitingPacketAfterIdleSentTime; !t.IsZero() && t.After(startTime) {
@@ -1270,6 +1278,9 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 	c.receivedPacketsConfirmed = true
 	c.receivedPacketMx.Unlock()
 	c.cryptoStreamHandler.SetHandshakeConfirmed()
+	if cap := c.config.ackFrequency.maxPacketsPerAck; cap > 0 {
+		c.enableAckFrequencySender(cap)
+	}
 
 	c.startMTUDiscovery(now)
 	return nil
@@ -1539,7 +1550,7 @@ func (c *Conn) handleShortHeaderPacket(
 		return false, nil
 	}
 
-	if admitted, err := c.admitDatagramPacket(data, protocol.Encryption1RTT); err != nil {
+	if admitted, err := c.admitReceivedPacket(data, protocol.Encryption1RTT, p.pathID, pn, p.rcvTime); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
@@ -1694,7 +1705,7 @@ func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagr
 		return false, nil
 	}
 
-	if admitted, err := c.admitDatagramPacket(packet.data, packet.encryptionLevel); err != nil {
+	if admitted, err := c.admitReceivedPacket(packet.data, packet.encryptionLevel, p.pathID, packet.hdr.PacketNumber, p.rcvTime); err != nil {
 		return false, err
 	} else if !admitted {
 		c.recordUnprocessedPacketDrop(p.Size(), datagramPayloadChecksum)
@@ -2040,9 +2051,7 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 		c.dropEncryptionLevel(protocol.EncryptionInitial, rcvTime)
 	}
 
-	c.lastPacketReceivedTime = rcvTime
-	c.firstAckElicitingPacketAfterIdleSentTime = 0
-	c.keepAlivePingSent = false
+	c.recordReceiveActivity(rcvTime)
 
 	if packet.hdr.Type == protocol.PacketType0RTT {
 		c.largestRcvdAppData = max(c.largestRcvdAppData, packet.hdr.PacketNumber)
@@ -2091,9 +2100,7 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	rcvTime monotime.Time,
 	log func([]qlog.Frame),
 ) (isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
-	c.lastPacketReceivedTime = rcvTime
-	c.firstAckElicitingPacketAfterIdleSentTime = 0
-	c.keepAlivePingSent = false
+	c.recordReceiveActivity(rcvTime)
 
 	isAckEliciting, isNonProbing, pathChallenge, err := c.handleFrames(data, destConnID, protocol.Encryption1RTT, log, rcvTime)
 	if err != nil {
@@ -2271,6 +2278,10 @@ func (c *Conn) handleFrame(
 	case *wire.StopSendingFrame:
 		err = c.streamsMap.HandleStopSendingFrame(frame)
 	case *wire.PingFrame:
+	case *wire.AckFrequencyFrame:
+		err = c.receivedPacketHandler.HandleAckFrequency(frame)
+	case *wire.ImmediateAckFrame:
+		c.receivedPacketHandler.QueueImmediateAck()
 	case *wire.PathChallengeFrame:
 		c.handlePathChallengeFrame(frame)
 		pathChallenge = frame
@@ -2586,6 +2597,13 @@ type pathAckReceiver interface {
 }
 
 func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) error {
+	_, err := c.processAckFrame(frame, encLevel, rcvTime)
+	return err
+}
+
+// processAckFrame reports whether the ACK newly acknowledges a tracked 1-RTT
+// packet or supplies the first peer confirmation of an ACK report.
+func (c *Conn) processAckFrame(frame *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool, error) {
 	var acked1RTTPacket protocol.ApplicationKeyReceipt
 	var err error
 	finder := c.mtuDiscoverer
@@ -2596,26 +2614,30 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	if h, ok := c.sentPacketHandler.(pathAckReceiver); ok && c.pathCredit != nil {
 		// A BBR path context trains its RTT and delivery rate only from an ACK
 		// its own path carried.
-		acked1RTTPacket, err = h.ReceivedPathAck(frame, encLevel, c.lastPacketReceivedTime, c.ingressPath)
+		acked1RTTPacket, err = h.ReceivedPathAck(frame, encLevel, rcvTime, c.ingressPath)
 	} else {
-		acked1RTTPacket, err = c.sentPacketHandler.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
+		acked1RTTPacket, err = c.sentPacketHandler.ReceivedAck(frame, encLevel, rcvTime)
 	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	var confirmedReport bool
+	if c.config.ackFrequency.enabled && encLevel == protocol.Encryption1RTT && !frame.HasPathID {
+		confirmedReport = c.receivedPacketHandler.AcknowledgeAckSubmission(frame, rcvTime)
 	}
 	if c.pathCredit != nil {
 		c.pathCredit.notePMTU()
 		c.pathCredit.noteAck(frame, rcvTime)
 	}
 	if !acked1RTTPacket.Valid {
-		return nil
+		return confirmedReport, nil
 	}
 	// On the client side: If the packet acknowledged a 1-RTT packet, this confirms the handshake.
 	// This is only possible if the ACK was sent in a 1-RTT packet.
 	// This is an optimization over simply waiting for a HANDSHAKE_DONE frame, see section 4.1.2 of RFC 9001.
 	if c.perspective == protocol.PerspectiveClient && !c.handshakeConfirmed {
 		if err := c.handleHandshakeConfirmed(rcvTime); err != nil {
-			return err
+			return false, err
 		}
 	}
 	// If one of the acknowledged packets was a Path MTU probe packet, this might have increased the Path MTU estimate.
@@ -2638,7 +2660,7 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 			}
 		}
 	}
-	return c.cryptoStreamHandler.Set1RTTAcked(acked1RTTPacket, rcvTime)
+	return true, c.cryptoStreamHandler.Set1RTTAcked(acked1RTTPacket, rcvTime)
 }
 
 func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
@@ -2935,7 +2957,7 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 
 func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error {
 	if c.qlogger != nil {
-		c.qlogTransportParameters(params, c.perspective.Opposite(), false)
+		c.qlogTransportParameters(params, c.perspective.Opposite())
 	}
 	if err := c.checkTransportParameters(params); err != nil {
 		return &qerr.TransportError{
@@ -3153,6 +3175,12 @@ func (c *Conn) initPacketEmission(packer *packetPacker) {
 		conn:          &c.conn,
 		shortSegments: shortGSOSegmentsEnabled(),
 		refusals:      refusals,
+	}
+	if c.config.ackFrequency.enabled {
+		c.emission.ackReportSource = &c.receivedPacketHandler
+		c.emission.ackReportWake = c.sendingScheduled
+		packer.needsAckSubmissionPing = c.receivedPacketHandler.NeedsAckSubmissionPing
+		packer.selectedAckNeedsPing = c.receivedPacketHandler.SelectedAckSubmissionNeedsPing
 	}
 	// Darwin has no wire GSO, so its confirmed ordinary primary Reno uses the
 	// software constructor that Linux uses when GSO is unavailable (#1589).
@@ -3515,10 +3543,13 @@ func (c *Conn) DatagramReceiveDropsV1() uint64 {
 // number fewer than 1,024. A packet refused by that condition is also dropped
 // and counted. Configured jumbo receivers also count authenticated packets
 // refused before frame handling because their DATAGRAMs exceed the remaining
-// receive-queue capacity. The count excludes packets released because the
-// connection has closed. The dropped packets are never acknowledged, so the
+// receive-queue capacity. With negotiated ACK frequency, it also counts
+// authenticated packets refused to preserve unreported ACK ranges when the
+// bounded receive history fills. Recovery still processes a standalone 1-RTT ACK
+// while its own carrier is refused. The count excludes packets released because
+// the connection has closed. Dropped packets receive no acknowledgment, so the
 // peer's loss detection sees them. The count never decreases, is safe to call
-// concurrently, and keeps its value after the connection closes.
+// concurrently, and keeps its value after close.
 func (c *Conn) UnprocessedPacketDropsV1() uint64 {
 	return c.unprocessedPacketDrops.Load()
 }

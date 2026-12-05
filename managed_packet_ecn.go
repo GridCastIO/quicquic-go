@@ -105,6 +105,12 @@ func (c *managedPacketRawConn) WritePacket(b []byte, addr net.Addr, oob []byte, 
 	return n, err
 }
 
+// Unmarked scalar writes forward to the wrapped socket above. Marked checked
+// singleton and direct writes return an error on an incomplete submission.
+func (c *managedPacketRawConn) scalarZeroMayHaveSubmitted(addr net.Addr) bool {
+	return scalarZeroMayHaveSubmitted(c.rawConn, addr)
+}
+
 func (c *managedPacketRawConn) writeCheckedSingleton(b []byte, addr net.Addr, oob []byte, ecn protocol.ECN) (int, error) {
 	udpAddr, ok := addr.(*net.UDPAddr)
 	if !ok || udpAddr == nil || c.config == nil || c.config.sendBatch == nil {

@@ -27,15 +27,16 @@ func TestParseAckFrequency(t *testing.T) {
 }
 
 func TestParseAckFrequencyMaxAckDelayOverflow(t *testing.T) {
-	data := encodeVarInt(0xdeadbeef)                     // sequence number
-	data = append(data, encodeVarInt(0xcafe)...)         // threshold
-	data = append(data, encodeVarInt(quicvarint.Max)...) // update max ack delay
-	data = append(data, encodeVarInt(12345)...)          // reordering threshold
-	frame, l, err := parseAckFrequencyFrame(data, protocol.Version1)
-	require.NoError(t, err)
-	require.Greater(t, frame.RequestMaxAckDelay, time.Duration(0))
-	require.Equal(t, frame.RequestMaxAckDelay, time.Duration(math.MaxInt64))
-	require.Equal(t, len(data), l)
+	const limit = uint64(math.MaxInt64) / uint64(time.Microsecond)
+	for _, micros := range []uint64{limit + 1, 3 * limit, quicvarint.Max} {
+		data := []byte{0, 0} // sequence number, threshold
+		data = quicvarint.Append(data, micros)
+		data = append(data, 0) // reordering threshold
+		frame, l, err := parseAckFrequencyFrame(data, protocol.Version1)
+		require.NoError(t, err)
+		require.Equal(t, time.Duration(math.MaxInt64), frame.RequestMaxAckDelay, "wire microseconds: %d", micros)
+		require.Equal(t, len(data), l)
+	}
 }
 
 func TestParseAckFrequencyErrorsOnEOFs(t *testing.T) {

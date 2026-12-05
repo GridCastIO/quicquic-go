@@ -24,6 +24,8 @@ type packetEmission struct {
 	steered          bool       // the route was chosen to carry the next DATAGRAM
 	held             bool       // no path may carry ordinary work now
 	terminalReceipts []*pathAbandonReceipt
+	ackReportSource  *ackhandler.ReceivedPacketHandler
+	ackReportWake    chan<- struct{}
 	bbr              *bbrSendPolicy
 	reservation      *sendReservation // connection-owned until handoff
 	paceReservation  bool
@@ -330,7 +332,19 @@ func (e *packetEmission) appendPacketProtected(buf *packetBuffer, maxSize protoc
 	if err := e.registerPacket(p, ecn, now); err != nil {
 		return nativePacketReceipt{}, err
 	}
+	e.bindOrdinaryAck(buf, &p)
 	return nativePacketReceipt{frames: p.Frames, size: size}, nil
+}
+
+// Recovery registration stays on the connection goroutine. Only the carrier's
+// submission fact crosses into the asynchronous ordinary UDP send path.
+func (e *packetEmission) bindOrdinaryAck(buf *packetBuffer, p *shortHeaderPacket) {
+	if e.ackReportSource == nil || p.Ack == nil || e.local != nil {
+		return
+	}
+	if receipt := e.ackReportSource.TakeAckSubmission(p.PacketNumber); receipt != nil {
+		buf.ackReport = &queuedAckReport{receipt: receipt, wake: e.ackReportWake, end: len(buf.Data)}
+	}
 }
 
 func (e *packetEmission) withoutGSO(now monotime.Time) (result emissionResult) {
@@ -587,6 +601,7 @@ func (e *packetEmission) maybeSendAckOnlyPacket(now monotime.Time, confirmed boo
 		buf.Release()
 		return false, err
 	}
+	e.bindOrdinaryAck(buf, &p)
 	e.handoff(buf, 0, ecn, sendMetadata{}, nil)
 	return true, nil
 }
@@ -720,6 +735,7 @@ func (e *packetEmission) sendCoalesced(packet *coalescedPacket, ecn protocol.ECN
 		); err != nil {
 			return err
 		}
+		e.bindOrdinaryAck(packet.buffer, p)
 	}
 	if p := packet.shortHdrPacket; p != nil && p.Context.PathID != 0 {
 		e.noteRegistration(*p)
@@ -983,7 +999,7 @@ func (e *packetEmission) close(cause error) ([]byte, error) {
 	if w, ok := (*e.conn).(authorizedWriter); ok {
 		// Each further submission, such as the permission retry, is authorized
 		// with close-only authority, never with work authority.
-		return retained, w.writeAuthorized(packet.buffer.Data, 0, ecn, submissionPermit{authority: e.authority, close: true})
+		return retained, w.writeAuthorized(packet.buffer.Data, 0, ecn, submissionPermit{authority: e.authority, close: true}, nil)
 	}
 	return retained, (*e.conn).Write(packet.buffer.Data, 0, ecn)
 }

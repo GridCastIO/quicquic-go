@@ -137,6 +137,7 @@ type sentPacketHandler struct {
 	bytesInFlight protocol.ByteCount
 
 	congestion       congestion.SendAlgorithmWithDebugInfos
+	ackFrequency     *AckFrequencySender
 	congestionEvents *congestionDispatch
 	rttStats         *utils.RTTStats
 	connStats        *utils.ConnectionStats
@@ -417,6 +418,11 @@ func (h *sentPacketHandler) initializeSentPacket(p *packet, local *localRegistra
 	if local != nil {
 		local.packet = p
 		local.epoch.owner.live++
+		if p.LargestAcked != protocol.InvalidPacketNumber && level == protocol.Encryption1RTT {
+			if report := h.local.ackReport; report != nil && !report.packedAt.IsZero() && report.carrier == nil {
+				report.carrier = local
+			}
+		}
 	}
 	p.SendTime, p.EncryptionLevel = now, level
 	p.StreamFrames, p.ackTargets = streams, targets
@@ -594,6 +600,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if encLevel == protocol.Encryption1RTT {
 		h.ackCarriers.acknowledge(ack, rcvTime, h.ignorePacketsBelow)
 		h.acknowledgeMTURecoveryProbes(ack)
+		if h.ackFrequency != nil {
+			h.ackFrequency.acknowledgeRetired(ack)
+		}
 	}
 	if h.congestionEvents != nil {
 		h.ExpireDelivery(rcvTime)
@@ -610,6 +619,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.confirmPTOOutcomes(encLevel, witness, rcvTime)
 		if timeThresholdIncreased {
 			h.detectLostPackets(rcvTime, encLevel)
+		}
+		delayConfirmed := h.ackFrequency != nil && h.ackFrequency.applyConfirmedDelay()
+		if delayConfirmed || timeThresholdIncreased {
 			h.setLossDetectionTimer(rcvTime)
 		}
 		localECN := h.local != nil && h.local.ecn != nil
@@ -628,7 +640,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.captureBBRECN(ack, encLevel, priorInFlight)
 		}
 		if h.congestionEvents != nil {
-			if len(h.congestionEvents.event.Acked) > 0 || len(h.congestionEvents.event.Lost) > 0 || priorInFlight != h.bytesInFlight || h.congestionEvents.recovery.needsAckFeedback() || (h.bbrECN != nil && encLevel == protocol.Encryption1RTT) {
+			if delayConfirmed || len(h.congestionEvents.event.Acked) > 0 || len(h.congestionEvents.event.Lost) > 0 || priorInFlight != h.bytesInFlight || h.congestionEvents.recovery.needsAckFeedback() || (h.bbrECN != nil && encLevel == protocol.Encryption1RTT) {
 				h.finishCongestionFeedback()
 			}
 		}
@@ -743,6 +755,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.qlogMetricsUpdated()
 	}
 
+	if h.ackFrequency != nil {
+		h.ackFrequency.applyConfirmedDelay()
+	}
 	h.setLossDetectionTimer(rcvTime)
 	h.finishCongestionFeedback()
 	return acked1RTTPacket, nil
@@ -1624,6 +1639,9 @@ func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 }
 
 func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSize protocol.ByteCount) {
+	if h.ackFrequency != nil {
+		h.ackFrequency.refresh = true
+	}
 	h.resetCongestionCapture(true)
 	h.rttStats.ResetForPathMigration()
 	h.resetForPacketSize(now, initialMaxDatagramSize)
@@ -1670,6 +1688,9 @@ func (h *sentPacketHandler) resetForPacketSize(now monotime.Time, initialMaxData
 func (h *sentPacketHandler) retainAckCarrier(pn protocol.PacketNumber, p *packet, now monotime.Time) {
 	if p.EncryptionLevel != protocol.Encryption1RTT || (p.local != nil && p.local.outcome == LocalPacketUnsubmitted) {
 		return
+	}
+	if h.ackFrequency != nil {
+		h.ackFrequency.retainCarrier(pn, p)
 	}
 	// Saturate the snapshot duration before multiplying. Receipt expiry is an
 	// efficiency bound; forgetting a receipt leaves the capped receive history.

@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 )
@@ -67,6 +68,33 @@ type queueEntry struct {
 	ecn      protocol.ECN
 }
 
+// Exactly one protected ACK can await submission on a connection. end is the
+// byte immediately after its carrier, also when this buffer holds GSO segments.
+type queuedAckReport struct {
+	receipt *ackhandler.AckSubmission
+	wake    chan<- struct{}
+	end     int
+}
+
+func (b *packetBuffer) finishAckReport(accepted bool) {
+	b.ackReport.receipt.Complete(accepted, monotime.Now())
+	b.wakeAckReportOwner()
+}
+
+func (b *packetBuffer) uncertainAckReport() {
+	b.ackReport.receipt.Uncertain(monotime.Now())
+	b.wakeAckReportOwner()
+}
+
+func (b *packetBuffer) wakeAckReportOwner() {
+	wake := b.ackReport.wake
+	b.ackReport = nil
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
 // release retires storage before returning its local byte credit.
 func (e queueEntry) release() {
 	e.buf.Release()
@@ -81,10 +109,9 @@ func (e queueEntry) release() {
 // observably declined the remainder (a short count, or an errno that the
 // kernel only reports when nothing was sent); the worker then retries the
 // first unaccepted entry through the per-packet path, where size errors and
-// handshake MTU feedback attach to the correct entry. A non-nil error means
-// kernel progress for the offered packets is unknowable (the syscall's error
-// convention discards the count); the worker must fail the send path without
-// resending anything, so no packet can be duplicated.
+// handshake MTU feedback attach to the correct entry. With a non-nil error
+// a valid prefix is still definitive, but progress in its suffix is unknown.
+// The worker fails the send path without retrying that suffix.
 type batchSender interface {
 	batchSendAvailable() bool
 	sendBatch(bufs [][]byte, ecn protocol.ECN) (int, error)
@@ -131,7 +158,7 @@ const maxSendBatch = sendQueueCapacity
 // authorizedWriter is a sendConn that can make several socket submissions for
 // one write, and authorizes each of them.
 type authorizedWriter interface {
-	writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) error
+	writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error
 }
 
 func newSendQueue(conn sendConn, feedback *handshakeSendFeedback) sender {
@@ -240,9 +267,12 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	}
 	var err error
 	if h.authorized != nil {
-		err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority})
+		err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+		if err == nil && e.buf.ackReport != nil {
+			e.buf.finishAckReport(true)
+		}
 	}
 	if err == nil {
 		for _, receipt := range e.metadata.terminalReceipts {
@@ -317,8 +347,12 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 		}
 		if remaining := group[i:]; len(remaining) >= 2 && remaining[0].gsoSize == 0 && bs.batchSendAvailable() {
 			bufs := h.bufsScratch[:0]
-			for _, e := range remaining {
+			ackIndex := -1
+			for j, e := range remaining {
 				bufs = append(bufs, e.buf.Data)
+				if e.buf.ackReport != nil {
+					ackIndex = j
+				}
 			}
 			accepted, err := bs.sendBatch(bufs, remaining[0].ecn)
 			clear(bufs)
@@ -329,6 +363,9 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 					return err
 				}
 				return fmt.Errorf("quic: invalid send batch accepted count %d of %d", accepted, len(remaining))
+			}
+			if ackIndex >= 0 && ackIndex < accepted {
+				remaining[ackIndex].buf.finishAckReport(true)
 			}
 			i += accepted
 			if err != nil {

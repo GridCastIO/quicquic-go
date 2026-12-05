@@ -412,6 +412,14 @@ func TestReceivedTransportParameters(t *testing.T) {
 	require.Equal(t, "transport:parameters_set", name)
 	require.Equal(t, "remote", ev["initiator"])
 	require.NotContains(t, ev, "original_destination_connection_id")
+	require.NotContains(t, ev, "min_ack_delay")
+}
+
+func TestTransportParametersWithMinAckDelay(t *testing.T) {
+	for _, delay := range []time.Duration{0, 750 * time.Microsecond} {
+		_, ev := testEventEncoding(t, &ParametersSet{MinAckDelay: &delay})
+		require.Equal(t, float64(delay.Microseconds())/1000, ev["min_ack_delay"])
+	}
 }
 
 func TestRestoredTransportParameters(t *testing.T) {

@@ -82,16 +82,23 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 }
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
-	return c.writeAuthorized(p, gsoSize, ecn, submissionPermit{})
+	return c.writeAuthorized(p, gsoSize, ecn, submissionPermit{}, nil)
 }
 
 // writeAuthorized is Write with each socket submission authorized by permit
 // immediately before it is issued: the first attempt, every segment of a GSO
 // fallback and the first-send permission retry. A denied submission ends the
 // write with errSubmissionDenied.
-func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) error {
+func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
 	ai := c.remoteAddrInfo.Load()
-	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
+	n, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
+	if carrier != nil && carrier.ackReport != nil && err == nil {
+		if n == len(p) {
+			carrier.finishAckReport(true)
+		} else if n == 0 && gsoSize == 0 && scalarZeroMayHaveSubmitted(c.rawConn, ai.addr) {
+			carrier.uncertainAckReport()
+		}
+	}
 	// Only a write with a segment size can fail for GSO. Without one, the
 	// fallback below would resend p as empty pieces and never shorten it.
 	// Older Linux kernels use EINVAL for an oversized UDP_SEGMENT. It is
@@ -110,8 +117,15 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
-			if err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit); err != nil {
+			n, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
+			if err != nil {
 				return err
+			}
+			if carrier != nil && carrier.ackReport != nil {
+				start := len(carrier.Data) - len(p)
+				if end := carrier.ackReport.end; end > start && end <= start+l && n == l {
+					carrier.finishAckReport(true)
+				}
 			}
 			p = p[l:]
 		}
@@ -122,20 +136,31 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 	return err
 }
 
-func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) error {
-	if !permit.allows() {
-		return errSubmissionDenied
+// These decorators forward scalar writes to the selected socket. Managed
+// checked singleton writes already turn a short result into an error.
+func scalarZeroMayHaveSubmitted(conn rawConn, addr net.Addr) bool {
+	conn = packetIOConn(conn)
+	if e, ok := conn.(*externalPacketConn); ok {
+		conn = e.rawConn
 	}
-	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
+	reporter, ok := conn.(interface{ scalarZeroMayHaveSubmitted(net.Addr) bool })
+	return ok && reporter.scalarZeroMayHaveSubmitted(addr)
+}
+
+func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) (int, error) {
+	if !permit.allows() {
+		return 0, errSubmissionDenied
+	}
+	n, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
 	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
 		if !permit.allows() {
 			c.wroteFirstPacket = true
-			return errSubmissionDenied
+			return 0, errSubmissionDenied
 		}
-		_, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
+		n, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
 	}
 	c.wroteFirstPacket = true
-	return err
+	return n, err
 }
 
 func (c *sconn) WriteTo(b []byte, addr net.Addr, info packetInfo) error {

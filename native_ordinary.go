@@ -131,6 +131,7 @@ func (c *Conn) useNativeOrdinary(endpoint *nativeEndpoint, destination netip.Add
 		endpoint.detach(participant)
 		return err
 	}
+	c.receivedPacketHandler.TrackLocalAckSubmission(handler)
 	queue := &nativeOrdinarySender{
 		endpoint: endpoint, participant: participant, recovery: handler, connection: c,
 		destination: destination, info: info, oob: info.OOB(), nativeGSO: runtime.GOOS == "linux", generation: 1,

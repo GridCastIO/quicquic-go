@@ -689,6 +689,7 @@ type ParametersSet struct {
 	MaxUDPPayloadSize               protocol.ByteCount
 	AckDelayExponent                uint8
 	MaxAckDelay                     time.Duration
+	MinAckDelay                     *time.Duration
 	ActiveConnectionIDLimit         uint64
 	InitialMaxData                  protocol.ByteCount
 	InitialMaxStreamDataBidiLocal   protocol.ByteCount
@@ -746,6 +747,10 @@ func (e ParametersSet) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	if e.MaxAckDelay != 0 {
 		h.WriteToken(jsontext.String("max_ack_delay"))
 		h.WriteToken(jsontext.Float(milliseconds(e.MaxAckDelay)))
+	}
+	if e.MinAckDelay != nil {
+		h.WriteToken(jsontext.String("min_ack_delay"))
+		h.WriteToken(jsontext.Float(milliseconds(*e.MinAckDelay)))
 	}
 	if e.ActiveConnectionIDLimit != 0 {
 		h.WriteToken(jsontext.String("active_connection_id_limit"))

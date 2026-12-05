@@ -31,11 +31,6 @@ func parseAckFrequencyFrame(b []byte, _ protocol.Version) (*AckFrequencyFrame, i
 	if err != nil {
 		return nil, 0, replaceUnexpectedEOF(err)
 	}
-	// prevents overflows if the peer sends a very large value
-	maxAckDelay := time.Duration(mad) * time.Microsecond
-	if maxAckDelay < 0 {
-		maxAckDelay = math.MaxInt64
-	}
 	b = b[l:]
 	rth, l, err := quicvarint.Parse(b)
 	if err != nil {
@@ -46,9 +41,18 @@ func parseAckFrequencyFrame(b []byte, _ protocol.Version) (*AckFrequencyFrame, i
 	return &AckFrequencyFrame{
 		SequenceNumber:        seq,
 		AckElicitingThreshold: aeth,
-		RequestMaxAckDelay:    maxAckDelay,
+		RequestMaxAckDelay:    ackDelayFromMicroseconds(mad),
 		ReorderingThreshold:   protocol.PacketNumber(rth),
 	}, startLen - len(b), nil
+}
+
+// ACK Frequency represents delays as QUIC varints in microseconds. Saturation
+// preserves every valid delay and keeps oversized values above the protocol limit.
+func ackDelayFromMicroseconds(micros uint64) time.Duration {
+	if micros > uint64(math.MaxInt64)/uint64(time.Microsecond) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(micros) * time.Microsecond
 }
 
 func (f *AckFrequencyFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {

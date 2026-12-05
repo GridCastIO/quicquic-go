@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Negotiated ACK frequency.** Single-path connections can opt into IETF draft-14 with `Config.ConfigureAckFrequencyV1(enabled, maxPacketsPerAck)`. A cap of zero enables receive support, while caps of 2, 4, 8, and 16 also let the sender request less frequent ACKs. Validation targets wire behavior, loss recovery, and the declared constrained-uplink workload. Applications select the extension per connection. [Usage and interoperability](docs/usage.md#negotiated-ack-frequency) · [Issue #645](https://github.com/GridCastIO/quicquic-go/issues/645)
+- **qlog transport parameters.** `qlog.ParametersSet` gains `MinAckDelay *time.Duration`. The trace includes `min_ack_delay` in milliseconds when the transport parameter is present, including an explicitly advertised zero. Callers using positional `ParametersSet` literals must switch to keyed fields. [Migration guidance](docs/usage.md#migrate-to-quicquic-go)
+
 ## v0.64.0 — 2026-12-02
 
 Published release from `287dbf08b87dd36ecaf22e837dbf84f398997ddd`: minor release of module `github.com/GridCastIO/quicquic-go` (root package `quic`) under [ADR 0016](docs/adr/0016-version-aware-compatibility.md). Go 1.26.0 remains the consumer minimum; development uses Go 1.27.4 with Go 1.26.11 compatibility CI, `go.mod` dependencies are unchanged from `v0.63.0`, and `retract [v0.0.0, v0.62.99]` is retained. The [release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) and [release record](docs/releases/v0.64.0.md) hold the full scope, consumer jumbo qualification waivers (E3/E4), upstream provenance, migration summary, refreshed upstream-advisory applicability record, and publication results.

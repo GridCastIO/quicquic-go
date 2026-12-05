@@ -1098,6 +1098,156 @@ func TestPack1RTTProbePacket(t *testing.T) {
 	require.Equal(t, maxPacketSize, packet.Length)
 }
 
+func TestAckFrequencyPacksOnlyAt1RTTAndExpeditesProbe(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+	now := monotime.Now()
+	rtt := utils.NewRTTStats()
+	rtt.SetMaxAckDelay(25 * time.Millisecond)
+	rtt.UpdateRTT(20*time.Millisecond, 0)
+	minDelay := time.Millisecond
+	conn := &Conn{
+		handshakeConfirmed:         true,
+		perspective:                protocol.PerspectiveClient,
+		effectiveInitialPacketSize: 1200,
+		peerParams:                 &wire.TransportParameters{MinAckDelay: &minDelay},
+		sentPacketHandler:          ackhandler.NewSentPacketHandler(0, 1200, rtt, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger),
+		emission:                   packetEmission{packer: tp.packer},
+	}
+	conn.enableAckFrequencySender(8)
+	tp.framer.EXPECT().HasData().Return(false).AnyTimes()
+	// Force the common application-data packer down its actual 0-RTT path,
+	// even with a sender already installed. No control work is consumed.
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption0RTT).Return(protocol.PacketNumber(0), protocol.PacketNumberLen2)
+	_, early := tp.packer.maybeGetAppDataPacketFor0RTT(newTestLongHeaderSealer(), 1200, now, protocol.Version1)
+	require.Empty(t, early.frames)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(ctrl), nil)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(3), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(3))
+	packet, err := tp.packer.PackPTOProbePacket(protocol.Encryption1RTT, 1200, true, now, protocol.Version1)
+	require.NoError(t, err)
+	t.Cleanup(packet.buffer.Release)
+	var gotRequest, gotImmediate bool
+	for _, f := range packet.shortHdrPacket.Frames {
+		switch f.Frame.(type) {
+		case *wire.AckFrequencyFrame:
+			gotRequest = true
+		case *wire.ImmediateAckFrame:
+			gotImmediate = true
+			f.Handler.OnLost(f.Frame)
+		}
+	}
+	require.True(t, gotRequest)
+	require.True(t, gotImmediate)
+	require.False(t, tp.retransmissionQueue.HasData(protocol.Encryption1RTT))
+}
+
+type sizedAckSource struct {
+	ackFrameSource
+	ack *wire.AckFrame
+}
+
+func (s sizedAckSource) CanFitAppDataAck(size protocol.ByteCount, _ monotime.Time, v protocol.Version) bool {
+	return s.ack.Length(v) <= size
+}
+
+func TestPackerPreservesNegotiatedAckWhenSpaceIsLimited(t *testing.T) {
+	for _, onlyAck := range []bool{true, false} {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		frame := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 25, Largest: 25}, {Smallest: 19, Largest: 20}, {Smallest: 7, Largest: 9}}}
+		tp.packer.acks = sizedAckSource{tp.ackFramer, frame}
+		tp.framer.EXPECT().HasData().Return(false).AnyTimes()
+		// Reserve the byte the packer may need for its periodic PING.
+		tp.packer.numNonAckElicitingAcks = protocol.MaxNonAckElicitingAcks
+		now := monotime.Now()
+		limit := frame.Length(protocol.Version1)
+		pl := tp.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, limit, onlyAck, true, false, false, now, protocol.Version1, nil)
+		require.Nil(t, pl.ack)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, true).Return(frame)
+		pl = tp.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, limit+1, onlyAck, true, false, false, now, protocol.Version1, nil)
+		require.Same(t, frame, pl.ack)
+		require.Len(t, frame.AckRanges, 3)
+	}
+}
+
+func TestPackerSolicitsProofOfAmbiguousAck(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+	frame := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 25, Largest: 25}, {Smallest: 19, Largest: 20}, {Smallest: 7, Largest: 9}}}
+	tp.packer.acks = sizedAckSource{tp.ackFramer, frame}
+	tp.packer.needsAckSubmissionPing = func() bool { return true }
+	tp.packer.selectedAckNeedsPing = func() bool { return true }
+	now := monotime.Now()
+	limit := frame.Length(protocol.Version1)
+	pack := func(size protocol.ByteCount) payload {
+		return tp.packer.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, size, true, true, false, false, now, protocol.Version1, nil)
+	}
+	require.Nil(t, pack(limit).ack, "room for the complete protected report and its PING is required")
+	for _, counter := range []int{0, protocol.MaxNonAckElicitingAcks} {
+		tp.packer.numNonAckElicitingAcks = counter
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, true).Return(frame)
+		pl := pack(limit + 1)
+		require.Same(t, frame, pl.ack)
+		require.Len(t, pl.frames, 1)
+		require.IsType(t, &wire.PingFrame{}, pl.frames[0].Frame)
+		require.Equal(t, limit+1, pl.length)
+	}
+	tp.framer.EXPECT().HasData().Return(true)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, false).Return(frame)
+	data := ackhandler.StreamFrame{Frame: &wire.StreamFrame{Data: []byte("application data")}}
+	expectAppendFrames(tp.framer, nil, []ackhandler.StreamFrame{data})
+	pl := tp.packer.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil)
+	require.Same(t, frame, pl.ack)
+	require.Equal(t, []ackhandler.StreamFrame{data}, pl.streamFrames)
+	require.Empty(t, pl.frames, "STREAM already solicits peer feedback")
+}
+
+func TestPackerKeepsRegularAckSeparateFromProofRetry(t *testing.T) {
+	config := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
+	require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+	c := newConfiguredEmissionTestConnection(t, false, config).conn
+	h := &c.receivedPacketHandler
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+	pack := func(at monotime.Time, largest protocol.PacketNumber) (*packetBuffer, []ackhandler.Frame) {
+		t.Helper()
+		buf := getPacketBuffer()
+		t.Cleanup(buf.Release)
+		receipt, err := c.emission.appendPacket(buf, 1200, false, protocol.ECNNon, at)
+		require.NoError(t, err)
+		hdr, _, _, _, err := wire.ParseShortHeader(buf.Data, c.connIDManager.Get().Len())
+		require.NoError(t, err)
+		payload := buf.Data[hdr : len(buf.Data)-7] // transparent fixture tag
+		parser := wire.NewFrameParser(false, false, true)
+		typ, n, err := parser.ParseType(payload, protocol.Encryption1RTT)
+		require.NoError(t, err)
+		require.True(t, typ.IsAckFrameType())
+		ack, _, err := parser.ParseAckFrame(typ, payload[n:], protocol.Encryption1RTT, protocol.Version1)
+		require.NoError(t, err)
+		require.Equal(t, largest, ack.LargestAcked())
+		return buf, receipt.frames
+	}
+
+	now := monotime.Now()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	first, frames := pack(now, 0)
+	require.Empty(t, frames)
+	require.NotNil(t, first.ackReport)
+	first.uncertainAckReport()
+	retryAt := h.GetAlarmTimeout()
+	regularAt := now.Add(time.Millisecond)
+	require.True(t, retryAt.After(regularAt))
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, regularAt, true))
+	regular, frames := pack(regularAt, 1)
+	require.Nil(t, regular.ackReport, "regular feedback leaves the earlier carrier eligible for proof")
+	require.Empty(t, frames, "regular feedback does not solicit an extra peer ACK")
+	retry, frames := pack(retryAt, 1)
+	require.NotNil(t, retry.ackReport)
+	require.Len(t, frames, 1)
+	require.IsType(t, &wire.PingFrame{}, frames[0].Frame)
+}
+
 // A control-only announcement packs a PING with any queued ACK and reads no
 // payload: the framer (whose mock expects nothing), retransmissions and DATAGRAMs
 // stay queued.

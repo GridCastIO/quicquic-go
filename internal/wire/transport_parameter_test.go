@@ -673,6 +673,28 @@ func TestSessionTicketInvalidTransportParameters(t *testing.T) {
 	require.Error(t, p.UnmarshalFromSessionTicket([]byte("foobar")))
 }
 
+func TestMinAckDelayRequiresCurrentHandshake(t *testing.T) {
+	minDelay := time.Millisecond
+	params := &TransportParameters{
+		MinAckDelay: &minDelay, MaxAckDelay: protocol.DefaultMaxAckDelay,
+		ActiveConnectionIDLimit: 2, MaxDatagramFrameSize: protocol.InvalidByteCount,
+	}
+	var peer TransportParameters
+	require.NoError(t, peer.Unmarshal(params.Marshal(protocol.PerspectiveClient), protocol.PerspectiveClient))
+	require.Equal(t, params.MinAckDelay, peer.MinAckDelay)
+
+	// A fresh handshake can omit an earlier advertisement.
+	params.MinAckDelay = nil
+	require.NoError(t, peer.Unmarshal(params.Marshal(protocol.PerspectiveClient), protocol.PerspectiveClient))
+	require.Nil(t, peer.MinAckDelay)
+
+	// Even a ticket containing a previous minimum cannot authorize extension use.
+	ticket := params.MarshalForSessionTicket(nil)
+	ticket = params.marshalVarintParam(ticket, minAckDelayParameterID, 1000)
+	require.NoError(t, peer.UnmarshalFromSessionTicket(ticket))
+	require.Nil(t, peer.MinAckDelay)
+}
+
 func TestSessionTicketLegacyResetStreamAtTransportParameter(t *testing.T) {
 	b := quicvarint.Append(nil, transportParameterMarshalingVersion)
 	b = quicvarint.Append(b, uint64(legacyResetStreamAtParameterID))

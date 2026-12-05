@@ -59,16 +59,19 @@ func (h *receivedPacketTracker) GetAckFrame() *wire.AckFrame {
 		ack = &wire.AckFrame{}
 	}
 	ack.Reset()
+	h.appendAckRanges(ack)
+	h.lastAck = ack
+	h.hasNewAck = false
+	return ack
+}
+
+func (h *receivedPacketTracker) appendAckRanges(ack *wire.AckFrame) {
 	ack.ECT0 = h.ect0
 	ack.ECT1 = h.ect1
 	ack.ECNCE = h.ecnce
 	for r := range h.packetHistory.Backward() {
 		ack.AckRanges = append(ack.AckRanges, wire.AckRange{Smallest: r.Start, Largest: r.End})
 	}
-
-	h.lastAck = ack
-	h.hasNewAck = false
-	return ack
 }
 
 func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
@@ -107,8 +110,9 @@ type appDataReceivedPacketTracker struct {
 	maxAckDelay time.Duration
 	ackQueued   bool // true if we need send a new ACK
 
-	ackElicitingPacketsReceivedSinceLastAck int
+	ackElicitingPacketsReceivedSinceLastAck uint64
 	ackAlarm                                monotime.Time
+	frequency                               *ackFrequencyReceiver
 
 	// ackThreshold, when nonzero, replaces packetsBeforeAck. The delay alarm
 	// then runs from oldestUnackedRcvdTime, the earliest receive time of the
@@ -141,14 +145,48 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 		h.largestObserved = pn
 		h.largestObservedRcvdTime = rcvTime
 	}
+	var expediteCE bool
+	if f := h.frequency; f != nil {
+		if f.immediateReport && pn < h.packetHistory.deletedBelow {
+			f.immediateBelow = pn
+		}
+		if f.protectsRanges() {
+			if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
+				f.lowestUnreported = pn
+			}
+			if report := &f.local; !report.packedAt.IsZero() && (report.lowestSincePack == protocol.InvalidPacketNumber || pn < report.lowestSincePack) {
+				report.lowestSincePack = pn
+			}
+			h.applyConfirmedBelow()
+		}
+		ce := ecn == protocol.ECNCE
+		expediteCE = ce && (!f.previousCE || f.request.AckElicitingThreshold == 1)
+		f.previousCE = ce
+	}
 	if !ackEliciting {
+		// Expedite feedback already owed for ack-eliciting data without
+		// creating an ACK-only exchange in response to an ACK-only packet.
+		if f := h.frequency; f != nil && f.active && expediteCE && h.hasNewAck {
+			h.ackQueued = true
+			h.ackAlarm = 0
+		}
 		return nil
 	}
 	h.ackElicitingPacketsReceivedSinceLastAck++
 	// Buffered 0-RTT and undecryptable packets can be processed after packets
 	// received later, so the oldest is the earliest receive time.
-	if h.ackThreshold != 0 && (h.ackElicitingPacketsReceivedSinceLastAck == 1 || rcvTime.Before(h.oldestUnackedRcvdTime)) {
+	if (h.ackThreshold != 0 || h.frequency != nil) && (h.ackElicitingPacketsReceivedSinceLastAck == 1 || rcvTime.Before(h.oldestUnackedRcvdTime)) {
 		h.oldestUnackedRcvdTime = rcvTime
+	}
+	if h.frequency != nil {
+		f := h.frequency
+		f.largestEliciting = max(f.largestEliciting, pn)
+		if f.active {
+			afterIdle := !f.lastAckTime.IsZero() && rcvTime.Sub(f.lastAckTime) > f.rtt.SmoothedRTT()
+			h.ackQueued = h.ackQueued || expediteCE || afterIdle || h.reorderedBeyondThreshold(pn)
+			h.updateFrequencyAlarm()
+			return nil
+		}
 	}
 	isMissing := h.isMissing(pn)
 	if !h.ackQueued && h.shouldQueueACK(pn, ecn, rcvTime, isMissing) {
@@ -161,12 +199,20 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 			return nil
 		}
 		// No ACK queued, but we'll need to acknowledge the packet after max_ack_delay.
-		h.ackAlarm = rcvTime.Add(h.maxAckDelay)
+		h.setAckAlarm(rcvTime.Add(h.maxAckDelay))
 		if h.logger.Debug() {
 			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", h.maxAckDelay)
 		}
 	}
 	return nil
+}
+
+// A newly scheduled ACK must respect any earlier deadline for proving a report.
+func (h *appDataReceivedPacketTracker) setAckAlarm(deadline monotime.Time) {
+	if f := h.frequency; f != nil && !f.probeAt.IsZero() {
+		deadline = min(deadline, f.probeAt)
+	}
+	h.ackAlarm = deadline
 }
 
 // setThresholdAlarm times the alarm from the oldest unacknowledged
@@ -177,7 +223,7 @@ func (h *appDataReceivedPacketTracker) setThresholdAlarm() {
 	if h.ackElicitingPacketsReceivedSinceLastAck >= 2 {
 		delay = min(delay, ackGroupMaxDelay)
 	}
-	h.ackAlarm = h.oldestUnackedRcvdTime.Add(delay)
+	h.setAckAlarm(h.oldestUnackedRcvdTime.Add(delay))
 	if h.logger.Debug() {
 		h.logger.Debugf("\tSetting ACK timer to %s after the oldest unacknowledged packet", delay)
 	}
@@ -186,9 +232,33 @@ func (h *appDataReceivedPacketTracker) setThresholdAlarm() {
 // IgnoreBelow sets a lower limit for acknowledging packets.
 // Packets with packet numbers smaller than p will not be acked.
 func (h *appDataReceivedPacketTracker) IgnoreBelow(pn protocol.PacketNumber) {
+	if f := h.frequency; f.protectsRanges() {
+		// The ACK that confirms this watermark may itself be in a late packet
+		// that has passed duplicate detection but hasn't entered the history yet.
+		f.confirmedBelow = max(f.confirmedBelow, pn)
+		return
+	}
+	h.deleteBelow(pn)
+}
+
+func (h *appDataReceivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
+	if h.frequency != nil {
+		h.readyForLocalAck(0)
+		if h.frequency.protectsRanges() {
+			h.applyConfirmedBelow()
+		}
+	}
+	return h.receivedPacketTracker.IsPotentiallyDuplicate(pn)
+}
+
+func (h *appDataReceivedPacketTracker) deleteBelow(pn protocol.PacketNumber) {
 	if pn <= h.ignoreBelow {
 		return
 	}
+	h.pruneBelow(pn)
+}
+
+func (h *appDataReceivedPacketTracker) pruneBelow(pn protocol.PacketNumber) {
 	h.ignoreBelow = pn
 	h.packetHistory.DeleteBelow(pn)
 	// A carrier acknowledged on another path can remove the last pending
@@ -248,7 +318,7 @@ func (h *appDataReceivedPacketTracker) shouldQueueACK(pn protocol.PacketNumber, 
 	if h.ackThreshold != 0 {
 		threshold = h.ackThreshold
 	}
-	if h.ackElicitingPacketsReceivedSinceLastAck >= threshold {
+	if h.ackElicitingPacketsReceivedSinceLastAck >= uint64(threshold) {
 		if h.logger.Debug() {
 			h.logger.Debugf("\tQueueing ACK because packet %d packets were received after the last ACK (using threshold: %d).", h.ackElicitingPacketsReceivedSinceLastAck, threshold)
 		}
@@ -290,6 +360,9 @@ func (h *appDataReceivedPacketTracker) takes(now monotime.Time, onlyIfQueued boo
 }
 
 func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueued bool) *wire.AckFrame {
+	if h.frequency != nil && !h.readyForLocalAck(now) {
+		return nil
+	}
 	if onlyIfQueued && !h.ackQueued {
 		if !h.due(now) {
 			return nil
@@ -298,9 +371,24 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 			h.logger.Debugf("Sending ACK because the ACK timer expired.")
 		}
 	}
+	f := h.frequency
+	if f != nil && f.local.socket != nil && !f.local.regularFeedback {
+		// Freeze the carrier's exact wire coverage until proof or PTO.
+		// Subsequent regular ACKs keep reusing the other frame.
+		h.lastAck, f.savedAck = f.savedAck, h.lastAck
+		f.local.regularFeedback = true
+	}
 	ack := h.receivedPacketTracker.GetAckFrame()
 	if ack == nil {
 		return nil
+	}
+	if f != nil {
+		if f.local.regularFeedback {
+			h.includeImmediateBelow(ack)
+			f.noteAck(now, ack.LargestAcked())
+		} else {
+			h.frequencyAckSent(now)
+		}
 	}
 	ack.DelayTime = max(0, now.Sub(h.largestObservedRcvdTime))
 	h.ackQueued = false
@@ -311,4 +399,9 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 	return ack
 }
 
-func (h *appDataReceivedPacketTracker) GetAlarmTimeout() monotime.Time { return h.ackAlarm }
+func (h *appDataReceivedPacketTracker) GetAlarmTimeout() monotime.Time {
+	if h.frequency != nil && !h.readyForLocalAck(0) {
+		return h.pendingAckDeadline()
+	}
+	return h.ackAlarm
+}
