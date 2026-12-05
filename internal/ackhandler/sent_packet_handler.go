@@ -137,6 +137,7 @@ type sentPacketHandler struct {
 	bytesInFlight protocol.ByteCount
 
 	congestion       congestion.SendAlgorithmWithDebugInfos
+	ackFrequency     *AckFrequencySender
 	congestionEvents *congestionDispatch
 	rttStats         *utils.RTTStats
 	connStats        *utils.ConnectionStats
@@ -743,6 +744,9 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.qlogMetricsUpdated()
 	}
 
+	if h.ackFrequency != nil {
+		h.ackFrequency.applyConfirmedDelay()
+	}
 	h.setLossDetectionTimer(rcvTime)
 	h.finishCongestionFeedback()
 	return acked1RTTPacket, nil
@@ -1624,6 +1628,9 @@ func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 }
 
 func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSize protocol.ByteCount) {
+	if h.ackFrequency != nil {
+		h.ackFrequency.refresh = true
+	}
 	h.resetCongestionCapture(true)
 	h.rttStats.ResetForPathMigration()
 	h.resetForPacketSize(now, initialMaxDatagramSize)

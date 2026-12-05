@@ -140,6 +140,7 @@ type packetPacker struct {
 
 	pnManager     packetNumberManager
 	framer        frameSource
+	ackFrequency  *ackhandler.AckFrequencySender
 	acks          ackFrameSource
 	datagramQueue *datagramQueue
 	// holdDatagrams keeps a frame that doesn't fit queued, since another path or a
@@ -898,7 +899,7 @@ func (p *packetPacker) composeNextPacket(
 	}
 	carrier := carrierOf(route)
 	if onlyAck {
-		if ack := p.appDataAck(acks, carrier, now, true); ack != nil {
+		if ack := p.appDataAck(acks, carrier, now, true, maxAckSize, v); ack != nil {
 			ack.Truncate(maxAckSize, v)
 			pl := payload{ack: ack, length: ack.Length(v)}
 			p.appendPathAcks(&pl, acks, carrier, maxAckSize, now, true, v)
@@ -917,7 +918,7 @@ func (p *packetPacker) composeNextPacket(
 	pl := payload{streamFrames: streamStorage}
 	onlyIfQueued := !hasRetransmission && !hasData && !hasPostHandshakeCrypto
 	if ackAllowed {
-		if ack := p.appDataAck(acks, carrier, now, onlyIfQueued); ack != nil {
+		if ack := p.appDataAck(acks, carrier, now, onlyIfQueued, maxAckSize, v); ack != nil {
 			ack.Truncate(maxAckSize, v)
 			pl.ack = ack
 			pl.length += ack.Length(v)
@@ -926,6 +927,15 @@ func (p *packetPacker) composeNextPacket(
 
 	if ackAllowed {
 		p.appendPathAcks(&pl, acks, carrier, maxAckSize, now, onlyIfQueued, v)
+		// This packer also composes 0-RTT, where ackAllowed is false.
+		// Keep extension frames out of the shared control/retransmission queues.
+		if p.ackFrequency != nil {
+			f := p.ackFrequency.AppendRequest(now, maxPayloadSize-pl.length, v)
+			if f.Frame != nil {
+				pl.frames = append(pl.frames, f)
+				pl.length += f.Frame.Length(v)
+			}
+		}
 	}
 	if p.datagramQueue != nil {
 		if f := p.datagramQueue.Peek(); f != nil {
@@ -1107,7 +1117,17 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 	context, numbers, connID := p.shortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetAppDataPacket(route, acks, maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, maxPacketSize > protocol.MaxPacketBufferSize, true, now, v, nil)
+	available := maxPacketSize - protocol.ByteCount(s.Overhead()) - hdrLen
+	immediate := &wire.ImmediateAckFrame{}
+	if p.ackFrequency != nil {
+		available -= immediate.Length(v)
+	}
+	pl := p.maybeGetAppDataPacket(route, acks, available, false, true, maxPacketSize > protocol.MaxPacketBufferSize, p.ackFrequency == nil, now, v, nil)
+	if p.ackFrequency != nil && (pl.length > 0 || addPingIfEmpty) {
+		pl.frames = append(pl.frames, ackhandler.Frame{Frame: immediate, Handler: emptyHandler{}})
+		pl.length += immediate.Length(v)
+		*p.pingCount(route) = 0
+	}
 	if pl.length == 0 {
 		if !addPingIfEmpty {
 			return nil, nil
@@ -1552,7 +1572,14 @@ func (emptyHandler) OnLost(wire.Frame)  {}
 
 // appDataAck is path zero's 1-RTT ACK for a packet on carrier. The receive owner
 // applies carriage; a source without carriage keeps ordinary selection.
-func (p *packetPacker) appDataAck(acks ackhandler.AckCarriage, carrier protocol.PathID, now monotime.Time, onlyIfQueued bool) *wire.AckFrame {
+func (p *packetPacker) appDataAck(acks ackhandler.AckCarriage, carrier protocol.PathID, now monotime.Time, onlyIfQueued bool, maxAckSize protocol.ByteCount, v protocol.Version) *wire.AckFrame {
+	// ACK selection advances receive history. A negotiated ACK that needs
+	// every range must stay pending when this packet has insufficient room.
+	if source, ok := p.acks.(interface {
+		CanFitAppDataAck(protocol.ByteCount, monotime.Time, protocol.Version) bool
+	}); ok && !source.CanFitAppDataAck(maxAckSize, now, v) {
+		return nil
+	}
 	if source, ok := p.acks.(interface {
 		GetAckFrameOn(ackhandler.AckCarriage, protocol.PathID, monotime.Time, bool) *wire.AckFrame
 	}); ok {

@@ -19,7 +19,8 @@ const DefaultInitialRTT = 100 * time.Millisecond
 
 // RTTStats provides round-trip statistics
 type RTTStats struct {
-	hasMeasurement bool
+	hasMeasurement     bool
+	negotiatedAckDelay atomic.Bool
 
 	minRTT        atomic.Int64 // nanoseconds
 	latestRTT     atomic.Int64 // nanoseconds
@@ -60,7 +61,8 @@ func (r *RTTStats) MeanDeviation() time.Duration {
 	return time.Duration(r.meanDeviation.Load())
 }
 
-// MaxAckDelay gets the max_ack_delay advertised by the peer
+// MaxAckDelay returns the peer's advertised delay or its current conservative
+// ACK_FREQUENCY bound.
 func (r *RTTStats) MaxAckDelay() time.Duration {
 	return time.Duration(r.maxAckDelay.Load())
 }
@@ -68,6 +70,9 @@ func (r *RTTStats) MaxAckDelay() time.Duration {
 // PTO gets the probe timeout duration.
 func (r *RTTStats) PTO(includeMaxAckDelay bool) time.Duration {
 	if !r.hasMeasurement {
+		if includeMaxAckDelay && r.negotiatedAckDelay.Load() {
+			return 2*DefaultInitialRTT + r.MaxAckDelay()
+		}
 		return 2 * DefaultInitialRTT
 	}
 	pto := r.SmoothedRTT() + max(4*r.MeanDeviation(), protocol.TimerGranularity)
@@ -124,6 +129,13 @@ func (r *RTTStats) SetMaxAckDelay(mad time.Duration) {
 	r.maxAckDelay.Store(int64(mad))
 }
 
+// SetNegotiatedMaxAckDelay retains the sender's ACK_FREQUENCY bound across a
+// path migration, including while waiting for the first new-path RTT sample.
+func (r *RTTStats) SetNegotiatedMaxAckDelay(delay time.Duration) {
+	r.SetMaxAckDelay(delay)
+	r.negotiatedAckDelay.Store(true)
+}
+
 // SetInitialRTT sets the initial RTT.
 // It is used during handshake when restoring the RTT stats from the token.
 func (r *RTTStats) SetInitialRTT(t time.Duration) {
@@ -150,6 +162,7 @@ func (r *RTTStats) ResetForPathMigration() {
 func (r *RTTStats) Clone() *RTTStats {
 	out := &RTTStats{}
 	out.hasMeasurement = r.hasMeasurement
+	out.negotiatedAckDelay.Store(r.negotiatedAckDelay.Load())
 	out.minRTT.Store(r.minRTT.Load())
 	out.latestRTT.Store(r.latestRTT.Load())
 	out.smoothedRTT.Store(r.smoothedRTT.Load())
