@@ -441,6 +441,7 @@ type PacketDropped struct {
 	Raw                     RawInfo
 	DatagramPayloadChecksum DatagramPayloadChecksum
 	Trigger                 PacketDropReason
+	RecoveryACKProcessed    bool // Recovery processed a standalone ACK in this refused carrier.
 }
 
 func (e PacketDropped) Name() string { return "transport:packet_dropped" }
@@ -462,6 +463,13 @@ func (e PacketDropped) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	}
 	h.WriteToken(jsontext.String("trigger"))
 	h.WriteToken(jsontext.String(string(e.Trigger)))
+	if e.RecoveryACKProcessed {
+		h.WriteToken(jsontext.String("details"))
+		h.WriteToken(jsontext.BeginObject)
+		h.WriteToken(jsontext.String("recovery_ack_processed"))
+		h.WriteToken(jsontext.True)
+		h.WriteToken(jsontext.EndObject)
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }

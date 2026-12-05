@@ -13,6 +13,8 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
+	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -110,7 +112,7 @@ func TestAckRangePressureReservesElicitingPacket(t *testing.T) {
 		t.Run(tcCase.name, func(t *testing.T) {
 			ok, err := tc.conn.admitReceivedPacket(tcCase.payload, protocol.Encryption1RTT, 0, 800, monotime.Now())
 			require.NoError(t, err)
-			require.Equal(t, tcCase.admit, ok)
+			require.Equal(t, tcCase.admit, ok == packetAdmitted)
 		})
 	}
 	// A bad ACK body must preserve the normal parser error, not be mistaken
@@ -137,7 +139,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	for _, level := range []protocol.EncryptionLevel{protocol.Encryption1RTT, protocol.Encryption0RTT} {
 		allowed, err := conn.admitReceivedPacket(ordinary, level, 0, 500, now)
 		require.NoError(t, err)
-		require.True(t, allowed, "advertising preserves ordinary admission at capacity")
+		require.Equal(t, packetAdmitted, allowed, "advertising preserves ordinary admission at capacity")
 	}
 
 	request := &wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 15}
@@ -148,7 +150,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	for _, suffix := range [][]byte{{0x1c, 0, 0, 0}, {2}} {
 		allowed, err := conn.admitReceivedPacket(append(slices.Clone(mixed), suffix...), protocol.Encryption1RTT, 0, 500, now)
 		require.NoError(t, err)
-		require.True(t, allowed)
+		require.Equal(t, packetAdmitted, allowed)
 	}
 	invalid, err := (&wire.AckFrequencyFrame{RequestMaxAckDelay: 0}).Append(nil, protocol.Version1)
 	require.NoError(t, err)
@@ -159,7 +161,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 
 	allowed, err := conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 500, now)
 	require.NoError(t, err)
-	require.False(t, allowed, "refuse the entire first-request carrier before STREAM or DATAGRAM delivery")
+	require.Equal(t, packetRefused, allowed, "refuse the entire first-request carrier before STREAM or DATAGRAM delivery")
 	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
 	require.NotNil(t, ack)
 	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
@@ -170,7 +172,7 @@ func TestAckRangePressureFirstRequestAdmission(t *testing.T) {
 	require.False(t, h.IsPotentiallyDuplicateOnPath(0, 501))
 	allowed, err = conn.admitReceivedPacket(mixed, protocol.Encryption1RTT, 0, 501, now)
 	require.NoError(t, err)
-	require.True(t, allowed, "a retransmitted first request can now activate the policy")
+	require.Equal(t, packetAdmitted, allowed, "a retransmitted first request can now activate the policy")
 }
 
 func TestAckRangePressureRemoteClose(t *testing.T) {
@@ -345,7 +347,7 @@ func TestAckRangeAdmissionKeepsReceiptAtPacketBoundary(t *testing.T) {
 	require.NoError(t, err)
 	allowed, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, pn, now)
 	require.NoError(t, err)
-	require.True(t, allowed)
+	require.Equal(t, packetAdmitted, allowed)
 	_, _, err = c.handleUnpackedShortHeaderPacket(c.connIDManager.Get(), pn, payload, protocol.ECNNon, now, nil)
 	require.NoError(t, err)
 	msg, err := c.ReceiveDatagram(t.Context())
@@ -416,7 +418,8 @@ func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
 	require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
 	ctrl := gomock.NewController(t)
 	unpacker := NewMockUnpacker(ctrl)
-	tc := newServerTestConnection(t, ctrl, config, false, connectionOptUnpacker(unpacker))
+	var recorder events.Recorder
+	tc := newServerTestConnection(t, ctrl, config, false, connectionOptUnpacker(unpacker), connectionOptTracer(&recorder))
 	c := tc.conn
 	c.peerParams = &wire.TransportParameters{}
 	h := &c.receivedPacketHandler
@@ -446,6 +449,15 @@ func TestAckRangePressurePeerConfirmationAtCapacity(t *testing.T) {
 	require.False(t, receive(302, message))
 	require.Zero(t, c.datagramQueue.receiveQueueLen())
 	require.False(t, receive(304, ack), "the disjoint confirmation packet consumes no receive range")
+	require.EqualValues(t, 3, c.UnprocessedPacketDropsV1())
+	drops := recorder.Events(qlog.PacketDropped{})
+	require.Len(t, drops, 3)
+	for i, event := range drops {
+		require.Equal(t, i == 2, event.(qlog.PacketDropped).RecoveryACKProcessed)
+		require.Equal(t, qlog.PacketDropDOSPrevention, event.(qlog.PacketDropped).Trigger)
+	}
+	require.Empty(t, recorder.Events(qlog.PacketReceived{}))
+	require.Equal(t, protocol.PacketNumber(304), drops[2].(qlog.PacketDropped).Header.PacketNumber)
 	require.True(t, receive(306, message), "validated peer feedback releases room for the next packet")
 	data, err := c.ReceiveDatagram(t.Context())
 	require.NoError(t, err)
@@ -481,7 +493,7 @@ func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
 			payload := append(ack, 0)
 			admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received)
 			require.NoError(t, err)
-			require.False(t, admitted)
+			require.Equal(t, packetRefusedAfterACK, admitted)
 			require.Equal(t, 5*time.Millisecond, c.rttStats.LatestRTT())
 			require.Equal(t, received.Add(c.idleTimeout), c.nextIdleTimeoutTime())
 			require.True(t, c.firstAckElicitingPacketAfterIdleSentTime.IsZero())
@@ -495,9 +507,16 @@ func TestAckRangePressureStandaloneAckReachesRecovery(t *testing.T) {
 			deadline := c.nextIdleTimeoutTime()
 			admitted, err = c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received.Add(time.Second))
 			require.NoError(t, err)
-			require.False(t, admitted)
+			require.Equal(t, packetRefusedAfterACK, admitted)
 			require.Equal(t, deadline, c.nextIdleTimeoutTime())
 			require.True(t, c.keepAlivePingSent)
+
+			// Packet 1 was never sent. Recovery rejects this ACK.
+			invalid, err := (&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 1}}}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			admitted, err = c.admitReceivedPacket(invalid, protocol.Encryption1RTT, 0, incoming, received)
+			require.Error(t, err)
+			require.Equal(t, packetRefused, admitted)
 		})
 	}
 }
@@ -554,7 +573,7 @@ func TestAckRangeReservationConfirmsOnlyCoveredReport(t *testing.T) {
 				received := now.Add(time.Duration(i+1) * time.Millisecond)
 				admitted, err := c.admitReceivedPacket(payload, protocol.Encryption1RTT, 0, incoming, received)
 				require.NoError(t, err)
-				require.False(t, admitted)
+				require.Equal(t, packetRefusedAfterACK, admitted)
 				if i == 0 {
 					require.Equal(t, now.Add(c.idleTimeout), c.nextIdleTimeoutTime())
 				} else {
