@@ -81,6 +81,26 @@ func (b *packetBuffer) finishAckReport(accepted bool) {
 	b.wakeAckReportOwner()
 }
 
+// refuseSmallAck records only a refusal attributable to the datagram carrying
+// the ACK. In a segmented write the receipt identifies that datagram by offset.
+func (b *packetBuffer) refuseSmallAck(start, length int, gsoSize uint16, err error) {
+	if b == nil || b.ackReport == nil || !isSendMsgSizeErr(err) {
+		return
+	}
+	end := b.ackReport.end - start
+	if end <= 0 || end > length {
+		return
+	}
+	if gsoSize != 0 {
+		size := int(gsoSize)
+		length = min(size, length-(end-1)/size*size)
+	}
+	if length <= protocol.MaxPacketBufferSize {
+		b.ackReport.receipt.SizeRefused(monotime.Now())
+		b.wakeAckReportOwner()
+	}
+}
+
 func (b *packetBuffer) uncertainAckReport() {
 	b.ackReport.receipt.Uncertain(monotime.Now())
 	b.wakeAckReportOwner()
@@ -270,7 +290,9 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
-		if err == nil && e.buf.ackReport != nil {
+		if err != nil {
+			e.buf.refuseSmallAck(0, len(e.buf.Data), e.gsoSize, err)
+		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}
 	}

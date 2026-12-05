@@ -37,6 +37,7 @@ const (
 	ackWriteAccepted
 	ackWriteFailed
 	ackWriteIndeterminate
+	ackWriteSizeRefused
 )
 
 // Complete publishes the socket outcome from the writer to the connection.
@@ -47,6 +48,11 @@ func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
 	} else {
 		s.complete(ackWriteFailed, at)
 	}
+}
+
+// SizeRefused records a definite local size refusal of the non-jumbo ACK carrier.
+func (s *AckSubmission) SizeRefused(at monotime.Time) {
+	s.complete(ackWriteSizeRefused, at)
 }
 
 // Uncertain records a wrapper return that supplies no evidence of submission.
@@ -138,7 +144,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 	}
 	pending := &f.local
 	at := pending.packedAt
-	var accepted bool
+	var accepted, sizeRefused bool
 	if r := pending.carrier; r != nil {
 		if !r.acked && r.outcome == localPacketPending {
 			return false
@@ -157,6 +163,17 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			}
 		case state < ackWriteAccepted:
 			return false
+		case state == ackWriteSizeRefused:
+			sizeRefused = true
+			at = socket.at
+			if f.sizeRefused {
+				if pending.retryAt.IsZero() {
+					pending.retryAt = at.Add(f.rtt.PTO(true))
+				}
+				if now.IsZero() || (now.Before(pending.retryAt) && !(h.hasNewAck && h.due(now))) {
+					return false
+				}
+			}
 		case state == ackWriteIndeterminate:
 			if pending.retryAt.IsZero() {
 				pending.retryAt = socket.at.Add(f.rtt.PTO(true))
@@ -174,6 +191,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			at = socket.at
 		}
 	}
+	f.sizeRefused = sizeRefused
 	if !accepted {
 		h.hasNewAck, h.ackQueued = true, true
 		f.immediateReport = f.immediateReport || pending.immediate

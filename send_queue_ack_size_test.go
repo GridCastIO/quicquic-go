@@ -99,6 +99,7 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 		require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
 		tc := newConfiguredEmissionTestConnection(t, false, config)
 		c := tc.conn
+		c.idleTimeout = time.Minute // keep the connection live beyond three PTOs
 		h := &c.receivedPacketHandler
 		start := monotime.Now()
 		for i := range protocol.MaxNumAckRanges {
@@ -117,9 +118,9 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 			writes = append(writes, bytes.Clone(b))
 			elapsed = append(elapsed, monotime.Now().Sub(start))
 			switch len(writes) {
-			case 1, 2, 3:
+			case 1, 2, 3, 5:
 				return testutils.SendMsgSizeErr
-			case 4:
+			case 4, 6:
 				return nil
 			default:
 				return errors.New("unexpected write after ACK acceptance")
@@ -135,8 +136,16 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 		}()
 		c.scheduleSending()
 		synctest.Wait()
-		t.Logf("socket attempts after start: %v", elapsed)
-		require.Equal(t, []time.Duration{0, 0, 0, 0}, elapsed)
+		require.Equal(t, []time.Duration{0, 0}, elapsed)
+		for count := 2; count <= 3; count++ {
+			time.Sleep(pto - time.Nanosecond)
+			synctest.Wait()
+			require.Len(t, writes, count)
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			require.Len(t, writes, count+1)
+		}
+		require.Equal(t, []time.Duration{0, 0, pto, 2 * pto}, elapsed)
 		require.Zero(t, h.GetAlarmTimeout())
 		time.Sleep(pto)
 		synctest.Wait()
@@ -159,6 +168,12 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 				require.True(t, ack.AcksPacket(protocol.PacketNumber(4+2*j)))
 			}
 		}
+		h.QueueImmediateAck()
+		require.NoError(t, h.ReceivedPacket(200, protocol.ECNNon, protocol.Encryption1RTT, monotime.Now(), true))
+		c.scheduleSending()
+		synctest.Wait()
+		require.Equal(t, []time.Duration{0, 0, pto, 2 * pto, 3 * pto, 3 * pto}, elapsed)
+		require.Zero(t, h.GetAlarmTimeout())
 	})
 }
 
@@ -167,12 +182,14 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 		t.Skip("scalar GSO fallback requires Linux")
 	}
 	for _, tc := range []struct {
-		name string
-		end  int
-		want bool
+		name     string
+		end      int
+		accepted bool
+		paced    bool
 	}{
-		{"carrier accepted before refusal", 3, true},
-		{"carrier refused after accepted prefix", 6, false},
+		{"carrier accepted before refusal", 3, true, false},
+		{"carrier refused after accepted prefix", 6, false, true},
+		{"carrier follows refused segment", 9, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -180,8 +197,14 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 				raw.EXPECT().LocalAddr()
 				peer := &net.UDPAddr{}
 				q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil)
-				buf := getPacketWithContents([]byte("abcdef"))
-				check := expectQueuedAck(t, buf, tc.end)
+				buf := getPacketWithContents([]byte("abcdefghi"))
+				h, _ := bindQueuedAck(t, buf, tc.end)
+				now := monotime.Now()
+				// Establish a first refusal so the next outcome is observable as
+				// acceptance, a paced refusal, or an immediately retryable discard.
+				buf.ackReport.receipt.SizeRefused(now)
+				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				buf.ackReport.receipt = h.TakeAckSubmission(1)
 				gomock.InOrder(
 					raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(3), protocol.ECNNon).Return(0, errGSO),
 					raw.EXPECT().WritePacket([]byte("abc"), peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(3, nil),
@@ -189,7 +212,15 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 				)
 				q.Send(buf, 3, protocol.ECNNon, sendMetadata{})
 				startAndFinishQueue(t, q, nil)
-				check(tc.want)
+				alarm := h.GetAlarmTimeout()
+				switch {
+				case tc.accepted:
+					require.Zero(t, alarm)
+				case tc.paced:
+					require.True(t, alarm.After(now))
+				default:
+					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				}
 			})
 		})
 	}

@@ -28,6 +28,7 @@ type ackFrequencyReceiver struct {
 	drainingRanges   bool
 	immediateReport  bool
 	retryPing        bool
+	sizeRefused      bool                  // previous ordinary attempt for this report had a definite size refusal
 	immediateBelow   protocol.PacketNumber // one-shot carrier older than ordinary history
 	savedAck         *wire.AckFrame        // reused only when regular feedback overlaps an indeterminate write
 	probeAt          monotime.Time

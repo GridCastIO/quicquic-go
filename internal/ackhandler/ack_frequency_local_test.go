@@ -614,3 +614,31 @@ func TestAckFrequencyFreshFeedbackAroundPeerConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestAckFrequencySizeRefusalKeepsFreshDeadline(t *testing.T) {
+	h := NewReceivedPacketHandler(utils.DefaultLogger)
+	rtt := utils.NewRTTStats()
+	h.EnableAckFrequency(time.Millisecond, rtt)
+	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond, AckElicitingThreshold: 15}))
+	start := monotime.Now()
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+	for pn := range protocol.PacketNumber(2) {
+		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
+		h.TakeAckSubmission(pn).SizeRefused(start)
+	}
+	require.Equal(t, start.Add(rtt.PTO(true)), h.GetAlarmTimeout())
+	arrival := start.Add(5 * time.Millisecond)
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, arrival, false))
+	require.NoError(t, h.ReceivedPacket(2, protocol.ECNNon, protocol.Encryption1RTT, arrival, true))
+	deadline := arrival.Add(time.Millisecond)
+	require.Equal(t, deadline, h.GetAlarmTimeout())
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, deadline.Add(-time.Nanosecond), false))
+	ack := h.GetAckFrame(protocol.Encryption1RTT, deadline, true)
+	require.NotNil(t, ack)
+	require.True(t, ack.AcksPacket(1))
+	require.True(t, ack.AcksPacket(2))
+	require.False(t, h.SelectedAckSubmissionNeedsPing())
+	h.TakeAckSubmission(2).Complete(true, deadline)
+	require.Zero(t, h.GetAlarmTimeout())
+}
