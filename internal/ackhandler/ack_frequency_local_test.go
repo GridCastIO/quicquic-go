@@ -624,10 +624,10 @@ func TestAckFrequencySizeRefusalKeepsFreshDeadline(t *testing.T) {
 	h.QueueImmediateAck()
 	require.NoError(t, h.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, start, true))
 	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
-	h.TakeAckSubmission(0).SizeRefused(start)
+	publishTestSizeRefusal(h.TakeAckSubmission(0), start)
 	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, start, true))
 	refusedAt := start.Add(time.Millisecond)
-	h.TakeAckSubmission(1).SizeRefused(refusedAt)
+	publishTestSizeRefusal(h.TakeAckSubmission(1), refusedAt)
 	require.Equal(t, refusedAt.Add(rtt.PTO(true)), h.GetAlarmTimeout())
 	arrival := start.Add(5 * time.Millisecond)
 	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, arrival, false))
@@ -663,7 +663,7 @@ func TestAckFrequencyRefusedCoverageDisplacedDuringWait(t *testing.T) {
 	for pn := range protocol.PacketNumber(2) {
 		ack := selectAck(start)
 		require.True(t, ack.AcksPacket(0) && ack.AcksPacket(4))
-		h.TakeAckSubmission(pn).SizeRefused(start)
+		publishTestSizeRefusal(h.TakeAckSubmission(pn), start)
 	}
 	require.Equal(t, start.Add(rtt.PTO(true)), h.GetAlarmTimeout())
 	at := start.Add(time.Millisecond)
@@ -694,14 +694,14 @@ func TestAckFrequencyPeerProofOfSizeRefusal(t *testing.T) {
 		h.QueueImmediateAck()
 		require.NoError(t, h.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, now, true))
 		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-		h.TakeAckSubmission(1).SizeRefused(now)
+		publishTestSizeRefusal(h.TakeAckSubmission(1), now)
 		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 		receipt := h.TakeAckSubmission(2)
 		proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 2, Largest: 2}}}
 		if proofFirst {
 			require.True(t, h.AcknowledgeAckSubmission(proof, now))
 		}
-		receipt.SizeRefused(now)
+		publishTestSizeRefusal(receipt, now)
 		require.False(t, h.AcknowledgeAckSubmission(proof, now))
 		deadline := now.Add(rtt.PTO(true))
 		require.Equal(t, deadline, h.GetAlarmTimeout())
@@ -709,4 +709,9 @@ func TestAckFrequencyPeerProofOfSizeRefusal(t *testing.T) {
 		require.NotNil(t, ack)
 		require.True(t, ack.AcksPacket(4))
 	}
+}
+
+func publishTestSizeRefusal(receipt *AckSubmission, at monotime.Time) {
+	receipt.RecordSizeRefusal(at)
+	receipt.PublishSizeRefusal()
 }

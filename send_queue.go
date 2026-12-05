@@ -101,12 +101,15 @@ func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error
 	}
 	b.ackReport.failedAt = monotime.Now()
 	b.ackReport.smallRefusal = length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err)
+	if b.ackReport.smallRefusal {
+		b.ackReport.receipt.RecordSizeRefusal(b.ackReport.failedAt)
+	}
 }
 
 func (b *packetBuffer) publishFailedAck() {
 	report := b.ackReport
 	if report.smallRefusal {
-		report.receipt.SizeRefused(report.failedAt)
+		report.receipt.PublishSizeRefusal()
 	} else {
 		report.receipt.Complete(false, report.failedAt)
 	}

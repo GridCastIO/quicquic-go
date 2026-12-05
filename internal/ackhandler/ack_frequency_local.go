@@ -38,6 +38,7 @@ const (
 	ackWriteFailed
 	ackWriteIndeterminate
 	ackWriteSizeRefused
+	ackWriteRefusalHeld
 	ackWriteDiscarded
 )
 
@@ -51,9 +52,18 @@ func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
 	}
 }
 
-// SizeRefused records a definite local size refusal of the non-jumbo ACK carrier.
-func (s *AckSubmission) SizeRefused(at monotime.Time) {
-	s.complete(ackWriteSizeRefused, at)
+// RecordSizeRefusal rules out peer confirmation as soon as the writer knows
+// the carrier was refused. Selection waits for the queue's size feedback.
+func (s *AckSubmission) RecordSizeRefusal(at monotime.Time) {
+	if s.state.CompareAndSwap(ackWritePending, ackWriteRefusalHeld) {
+		s.at = at
+	}
+}
+
+// PublishSizeRefusal makes the recorded refusal eligible for retry. The same
+// writer calls it after RecordSizeRefusal and publication of queue feedback.
+func (s *AckSubmission) PublishSizeRefusal() {
+	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteSizeRefused)
 }
 
 // Discarded releases a carrier that did not reach its socket submission.
@@ -93,7 +103,8 @@ func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at 
 		return false
 	}
 	socket := f.local.socket
-	if socket.state.Load() == ackWriteSizeRefused || !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
+	state := socket.state.Load()
+	if state == ackWriteSizeRefused || state == ackWriteRefusalHeld || !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
 		return false
 	}
 	socket.peerAt = at
@@ -186,6 +197,8 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 		state := socket.state.Load()
 		sizeRefused = f.sizeRefused && state == ackWriteDiscarded
 		switch {
+		case state == ackWriteRefusalHeld:
+			return false
 		case !socket.peerAt.IsZero() && state != ackWriteSizeRefused:
 			accepted = true
 			if state >= ackWriteAccepted {

@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
@@ -202,7 +203,7 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 				now := monotime.Now()
 				// Establish a first refusal so the next outcome is observable as
 				// acceptance, a paced refusal, or an immediately retryable discard.
-				buf.ackReport.receipt.SizeRefused(now)
+				publishTestSizeRefusal(buf.ackReport.receipt, now)
 				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				buf.ackReport.receipt = h.TakeAckSubmission(1)
 				gomock.InOrder(
@@ -220,7 +221,7 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 					require.True(t, alarm.After(now))
 				default:
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-					h.TakeAckSubmission(2).SizeRefused(now)
+					publishTestSizeRefusal(h.TakeAckSubmission(2), now)
 					deadline := now.Add(utils.NewRTTStats().PTO(true))
 					require.Equal(t, deadline, h.GetAlarmTimeout())
 					require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, deadline.Add(-time.Nanosecond), false))
@@ -252,7 +253,7 @@ func TestSendQueueSmallAckSizeRefusal(t *testing.T) {
 				h, _ := bindQueuedAck(t, buf, tc.length)
 				now := monotime.Now()
 				pto := utils.NewRTTStats().PTO(true)
-				buf.ackReport.receipt.SizeRefused(now)
+				publishTestSizeRefusal(buf.ackReport.receipt, now)
 				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				buf.ackReport.receipt = h.TakeAckSubmission(1)
 				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tc.segment, protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
@@ -262,7 +263,7 @@ func TestSendQueueSmallAckSizeRefusal(t *testing.T) {
 					require.Equal(t, now.Add(pto), h.GetAlarmTimeout())
 				} else {
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-					h.TakeAckSubmission(2).SizeRefused(now)
+					publishTestSizeRefusal(h.TakeAckSubmission(2), now)
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				}
 			})
@@ -285,4 +286,26 @@ func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
 	buf.Release()
 	require.Len(t, wake, 1)
 	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
+}
+
+func TestSmallAckRefusalPrecedesPeerProofDuringQueueFeedback(t *testing.T) {
+	raw := NewMockRawConn(gomock.NewController(t))
+	raw.EXPECT().LocalAddr()
+	peer := &net.UDPAddr{}
+	conn := newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger)
+	buf := getPacketWithContents([]byte("ack"))
+	h, wake := bindQueuedAck(t, buf, len(buf.Data))
+	raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
+	require.ErrorIs(t, conn.writeAuthorized(buf.Data, 0, protocol.ECNNon, submissionPermit{}, buf), testutils.SendMsgSizeErr)
+	now := monotime.Now()
+	require.False(t, h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}, now))
+	require.Empty(t, wake)
+	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
+	buf.Release()
+	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
+}
+
+func publishTestSizeRefusal(receipt *ackhandler.AckSubmission, at monotime.Time) {
+	receipt.RecordSizeRefusal(at)
+	receipt.PublishSizeRefusal()
 }
