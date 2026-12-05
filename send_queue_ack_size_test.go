@@ -7,7 +7,9 @@ import (
 	"net"
 	"testing"
 	"testing/synctest"
+	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
@@ -87,6 +89,72 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 		}
 		require.Equal(t, 2, reports)
 		require.LessOrEqual(t, int(c.maxPacketSize()), protocol.MaxPacketBufferSize)
+	})
+}
+
+func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
+		require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+		tc := newConfiguredEmissionTestConnection(t, false, config)
+		c := tc.conn
+		h := &c.receivedPacketHandler
+		start := monotime.Now()
+		for i := range protocol.MaxNumAckRanges {
+			require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, start, false))
+		}
+		// The one-shot request must report packet 0 even though ordinary history is full.
+		h.QueueImmediateAck()
+		require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+		pto := c.rttStats.PTO(true)
+		var writes [][]byte
+		var elapsed []time.Duration
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+			writes = append(writes, bytes.Clone(b))
+			elapsed = append(elapsed, monotime.Now().Sub(start))
+			if len(writes) <= 3 {
+				return testutils.SendMsgSizeErr
+			}
+			return nil
+		}).AnyTimes()
+		done := make(chan error, 1)
+		go func() { done <- c.run() }()
+		defer func() {
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			c.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-done)
+		}()
+		c.scheduleSending()
+		synctest.Wait()
+		t.Logf("socket attempts after start: %v", elapsed)
+		require.Equal(t, []time.Duration{0, 0, 0, 0}, elapsed)
+		require.Zero(t, h.GetAlarmTimeout())
+		time.Sleep(pto)
+		synctest.Wait()
+		parser := wire.NewFrameParser(false, false, true)
+		ackWrites := 0
+		for i, b := range writes {
+			hdr, _, _, _, err := wire.ParseShortHeader(b, c.connIDManager.Get().Len())
+			require.NoError(t, err)
+			payload := b[hdr : len(b)-7] // transparent test sealer's tag
+			typ, n, err := parser.ParseType(payload, protocol.Encryption1RTT)
+			require.NoError(t, err)
+			if !typ.IsAckFrameType() {
+				require.GreaterOrEqual(t, i, 4)
+				continue
+			}
+			ackWrites++
+			require.LessOrEqual(t, len(b), 1200)
+			ack, _, err := parser.ParseAckFrame(typ, payload[n:], protocol.Encryption1RTT, protocol.Version1)
+			require.NoError(t, err)
+			require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+			require.True(t, ack.AcksPacket(0))
+			for j := 1; j < protocol.MaxNumAckRanges; j++ {
+				require.True(t, ack.AcksPacket(protocol.PacketNumber(4+2*j)))
+			}
+		}
+		require.Equal(t, 4, ackWrites)
 	})
 }
 

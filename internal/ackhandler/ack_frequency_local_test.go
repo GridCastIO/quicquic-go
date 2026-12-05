@@ -544,3 +544,69 @@ func TestAckFrequencyLocalImmediateAckBeforeFirstRequest(t *testing.T) {
 	require.NoError(t, received.ReceivedPacket(1, protocol.ECNNon, protocol.Encryption1RTT, now, true))
 	require.Nil(t, received.GetAckFrame(protocol.Encryption1RTT, now, true), "ordinary pre-request timing resumes")
 }
+
+func TestAckFrequencyFreshFeedbackAroundPeerConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		proofFirst   bool
+		wantAfterPTO time.Duration
+	}{
+		{"proof before arrival", true, 0},
+		{"arrival before proof", false, 23 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewReceivedPacketHandler(utils.DefaultLogger)
+			rtt := utils.NewRTTStats()
+			h.EnableAckFrequency(time.Millisecond, rtt)
+			require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: 25 * time.Millisecond, AckElicitingThreshold: 15}))
+			start := monotime.Now()
+			pto := start.Add(rtt.PTO(true))
+			h.QueueImmediateAck()
+			receive := func(pn protocol.PacketNumber, at monotime.Time) {
+				t.Helper()
+				require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, at, true))
+			}
+			selectAck := func(at monotime.Time) *wire.AckFrame { return h.GetAckFrame(protocol.Encryption1RTT, at, true) }
+			receive(1, start)
+			require.NotNil(t, selectAck(start))
+			h.TakeAckSubmission(7).Uncertain(start)
+			receive(4, pto.Add(-30*time.Millisecond))
+			ordinary := selectAck(pto.Add(-5 * time.Millisecond))
+			require.NotNil(t, ordinary)
+			require.True(t, ordinary.AcksPacket(4))
+			require.Nil(t, h.TakeAckSubmission(8))
+
+			arrival := pto.Add(-2 * time.Millisecond)
+			regularDeadline := arrival.Add(25 * time.Millisecond)
+			confirm := func(at monotime.Time) {
+				t.Helper()
+				require.True(t, h.AcknowledgeAckSubmission(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 7, Largest: 7}}}, at))
+				h.IgnorePacketsBelow(2)
+				h.GetAlarmTimeout() // settle the old receipt before processing the next event
+			}
+			if tc.proofFirst {
+				confirm(arrival.Add(-time.Nanosecond))
+			}
+			receive(5, arrival)
+			if !tc.proofFirst {
+				confirm(arrival.Add(time.Nanosecond))
+			}
+			due := h.GetAlarmTimeout()
+			require.Equal(t, tc.wantAfterPTO, due.Sub(pto))
+			require.Nil(t, selectAck(pto.Add(-time.Nanosecond)))
+			if due.After(pto) {
+				require.Nil(t, selectAck(pto))
+				require.Nil(t, selectAck(due.Add(-time.Nanosecond)))
+			}
+			ack := selectAck(due)
+			require.NotNil(t, ack)
+			require.Equal(t, []wire.AckRange{{Smallest: 4, Largest: 5}}, ack.AckRanges)
+			ping := h.SelectedAckSubmissionNeedsPing()
+			require.Equal(t, tc.proofFirst, ping)
+			t.Logf("PTO %s, fresh deadline %s, follow-up selected %s, PING %t", pto.Sub(start), regularDeadline.Sub(start), due.Sub(start), ping)
+			h.TakeAckSubmission(9).Complete(true, due)
+			require.Zero(t, h.GetAlarmTimeout())
+			require.Nil(t, selectAck(regularDeadline))
+		})
+	}
+}
