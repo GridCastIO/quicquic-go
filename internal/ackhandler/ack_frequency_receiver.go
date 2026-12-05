@@ -19,7 +19,7 @@ type ackFrequencyReceiver struct {
 	largestEliciting protocol.PacketNumber
 	lastAckTime      monotime.Time
 	largestReported  protocol.PacketNumber
-	local            *localAckReport
+	local            localAckReport
 	previousCE       bool
 	lowestUnreported protocol.PacketNumber
 	confirmedBelow   protocol.PacketNumber
@@ -29,7 +29,7 @@ type ackFrequencyReceiver struct {
 }
 
 func (f *ackFrequencyReceiver) protectsRanges() bool {
-	return f != nil && (f.active || f.drainingRanges || f.immediateReport || (f.local != nil && !f.local.packedAt.IsZero()))
+	return f != nil && (f.active || f.drainingRanges || f.immediateReport || !f.local.packedAt.IsZero())
 }
 
 // Draft-14 §6.2 asks for feedback when a gap first becomes large enough for
@@ -96,7 +96,7 @@ func (f *ackFrequencyReceiver) validateDelay(frame *wire.AckFrequencyFrame) erro
 // The connection records that ack-eliciting packet before composing its ACK.
 func (h *ReceivedPacketHandler) QueueImmediateAck() {
 	tr := &h.appDataPackets
-	if f := tr.frequency; f != nil && f.local != nil && !f.active {
+	if f := tr.frequency; f != nil && !f.active {
 		if !f.protectsRanges() && len(tr.packetHistory.ranges) > 0 {
 			f.lowestUnreported = tr.packetHistory.ranges[0].Start
 		}
@@ -221,13 +221,8 @@ func (h *appDataReceivedPacketTracker) frequencyAckSent(now monotime.Time) {
 	if (f.active || f.drainingRanges) && len(ranges) >= protocol.MaxNumAckRanges-1 {
 		retireBelow = ranges[len(ranges)-protocol.MaxNumAckRanges/2].Start
 	}
-	if f.local != nil {
-		*f.local = localAckReport{packedAt: now, retireBelow: retireBelow, lowestSincePack: protocol.InvalidPacketNumber, immediate: f.immediateReport}
-		f.immediateReport = false
-		return
-	}
-	f.lowestUnreported = protocol.InvalidPacketNumber
-	h.finishFrequencyAck(now, retireBelow)
+	f.local = localAckReport{packedAt: now, retireBelow: retireBelow, lowestSincePack: protocol.InvalidPacketNumber, immediate: f.immediateReport}
+	f.immediateReport = false
 }
 
 func (h *appDataReceivedPacketTracker) finishFrequencyAck(at monotime.Time, retireBelow protocol.PacketNumber) {

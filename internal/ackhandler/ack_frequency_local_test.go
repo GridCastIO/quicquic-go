@@ -12,6 +12,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAckFrequencyOrdinaryReportAwaitsSocket(t *testing.T) {
+	received := NewReceivedPacketHandler(utils.DefaultLogger)
+	received.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
+	now := monotime.Now()
+	require.NoError(t, received.HandleAckFrequency(&wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}))
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, received.ReceivedPacket(protocol.PacketNumber(2*i), protocol.ECNNon, protocol.Encryption1RTT, now, true))
+	}
+	for _, accepted := range []bool{false, true} {
+		ack := received.GetAckFrame(protocol.Encryption1RTT, now, true)
+		require.NotNil(t, ack)
+		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+		receipt := received.TakeAckSubmission()
+		require.NotNil(t, receipt)
+		require.Nil(t, received.TakeAckSubmission())
+		require.Nil(t, received.GetAckFrame(protocol.Encryption1RTT, now, false))
+		allow, _ := received.AckRangeAdmission(133)
+		require.False(t, allow)
+		receipt.Complete(accepted, now)
+	}
+	allow, _ := received.AckRangeAdmission(133)
+	require.True(t, allow)
+	require.Nil(t, received.GetAckFrame(protocol.Encryption1RTT, now, true))
+}
+
 func TestAckFrequencyUnsubmittedACKRetriesEveryRange(t *testing.T) {
 	received := NewReceivedPacketHandler(utils.DefaultLogger)
 	rtt := utils.NewRTTStats()

@@ -1,31 +1,57 @@
 package ackhandler
 
 import (
+	"sync/atomic"
+
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 )
 
-// localAckReport holds the range history in place while a single native ACK is
-// awaiting submission. The immutable registration identity supplies scalar,
-// batched, and late outcomes, including for an ACK-only packet without frames.
+// localAckReport holds one selected ACK until its socket write completes. Native
+// scalar and batch writes publish through the recovery registration instead.
 type localAckReport struct {
 	carrier         *localRegistration
+	socket          *AckSubmission
 	packedAt        monotime.Time
 	retireBelow     protocol.PacketNumber
 	lowestSincePack protocol.PacketNumber
 	immediate       bool
 }
 
+// AckSubmission identifies a single ACK handed to the UDP writer. A fresh
+// receipt prevents a delayed completion from settling a different ACK.
+type AckSubmission struct {
+	completedAt atomic.Int64 // zero while pending, negative on failure
+}
+
+// Complete publishes the socket outcome from the writer to the connection.
+// The first outcome wins. at is the nonzero socket completion time.
+func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
+	if !accepted {
+		at = -at
+	}
+	s.completedAt.CompareAndSwap(0, int64(at))
+}
+
+// TakeAckSubmission binds the selected protected ACK to its ordinary UDP
+// packet. It returns nil for other ACKs or if the selection already has an owner.
+func (h *ReceivedPacketHandler) TakeAckSubmission() *AckSubmission {
+	f := h.appDataPackets.frequency
+	if f == nil || f.local.packedAt.IsZero() || f.local.carrier != nil || f.local.socket != nil {
+		return nil
+	}
+	f.local.socket = new(AckSubmission)
+	return f.local.socket
+}
+
 // TrackLocalAckSubmission connects the native packet registration owner to the
-// receive tracker before packet processing. Ordinary sockets complete ACK selection
-// synchronously. Connections without the extension retain their existing behavior.
+// receive tracker before packet processing.
 func (h *ReceivedPacketHandler) TrackLocalAckSubmission(sent LocalSentPacketHandler) {
 	f := h.appDataPackets.frequency
 	if f == nil {
 		return
 	}
-	f.local = &localAckReport{}
-	sent.(*sentPacketHandler).local.ackReport = f.local
+	sent.(*sentPacketHandler).local.ackReport = &f.local
 }
 
 // readyForLocalAck resolves an earlier selection before admitting new ranges or
@@ -34,19 +60,29 @@ func (h *ReceivedPacketHandler) TrackLocalAckSubmission(sent LocalSentPacketHand
 // disposed of its packet. Neither case ever advertised the selected ranges.
 func (h *appDataReceivedPacketTracker) readyForLocalAck() bool {
 	f := h.frequency
-	if f == nil || f.local == nil || f.local.packedAt.IsZero() {
+	if f == nil || f.local.packedAt.IsZero() {
 		return true
 	}
-	pending := f.local
-	r := pending.carrier
-	if r != nil && !r.acked && r.outcome == localPacketPending {
-		return false
-	}
+	pending := &f.local
 	at := pending.packedAt
-	if r != nil && !r.eligibleAt.IsZero() {
-		at = r.eligibleAt
+	var accepted bool
+	if r := pending.carrier; r != nil {
+		if !r.acked && r.outcome == localPacketPending {
+			return false
+		}
+		if !r.eligibleAt.IsZero() {
+			at = r.eligibleAt
+		}
+		accepted = r.acked || r.outcome == LocalPacketAccepted
+	} else if socket := pending.socket; socket != nil {
+		outcome := monotime.Time(socket.completedAt.Load())
+		if outcome.IsZero() {
+			return false
+		}
+		accepted = outcome > 0
+		at = max(outcome, -outcome)
 	}
-	if r == nil || r.outcome == LocalPacketUnsubmitted {
+	if !accepted {
 		h.hasNewAck, h.ackQueued = true, true
 		f.immediateReport = f.immediateReport || pending.immediate
 	} else {

@@ -151,7 +151,7 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 			if f.lowestUnreported == protocol.InvalidPacketNumber || pn < f.lowestUnreported {
 				f.lowestUnreported = pn
 			}
-			if report := f.local; report != nil && !report.packedAt.IsZero() && (report.lowestSincePack == protocol.InvalidPacketNumber || pn < report.lowestSincePack) {
+			if report := &f.local; !report.packedAt.IsZero() && (report.lowestSincePack == protocol.InvalidPacketNumber || pn < report.lowestSincePack) {
 				report.lowestSincePack = pn
 			}
 			h.applyConfirmedBelow()

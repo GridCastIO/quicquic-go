@@ -13,6 +13,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// submitFrequencyAck models a successful socket write for the policy tests.
+func submitFrequencyAck(h *ReceivedPacketHandler, at monotime.Time, onlyIfQueued bool) *wire.AckFrame {
+	ack := h.GetAckFrame(protocol.Encryption1RTT, at, onlyIfQueued)
+	if ack != nil {
+		if receipt := h.TakeAckSubmission(); receipt != nil {
+			receipt.Complete(true, at)
+			h.GetAlarmTimeout()
+		}
+	}
+	return ack
+}
+
 func TestAckFrequencyReceiverThresholdAndDeadline(t *testing.T) {
 	h := NewReceivedPacketHandler(utils.DefaultLogger)
 	h.EnableAckFrequency(time.Millisecond, utils.NewRTTStats())
@@ -20,20 +32,20 @@ func TestAckFrequencyReceiverThresholdAndDeadline(t *testing.T) {
 	// The advertisement alone retains the ordinary every-second-packet rule.
 	for pn := range protocol.PacketNumber(2) {
 		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-		require.Equal(t, pn == 1, h.GetAckFrame(protocol.Encryption1RTT, now, true) != nil)
+		require.Equal(t, pn == 1, submitFrequencyAck(h, now, true) != nil)
 	}
 	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{
 		AckElicitingThreshold: 3, RequestMaxAckDelay: 10 * time.Millisecond,
 	}))
 	for pn := protocol.PacketNumber(2); pn < 6; pn++ {
 		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-		require.Equal(t, pn == 5, h.GetAckFrame(protocol.Encryption1RTT, now, true) != nil)
+		require.Equal(t, pn == 5, submitFrequencyAck(h, now, true) != nil)
 	}
 	require.NoError(t, h.ReceivedPacket(6, protocol.ECNNon, protocol.Encryption1RTT, now.Add(time.Millisecond), true))
 	require.NoError(t, h.ReceivedPacket(7, protocol.ECNNon, protocol.Encryption1RTT, now, true))
 	require.Equal(t, now.Add(10*time.Millisecond), h.GetAlarmTimeout())
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now.Add(9*time.Millisecond), true))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now.Add(10*time.Millisecond), true))
+	require.Nil(t, submitFrequencyAck(h, now.Add(9*time.Millisecond), true))
+	require.NotNil(t, submitFrequencyAck(h, now.Add(10*time.Millisecond), true))
 }
 
 func TestAckFrequencyReceiverRequestSequenceAndBounds(t *testing.T) {
@@ -61,7 +73,7 @@ func TestAckFrequencyReceiverRequestSequenceAndBounds(t *testing.T) {
 	}
 	// A valid newer request can shorten a deadline for previously accumulated packets.
 	require.NoError(t, request(6, 2*time.Millisecond))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now.Add(2*time.Millisecond), true))
+	require.NotNil(t, submitFrequencyAck(h, now.Add(2*time.Millisecond), true))
 }
 
 func TestAckFrequencyReceiverReordering(t *testing.T) {
@@ -85,7 +97,7 @@ func TestAckFrequencyReceiverReordering(t *testing.T) {
 			var acked []protocol.PacketNumber
 			for _, pn := range tc.packets {
 				require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-				if h.GetAckFrame(protocol.Encryption1RTT, now, true) != nil {
+				if submitFrequencyAck(h, now, true) != nil {
 					acked = append(acked, pn)
 				}
 			}
@@ -103,9 +115,9 @@ func TestAckFrequencyReceiverLargestElicitingPacket(t *testing.T) {
 	now := monotime.Now()
 	require.NoError(t, h.ReceivedPacket(1000, protocol.ECNNon, protocol.Encryption1RTT, now, false))
 	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.Nil(t, submitFrequencyAck(h, now, true))
 	require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.NotNil(t, submitFrequencyAck(h, now, true))
 }
 
 func TestAckFrequencyReceiverImmediateAndIdle(t *testing.T) {
@@ -117,7 +129,7 @@ func TestAckFrequencyReceiverImmediateAndIdle(t *testing.T) {
 	// A one-shot request works even before the first ACK_FREQUENCY frame.
 	h.QueueImmediateAck()
 	require.NoError(t, h.ReceivedPacket(0, protocol.ECT0, protocol.Encryption1RTT, now, true))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.NotNil(t, submitFrequencyAck(h, now, true))
 	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{
 		AckElicitingThreshold: 100, RequestMaxAckDelay: time.Second,
 	}))
@@ -125,14 +137,14 @@ func TestAckFrequencyReceiverImmediateAndIdle(t *testing.T) {
 		t.Helper()
 		at := now.Add(after)
 		require.NoError(t, h.ReceivedPacket(pn, protocol.ECT0, protocol.Encryption1RTT, at, eliciting))
-		return h.GetAckFrame(protocol.Encryption1RTT, at, true)
+		return submitFrequencyAck(h, at, true)
 	}
 	require.Nil(t, receive(1, 20*time.Millisecond, true))
 	require.Nil(t, receive(2, 21*time.Millisecond, false))
 	require.NotNil(t, receive(3, 22*time.Millisecond, true))
 	require.Nil(t, receive(4, 23*time.Millisecond, true))
 	// Piggybacking an ACK also restarts the idle interval.
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now.Add(35*time.Millisecond), false))
+	require.NotNil(t, submitFrequencyAck(h, now.Add(35*time.Millisecond), false))
 	require.Nil(t, receive(5, 54*time.Millisecond, true))
 	h.QueueImmediateAck()
 	require.NotNil(t, receive(6, 54*time.Millisecond, true))
@@ -155,7 +167,7 @@ func TestAckFrequencyReceiverCE(t *testing.T) {
 		t.Helper()
 		require.NoError(t, h.ReceivedPacket(pn, ecn, protocol.Encryption1RTT, now, eliciting))
 		pn++
-		return h.GetAckFrame(protocol.Encryption1RTT, now, true)
+		return submitFrequencyAck(h, now, true)
 	}
 	require.NotNil(t, receive(protocol.ECNCE, true))
 	require.Nil(t, receive(protocol.ECNCE, true))
@@ -185,7 +197,7 @@ func TestAckFrequencyReceiverRangePressure(t *testing.T) {
 		require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, false))
 	}
 	// If all previous packets were ACK-only, reserve room for one that allows a response.
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.Nil(t, submitFrequencyAck(h, now, true))
 	last := protocol.PacketNumber(2 * (protocol.MaxNumAckRanges - 1))
 	allow, needsEliciting := h.AckRangeAdmission(last)
 	require.True(t, allow)
@@ -200,7 +212,7 @@ func TestAckFrequencyReceiverRangePressure(t *testing.T) {
 	require.False(t, h.CanFitAppDataAck(64, now, protocol.Version1))
 	// All 64 ranges have small gaps. They fit in 132 bytes despite their large worst-case encoding.
 	require.True(t, h.CanFitAppDataAck(132, now, protocol.Version1))
-	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	ack := submitFrequencyAck(h, now, true)
 	require.NotNil(t, ack)
 	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 	for i := range protocol.MaxNumAckRanges {
@@ -217,11 +229,11 @@ func TestAckFrequencyReceiverConfirmedACKPreservesLateArrival(t *testing.T) {
 	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{AckElicitingThreshold: 100, RequestMaxAckDelay: time.Second}))
 	now := monotime.Now()
 	require.NoError(t, h.ReceivedPacket(30, protocol.ECT0, protocol.Encryption1RTT, now, true))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, false))
+	require.NotNil(t, submitFrequencyAck(h, now, false))
 	require.NoError(t, h.ReceivedPacket(20, protocol.ECT0, protocol.Encryption1RTT, now, true))
 	// The peer confirms the earlier ACK of packet 30, before we report packet 20.
 	h.IgnorePacketsBelow(31)
-	ack := h.GetAckFrame(protocol.Encryption1RTT, now, false)
+	ack := submitFrequencyAck(h, now, false)
 	require.NotNil(t, ack)
 	require.True(t, ack.AcksPacket(20))
 	require.True(t, h.IsPotentiallyDuplicate(29, protocol.Encryption1RTT))
@@ -242,7 +254,7 @@ func TestAckFrequencyAdvertisementKeepsOrdinaryRangeBehavior(t *testing.T) {
 			require.NoError(t, h.ReceivedPacket(pn, protocol.ECNNon, protocol.Encryption1RTT, now, i != 0))
 		}
 		require.True(t, h.CanFitAppDataAck(9, now, protocol.Version1))
-		ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+		ack := submitFrequencyAck(h, now, true)
 		require.NotNil(t, ack)
 		ack.Truncate(9, protocol.Version1)
 		require.Equal(t, protocol.PacketNumber(128), ack.LargestAcked())
@@ -250,7 +262,7 @@ func TestAckFrequencyAdvertisementKeepsOrdinaryRangeBehavior(t *testing.T) {
 		require.False(t, h.IsPotentiallyDuplicate(3, protocol.Encryption1RTT))
 		require.NoError(t, h.ReceivedPacket(3, protocol.ECNNon, protocol.Encryption1RTT, now, true))
 		h.IgnorePacketsBelow(100)
-		ack = h.GetAckFrame(protocol.Encryption1RTT, now, false)
+		ack = submitFrequencyAck(h, now, false)
 		require.NotNil(t, ack)
 		require.False(t, ack.AcksPacket(3))
 	}
@@ -266,18 +278,18 @@ func TestAckFrequencyReceiverActivatesAtFullHistory(t *testing.T) {
 	// This disjoint request cannot be processed until every range fits in an ACK.
 	require.False(t, h.NeedsAckFrequencyScan(1))
 	require.True(t, h.NeedsAckFrequencyScan(128))
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.Nil(t, submitFrequencyAck(h, now, true))
 	request := &wire.AckFrequencyFrame{RequestMaxAckDelay: time.Millisecond}
 	require.NoError(t, h.DeferAckFrequencyAtCapacity(request))
 	require.False(t, h.CanFitAppDataAck(9, now, protocol.Version1))
-	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	ack := submitFrequencyAck(h, now, true)
 	require.NotNil(t, ack)
 	require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
 	require.False(t, ack.AcksPacket(128))
 	require.False(t, h.NeedsAckFrequencyScan(130))
 	require.NoError(t, h.HandleAckFrequency(request))
 	require.NoError(t, h.ReceivedPacket(130, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-	require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.NotNil(t, submitFrequencyAck(h, now, true))
 }
 
 func TestAckFrequencyReceiverNonElicitingCE(t *testing.T) {
@@ -286,11 +298,11 @@ func TestAckFrequencyReceiverNonElicitingCE(t *testing.T) {
 	require.NoError(t, h.HandleAckFrequency(&wire.AckFrequencyFrame{AckElicitingThreshold: 100, RequestMaxAckDelay: time.Second}))
 	now := monotime.Now()
 	require.NoError(t, h.ReceivedPacket(0, protocol.ECNCE, protocol.Encryption1RTT, now, false))
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.Nil(t, submitFrequencyAck(h, now, true))
 	require.NoError(t, h.ReceivedPacket(1, protocol.ECT0, protocol.Encryption1RTT, now, true))
-	require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+	require.Nil(t, submitFrequencyAck(h, now, true))
 	require.NoError(t, h.ReceivedPacket(2, protocol.ECNCE, protocol.Encryption1RTT, now, false))
-	ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+	ack := submitFrequencyAck(h, now, true)
 	require.NotNil(t, ack)
 	require.True(t, ack.AcksPacket(1))
 	require.EqualValues(t, 2, ack.ECNCE)
