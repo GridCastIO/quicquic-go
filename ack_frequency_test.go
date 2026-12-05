@@ -65,12 +65,16 @@ func TestAckFrequencyDirectionalAdvertisement(t *testing.T) {
 				return conf
 			}
 			serverConfig := config("server", tc.server, &serverEvents)
-			ln, err := ListenAddr("127.0.0.1:0", testdata.GetTLSConfig(), &Config{
+			serverTransport := &Transport{Conn: newUDPConnLocalhost(t)}
+			t.Cleanup(func() { serverTransport.Close() })
+			ln, err := serverTransport.Listen(testdata.GetTLSConfig(), &Config{
 				GetConfigForClient: func(*ClientInfo) (*Config, error) { return serverConfig, nil },
 			})
 			require.NoError(t, err)
 			defer ln.Close()
-			client, err := DialAddr(ctx, ln.Addr().String(), candidateClientTLS(), config("client", tc.client, &clientEvents))
+			clientTransport := &Transport{Conn: newUDPConnLocalhost(t)}
+			t.Cleanup(func() { clientTransport.Close() })
+			client, err := clientTransport.Dial(ctx, ln.Addr(), candidateClientTLS(), config("client", tc.client, &clientEvents))
 			require.NoError(t, err)
 			defer client.CloseWithError(0, "")
 			server, err := ln.Accept(ctx)
@@ -174,7 +178,9 @@ func TestAckFrequencyRejectsConflictingModes(t *testing.T) {
 	defer listener.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err = DialAddr(ctx, listener.Addr().String(), candidateClientTLS(), nil)
+	clientTransport := &Transport{Conn: newUDPConnLocalhost(t)}
+	t.Cleanup(func() { clientTransport.Close() })
+	_, err = clientTransport.Dial(ctx, listener.Addr(), candidateClientTLS(), nil)
 	var refused *TransportError
 	require.ErrorAs(t, err, &refused)
 	require.Equal(t, ConnectionRefused, refused.ErrorCode)
