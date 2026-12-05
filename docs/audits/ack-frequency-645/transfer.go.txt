@@ -1,0 +1,421 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/qlogwriter"
+)
+
+const (
+	probeCount   = 64
+	probeSpacing = 16 << 20
+	payloadSize  = probeCount * probeSpacing
+)
+
+type frameSample struct {
+	Sent                    bool
+	PacketType              qlog.PacketType
+	Sequence, WireThreshold uint64
+	DelayNS, Reordering     int64
+}
+
+type observations struct {
+	LocalParams, RemoteParams                         int
+	LocalMinDelay, PeerMinDelay                       *time.Duration
+	Requests                                          []frameSample
+	ImmediateSent, ImmediateReceived                  int
+	ACKOnlyPackets, ACKOnlyBytes, PiggybackACKPackets int64
+	Losses, SpuriousLosses, PTOExpirations            int64
+	RTTSamples                                        int64
+	MaxLatestRTTNS                                    int64
+}
+
+type trace struct {
+	mu sync.Mutex
+	observations
+	lastPTO uint32
+}
+
+func (t *trace) SupportsSchemas(s string) bool    { return s == qlog.EventSchema }
+func (t *trace) AddProducer() qlogwriter.Recorder { return t }
+func (t *trace) Close() error                     { return nil }
+
+func (t *trace) RecordEvent(ev qlogwriter.Event) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch e := ev.(type) {
+	case qlog.ParametersSet:
+		if !e.Restore {
+			if e.Initiator == qlog.InitiatorRemote {
+				t.RemoteParams++
+				t.PeerMinDelay = e.MinAckDelay
+			} else {
+				t.LocalParams++
+				t.LocalMinDelay = e.MinAckDelay
+			}
+		}
+	case qlog.PacketSent:
+		t.packet(true, e.Header, e.Raw.Length, e.Frames)
+	case qlog.PacketReceived:
+		t.packet(false, e.Header, 0, e.Frames)
+	case qlog.PacketLost:
+		t.Losses++
+	case qlog.SpuriousLoss:
+		t.SpuriousLosses++
+	case qlog.PTOCountUpdated:
+		if e.PTOCount > t.lastPTO {
+			t.PTOExpirations += int64(e.PTOCount - t.lastPTO)
+		}
+		t.lastPTO = e.PTOCount
+	case qlog.MetricsUpdated:
+		if e.LatestRTT > 0 {
+			t.RTTSamples++
+			t.MaxLatestRTTNS = max(t.MaxLatestRTTNS, e.LatestRTT.Nanoseconds())
+		}
+	}
+}
+
+func (t *trace) packet(sent bool, h qlog.PacketHeader, length int, frames []qlog.Frame) {
+	var ack, other bool
+	for _, wrapper := range frames {
+		switch f := wrapper.Frame.(type) {
+		case *qlog.AckFrame:
+			ack = true
+		case *qlog.AckFrequencyFrame:
+			other = true
+			t.Requests = append(t.Requests, frameSample{sent, h.PacketType, f.SequenceNumber, f.AckElicitingThreshold, f.RequestMaxAckDelay.Nanoseconds(), int64(f.ReorderingThreshold)})
+		case *qlog.ImmediateAckFrame:
+			other = true
+			if sent {
+				t.ImmediateSent++
+			} else {
+				t.ImmediateReceived++
+			}
+		default:
+			other = true
+		}
+	}
+	if sent && ack {
+		if other {
+			t.PiggybackACKPackets++
+		} else {
+			t.ACKOnlyPackets++
+			t.ACKOnlyBytes += int64(length)
+		}
+	}
+}
+
+type result struct {
+	Role, Arm, Controller, SHA256 string
+	Bytes, ElapsedNS              int64
+	ProbeNS                       []int64
+	Trace                         observations
+}
+
+func endpoint(ctx context.Context, role, arm, root, out, expected string) (r result, err error) {
+	bulkSender := role == "sender"
+	if !bulkSender && role != "receiver" {
+		return r, fmt.Errorf("invalid role %q", role)
+	}
+	rec := &trace{}
+	cfg := &quic.Config{
+		InitialStreamReceiveWindow: 32 << 20, MaxStreamReceiveWindow: 32 << 20,
+		InitialConnectionReceiveWindow: 48 << 20, MaxConnectionReceiveWindow: 48 << 20,
+		MaxIdleTimeout: 30 * time.Second, HandshakeIdleTimeout: 15 * time.Second,
+		Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return rec },
+	}
+	if err := cfg.SetCongestionControlV1("bbrv3"); err != nil {
+		return r, err
+	}
+	var addr string
+	if bulkSender {
+		addr = "198.18.64.1:54645"
+	} else {
+		addr = "198.18.64.2:0"
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp4", addr)
+	if err != nil {
+		return r, err
+	}
+	udp, err := net.ListenUDP("udp4", udpAddr)
+	if err != nil {
+		return r, err
+	}
+	defer udp.Close()
+	tr := &quic.Transport{Conn: udp}
+	defer tr.Close()
+	switch arm {
+	case "ordinary":
+	case "local16":
+		if !bulkSender {
+			err = tr.ConfigureAckThresholdV1(16)
+		}
+	case "negotiated":
+		cap := 0
+		if bulkSender {
+			cap = 16
+		}
+		err = cfg.ConfigureAckFrequencyV1(true, cap)
+	default:
+		return r, fmt.Errorf("invalid arm %q", arm)
+	}
+	if err != nil {
+		return r, err
+	}
+	tlsCfg := &tls.Config{NextProtos: []string{"ackfreq645"}, MinVersion: tls.VersionTLS13}
+	var conn *quic.Conn
+	var start time.Time
+	if bulkSender {
+		cert, err := tls.LoadX509KeyPair(filepath.Join(root, "cert.pem"), filepath.Join(root, "key.pem"))
+		if err != nil {
+			return r, err
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+		ln, err := tr.Listen(tlsCfg, cfg)
+		if err != nil {
+			return r, err
+		}
+		defer ln.Close()
+		if err := os.WriteFile(filepath.Join(out, "ready"), []byte("ready\n"), 0600); err != nil {
+			return r, err
+		}
+		conn, err = ln.Accept(ctx)
+		if err != nil {
+			return r, err
+		}
+	} else {
+		cert, err := os.ReadFile(filepath.Join(root, "cert.pem"))
+		if err != nil {
+			return r, err
+		}
+		tlsCfg.RootCAs = x509.NewCertPool()
+		if !tlsCfg.RootCAs.AppendCertsFromPEM(cert) {
+			return r, errors.New("invalid fixture CA")
+		}
+		tlsCfg.ServerName = "ack645.test"
+		peer, err := net.ResolveUDPAddr("udp4", "198.18.64.1:54645")
+		if err != nil {
+			return r, err
+		}
+		start = time.Now()
+		conn, err = tr.Dial(ctx, peer, tlsCfg, cfg)
+		if err != nil {
+			return r, err
+		}
+	}
+	defer conn.CloseWithError(0, "end")
+	r.Role, r.Arm, r.Controller = role, arm, conn.CongestionControlV1()
+	if bulkSender {
+		err = send(ctx, conn, filepath.Join(root, "payload.bin"), filepath.Join(out, "receiver-complete"))
+	} else {
+		err = receive(ctx, conn, expected, start, &r)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(out, "receiver-complete"), []byte("verified\n"), 0600)
+		}
+	}
+	if err != nil {
+		return r, err
+	}
+	// Snapshot before endpoint teardown, after both application peers verified completion.
+	rec.mu.Lock()
+	r.Trace = rec.observations
+	r.Trace.Requests = append([]frameSample(nil), rec.Requests...)
+	rec.mu.Unlock()
+	return r, nil
+}
+
+func send(ctx context.Context, c *quic.Conn, path, receipt string) error {
+	bulkDone := make(chan error, 1)
+	go func() {
+		f, err := os.Open(path)
+		if err == nil {
+			defer f.Close()
+			var s *quic.SendStream
+			s, err = c.OpenUniStreamSync(ctx)
+			if err == nil {
+				var n int64
+				n, err = io.Copy(s, f)
+				if err == nil && n != payloadSize {
+					err = fmt.Errorf("sent %d bytes", n)
+				}
+				if err == nil {
+					err = s.Close()
+				}
+			}
+		}
+		bulkDone <- err
+	}()
+	seen := make(map[byte]bool)
+	for len(seen) < probeCount {
+		s, err := c.AcceptStream(ctx)
+		if err != nil {
+			return err
+		}
+		var b [2]byte
+		if _, err := io.ReadFull(s, b[:]); err != nil {
+			return err
+		}
+		if b[0] != 'p' || int(b[1]) >= probeCount || seen[b[1]] {
+			return errors.New("unexpected probe")
+		}
+		seen[b[1]] = true
+		if _, err := s.Write(b[:]); err != nil {
+			return err
+		}
+		if err := s.Close(); err != nil {
+			return err
+		}
+	}
+	if err := <-bulkDone; err != nil {
+		return err
+	}
+	s, err := c.AcceptStream(ctx)
+	if err != nil {
+		return err
+	}
+	b, err := io.ReadAll(s)
+	if err != nil {
+		return err
+	}
+	if string(b) != "verified" {
+		return fmt.Errorf("unexpected completion %q", b)
+	}
+	if _, err := s.Write([]byte("ok")); err != nil {
+		return err
+	}
+	if err := s.Close(); err != nil {
+		return err
+	}
+	// Both peers share trial storage on the isolated host. Wait until the
+	// receiver read the final reliable "ok" before releasing the sender.
+	// A lost final CONNECTION_CLOSE cannot invalidate verified delivery.
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := os.Stat(receipt)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func receive(ctx context.Context, c *quic.Conn, expected string, start time.Time, r *result) error {
+	s, err := c.AcceptUniStream(ctx)
+	if err != nil {
+		return err
+	}
+	sum := sha256.New()
+	type sample struct {
+		n       int
+		latency time.Duration
+		err     error
+	}
+	collected := make(chan sample, probeCount)
+	for i := 0; i < probeCount; i++ {
+		go func(i int, when time.Time) {
+			e := probe(ctx, c, []byte{'p', byte(i)})
+			collected <- sample{i, time.Since(when), e}
+		}(i, time.Now())
+		n, err := io.CopyN(sum, s, probeSpacing)
+		r.Bytes += n
+		if err != nil {
+			return err
+		}
+	}
+	buf := make([]byte, 1)
+	if n, err := s.Read(buf); n != 0 || err != io.EOF {
+		return fmt.Errorf("bulk stream termination n=%d err=%v", n, err)
+	}
+	r.SHA256 = hex.EncodeToString(sum.Sum(nil))
+	if r.SHA256 != expected || r.Bytes != payloadSize {
+		return errors.New("payload digest or length mismatch")
+	}
+	r.ElapsedNS = time.Since(start).Nanoseconds()
+	r.ProbeNS = make([]int64, probeCount)
+	for range probeCount {
+		res := <-collected
+		if res.err != nil {
+			return res.err
+		}
+		r.ProbeNS[res.n] = res.latency.Nanoseconds()
+	}
+	end, err := c.OpenStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := end.Write([]byte("verified")); err != nil {
+		return err
+	}
+	if err := end.Close(); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(end)
+	if err != nil {
+		return err
+	}
+	if string(b) != "ok" {
+		return errors.New("missing final receipt")
+	}
+	return nil
+}
+
+func probe(ctx context.Context, c *quic.Conn, p []byte) error {
+	s, err := c.OpenStreamSync(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err = s.Write(p); err != nil {
+		return err
+	}
+	if err = s.Close(); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(s)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(b, p) {
+		return errors.New("probe response mismatch")
+	}
+	return nil
+}
+
+func main() {
+	if len(os.Args) != 6 {
+		log.Fatal("usage: transfer sender|receiver ordinary|local16|negotiated ROOT SLOT EXPECTED_SHA256")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	r, err := endpoint(ctx, os.Args[1], os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
+		log.Fatal(err)
+	}
+}
