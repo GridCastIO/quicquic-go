@@ -125,10 +125,10 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 				return errors.New("unexpected write after ACK acceptance")
 			}
 		}).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
 		done := make(chan error, 1)
 		go func() { done <- c.run() }()
 		defer func() {
-			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
 			c.destroy(nil)
 			synctest.Wait()
 			require.NoError(t, <-done)
