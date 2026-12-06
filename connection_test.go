@@ -993,6 +993,45 @@ func TestConnectionUnpackFailuresFatal(t *testing.T) {
 	})
 }
 
+func TestConnectionLongHeaderAEADLimitReached(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	cs := mocks.NewMockCryptoSetup(mockCtrl)
+	tc := newServerTestConnection(t, mockCtrl, nil, false, connectionOptCryptoSetup(cs))
+	tc.conn.unpacker = newPacketUnpacker(cs, tc.srcConnID.Len())
+	cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
+	cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}).AnyTimes()
+	cs.EXPECT().Close().AnyTimes()
+
+	payload := make([]byte, 64)
+	header := &wire.ExtendedHeader{
+		Header: wire.Header{
+			Type:             protocol.PacketTypeHandshake,
+			Version:          protocol.Version1,
+			DestConnectionID: tc.srcConnID,
+			Length:           protocol.ByteCount(3 + len(payload)),
+		},
+		PacketNumber:    2,
+		PacketNumberLen: 3,
+	}
+	opener := mocks.NewMockLongHeaderOpener(mockCtrl)
+	cs.EXPECT().GetHandshakeOpener().Return(opener, nil)
+	opener.EXPECT().DecryptHeader(gomock.Any(), gomock.Any(), gomock.Any())
+	opener.EXPECT().DecodePacketNumber(protocol.PacketNumber(2), protocol.PacketNumberLen3).Return(2)
+	opener.EXPECT().Open(gomock.Any(), gomock.Any(), protocol.PacketNumber(2), gomock.Any()).Return(nil, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+	tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any())
+	useLifecyclePacketPacker(t, mockCtrl, tc)
+	errChan := make(chan error, 1)
+	go func() { errChan <- tc.conn.run() }()
+	tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any())
+	tc.conn.handlePacket(getLongHeaderPacket(t, tc.remoteAddr, header, payload))
+	select {
+	case err := <-errChan:
+		require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+}
+
 func testConnectionUnpackFailureFatal(t *testing.T, unpackErr error) error {
 	mockCtrl := gomock.NewController(t)
 	unpacker := NewMockUnpacker(mockCtrl)

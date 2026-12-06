@@ -70,14 +70,15 @@ func TestInitialAEADLimitAcrossRetry(t *testing.T) {
 	setup := newCryptoSetup(protocol.ParseConnectionID([]byte("initial")), nil, utils.NewRTTStats(), nil, utils.DefaultLogger, protocol.PerspectiveClient, protocol.Version1)
 	before, err := setup.GetInitialOpener()
 	require.NoError(t, err)
-	before.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 1
+	before.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 2
 	_, err = before.Open(nil, nil, 1, nil)
-	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+	require.ErrorIs(t, err, ErrDecryptionFailed)
 
 	setup.ChangeConnectionID(protocol.ParseConnectionID([]byte("retry")))
 	after, err := setup.GetInitialOpener()
 	require.NoError(t, err)
 	require.NotSame(t, before, after)
+	require.Zero(t, after.(*longHeaderOpener).invalidPackets)
 	after.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 2
 	_, err = after.Open(nil, nil, 1, nil)
 	require.ErrorIs(t, err, ErrDecryptionFailed)
@@ -86,18 +87,15 @@ func TestInitialAEADLimitAcrossRetry(t *testing.T) {
 }
 
 func TestLongHeaderBudgetReservedFromOneRTT(t *testing.T) {
-	for _, test := range []struct {
-		suite uint16
-		limit uint64
-	}{
-		{tls.TLS_AES_128_GCM_SHA256, protocol.InvalidPacketLimitAES},
-		{tls.TLS_AES_256_GCM_SHA384, protocol.InvalidPacketLimitAES},
-		{tls.TLS_CHACHA20_POLY1305_SHA256, protocol.InvalidPacketLimitChaCha},
-	} {
-		t.Run(tls.CipherSuiteName(test.suite), func(t *testing.T) {
+	for _, suite := range cipherSuites {
+		t.Run(tls.CipherSuiteName(suite.ID), func(t *testing.T) {
+			limit := uint64(protocol.InvalidPacketLimitAES)
+			if suite.ID == tls.TLS_CHACHA20_POLY1305_SHA256 {
+				limit = protocol.InvalidPacketLimitChaCha
+			}
 			a := newUpdatableAEAD(utils.NewRTTStats(), nil, utils.DefaultLogger, protocol.Version1)
-			a.SetReadKey(getCipherSuite(test.suite), []byte("read traffic secret"))
-			require.Equal(t, test.limit, a.invalidPacketLimit+4*uint64(protocol.InvalidPacketLimitLongHeader))
+			a.SetReadKey(suite, []byte("read traffic secret"))
+			require.Equal(t, limit, a.invalidPacketLimit+4*uint64(protocol.InvalidPacketLimitLongHeader))
 		})
 	}
 }
