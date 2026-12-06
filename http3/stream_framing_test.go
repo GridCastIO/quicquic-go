@@ -409,6 +409,7 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 		initialTruncated  bool
 		separateRead      bool
 		closeBodyOnEOF    bool
+		coalesceHeaderEOF bool
 		wantBody          string
 		wantErr           error
 		wantErrContains   string
@@ -487,6 +488,7 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 		{
 			name:              "oversized trailer header with FIN retires final stream before Body.Close",
 			wire:              (&headersFrame{Length: defaultMaxResponseHeaderBytes + 1}).Append(nil),
+			coalesceHeaderEOF: true,
 			wantErrContains:   "HEADERS frame too large",
 			wantPeerCloseCode: ErrCodeNoError,
 		},
@@ -561,6 +563,14 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 
 				_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
 				require.ErrorIs(t, peekErr, io.EOF)
+
+				if tc.coalesceHeaderEOF {
+					// Peek established that FIN is buffered. Have the frame parser's
+					// last header read consume it before the trailer size check.
+					sts := reqStr.str.datagramStream.(*stateTrackingStream)
+					reader := reqStr.str.frameParser.r.(*tracingReader)
+					reader.Reader = unclassifiedReader{r: &coalesceEOFStream{stateTrackingStream: sts}}
+				}
 
 				if tc.closeBodyOnEOF {
 					sts := reqStr.str.datagramStream.(*stateTrackingStream)
