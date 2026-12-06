@@ -978,6 +978,13 @@ func TestConnectionUnpackFailuresFatal(t *testing.T) {
 		)
 	})
 
+	t.Run("AEAD integrity limit", func(t *testing.T) {
+		require.ErrorIs(t,
+			testConnectionUnpackFailureFatal(t, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached}),
+			&qerr.TransportError{ErrorCode: qerr.AEADLimitReached},
+		)
+	})
+
 	t.Run("invalid reserved bits", func(t *testing.T) {
 		require.ErrorIs(t,
 			testConnectionUnpackFailureFatal(t, wire.ErrInvalidReservedBits),
