@@ -153,6 +153,8 @@ func TestConnectionRetainedLifetimeTermination(t *testing.T) {
 				case "handshake event":
 					cs.EXPECT().StartHandshake(gomock.Any())
 					cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: &wire.TransportParameters{}})
+					cs.EXPECT().Close()
+					tc.connRunner.EXPECT().Remove(gomock.Any())
 				case "normal close":
 					wantErr = &qerr.ApplicationError{ErrorCode: 42}
 					cs.EXPECT().StartHandshake(gomock.Any()).Do(func(context.Context) error { tc.conn.closeLocal(wantErr); return nil })

@@ -36,9 +36,11 @@ type Path struct {
 	tr          *Transport
 	initialRTT  time.Duration
 
-	enablePath func()
-	validated  atomic.Bool
-	abandon    chan struct{}
+	enablePath   func() error
+	validated    atomic.Bool
+	abandon      chan struct{}
+	attachFailed chan struct{}
+	attachErr    error
 }
 
 func (p *Path) Probe(ctx context.Context) error {
@@ -56,6 +58,8 @@ func (p *Path) Probe(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		case <-p.attachFailed:
+			return p.pathManager.attachError(p)
 		case <-validated:
 			p.validated.Store(true)
 			return nil
@@ -123,7 +127,8 @@ type pathOutgoing struct {
 	isValidated    bool
 	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
 	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
-	enablePath     func()
+	enablePath     func() error
+	failAttach     func(error)
 	// probeEpoch stops queued endpoint probes when the path or its target closes.
 	probeEpoch *responseEpoch
 }
@@ -165,6 +170,10 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 	case <-p.abandon:
 		pm.mx.Unlock()
 		return ErrPathClosed
+	case <-p.attachFailed:
+		err := p.attachErr
+		pm.mx.Unlock()
+		return err
 	default:
 	}
 
@@ -186,6 +195,15 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 		probeSent:  make(chan struct{}, 1),
 		validated:  make(chan struct{}),
 		enablePath: p.enablePath,
+		failAttach: func(err error) {
+			// Caller holds pm.mx.
+			select {
+			case <-p.attachFailed:
+			default:
+				p.attachErr = err
+				close(p.attachFailed)
+			}
+		},
 		probeEpoch: &responseEpoch{},
 	}
 	if p.tr != nil && p.tr.responses != nil {
@@ -196,6 +214,12 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 	pm.mx.Unlock()
 	pm.scheduleSending()
 	return nil
+}
+
+func (pm *pathManagerOutgoing) attachError(p *Path) error {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+	return p.attachErr
 }
 
 func (pm *pathManagerOutgoing) probeSignals(id pathID) (<-chan struct{}, <-chan struct{}) {
@@ -268,19 +292,20 @@ func (pm *pathManagerOutgoing) switchToPath(id pathID) error {
 	return nil
 }
 
-func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func()) *Path {
+func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func() error) *Path {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
 	id := pm.nextPathID
 	pm.nextPathID++
 	return &Path{
-		pathManager: pm,
-		id:          id,
-		tr:          t,
-		enablePath:  enablePath,
-		initialRTT:  initialRTT,
-		abandon:     make(chan struct{}),
+		pathManager:  pm,
+		id:           id,
+		tr:           t,
+		enablePath:   enablePath,
+		initialRTT:   initialRTT,
+		abandon:      make(chan struct{}),
+		attachFailed: make(chan struct{}),
 	}
 }
 
@@ -309,12 +334,18 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
 
+	pm.pathsToProbe = pm.pathsToProbe[1:]
+	if err := p.enablePath(); err != nil {
+		pm.retireConnID(id)
+		delete(pm.paths, id)
+		if p.failAttach != nil {
+			p.failAttach(err)
+		}
+		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+	}
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	p.pathChallenges = append(p.pathChallenges, b)
-
-	pm.pathsToProbe = pm.pathsToProbe[1:]
-	p.enablePath()
 	select {
 	case p.probeSent <- struct{}{}:
 	default:

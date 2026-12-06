@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	mrand "math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1164,4 +1168,83 @@ func TestRawClientConnHandleUnidirectionalStream(t *testing.T) {
 		t.Fatal("timeout waiting for settings")
 	}
 	require.NotNil(t, cc.Settings())
+}
+
+func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
+	// Establish a 0-RTT session ticket first so DialEarly returns before handshake completion.
+	serverUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer serverUDP.Close()
+
+	var serverHandshakes atomic.Int32
+	serverTLS := getTLSConfig()
+	serverTLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		if serverHandshakes.Add(1) > 1 {
+			return nil, errors.New("abort resumed handshake")
+		}
+		return nil, nil
+	}
+	ln, err := quic.ListenEarly(serverUDP, serverTLS, &quic.Config{Allow0RTT: true})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		c1, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		<-c1.HandshakeComplete()
+	}()
+
+	cache := tls.NewLRUClientSessionCache(4)
+	clientTLS := getTLSClientConfig()
+	clientTLS.ClientSessionCache = cache
+
+	dialerUDP1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer dialerUDP1.Close()
+	c1, err := quic.Dial(context.Background(), dialerUDP1, serverUDP.LocalAddr(), clientTLS, &quic.Config{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, ok := cache.Get(clientTLS.ServerName)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+	_ = c1.CloseWithError(0, "")
+
+	dialerUDP2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer dialerUDP2.Close()
+	earlyConn, err := quic.DialEarly(context.Background(), dialerUDP2, serverUDP.LocalAddr(), clientTLS, &quic.Config{})
+	require.NoError(t, err)
+
+	cc := (&Transport{}).NewClientConn(earlyConn)
+	reqCtx := t.Context()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://quic-go.net/", nil)
+	require.NoError(t, err)
+
+	errChan := make(chan error, 1)
+	go func() {
+		_, err := cc.RoundTrip(req)
+		errChan <- err
+	}()
+
+	select {
+	case err := <-errChan:
+		require.Error(t, err)
+		require.NoError(t, reqCtx.Err(), "request context must still be live")
+		var transportErr *quic.TransportError
+		require.ErrorAs(t, err, &transportErr)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
+	case <-time.After(3 * time.Second):
+		t.Fatal("http3 RoundTrip hung waiting on HandshakeComplete after connection closed")
+	}
+
+	select {
+	case <-earlyConn.HandshakeComplete():
+		t.Fatal("HandshakeComplete must stay open when handshake failed")
+	default:
+	}
+	<-serverDone
 }

@@ -34,7 +34,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 
 		tr1 := &Transport{}
 		var enabled bool
-		p := pm.NewPath(tr1, time.Second, func() { enabled = true })
+		p := pm.NewPath(tr1, time.Second, func() error { enabled = true; return nil })
 		require.ErrorIs(t, p.Switch(), ErrPathNotValidated)
 
 		errChan := make(chan error, 1)
@@ -120,7 +120,7 @@ func TestPathManagerOutgoingRepeatedSuccessfulProbes(t *testing.T) {
 			func() {},
 		)
 		tr := &Transport{}
-		p := pm.NewPath(tr, time.Second, func() {})
+		p := pm.NewPath(tr, time.Second, func() error { return nil })
 		var previousResponse *wire.PathResponseFrame
 		for attempt := range 2 {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -174,7 +174,7 @@ func TestPathManagerOutgoingReprobeDiscardsOldRetransmissions(t *testing.T) {
 					func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 					func() {},
 				)
-				p := pm.NewPath(&Transport{}, time.Second, func() {})
+				p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				errChan := make(chan error, 1)
@@ -240,7 +240,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 
 		tr1 := &Transport{}
 		const initialRTT = 5 * time.Millisecond
-		p := pm.NewPath(tr1, initialRTT, func() {})
+		p := pm.NewPath(tr1, initialRTT, func() error { return nil })
 
 		pathChallengeChan := make(chan [8]byte)
 		done := make(chan struct{})
@@ -349,7 +349,7 @@ func TestPathManagerOutgoingCloseBeforeProbe(t *testing.T) {
 		func() { scheduledSends++ },
 	)
 	var enabled bool
-	p := pm.NewPath(&Transport{}, time.Second, func() { enabled = true })
+	p := pm.NewPath(&Transport{}, time.Second, func() error { enabled = true; return nil })
 
 	require.NoError(t, p.Close())
 	scheduledAfterClose := scheduledSends
@@ -377,7 +377,7 @@ func TestPathManagerOutgoingConcurrentClose(t *testing.T) {
 			},
 			func() {},
 		)
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
 		go func() { probeResult <- p.Probe(context.Background()) }()
 		synctest.Wait()
@@ -432,7 +432,7 @@ func TestPathManagerOutgoingCloseWinsRetryAdmission(t *testing.T) {
 			},
 			func() { scheduledSends.Add(1) },
 		)
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
 		go func() { probeResult <- p.Probe(context.Background()) }()
 		synctest.Wait()
@@ -466,7 +466,7 @@ func TestPathManagerOutgoingCloseDiscardsAdmittedRetry(t *testing.T) {
 			func(pathID) {},
 			func() { scheduledSends.Add(1) },
 		)
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
 		go func() { probeResult <- p.Probe(context.Background()) }()
 		synctest.Wait()
@@ -496,7 +496,7 @@ func TestPathManagerOutgoingCloseWakesOverlappingProbes(t *testing.T) {
 			func(pathID) {},
 			func() {},
 		)
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResults := make(chan error, 2)
 		go func() { probeResults <- p.Probe(context.Background()) }()
 		synctest.Wait()
@@ -528,7 +528,7 @@ func TestPathManagerOutgoingCanceledProbeCanBeRetried(t *testing.T) {
 			func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 			func() {},
 		)
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResults := make(chan error, 1)
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() { probeResults <- p.Probe(ctx) }()
@@ -567,7 +567,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		)
 
 		// path abandoned before the PATH_CHALLENGE is sent out
-		p1 := pm.NewPath(&Transport{}, time.Second, func() {})
+		p1 := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		errChan := make(chan error, 1)
 		go func() { errChan <- p1.Probe(context.Background()) }()
 
@@ -591,7 +591,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		}
 		require.Equal(t, []pathID{p1.id}, retiredPaths)
 
-		p2 := pm.NewPath(&Transport{}, time.Second, func() {})
+		p2 := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		go func() { errChan <- p2.Probe(context.Background()) }()
 
 		// wait for the path to be queued for probing
@@ -634,7 +634,7 @@ func TestPathManagerOutgoingAbandonValidatedPath(t *testing.T) {
 			func() {},
 		)
 
-		p := pm.NewPath(&Transport{}, time.Second, func() {})
+		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		errChan := make(chan error, 1)
 		go func() { errChan <- p.Probe(context.Background()) }()
 		synctest.Wait()

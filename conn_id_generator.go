@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -11,8 +12,12 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
+const maxConnIDRegistrationAttempts = 16
+
+var errConnIDRegistrationFailed = errors.New("cannot register connection ID")
+
 type connRunnerCallbacks struct {
-	AddConnectionID     func(protocol.ConnectionID)
+	AddConnectionID     func(protocol.ConnectionID) bool
 	AddPathConnectionID func(protocol.ConnectionID, protocol.PathID) bool
 	RemoveConnectionID  func(protocol.ConnectionID)
 	ReplaceWithClosed   func([]protocol.ConnectionID, []byte, time.Duration)
@@ -23,10 +28,18 @@ type connRunnerCallbacks struct {
 // The memory address of the Transport is used as the key.
 type connRunners map[connRunner]connRunnerCallbacks
 
-func (cr connRunners) AddConnectionID(id protocol.ConnectionID) {
+func (cr connRunners) AddConnectionID(id protocol.ConnectionID) bool {
+	var added []connRunnerCallbacks
 	for _, c := range cr {
-		c.AddConnectionID(id)
+		if c.AddConnectionID == nil || !c.AddConnectionID(id) {
+			for _, previous := range added {
+				previous.RemoveConnectionID(id)
+			}
+			return false
+		}
+		added = append(added, c)
 	}
+	return true
 }
 
 func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {
@@ -147,19 +160,24 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 }
 
 func (m *connIDGenerator) issueNewConnID() error {
-	connID, err := m.generator.GenerateConnectionID()
-	if err != nil {
-		return err
+	for range maxConnIDRegistrationAttempts {
+		connID, err := m.generator.GenerateConnectionID()
+		if err != nil {
+			return err
+		}
+		if !m.connRunners.AddConnectionID(connID) {
+			continue
+		}
+		m.highestSeq++
+		m.activeSrcConnIDs[m.highestSeq] = connID
+		m.queueControlFrame(&wire.NewConnectionIDFrame{
+			SequenceNumber:      m.highestSeq,
+			ConnectionID:        connID,
+			StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
+		})
+		return nil
 	}
-	m.activeSrcConnIDs[m.highestSeq+1] = connID
-	m.connRunners.AddConnectionID(connID)
-	m.queueControlFrame(&wire.NewConnectionIDFrame{
-		SequenceNumber:      m.highestSeq + 1,
-		ConnectionID:        connID,
-		StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
-	})
-	m.highestSeq++
-	return nil
+	return errConnIDRegistrationFailed
 }
 
 func (m *connIDGenerator) SetHandshakeComplete(connIDExpiry monotime.Time) {
@@ -270,12 +288,30 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	if _, ok := m.connRunners[runner]; ok {
 		return nil
 	}
-	m.connRunners[runner] = r
+	if r.AddConnectionID == nil {
+		return errConnIDRegistrationFailed
+	}
+	added := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
+	add := func(id protocol.ConnectionID) bool {
+		if !r.AddConnectionID(id) {
+			for _, previous := range added {
+				r.RemoveConnectionID(previous)
+			}
+			return false
+		}
+		added = append(added, id)
+		return true
+	}
 	if m.initialClientDestConnID != nil {
-		r.AddConnectionID(*m.initialClientDestConnID)
+		if !add(*m.initialClientDestConnID) {
+			return errConnIDRegistrationFailed
+		}
 	}
 	for _, connID := range m.activeSrcConnIDs {
-		r.AddConnectionID(connID)
+		if !add(connID) {
+			return errConnIDRegistrationFailed
+		}
 	}
+	m.connRunners[runner] = r
 	return nil
 }

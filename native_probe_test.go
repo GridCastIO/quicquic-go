@@ -140,7 +140,7 @@ func nativeProbeClient(t *testing.T, target *Transport) (*pathManagerOutgoing, *
 		func(pathID) {},
 		func() {},
 	)
-	path := manager.NewPath(target, 200*time.Millisecond, func() {})
+	path := manager.NewPath(target, 200*time.Millisecond, func() error { return nil })
 	require.NoError(t, manager.beginProbe(path))
 	connID, frame, selected, ok := manager.NextPathToProbe()
 	require.True(t, ok)

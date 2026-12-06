@@ -488,7 +488,7 @@ func TestBBRQuantumDeadlineExemptions(t *testing.T) {
 					func(b []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) { return len(b), nil })
 				connID := protocol.ParseConnectionID([]byte{8, 7, 6, 5})
 				pm := newPathManagerOutgoing(func(pathID) (protocol.ConnectionID, bool) { return connID, true }, nil, func() {})
-				pm.paths[1] = &pathOutgoing{tr: tr, probeSent: make(chan struct{}, 1), validated: make(chan struct{}), enablePath: func() {}}
+				pm.paths[1] = &pathOutgoing{tr: tr, probeSent: make(chan struct{}, 1), validated: make(chan struct{}), enablePath: func() error { return nil }}
 				pm.pathsToProbe = []pathID{1}
 				c.pathManagerOutgoing.Store(pm)
 				result := c.triggerSending(now)

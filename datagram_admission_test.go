@@ -53,7 +53,7 @@ func newSinglePathDatagramConn(t *testing.T, ctrl *gomock.Controller, dcidLen in
 	mockConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}).AnyTimes()
 	mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
 	mockRunner := NewMockConnRunner(ctrl)
-	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
 	mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
 
@@ -336,7 +336,7 @@ func TestDatagramAdmissionServerPreFinderAndApplyParams(t *testing.T) {
 	mockConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}).AnyTimes()
 	mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
 	mockRunner := NewMockConnRunner(ctrl)
-	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+	mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
 	mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
 
@@ -1350,7 +1350,7 @@ func TestDatagramAdmission0RTTHoldAndKeyTransitionSendLoop(t *testing.T) {
 			mockConn.EXPECT().RemoteAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4321}).AnyTimes()
 
 			mockRunner := NewMockConnRunner(ctrl)
-			mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).AnyTimes()
+			mockRunner.EXPECT().Add(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 			mockRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
 			mockRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
 			mockRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
