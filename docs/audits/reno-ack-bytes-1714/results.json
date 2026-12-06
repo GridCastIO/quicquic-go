@@ -1,0 +1,651 @@
+[
+  {
+    "workload": "datagram",
+    "pair": 1,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1890300,
+        "TenSeconds": 19646700
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 712800,
+      "0.25": 636804,
+      "0.5": 219263,
+      "1": 116505,
+      "2": 142898,
+      "5": 139613,
+      "10": 142113
+    },
+    "peak_window_bytes": 1299600,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020142125,
+      "application_limited": 0.042715708,
+      "recovery": 0.124624708,
+      "congestion_avoidance": 0.189246083
+    },
+    "sender_packet_loss_declarations": 23419,
+    "simulator_forward_queue_drops": 23419,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 218384,
+        "128": 7,
+        "131": 2,
+        "133": 301,
+        "135": 1815,
+        "136": 55,
+        "137": 21,
+        "138": 30
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "datagram",
+    "pair": 1,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1870400,
+        "TenSeconds": 19682000
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 121103,
+      "0.25": 205485,
+      "0.5": 146239,
+      "1": 108127,
+      "2": 133327,
+      "5": 150688,
+      "10": 126760
+    },
+    "peak_window_bytes": 293550,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020100958,
+      "recovery": 0.176451042,
+      "application_limited": 0.236510875,
+      "congestion_avoidance": 0.241340583
+    },
+    "sender_packet_loss_declarations": 1642,
+    "simulator_forward_queue_drops": 1641,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 196727,
+        "128": 9,
+        "131": 2,
+        "133": 333,
+        "134": 1,
+        "135": 1890,
+        "136": 40,
+        "137": 20,
+        "138": 44,
+        "139": 4
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "datagram",
+    "pair": 2,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1889600,
+        "TenSeconds": 19728400
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 705600,
+      "0.25": 640332,
+      "0.5": 220473,
+      "1": 116920,
+      "2": 143292,
+      "5": 157293,
+      "10": 112893
+    },
+    "peak_window_bytes": 1306800,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020069958,
+      "application_limited": 0.042715292,
+      "recovery": 0.125300958,
+      "congestion_avoidance": 0.189727
+    },
+    "sender_packet_loss_declarations": 23685,
+    "simulator_forward_queue_drops": 23770,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 219439,
+        "128": 11,
+        "131": 2,
+        "133": 305,
+        "135": 1910,
+        "136": 38,
+        "137": 22,
+        "138": 33,
+        "139": 1
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "datagram",
+    "pair": 2,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1874300,
+        "TenSeconds": 19715300
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 120601,
+      "0.25": 204948,
+      "0.5": 145863,
+      "1": 110264,
+      "2": 134264,
+      "5": 108340,
+      "10": 131986
+    },
+    "peak_window_bytes": 292783,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020068,
+      "recovery": 0.176384125,
+      "application_limited": 0.236377458,
+      "congestion_avoidance": 0.241319792
+    },
+    "sender_packet_loss_declarations": 1608,
+    "simulator_forward_queue_drops": 1608,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 196963,
+        "128": 14,
+        "131": 2,
+        "133": 313,
+        "135": 2028,
+        "136": 61,
+        "137": 13,
+        "138": 16
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "datagram",
+    "pair": 3,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1890100,
+        "TenSeconds": 19726900
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 711600,
+      "0.25": 635628,
+      "0.5": 218859,
+      "1": 116367,
+      "2": 142674,
+      "5": 148078,
+      "10": 148894
+    },
+    "peak_window_bytes": 1297200,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020045834,
+      "application_limited": 0.042748084,
+      "recovery": 0.124628875,
+      "congestion_avoidance": 0.189189084
+    },
+    "sender_packet_loss_declarations": 23464,
+    "simulator_forward_queue_drops": 23464,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 219231,
+        "128": 14,
+        "131": 2,
+        "133": 273,
+        "135": 1856,
+        "136": 59,
+        "137": 22,
+        "138": 53,
+        "139": 5,
+        "140": 1
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "datagram",
+    "pair": 3,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1873000,
+        "TenSeconds": 19714100
+      },
+      "Stream": {
+        "FirstSecond": 0,
+        "TenSeconds": 0
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 119843,
+      "0.25": 204593,
+      "0.5": 145615,
+      "1": 110090,
+      "2": 134090,
+      "5": 109456,
+      "10": 132893
+    },
+    "peak_window_bytes": 292276,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020062,
+      "recovery": 0.176355,
+      "application_limited": 0.23638975,
+      "congestion_avoidance": 0.241434167
+    },
+    "sender_packet_loss_declarations": 1601,
+    "simulator_forward_queue_drops": 1601,
+    "sender_application_packet_lengths": {
+      "both": {},
+      "datagram": {
+        "126": 196958,
+        "128": 8,
+        "131": 2,
+        "133": 338,
+        "135": 2014,
+        "136": 33,
+        "137": 16,
+        "138": 20,
+        "139": 10
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 1,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1278200,
+        "TenSeconds": 12385800
+      },
+      "Stream": {
+        "FirstSecond": 769000,
+        "TenSeconds": 9171000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 450000,
+      "0.25": 539784,
+      "0.5": 185145,
+      "1": 117828,
+      "2": 133311,
+      "5": 128863,
+      "10": 118804
+    },
+    "peak_window_bytes": 1101600,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020089667,
+      "application_limited": 0.042844167,
+      "congestion_avoidance": 0.137885958,
+      "recovery": 0.142872792
+    },
+    "sender_packet_loss_declarations": 15103,
+    "simulator_forward_queue_drops": 15103,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 6948,
+        "1134": 3,
+        "1137": 3,
+        "1138": 3,
+        "1139": 625,
+        "1140": 5,
+        "1141": 1947,
+        "1142": 80,
+        "1143": 8,
+        "1144": 8
+      },
+      "datagram": {
+        "126": 129626,
+        "128": 8,
+        "133": 3,
+        "135": 19,
+        "137": 4
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 1,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1150800,
+        "TenSeconds": 12058600
+      },
+      "Stream": {
+        "FirstSecond": 905000,
+        "TenSeconds": 9526000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 120220,
+      "0.25": 204597,
+      "0.5": 145617,
+      "1": 110091,
+      "2": 134091,
+      "5": 150023,
+      "10": 123293
+    },
+    "peak_window_bytes": 292282,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020219041,
+      "recovery": 0.176590958,
+      "application_limited": 0.237003625,
+      "congestion_avoidance": 0.243748708
+    },
+    "sender_packet_loss_declarations": 1006,
+    "simulator_forward_queue_drops": 1006,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 6804,
+        "1137": 3,
+        "1138": 2,
+        "1139": 688,
+        "1140": 5,
+        "1141": 2014,
+        "1142": 85,
+        "1143": 5,
+        "1144": 12
+      },
+      "datagram": {
+        "126": 112271,
+        "128": 11,
+        "133": 4,
+        "135": 16,
+        "136": 1,
+        "137": 1
+      },
+      "stream": {
+        "1029": 1
+      }
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 2,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1220400,
+        "TenSeconds": 12153500
+      },
+      "Stream": {
+        "FirstSecond": 837000,
+        "TenSeconds": 9485000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 446400,
+      "0.25": 520379,
+      "0.5": 178489,
+      "1": 117087,
+      "2": 138336,
+      "5": 142826,
+      "10": 132000
+    },
+    "peak_window_bytes": 1062000,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020156333,
+      "application_limited": 0.042773416,
+      "congestion_avoidance": 0.136356583,
+      "recovery": 0.1445235
+    },
+    "sender_packet_loss_declarations": 14594,
+    "simulator_forward_queue_drops": 14594,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 7096,
+        "1134": 2,
+        "1137": 3,
+        "1138": 1,
+        "1139": 657,
+        "1140": 5,
+        "1141": 2091,
+        "1142": 69,
+        "1143": 17,
+        "1144": 27
+      },
+      "datagram": {
+        "126": 126512,
+        "128": 11,
+        "133": 3,
+        "135": 17,
+        "137": 3
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 2,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1151600,
+        "TenSeconds": 11883700
+      },
+      "Stream": {
+        "FirstSecond": 904000,
+        "TenSeconds": 9805000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 119715,
+      "0.25": 204066,
+      "0.5": 145246,
+      "1": 110672,
+      "2": 134672,
+      "5": 111553,
+      "10": 135984
+    },
+    "peak_window_bytes": 291524,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020147625,
+      "recovery": 0.176524583,
+      "application_limited": 0.236564791,
+      "congestion_avoidance": 0.243847041
+    },
+    "sender_packet_loss_declarations": 1010,
+    "simulator_forward_queue_drops": 1010,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 6971,
+        "1137": 4,
+        "1138": 2,
+        "1139": 711,
+        "1140": 2,
+        "1141": 2126,
+        "1142": 55,
+        "1143": 11,
+        "1144": 15,
+        "1145": 3
+      },
+      "datagram": {
+        "126": 110320,
+        "128": 7,
+        "133": 2,
+        "135": 7,
+        "137": 4
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 3,
+    "variant": "baseline",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1226600,
+        "TenSeconds": 12588400
+      },
+      "Stream": {
+        "FirstSecond": 837000,
+        "TenSeconds": 8729000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 463200,
+      "0.25": 521555,
+      "0.5": 178892,
+      "1": 118844,
+      "2": 140421,
+      "5": 144328,
+      "10": 129233
+    },
+    "peak_window_bytes": 1064400,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020142459,
+      "application_limited": 0.042788584,
+      "recovery": 0.134519125,
+      "congestion_avoidance": 0.198761459
+    },
+    "sender_packet_loss_declarations": 12852,
+    "simulator_forward_queue_drops": 12852,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 6813,
+        "1137": 3,
+        "1138": 1,
+        "1139": 643,
+        "1140": 13,
+        "1141": 1626,
+        "1142": 93,
+        "1143": 6,
+        "1144": 11
+      },
+      "datagram": {
+        "126": 129885,
+        "128": 12,
+        "134": 1,
+        "135": 12,
+        "136": 1,
+        "137": 2,
+        "138": 1
+      },
+      "stream": {}
+    }
+  },
+  {
+    "workload": "mixed",
+    "pair": 3,
+    "variant": "candidate",
+    "receiver_payload_bytes": {
+      "Datagram": {
+        "FirstSecond": 1158200,
+        "TenSeconds": 12839500
+      },
+      "Stream": {
+        "FirstSecond": 888000,
+        "TenSeconds": 7599000
+      }
+    },
+    "window_bytes_at_seconds": {
+      "0": 38400,
+      "0.1": 115060,
+      "0.25": 205751,
+      "0.5": 146425,
+      "1": 111857,
+      "2": 135857,
+      "5": 125219,
+      "10": 115225
+    },
+    "peak_window_bytes": 293931,
+    "first_observed_phase_seconds": {
+      "slow_start": 0.020117625,
+      "recovery": 0.179257833,
+      "application_limited": 0.239545167,
+      "congestion_avoidance": 0.250614208
+    },
+    "sender_packet_loss_declarations": 1137,
+    "simulator_forward_queue_drops": 1135,
+    "sender_application_packet_lengths": {
+      "both": {
+        "1128": 1,
+        "1130": 16,
+        "1132": 5803,
+        "1134": 1,
+        "1137": 1,
+        "1138": 20,
+        "1139": 696,
+        "1140": 30,
+        "1141": 1046,
+        "1142": 62,
+        "1143": 8,
+        "1144": 6
+      },
+      "datagram": {
+        "126": 122113,
+        "128": 11,
+        "132": 1,
+        "133": 1,
+        "135": 14,
+        "137": 1,
+        "138": 1
+      },
+      "stream": {
+        "1029": 1
+      }
+    }
+  }
+]

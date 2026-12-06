@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/qerr"
 )
 
 func createAEAD(suite cipherSuite, trafficSecret []byte, v protocol.Version) cipher.AEAD {
@@ -65,6 +66,7 @@ func (s *longHeaderSealer) Overhead() int {
 type longHeaderOpener struct {
 	aead            cipher.AEAD
 	headerProtector headerProtector
+	invalidPackets  uint32
 	highestRcvdPN   protocol.PacketNumber // highest packet number received (which could be successfully unprotected)
 
 	// use a single array to avoid allocations
@@ -93,6 +95,10 @@ func (o *longHeaderOpener) Open(dst, src []byte, pn protocol.PacketNumber, ad []
 	if err == nil {
 		o.highestRcvdPN = max(o.highestRcvdPN, pn)
 	} else {
+		o.invalidPackets++
+		if o.invalidPackets >= protocol.InvalidPacketLimitLongHeader {
+			return nil, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached}
+		}
 		err = ErrDecryptionFailed
 	}
 	return dec, err
