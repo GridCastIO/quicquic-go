@@ -128,7 +128,153 @@ func TestPathFailureReadLossSpares(t *testing.T) {
 		require.Equal(t, 1000, f.targetBytes(t, targetSocket, 1), "the survivor delivers the work")
 		require.Equal(t, protocol.PathID(1), p.primary)
 		require.Equal(t, "endpoint-fault", p.observation(p.members[0]).LastOutcome)
+
+		// While the read-failed origin runner is still attached awaiting detach,
+		// retiring a CID on the surviving path must still renew and route on the survivor.
+		_, originAttached := f.c.connIDGenerator.connRunners[f.route]
+		require.True(t, originAttached, "failed origin runner should still be attached before detach")
+		path1CIDs := f.c.connIDGenerator.pathCIDs[1]
+		require.NotNil(t, path1CIDs)
+		nextSeq := path1CIDs.next
+		require.NoError(t, p.retireCID(&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 0}, path1CIDs.active[1], monotime.Now()))
+		require.Nil(t, f.c.closeErr.Load(), "CID renewal before failed-runner detach must keep the connection alive")
+		replacement, ok := path1CIDs.active[nextSeq]
+		require.True(t, ok, "replacement path CID must be issued")
+		h, ok := (*packetHandlerMap)(f.target).Get(replacement)
+		require.True(t, ok, "replacement path CID must route on the surviving transport")
+		require.Same(t, f.c, h)
 	})
+}
+
+func TestPathFailureReadLossSparesListenerBarrierAndCleanup(t *testing.T) {
+	installWrappedInitialRoute := func(t *testing.T, f *targetPathFixture) {
+		t.Helper()
+		f.route.mutex.Lock()
+		entry, ok := f.route.handlers[f.tc.srcConnID]
+		require.True(t, ok)
+		entry.handler = &wrappedConn{Conn: f.c}
+		f.route.handlers[f.tc.srcConnID] = entry
+		f.route.mutex.Unlock()
+	}
+
+	t.Run("renewal succeeds during listener shutdown barrier with wrapped initial route", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			f, _ := newTargetPathFixture(t)
+			p := f.c.pathCredit
+			origin := f.grantOrigin()
+			installWrappedInitialRoute(t, f)
+
+			running := make(chan struct{})
+			errorChan := make(chan struct{})
+			origin.server = &baseServer{
+				errorChan:     errorChan,
+				running:       running,
+				stopAccepting: make(chan struct{}),
+				connQueue:     make(chan *Conn),
+			}
+
+			readCloseDone := make(chan struct{})
+			go func() {
+				origin.close(errReadLost)
+				close(readCloseDone)
+			}()
+			<-errorChan
+			synctest.Wait()
+
+			path1CIDs := f.c.connIDGenerator.pathCIDs[1]
+			require.NotNil(t, path1CIDs)
+			nextSeq := path1CIDs.next
+			require.NoError(t, p.retireCID(&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 0}, path1CIDs.active[1], monotime.Now()))
+			require.Nil(t, f.c.closeErr.Load(), "renewal during listener shutdown wait must keep connection alive")
+			replacement, ok := path1CIDs.active[nextSeq]
+			require.True(t, ok)
+			h, ok := (*packetHandlerMap)(f.target).Get(replacement)
+			require.True(t, ok)
+			require.Same(t, f.c, h)
+
+			close(running)
+			<-readCloseDone
+			require.Nil(t, f.c.closeErr.Load())
+		})
+	})
+
+	t.Run("overlapping explicit close revokes sparing during listener barrier", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			f, _ := newTargetPathFixture(t)
+			origin := f.grantOrigin()
+			installWrappedInitialRoute(t, f)
+
+			running := make(chan struct{})
+			errorChan := make(chan struct{})
+			origin.server = &baseServer{
+				errorChan:     errorChan,
+				running:       running,
+				stopAccepting: make(chan struct{}),
+				connQueue:     make(chan *Conn),
+			}
+
+			readCloseDone := make(chan struct{})
+			go func() {
+				origin.close(errReadLost)
+				close(readCloseDone)
+			}()
+			<-errorChan
+			synctest.Wait()
+
+			explicitCloseDone := make(chan struct{})
+			go func() {
+				origin.close(nil)
+				close(explicitCloseDone)
+			}()
+			synctest.Wait()
+			requireEnded(t, f.c, net.ErrClosed)
+			f.c.ctxCancel(nil)
+			<-explicitCloseDone
+
+			close(running)
+			<-readCloseDone
+
+			extraCID := protocol.ParseConnectionID(make([]byte, f.route.connIDLen))
+			require.False(t, f.route.AddPath(extraCID, 1, f.c), "explicit close must keep post-read-failure AddPath revoked")
+		})
+	})
+
+	for _, mode := range []string{"detach", "remove_all", "replace_closed_local", "replace_closed_remote"} {
+		t.Run("revokes permission after "+mode, func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f, _ := newTargetPathFixture(t)
+				origin := f.grantOrigin()
+				installWrappedInitialRoute(t, f)
+
+				origin.close(errReadLost)
+				synctest.Wait()
+				require.Nil(t, f.c.closeErr.Load())
+
+				beforeCleanupCID := make([]byte, f.route.connIDLen)
+				beforeCleanupCID[0] = 0xe1
+				require.True(t, f.route.AddPath(protocol.ParseConnectionID(beforeCleanupCID), 1, f.c))
+
+				switch mode {
+				case "detach":
+					ids := append(f.c.connIDGenerator.routedCIDs(), protocol.ParseConnectionID(beforeCleanupCID))
+					require.True(t, f.route.detachRoutes(f.c, ids, f.c.connIDManager.armedResetTokens()))
+				case "remove_all":
+					f.c.connIDGenerator.RemoveAll()
+					f.route.Remove(protocol.ParseConnectionID(beforeCleanupCID))
+				case "replace_closed_local":
+					ids := append(f.c.connIDGenerator.routedCIDs(), protocol.ParseConnectionID(beforeCleanupCID))
+					f.route.ReplaceWithClosed(ids, []byte("close"), time.Second)
+				case "replace_closed_remote":
+					ids := append(f.c.connIDGenerator.routedCIDs(), protocol.ParseConnectionID(beforeCleanupCID))
+					f.route.ReplaceWithClosed(ids, nil, time.Second)
+				}
+
+				afterCleanupCID := make([]byte, f.route.connIDLen)
+				afterCleanupCID[0] = 0xe2
+				require.False(t, f.route.AddPath(protocol.ParseConnectionID(afterCleanupCID), 1, f.c), "AddPath must fail once connection no longer owns routes")
+			})
+		})
+	}
 }
 
 // TestPathFailureExplicitCloseDestroys keeps Transport.Close's logical destruction.

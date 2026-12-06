@@ -18,6 +18,7 @@ var errConnIDRegistrationFailed = errors.New("cannot register connection ID")
 
 type connRunnerCallbacks struct {
 	AddConnectionID     func(protocol.ConnectionID) bool
+	AttachConnectionIDs func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
 	AddPathConnectionID func(protocol.ConnectionID, protocol.PathID) bool
 	RemoveConnectionID  func(protocol.ConnectionID)
 	ReplaceWithClosed   func([]protocol.ConnectionID, []byte, time.Duration)
@@ -48,15 +49,10 @@ func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {
 	}
 }
 
-func (cr connRunners) ReplaceWithClosed(ids []protocol.ConnectionID, b []byte, expiry time.Duration) {
-	for _, c := range cr {
-		c.ReplaceWithClosed(ids, b, expiry)
-	}
-}
-
 type connIDToRetire struct {
-	t      monotime.Time
-	connID protocol.ConnectionID
+	t       monotime.Time
+	connID  protocol.ConnectionID
+	runners []connRunner
 }
 
 type connIDGenerator struct {
@@ -156,7 +152,11 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 	if idx == -1 {
 		idx = len(m.connIDsToRetire)
 	}
-	m.connIDsToRetire = slices.Insert(m.connIDsToRetire, idx, connIDToRetire{t: expiry, connID: connID})
+	runners := make([]connRunner, 0, len(m.connRunners))
+	for runner := range m.connRunners {
+		runners = append(runners, runner)
+	}
+	m.connIDsToRetire = slices.Insert(m.connIDsToRetire, idx, connIDToRetire{t: expiry, connID: connID, runners: runners})
 }
 
 func (m *connIDGenerator) issueNewConnID() error {
@@ -187,6 +187,14 @@ func (m *connIDGenerator) SetHandshakeComplete(connIDExpiry monotime.Time) {
 	}
 }
 
+func (m *connIDGenerator) removeRetiringConnID(c connIDToRetire) {
+	for _, runner := range c.runners {
+		if callbacks, ok := m.connRunners[runner]; ok {
+			callbacks.RemoveConnectionID(c.connID)
+		}
+	}
+}
+
 func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
 	if len(m.connIDsToRetire) == 0 {
 		return
@@ -195,7 +203,7 @@ func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
 		if c.t.After(now) {
 			break
 		}
-		m.connRunners.RemoveConnectionID(c.connID)
+		m.removeRetiringConnID(c)
 		m.connIDsToRetire = m.connIDsToRetire[1:]
 	}
 }
@@ -211,12 +219,22 @@ func (m *connIDGenerator) RemoveAll() {
 		m.connRunners.RemoveConnectionID(connID)
 	}
 	for _, c := range m.connIDsToRetire {
-		m.connRunners.RemoveConnectionID(c.connID)
+		m.removeRetiringConnID(c)
 	}
 }
 
 func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Duration) {
-	m.connRunners.ReplaceWithClosed(m.closingConnIDs(), connClose, expiry)
+	shared := m.sharedClosingConnIDs()
+	for runner, callbacks := range m.connRunners {
+		ids := make([]protocol.ConnectionID, len(shared), len(shared)+len(m.connIDsToRetire))
+		copy(ids, shared)
+		for _, c := range m.connIDsToRetire {
+			if slices.Contains(c.runners, runner) {
+				ids = append(ids, c.connID)
+			}
+		}
+		callbacks.ReplaceWithClosed(ids, connClose, expiry)
+	}
 }
 
 // ReplaceWithClosedPaths installs one cached close on every attached transport.
@@ -231,18 +249,23 @@ func (m *connIDGenerator) ReplaceWithClosedPaths(closed *closedPaths, expiry tim
 	}
 }
 
-func (m *connIDGenerator) closingConnIDs() []protocol.ConnectionID {
-	connIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+len(m.connIDsToRetire)+1)
+func (m *connIDGenerator) sharedClosingConnIDs() []protocol.ConnectionID {
+	connIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
 	if m.initialClientDestConnID != nil {
 		connIDs = append(connIDs, *m.initialClientDestConnID)
 	}
 	for _, connID := range m.activeSrcConnIDs {
 		connIDs = append(connIDs, connID)
 	}
+	return append(connIDs, m.extraPathCIDs()...)
+}
+
+func (m *connIDGenerator) closingConnIDs() []protocol.ConnectionID {
+	connIDs := m.sharedClosingConnIDs()
 	for _, c := range m.connIDsToRetire {
 		connIDs = append(connIDs, c.connID)
 	}
-	return append(connIDs, m.extraPathCIDs()...)
+	return connIDs
 }
 
 // addPathRunner attaches a transport under private multipath, retaining each issued
@@ -279,6 +302,29 @@ func (m *connIDGenerator) routedCIDs() []protocol.ConnectionID {
 	return ids
 }
 
+func (m *connIDGenerator) legacyLocalCIDs() ([]protocol.ConnectionID, int) {
+	localIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs))
+	for _, connID := range m.activeSrcConnIDs {
+		localIDs = append(localIDs, connID)
+	}
+	localLen := -1
+	if len(localIDs) == 0 && m.generator != nil {
+		localLen = m.generator.ConnectionIDLen()
+	}
+	return localIDs, localLen
+}
+
+func (m *connIDGenerator) validateLegacyRunner(runner *packetHandlerMap) error {
+	if m.pathCIDs != nil {
+		return fmt.Errorf("legacy migration is unavailable with private multipath credit")
+	}
+	if _, ok := m.connRunners[runner]; ok {
+		return nil
+	}
+	localIDs, localLen := m.legacyLocalCIDs()
+	return runner.validateLegacyTarget(localIDs, localLen)
+}
+
 func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks) error {
 	if m.pathCIDs != nil {
 		return fmt.Errorf("legacy migration is unavailable with private multipath credit")
@@ -288,8 +334,21 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	if _, ok := m.connRunners[runner]; ok {
 		return nil
 	}
+	localIDs, localLen := m.legacyLocalCIDs()
+	if r.AttachConnectionIDs != nil {
+		if err := r.AttachConnectionIDs(m.initialClientDestConnID, localIDs, localLen); err != nil {
+			return err
+		}
+		m.connRunners[runner] = r
+		return nil
+	}
 	if r.AddConnectionID == nil {
 		return errConnIDRegistrationFailed
+	}
+	if h, ok := runner.(*packetHandlerMap); ok && h.handlers != nil {
+		if err := h.validateLegacyTarget(localIDs, localLen); err != nil {
+			return err
+		}
 	}
 	added := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
 	add := func(id protocol.ConnectionID) bool {

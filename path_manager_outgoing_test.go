@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 			},
 			func(id pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 			func() {},
+			nil,
 		)
 
 		_, _, _, ok := pm.NextPathToProbe()
@@ -118,6 +120,7 @@ func TestPathManagerOutgoingRepeatedSuccessfulProbes(t *testing.T) {
 			},
 			func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 			func() {},
+			nil,
 		)
 		tr := &Transport{}
 		p := pm.NewPath(tr, time.Second, func() error { return nil })
@@ -173,6 +176,7 @@ func TestPathManagerOutgoingReprobeDiscardsOldRetransmissions(t *testing.T) {
 					},
 					func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 					func() {},
+					nil,
 				)
 				p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 				ctx, cancel := context.WithCancel(context.Background())
@@ -233,6 +237,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 			func(id pathID) (protocol.ConnectionID, bool) { return connIDs[id], true },
 			func(id pathID) { retiredConnIDs = append(retiredConnIDs, connIDs[id]) },
 			func() { scheduledSending <- struct{}{} },
+			nil,
 		)
 
 		_, _, _, ok := pm.NextPathToProbe()
@@ -347,6 +352,7 @@ func TestPathManagerOutgoingCloseBeforeProbe(t *testing.T) {
 		},
 		func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 		func() { scheduledSends++ },
+		nil,
 	)
 	var enabled bool
 	p := pm.NewPath(&Transport{}, time.Second, func() error { enabled = true; return nil })
@@ -376,6 +382,7 @@ func TestPathManagerOutgoingConcurrentClose(t *testing.T) {
 				<-allowRetire
 			},
 			func() {},
+			nil,
 		)
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
@@ -431,6 +438,7 @@ func TestPathManagerOutgoingCloseWinsRetryAdmission(t *testing.T) {
 				<-allowRetire
 			},
 			func() { scheduledSends.Add(1) },
+			nil,
 		)
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
@@ -465,6 +473,7 @@ func TestPathManagerOutgoingCloseDiscardsAdmittedRetry(t *testing.T) {
 			},
 			func(pathID) {},
 			func() { scheduledSends.Add(1) },
+			nil,
 		)
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResult := make(chan error, 1)
@@ -495,6 +504,7 @@ func TestPathManagerOutgoingCloseWakesOverlappingProbes(t *testing.T) {
 			},
 			func(pathID) {},
 			func() {},
+			nil,
 		)
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResults := make(chan error, 2)
@@ -527,6 +537,7 @@ func TestPathManagerOutgoingCanceledProbeCanBeRetried(t *testing.T) {
 			},
 			func(pathID) { t.Fatal("didn't expect any connection ID to be retired") },
 			func() {},
+			nil,
 		)
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
 		probeResults := make(chan error, 1)
@@ -564,6 +575,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 			},
 			func(id pathID) { retiredPaths = append(retiredPaths, id) },
 			func() {},
+			nil,
 		)
 
 		// path abandoned before the PATH_CHALLENGE is sent out
@@ -632,6 +644,7 @@ func TestPathManagerOutgoingAbandonValidatedPath(t *testing.T) {
 			},
 			func(id pathID) { retiredPaths = append(retiredPaths, id) },
 			func() {},
+			nil,
 		)
 
 		p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
@@ -651,5 +664,84 @@ func TestPathManagerOutgoingAbandonValidatedPath(t *testing.T) {
 		require.NoError(t, p.Close())
 		require.Equal(t, []pathID{p.id}, retiredPaths,
 			"the connection ID of a validated path must be retired when the path is abandoned")
+	})
+}
+
+func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
+	connErr := errors.New("connection closed")
+	for _, callerMode := range []string{"independent", "conn_context", "conn_child"} {
+		t.Run(callerMode, func(t *testing.T) {
+			for range 64 {
+				synctest.Test(t, func(t *testing.T) {
+					connCtx, cancelConn := context.WithCancelCause(context.Background())
+					pm := newPathManagerOutgoing(
+						func(pathID) (protocol.ConnectionID, bool) {
+							return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+						},
+						func(pathID) {},
+						func() {},
+						connCtx,
+					)
+					refused := pm.NewPath(&Transport{}, time.Second, func() error {
+						return errConnIDRegistrationFailed
+					})
+					other := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
+
+					var probeCtx context.Context
+					var cancelChild context.CancelFunc
+					switch callerMode {
+					case "independent":
+						probeCtx = context.Background()
+					case "conn_context":
+						probeCtx = connCtx
+					case "conn_child":
+						probeCtx, cancelChild = context.WithCancel(connCtx)
+						defer cancelChild()
+					}
+
+					refusedErr := make(chan error, 1)
+					otherErr := make(chan error, 1)
+					go func() { refusedErr <- refused.Probe(probeCtx) }()
+					synctest.Wait()
+					go func() { otherErr <- other.Probe(probeCtx) }()
+					synctest.Wait()
+
+					_, _, _, ok := pm.NextPathToProbe()
+					require.False(t, ok)
+					// Cancel connection before waiters resume so attachFailed, connDone,
+					// and (for conn_context/conn_child) caller ctx.Done are all ready.
+					cancelConn(connErr)
+					synctest.Wait()
+
+					require.ErrorIs(t, <-refusedErr, errConnIDRegistrationFailed)
+					require.ErrorIs(t, <-otherErr, connErr)
+					// Subsequent Probe on refused handle still reports its specific attachment error.
+					require.ErrorIs(t, refused.Probe(probeCtx), errConnIDRegistrationFailed)
+				})
+			}
+		})
+	}
+
+	t.Run("independent caller cancellation while connection is live", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			connCtx, cancelConn := context.WithCancelCause(context.Background())
+			defer cancelConn(nil)
+			pm := newPathManagerOutgoing(
+				func(pathID) (protocol.ConnectionID, bool) {
+					return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+				},
+				func(pathID) {},
+				func() {},
+				connCtx,
+			)
+			p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() { errCh <- p.Probe(callerCtx) }()
+			synctest.Wait()
+			cancelCaller()
+			synctest.Wait()
+			require.ErrorIs(t, <-errCh, context.Canceled)
+		})
 	})
 }
