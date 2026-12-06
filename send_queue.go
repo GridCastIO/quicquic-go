@@ -89,7 +89,7 @@ func (b *packetBuffer) finishAckReport(accepted bool) {
 // failAckWrite settles only the ACK carrier in this socket attempt. An
 // unattempted segment keeps its receipt until buffer release.
 func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, noProgress bool, err error) {
-	if b == nil || b.ackReport == nil || errors.Is(err, errSubmissionDenied) {
+	if b == nil || b.ackReport == nil || (noProgress && errors.Is(err, errSubmissionDenied)) {
 		return
 	}
 	end := b.ackReport.end - start
@@ -312,7 +312,9 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
 		if err != nil {
-			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, false, err)
+			// The error-only writer supplies no count. A denial is the
+			// only result here that establishes no submission.
+			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, errors.Is(err, errSubmissionDenied), err)
 		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}

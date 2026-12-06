@@ -7,8 +7,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"golang.org/x/sys/unix"
@@ -65,6 +67,65 @@ func TestJumboGSOInvalidArgumentAttribution(t *testing.T) {
 			if pending {
 				require.EqualValues(t, 7, generation)
 				require.EqualValues(t, tc.segment, size)
+			}
+		})
+	}
+}
+
+func TestSendQueueAckPermissionRetryProgress(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		segment uint16
+		written int
+	}{
+		{name: "small scalar after reported progress", written: 512},
+		{name: "small scalar with no progress"},
+		{name: "jumbo GSO fallback after reported progress", segment: 2000, written: 512},
+		{name: "jumbo GSO fallback with no progress", segment: 2000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := NewMockRawConn(gomock.NewController(t))
+			raw.EXPECT().LocalAddr()
+			peer := &net.UDPAddr{}
+			queue := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+			buf := getLargePacketBuffer()
+			carrierLength := 1200
+			buf.Data = buf.Data[:carrierLength]
+			if tt.segment != 0 {
+				carrierLength = int(tt.segment)
+				buf.Data = buf.Data[:2*carrierLength]
+			}
+			received, wake := bindQueuedAck(t, buf, carrierLength)
+			first := raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tt.segment, protocol.ECNNon).
+				Return(tt.written, os.NewSyscallError("sendmsg", unix.EPERM))
+			if tt.segment == 0 {
+				gomock.InOrder(first,
+					raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+				)
+			} else {
+				gomock.InOrder(first,
+					raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tt.segment, protocol.ECNNon).Return(0, errGSO),
+					raw.EXPECT().WritePacket(buf.Data[:carrierLength], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+				)
+			}
+			queue.Send(buf, tt.segment, protocol.ECNNon, sendMetadata{})
+			close(queue.closeCalled)
+			require.NoError(t, queue.Run())
+			require.Len(t, wake, 1)
+
+			proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}
+			now := monotime.Now()
+			if tt.written > 0 {
+				require.True(t, received.AcknowledgeAckSubmission(proof, now))
+				require.Zero(t, received.GetAlarmTimeout(), "peer confirmation settles the possibly submitted report")
+			} else {
+				require.False(t, received.AcknowledgeAckSubmission(proof, now))
+				if tt.segment != 0 {
+					receipt := received.JumboAckRefusalAwaitingMTU()
+					require.NotNil(t, receipt)
+					receipt.ReleaseJumboSizeRefusal()
+				}
+				require.NotNil(t, received.GetAckFrame(protocol.Encryption1RTT, now, true))
 			}
 		})
 	}
