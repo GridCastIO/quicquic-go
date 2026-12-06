@@ -1,0 +1,271 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"flag"
+	"log"
+	"math/big"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/qlogwriter"
+	"github.com/GridCastIO/quicquic-go/testutils/simnet"
+)
+
+const (
+	propagation = 20 * time.Millisecond
+	rate        = 20_000_000
+	queueDelay  = 20 * time.Millisecond
+	duration    = 10 * time.Second
+)
+
+type link struct {
+	simnet.PerfectRouter
+	finish time.Time
+	drops  int
+}
+
+// The simulated client has one uplink worker. Each forward packet receives
+// its serialization finish time before the server link queues its delivery.
+func (l *link) SendPacket(p simnet.Packet) error {
+	if p.To.String() == "192.0.2.2:9002" {
+		now := time.Now()
+		start := now
+		if l.finish.After(now) {
+			start = l.finish
+		}
+		next := start.Add(time.Duration(len(p.Data)*8) * time.Second / rate)
+		if next.Sub(now) > queueDelay {
+			l.drops++
+			return nil
+		}
+		l.finish = next
+	}
+	return l.PerfectRouter.SendPacket(p)
+}
+
+type windowPoint struct {
+	Seconds float64
+	Bytes   int
+}
+
+type phasePoint struct {
+	Seconds float64
+	State   string
+}
+
+type trafficCount struct {
+	FirstSecond int64
+	TenSeconds  int64
+}
+
+type measurement struct {
+	Window        []windowPoint
+	Phase         []phasePoint
+	SentLost      int
+	Payload       DatagramStreamCounts
+	PacketLengths map[string]map[int]int
+	ForwardDrops  int
+}
+
+type DatagramStreamCounts struct {
+	Datagram trafficCount
+	Stream   trafficCount
+}
+
+type trace struct {
+	mu     sync.Mutex
+	start  time.Time
+	window int
+	out    measurement
+}
+
+func (t *trace) AddProducer() qlogwriter.Recorder   { return t }
+func (t *trace) SupportsSchemas(schema string) bool { return schema == qlog.EventSchema }
+func (t *trace) Close() error                       { return nil }
+
+func (t *trace) RecordEvent(event qlogwriter.Event) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e, ok := event.(qlog.MetricsUpdated); ok && e.CongestionWindow > 0 {
+		t.window = e.CongestionWindow
+	}
+	if t.start.IsZero() || time.Since(t.start) >= duration {
+		return
+	}
+	elapsed := time.Since(t.start).Seconds()
+	switch e := event.(type) {
+	case qlog.MetricsUpdated:
+		if e.CongestionWindow > 0 {
+			t.out.Window = append(t.out.Window, windowPoint{elapsed, e.CongestionWindow})
+		}
+	case qlog.CongestionStateUpdated:
+		t.out.Phase = append(t.out.Phase, phasePoint{elapsed, e.State.String()})
+	case qlog.PacketLost:
+		t.out.SentLost++
+	case qlog.PacketSent:
+		var datagram, stream bool
+		for _, f := range e.Frames {
+			switch f.Frame.(type) {
+			case *qlog.DatagramFrame, qlog.DatagramFrame:
+				datagram = true
+			case *qlog.StreamFrame, qlog.StreamFrame:
+				stream = true
+			}
+		}
+		switch {
+		case datagram && stream:
+			t.out.PacketLengths["both"][e.Raw.Length]++
+		case datagram:
+			t.out.PacketLengths["datagram"][e.Raw.Length]++
+		case stream:
+			t.out.PacketLengths["stream"][e.Raw.Length]++
+		}
+	}
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	mixed := flag.Bool("mixed", false, "add a paced STREAM payload")
+	flag.Parse()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	check(err)
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	check(err)
+	serverTLS := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"reno-ack-bytes"}}
+	clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: serverTLS.NextProtos} // private simulated endpoints
+
+	router := new(link)
+	network := &simnet.Simnet{Router: router}
+	clientSocket := network.NewEndpoint(&net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9001}, simnet.NodeBiDiLinkSettings{Latency: propagation})
+	serverSocket := network.NewEndpoint(&net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 9002}, simnet.NodeBiDiLinkSettings{
+		LatencyFunc: func(simnet.Packet) time.Duration { return propagation + time.Until(router.finish) },
+	})
+	check(network.Start())
+
+	config := &quic.Config{EnableDatagrams: true, InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
+	check(config.SetCongestionControlV1("reno"))
+	listener, err := quic.Listen(serverSocket, serverTLS, config)
+	check(err)
+	defer listener.Close()
+	stats := &trace{out: measurement{PacketLengths: map[string]map[int]int{"datagram": {}, "stream": {}, "both": {}}}}
+	config = config.Clone()
+	config.Tracer = func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return stats }
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client, err := quic.Dial(ctx, clientSocket, serverSocket.LocalAddr(), clientTLS, config)
+	check(err)
+	defer client.CloseWithError(0, "")
+	server, err := listener.Accept(ctx)
+	check(err)
+	defer server.CloseWithError(0, "")
+	select {
+	case <-client.HandshakeComplete():
+	case <-ctx.Done():
+		check(ctx.Err())
+	}
+
+	stats.mu.Lock()
+	start := time.Now()
+	stats.start = start
+	stats.out.Window = append(stats.out.Window, windowPoint{Bytes: stats.window})
+	stats.mu.Unlock()
+	trial, stop := context.WithDeadline(ctx, start.Add(duration))
+	defer stop()
+	var wg sync.WaitGroup
+	var counts DatagramStreamCounts
+	record := func(count *trafficCount, size int) {
+		elapsed := time.Since(start)
+		if elapsed < time.Second {
+			count.FirstSecond += int64(size)
+		}
+		if elapsed < duration {
+			count.TenSeconds += int64(size)
+		}
+	}
+	wg.Go(func() {
+		for {
+			payload, err := server.ReceiveDatagram(trial)
+			if err != nil {
+				if trial.Err() == nil {
+					check(err)
+				}
+				return
+			}
+			record(&counts.Datagram, len(payload))
+		}
+	})
+	wg.Go(func() {
+		var payload [100]byte
+		for trial.Err() == nil {
+			if err := client.SendDatagramContext(trial, payload[:]); err != nil && trial.Err() == nil {
+				check(err)
+			}
+		}
+	})
+	if *mixed {
+		wg.Go(func() {
+			stream, err := server.AcceptStream(trial)
+			check(err)
+			check(stream.SetReadDeadline(start.Add(duration)))
+			var payload [8192]byte
+			for {
+				n, err := stream.Read(payload[:])
+				record(&counts.Stream, n)
+				if err != nil {
+					if time.Since(start) < duration {
+						check(err)
+					}
+					return
+				}
+			}
+		})
+		wg.Go(func() {
+			stream, err := client.OpenStreamSync(trial)
+			check(err)
+			check(stream.SetWriteDeadline(start.Add(duration)))
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			var payload [1000]byte
+			for {
+				select {
+				case <-trial.Done():
+					return
+				case <-ticker.C:
+					if _, err := stream.Write(payload[:]); err != nil {
+						if time.Since(start) < duration {
+							check(err)
+						}
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	client.CloseWithError(0, "")
+	server.CloseWithError(0, "")
+	clientSocket.Close()
+	serverSocket.Close()
+	network.Close()
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	stats.out.Payload = counts
+	stats.out.ForwardDrops = router.drops
+	check(json.NewEncoder(os.Stdout).Encode(stats.out))
+}
