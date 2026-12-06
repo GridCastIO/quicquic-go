@@ -43,10 +43,11 @@ func TestRenoUndoSavedAvoidanceState(t *testing.T) {
 	c := newRenoUndoSender()
 	undoSend(c, 0)
 	c.OnCongestionEvent(undoKey(0), 1200, 1200)
-	// Three congestion-avoidance ACKs accrue credit before the next cut.
-	for pn := protocol.PacketNumber(1); pn <= 3; pn++ {
-		undoSend(c, pn)
-		c.OnPacketAcked(undoKey(pn), 1200, 26880, 0)
+	// Earn 2,500 bytes of credit before the next cut.
+	for i, size := range []protocol.ByteCount{100, 1200, 1200} {
+		pn := protocol.PacketNumber(i + 1)
+		c.OnPacketSent(0, 26880, undoKey(pn), size, true, false)
+		c.OnPacketAcked(undoKey(pn), size, 26880, 0)
 	}
 	require.False(t, c.InSlowStart())
 	undoSend(c, 4)
@@ -54,15 +55,15 @@ func TestRenoUndoSavedAvoidanceState(t *testing.T) {
 	c.OnSpuriousLoss(undoKey(4))
 	require.EqualValues(t, 26880, c.GetCongestionWindow())
 	require.False(t, c.InSlowStart(), "restore the saved avoidance threshold")
-	// The 22-packet window needs only 19 more ACKs after the saved three.
-	for pn := protocol.PacketNumber(5); pn <= 22; pn++ {
+	// The restored 2,500 bytes plus 24,000 leave 380 bytes to earn.
+	for pn := protocol.PacketNumber(5); pn <= 24; pn++ {
 		undoSend(c, pn)
 		c.OnPacketAcked(undoKey(pn), 1200, 26880, 0)
 	}
 	require.EqualValues(t, 26880, c.GetCongestionWindow())
-	undoSend(c, 23)
-	c.OnPacketAcked(undoKey(23), 1200, 26880, 0)
-	require.EqualValues(t, 28080, c.GetCongestionWindow(), "restore additive-increase ACK credit")
+	c.OnPacketSent(0, 26880, undoKey(25), 380, true, false)
+	c.OnPacketAcked(undoKey(25), 380, 26880, 0)
+	require.EqualValues(t, 28080, c.GetCongestionWindow(), "restore additive-increase byte credit")
 }
 
 func TestRenoUndoAfterRecovery(t *testing.T) {

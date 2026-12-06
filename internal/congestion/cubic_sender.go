@@ -24,7 +24,7 @@ const (
 // Missing retained receipts leave outstanding losses unresolved.
 type renoUndoState struct {
 	congestionWindow, slowStartThreshold protocol.ByteCount
-	numAckedPackets                      uint64
+	ackedBytesCredit                     protocol.ByteCount
 	cutback                              packetPrefix
 	hasCutback, recovering               bool
 	outstanding                          uint64
@@ -55,9 +55,9 @@ type cubicSender struct {
 	// Slow start congestion window in bytes, aka ssthresh.
 	slowStartThreshold protocol.ByteCount
 
-	// ACK counter for the Reno implementation.
-	numAckedPackets uint64
-	undoState       renoUndoState
+	// Reno congestion avoidance credit in acknowledged bytes.
+	ackedBytesCredit protocol.ByteCount
+	undoState        renoUndoState
 
 	initialCongestionWindow    protocol.ByteCount
 	initialMaxCongestionWindow protocol.ByteCount
@@ -232,7 +232,7 @@ func (c *cubicSender) OnCongestionEvent(packet PacketKey, lostBytes, priorInFlig
 	if c.reno && lostBytes > 0 {
 		c.undoState = renoUndoState{
 			congestionWindow: c.congestionWindow, slowStartThreshold: c.slowStartThreshold,
-			numAckedPackets: c.numAckedPackets, cutback: c.cutback,
+			ackedBytesCredit: c.ackedBytesCredit, cutback: c.cutback,
 			hasCutback: c.hasCutback, recovering: c.recovering, outstanding: 1,
 		}
 	}
@@ -250,9 +250,8 @@ func (c *cubicSender) OnCongestionEvent(packet PacketKey, lostBytes, priorInFlig
 	c.slowStartThreshold = c.congestionWindow
 	c.cutback = c.eligible
 	c.hasCutback, c.recovering = true, true
-	// reset packet count from congestion avoidance mode. We start
-	// counting again when we're out of recovery.
-	c.numAckedPackets = 0
+	// Start earning new congestion avoidance credit after recovery.
+	c.ackedBytesCredit = 0
 }
 
 func (c *cubicSender) OnSpuriousLoss(packet PacketKey) {
@@ -270,7 +269,7 @@ func (c *cubicSender) OnSpuriousLoss(packet PacketKey) {
 		return
 	}
 	c.congestionWindow, c.slowStartThreshold = state.congestionWindow, state.slowStartThreshold
-	c.numAckedPackets = state.numAckedPackets
+	c.ackedBytesCredit = state.ackedBytesCredit
 	c.cutback, c.hasCutback, c.recovering = state.cutback, state.hasCutback, state.recovering
 	switch {
 	case c.InRecovery():
@@ -302,8 +301,11 @@ func (c *cubicSender) maybeIncreaseCwnd(
 		return
 	}
 	if c.InSlowStart() {
-		// TCP slow start, exponential growth, increase by one for each ACK.
-		c.congestionWindow += c.maxDatagramSize
+		growth := c.maxDatagramSize
+		if c.reno {
+			growth = ackedBytes
+		}
+		c.congestionWindow += growth
 		c.maybeQlogStateChange(qlog.CongestionStateSlowStart)
 		return
 	}
@@ -311,10 +313,10 @@ func (c *cubicSender) maybeIncreaseCwnd(
 	c.maybeQlogStateChange(qlog.CongestionStateCongestionAvoidance)
 	if c.reno {
 		// Classic Reno congestion avoidance.
-		c.numAckedPackets++
-		if c.numAckedPackets >= uint64(c.congestionWindow/c.maxDatagramSize) {
+		c.ackedBytesCredit += ackedBytes
+		if c.ackedBytesCredit >= c.congestionWindow {
+			c.ackedBytesCredit -= c.congestionWindow
 			c.congestionWindow += c.maxDatagramSize
-			c.numAckedPackets = 0
 		}
 	} else {
 		c.congestionWindow = min(
@@ -368,7 +370,7 @@ func (c *cubicSender) OnConnectionMigration() {
 	c.hasCutback, c.recovering = false, false
 	c.lastCutbackExitedSlowstart = false
 	c.cubic.Reset()
-	c.numAckedPackets = 0
+	c.ackedBytesCredit = 0
 	c.congestionWindow = c.initialCongestionWindow
 	c.slowStartThreshold = c.initialMaxCongestionWindow
 }
