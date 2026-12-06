@@ -744,11 +744,12 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name      string
-		connClose []byte
+		name        string
+		connClose   []byte
+		wantHandler packetHandler
 	}{
-		{name: "local close with cached packet", connClose: []byte("connection-close")},
-		{name: "remote close with nil packet", connClose: nil},
+		{name: "local close with cached packet", connClose: []byte("connection-close"), wantHandler: &closedLocalConn{}},
+		{name: "remote close with nil packet", connClose: nil, wantHandler: &closedRemoteConn{}},
 	} {
 		t.Run("close and drain/"+tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -757,12 +758,13 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 				const drainExpiry = time.Second
 				g.ReplaceWithClosed(tc.connClose, drainExpiry)
 
-				// Owning runners replace both active and retiring routes with closed handlers.
+				// Owning runners replace both active and retiring routes with the appropriate closed handler.
 				for _, r := range []*packetHandlerMap{origin, preRunner} {
 					for _, cid := range []protocol.ConnectionID{initial, retiringActive, initialClientDest, replacement} {
 						h, ok := r.Get(cid)
 						require.True(t, ok)
 						require.NotSame(t, owner, h)
+						require.IsType(t, tc.wantHandler, h)
 					}
 				}
 				// Later-attached runner replaces only its owned active routes and preserves incumbents.
@@ -770,6 +772,7 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 					h, ok := postRunner.Get(cid)
 					require.True(t, ok)
 					require.NotSame(t, owner, h)
+					require.IsType(t, tc.wantHandler, h)
 				}
 				for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
 					h, ok := postRunner.Get(cid)

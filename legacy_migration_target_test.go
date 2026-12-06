@@ -172,6 +172,19 @@ func TestLegacyMigrationRejectsClosedAndMismatchedTargets(t *testing.T) {
 
 	exchangeBidirectionalStreamAndDatagram(t, ctx, client, server, "after-compatible-switch")
 	require.Equal(t, compatibleTarget.Conn.LocalAddr(), client.LocalAddr())
+
+	// Close client and verify rejected targets were never added to connRunners.
+	require.NoError(t, client.CloseWithError(0, "done"))
+	<-client.Context().Done()
+	_, closedAttached := client.connIDGenerator.connRunners[(*packetHandlerMap)(closedTarget)]
+	require.False(t, closedAttached)
+	_, mismatchedAttached := client.connIDGenerator.connRunners[(*packetHandlerMap)(mismatchedTarget)]
+	require.False(t, mismatchedAttached)
+	_, compatibleAttached := client.connIDGenerator.connRunners[(*packetHandlerMap)(compatibleTarget)]
+	require.True(t, compatibleAttached)
+	gotIncumbent, ok = (*packetHandlerMap)(mismatchedTarget).Get(incumbentCID)
+	require.True(t, ok)
+	require.Same(t, incumbent, gotIncumbent)
 }
 
 func TestPacketHandlerMapShutdownAndOriginalDestCIDAlias(t *testing.T) {
@@ -283,6 +296,50 @@ func TestPacketHandlerMapShutdownAndOriginalDestCIDAlias(t *testing.T) {
 		require.False(t, ok)
 		_, ok = colliding.Get(local4BA)
 		require.False(t, ok)
+		h, ok = colliding.Get(local4BB)
+		require.True(t, ok)
+		require.Same(t, incumbent, h)
+
+		// Through connIDGenerator.AddConnRunner with connectionRunnerCallbacks, rejected targets leave no runner membership.
+		origin := newTestPacketHandlerMap(4)
+		fakeConn := &Conn{}
+		require.True(t, origin.AddPath(local4BA, 0, fakeConn))
+		aliasCopy := alias8B
+		g := newConnIDGenerator(
+			origin,
+			local4BA,
+			&aliasCopy,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connectionRunnerCallbacks(origin, fakeConn),
+			func(wire.Frame) {},
+			&scriptedConnIDGenerator{
+				connLen: 4,
+				next:    func(int) (protocol.ConnectionID, error) { return local4BB, nil },
+			},
+		)
+		require.NoError(t, g.SetMaxActiveConnIDs(2))
+
+		closedRunner := newTestPacketHandlerMap(4)
+		(*Transport)(closedRunner).transportClosed = true
+		err = g.AddConnRunner(closedRunner, connectionRunnerCallbacks(closedRunner, fakeConn))
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.True(t, isLegacyTargetRejection(err))
+		require.NotContains(t, g.connRunners, closedRunner)
+
+		err = g.AddConnRunner(mismatched, connectionRunnerCallbacks(mismatched, fakeConn))
+		require.Error(t, err)
+		require.True(t, isLegacyTargetRejection(err))
+		require.NotContains(t, g.connRunners, mismatched)
+
+		err = g.AddConnRunner(colliding, connectionRunnerCallbacks(colliding, fakeConn))
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		require.False(t, isLegacyTargetRejection(err))
+		require.NotContains(t, g.connRunners, colliding)
+
+		g.RemoveAll()
+		h, ok = mismatched.Get(incCID)
+		require.True(t, ok)
+		require.Same(t, incumbent, h)
 		h, ok = colliding.Get(local4BB)
 		require.True(t, ok)
 		require.Same(t, incumbent, h)
