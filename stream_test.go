@@ -10,6 +10,7 @@ import (
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -47,6 +48,49 @@ func TestStreamReceiveFinalSizeCallback(t *testing.T) {
 	var size int64
 	str.SetReceiveFinalSizeCallback(func(s int64) { size = s })
 	require.EqualValues(t, 6, size)
+}
+
+func TestStreamResetStreamAtFlowControl(t *testing.T) {
+	const streamID protocol.StreamID = 1337
+	ctrl := gomock.NewController(t)
+	mockSender := NewMockStreamSender(ctrl)
+	connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+	connFC.UpdateSendWindow(100)
+	streamFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
+	fr := newFramer(connFC)
+	str := newStream(context.Background(), streamID, mockSender, streamFC, true)
+
+	mockSender.EXPECT().onHasStreamData(streamID, gomock.Any()).Times(2)
+	mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Do(func(id protocol.StreamID, s streamControlFrameGetter) {
+		fr.AddStreamWithControlFrames(id, s)
+	}).Times(2)
+
+	_, err := str.Write([]byte("foobar"))
+	require.NoError(t, err)
+	str.SetReliableBoundary()
+	str.CancelWrite(42)
+	// Queue a receive-side control frame while the send-side reset is blocked on flow control.
+	str.CancelRead(99)
+
+	// Framer must emit the receive-side STOP_SENDING, terminate cleanly without spinning,
+	// and keep the stream scheduled for the pending RESET_STREAM_AT.
+	frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.StopSendingFrame{StreamID: streamID, ErrorCode: 99}, frames[0].Frame)
+	require.True(t, fr.HasData())
+
+	// While still blocked on flow control, no control frames are emitted and HasData stays true.
+	frames, _ = fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Empty(t, frames)
+	require.True(t, fr.HasData())
+
+	// Once stream credit covers the advertised final size, RESET_STREAM_AT is emitted and unscheduled.
+	str.updateSendWindow(6)
+	frames, _ = fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.ResetStreamFrame{StreamID: streamID, FinalSize: 6, ErrorCode: 42, ReliableSize: 6}, frames[0].Frame)
+	require.False(t, fr.HasData())
+	require.True(t, ctrl.Satisfied())
 }
 
 func TestStreamCompletion(t *testing.T) {

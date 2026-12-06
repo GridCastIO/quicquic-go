@@ -330,12 +330,12 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 	if bytesWritten == len(p) {
 		return false, bytesWritten, nil
 	}
-	if s.shutdownErr != nil {
-		return false, bytesWritten, s.shutdownErr
-	}
 	if s.resetErr != nil {
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), bytesWritten, s.resetErr
+	}
+	if s.shutdownErr != nil {
+		return false, bytesWritten, s.shutdownErr
 	}
 	if s.writeLimited {
 		return false, bytesWritten, ErrWriteLimitReached
@@ -725,10 +725,7 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 	s.ctxCancel(s.resetErr)
 
 	reliableOffset := s.reliableOffset()
-	finalSize := max(s.writeOffset, reliableOffset)
-	if s.nextFrameReserved && s.nextFrame != nil {
-		finalSize = max(finalSize, s.nextFrame.Offset+s.nextFrame.DataLen())
-	}
+	finalSize := max(s.writeOffset, reliableOffset, s.flowController.BytesSent())
 	if reliableOffset == 0 {
 		s.numOutstandingFrames = 0
 		s.returnFramesToPool()
@@ -831,17 +828,14 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 
 	// If the stream was already cancelled (either locally, or due to a previous STOP_SENDING frame),
 	// there's nothing else to do.
-	if s.resetErr != nil && s.reliableOffset() == 0 {
+	if s.resetErr != nil && (s.completed || s.reliableOffset() == 0) {
 		s.mutex.Unlock()
 		return
 	}
 	// if the peer stopped reading from the stream, there's no need to transmit any data reliably
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
-	finalSize := s.writeOffset
-	if s.nextFrameReserved && s.nextFrame != nil {
-		finalSize = max(finalSize, s.nextFrame.Offset+s.nextFrame.DataLen())
-	}
+	finalSize := max(s.writeOffset, s.flowController.BytesSent())
 	s.returnFramesToPool()
 	if s.resetErr == nil {
 		s.resetErr = &StreamError{StreamID: s.streamID, ErrorCode: f.ErrorCode, Remote: true}
@@ -869,8 +863,18 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.queuedResetStreamFrame == nil {
+	if s.closedForShutdown || s.queuedResetStreamFrame == nil {
 		return ackhandler.Frame{}, false, false
+	}
+	// The Final Size of a RESET_STREAM_AT frame must not exceed the peer's flow control limits.
+	// It includes any unsent data up to the reliable size.
+	if finalSize := s.queuedResetStreamFrame.FinalSize; finalSize > s.flowController.BytesSent() {
+		if !s.flowController.TryAddBytesSent(finalSize - s.flowController.BytesSent()) {
+			return ackhandler.Frame{}, false, true
+		}
+		if s.nextFrame != nil {
+			s.nextFrameReserved = true
+		}
 	}
 	s.numOutstandingFrames++
 	f := ackhandler.Frame{
@@ -947,6 +951,7 @@ func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
 	s.closedForShutdown = true
+	s.queuedResetStreamFrame = nil
 	if s.shutdownErr == nil && !s.finishedWriting {
 		s.shutdownErr = err
 		s.returnFramesToPool()
@@ -1070,7 +1075,7 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, we don't care about the acknowledgment of this frame.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.closedForShutdown || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}
@@ -1099,7 +1104,7 @@ func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, the loss of the RESET_STREAM_AT frame can be ignored.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.closedForShutdown || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}

@@ -534,6 +534,47 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 		require.False(t, ok, "must not queue RESET_STREAM after RESET_STREAM_AT disposition was acknowledged")
 		require.Equal(t, 1, callbacks)
 	})
+
+	t.Run("RESET_STREAM_AT with discarded TryWriteAll suffix completes and notifies terminal ACK", func(t *testing.T) {
+		sender := &countingAckStreamSender{}
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, true)
+		callbacks := 0
+		streamack.NotifyTerminalAck(str, func(err error) {
+			require.NoError(t, err)
+			callbacks++
+		})
+
+		require.NoError(t, str.TryWriteAll([]byte("reliable")))
+		str.SetReliableBoundary()
+		require.NoError(t, str.TryWriteAll([]byte("discard")))
+		str.CancelWrite(55)
+
+		rf, ok, _ := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.Equal(t, &wire.ResetStreamFrame{StreamID: 4, FinalSize: 15, ErrorCode: 55, ReliableSize: 8}, rf.Frame)
+		rf.Handler.OnAcked(rf.Frame)
+		require.Zero(t, callbacks)
+
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		require.Equal(t, []byte("reliable"), f.Frame.Data)
+		f.Handler.OnAcked(f.Frame)
+		require.Equal(t, 1, callbacks)
+		require.True(t, str.sendStr.completed)
+
+		// Finish receive half to verify stream credit release fires once.
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 0}, monotime.Now()))
+		str.CancelRead(0)
+		require.Equal(t, 1, sender.completed)
+
+		// Late STOP_SENDING must stay ignored.
+		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 99})
+		_, ok, _ = str.sendStr.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		require.Equal(t, 1, callbacks)
+		require.Equal(t, 1, sender.completed)
+	})
 }
 
 func TestReceiveStreamNotifyDone(t *testing.T) {
