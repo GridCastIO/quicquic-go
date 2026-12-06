@@ -354,23 +354,59 @@ func TestEmissionMaxStreamsCoalescingAndRecovery(t *testing.T) {
 	compose := func() payload {
 		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
 	}
+	registerSent := func(frames []ackhandler.Frame) protocol.PacketNumber {
+		pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption1RTT)
+		c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, frames, protocol.Encryption1RTT, protocol.ECNNon, 100, false, false)
+		return pn
+	}
+	extractMaxStreams := func(t *testing.T, frames []ackhandler.Frame, wantLimit protocol.StreamNum) (*wire.MaxStreamsFrame, *wire.MaxStreamsFrame) {
+		t.Helper()
+		require.Len(t, frames, 2)
+		var uni, bidi *wire.MaxStreamsFrame
+		for _, f := range frames {
+			msf, ok := f.Frame.(*wire.MaxStreamsFrame)
+			require.True(t, ok)
+			require.Equal(t, wantLimit, msf.MaxStreamNum)
+			switch msf.Type {
+			case protocol.StreamTypeUni:
+				uni = msf
+			case protocol.StreamTypeBidi:
+				bidi = msf
+			}
+		}
+		require.NotNil(t, uni)
+		require.NotNil(t, bidi)
+		return uni, bidi
+	}
 
-	// Peer client streamsMap tracks the cumulative credit received from the server.
-	peer := newConfiguredEmissionTestConnection(t, false, &Config{
+	// Client-perspective peer tracks the cumulative credit received from the server.
+	peer := newClientTestConnection(t, gomock.NewController(t), &Config{
 		InitialPacketSize:       1200,
 		DisablePathMTUDiscovery: true,
-	}).conn
+	}, false, connectionOptHandshakeConfirmed()).conn
 	peer.peerParams = &wire.TransportParameters{}
 	peer.streamsMap.HandleTransportParameters(&wire.TransportParameters{
 		MaxBidiStreamNum: initialLimit,
 		MaxUniStreamNum:  initialLimit,
 	})
 
-	// Open the highest allowed bidi and uni stream IDs first (sparse sequence),
-	// implicitly opening the lower 7 streams of each type.
-	highestBidi := protocol.StreamNum(initialLimit).StreamID(protocol.StreamTypeBidi, protocol.PerspectiveClient)
-	highestUni := protocol.StreamNum(initialLimit).StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient)
-	_, err := c.streamsMap.getReceiveStream(highestBidi)
+	// Peer opens all 8 initial streams of each type, exhausting both limits.
+	var highestBidi, highestUni protocol.StreamID
+	for range initialLimit {
+		bs, err := peer.OpenStream()
+		require.NoError(t, err)
+		highestBidi = bs.StreamID()
+		us, err := peer.OpenUniStream()
+		require.NoError(t, err)
+		highestUni = us.StreamID()
+	}
+	_, err := peer.OpenStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+	_, err = peer.OpenUniStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+
+	// Deliver the highest IDs first (sparse opening), implicitly opening the lower 7 of each type.
+	_, err = c.streamsMap.getReceiveStream(highestBidi)
 	require.NoError(t, err)
 	_, err = c.streamsMap.getReceiveStream(highestUni)
 	require.NoError(t, err)
@@ -391,31 +427,34 @@ func TestEmissionMaxStreamsCoalescingAndRecovery(t *testing.T) {
 	// Only one coalesced MAX_STREAMS frame per stream type should be packed.
 	pkt1 := compose()
 	require.Empty(t, pkt1.streamFrames)
-	require.Len(t, pkt1.frames, 2)
-	var uni16, bidi16 ackhandler.Frame
-	for _, f := range pkt1.frames {
-		msf, ok := f.Frame.(*wire.MaxStreamsFrame)
-		require.True(t, ok)
-		switch msf.Type {
-		case protocol.StreamTypeUni:
-			require.Equal(t, protocol.StreamNum(16), msf.MaxStreamNum)
-			uni16 = f
-		case protocol.StreamTypeBidi:
-			require.Equal(t, protocol.StreamNum(16), msf.MaxStreamNum)
-			bidi16 = f
-		}
-	}
-	require.NotNil(t, uni16.Frame)
-	require.NotNil(t, bidi16.Frame)
+	uni16, bidi16 := extractMaxStreams(t, pkt1.frames, 16)
+	registerSent(pkt1.frames)
 	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
 	require.False(t, c.framer.HasData())
 
-	// Open, accept, and delete one more stream of each type (limit 17) and pack it.
-	nextBidi := protocol.StreamNum(initialLimit+1).StreamID(protocol.StreamTypeBidi, protocol.PerspectiveClient)
-	nextUni := protocol.StreamNum(initialLimit+1).StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient)
-	_, err = c.streamsMap.getReceiveStream(nextBidi)
+	// Deliver limit 16 to the peer and exhaust the remaining 8 streams of each type.
+	peer.streamsMap.HandleMaxStreamsFrame(uni16)
+	peer.streamsMap.HandleMaxStreamsFrame(bidi16)
+	var ninthBidi, ninthUni protocol.StreamID
+	for i := range initialLimit {
+		bs, err := peer.OpenStream()
+		require.NoError(t, err)
+		us, err := peer.OpenUniStream()
+		require.NoError(t, err)
+		if i == 0 {
+			ninthBidi = bs.StreamID()
+			ninthUni = us.StreamID()
+		}
+	}
+	_, err = peer.OpenStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+	_, err = peer.OpenUniStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+
+	// Complete stream 9 of each type on the receiver to generate limit 17, then pack pkt2.
+	_, err = c.streamsMap.getReceiveStream(ninthBidi)
 	require.NoError(t, err)
-	_, err = c.streamsMap.getReceiveStream(nextUni)
+	_, err = c.streamsMap.getReceiveStream(ninthUni)
 	require.NoError(t, err)
 	bstr, err := c.streamsMap.AcceptStream(ctx)
 	require.NoError(t, err)
@@ -425,46 +464,46 @@ func TestEmissionMaxStreamsCoalescingAndRecovery(t *testing.T) {
 	require.NoError(t, c.streamsMap.DeleteStream(ustr.StreamID()))
 
 	pkt2 := compose()
-	require.Len(t, pkt2.frames, 2)
-	var uni17, bidi17 ackhandler.Frame
-	for _, f := range pkt2.frames {
-		msf, ok := f.Frame.(*wire.MaxStreamsFrame)
-		require.True(t, ok)
-		switch msf.Type {
-		case protocol.StreamTypeUni:
-			require.Equal(t, protocol.StreamNum(17), msf.MaxStreamNum)
-			uni17 = f
-		case protocol.StreamTypeBidi:
-			require.Equal(t, protocol.StreamNum(17), msf.MaxStreamNum)
-			bidi17 = f
-		}
-	}
-
-	// Loss of superseded limits (16) produces no stale frame and does not touch retransmissionQueue.
-	uni16.Handler.OnLost(uni16.Frame)
-	bidi16.Handler.OnLost(bidi16.Frame)
-	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	extractMaxStreams(t, pkt2.frames, 17)
+	registerSent(pkt2.frames)
 	require.False(t, c.framer.HasData())
-	require.Empty(t, compose().frames)
 
-	// Loss of the current bidi limit (17) re-arms only bidi and leaves uni untouched.
-	bidi17.Handler.OnLost(bidi17.Frame)
+	// Drive packet-threshold loss via sentPacketHandler for both pkt1 (superseded 16) and pkt2 (current 17).
+	var ackPN protocol.PacketNumber
+	for range 3 {
+		ackPN = registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}})
+	}
+	_, err = c.sentPacketHandler.ReceivedAck(
+		&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: ackPN, Largest: ackPN}}},
+		protocol.Encryption1RTT,
+		now.Add(time.Millisecond),
+	)
+	require.NoError(t, err)
+
+	// Superseded limit-16 frames are skipped; current limit-17 frames are requeued on the framer, not retransmissionQueue.
 	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
 	require.True(t, c.framer.HasData())
+
+	// Peer remains blocked on both stream types until the recovered limit-17 updates arrive.
+	_, err = peer.OpenStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+	_, err = peer.OpenUniStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+
 	retransmit := compose()
-	require.Len(t, retransmit.frames, 1)
-	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 17}, retransmit.frames[0].Frame)
+	uni17, bidi17 := extractMaxStreams(t, retransmit.frames, 17)
 	require.False(t, c.framer.HasData())
 
-	// Deliver the latest updates (uni17 + retransmitted bidi17) to the peer and verify cumulative credit.
-	peer.streamsMap.HandleMaxStreamsFrame(uni17.Frame.(*wire.MaxStreamsFrame))
-	peer.streamsMap.HandleMaxStreamsFrame(retransmit.frames[0].Frame.(*wire.MaxStreamsFrame))
-	for range 17 {
-		_, err := peer.OpenStream()
-		require.NoError(t, err)
-		_, err = peer.OpenUniStream()
-		require.NoError(t, err)
-	}
+	// Deliver the recovered limit-17 frames and verify the peer opens client bidi ID 64 and uni ID 66.
+	peer.streamsMap.HandleMaxStreamsFrame(uni17)
+	peer.streamsMap.HandleMaxStreamsFrame(bidi17)
+	bs17, err := peer.OpenStream()
+	require.NoError(t, err)
+	require.Equal(t, protocol.StreamID(64), bs17.StreamID())
+	us17, err := peer.OpenUniStream()
+	require.NoError(t, err)
+	require.Equal(t, protocol.StreamID(66), us17.StreamID())
+
 	_, err = peer.OpenStream()
 	require.ErrorIs(t, err, &StreamLimitReachedError{})
 	_, err = peer.OpenUniStream()
