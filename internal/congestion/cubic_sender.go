@@ -389,9 +389,15 @@ func (c *cubicSender) SetMaxDatagramSize(s protocol.ByteCount) {
 	}
 	cwndIsMinCwnd := c.congestionWindow == c.minCongestionWindow()
 	c.maxDatagramSize = s
+	newMinCwnd := c.minCongestionWindow()
+	// Apply the new floor to an undo candidate only if ACK-driven growth
+	// has not already made that candidate ineligible for restoration.
+	if c.reno && c.undoState.outstanding > 0 && c.congestionWindow <= c.undoState.congestionWindow {
+		c.undoState.congestionWindow = max(c.undoState.congestionWindow, newMinCwnd)
+	}
 	// A Reno probe ACK may have grown the window using the previous size.
 	if c.reno || cwndIsMinCwnd {
-		c.congestionWindow = max(c.congestionWindow, c.minCongestionWindow())
+		c.congestionWindow = max(c.congestionWindow, newMinCwnd)
 	}
 	c.pacer.SetMaxDatagramSize(s)
 }

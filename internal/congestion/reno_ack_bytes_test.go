@@ -104,3 +104,42 @@ func TestRenoJumboProbeRaisesMinimumWindow(t *testing.T) {
 	ack(1)
 	require.EqualValues(t, 15000, sender.GetCongestionWindow(), "retain credit across the minimum-window increase")
 }
+
+func TestRenoJumboPMTUIncreaseDistinguishesACKGrowthForUndo(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		acksBeforeProbe     []protocol.ByteCount
+		bytesToNextIncrease protocol.ByteCount
+	}{
+		{name: "restore saved credit after floor increase", bytesToNextIncrease: 8800},
+		{name: "keep active credit after real growth", acksBeforeProbe: []protocol.ByteCount{1200, 1200, 1200}, bytesToNextIncrease: 8922},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := newRenoUndoSender()
+			for i := range 6 {
+				pn := protocol.PacketNumber(i)
+				undoSend(sender, pn)
+				sender.OnCongestionEvent(undoKey(pn), 1200, sender.GetCongestionWindow())
+			}
+			renoTestAcker(sender, 6)(1200)
+			require.EqualValues(t, 4517, sender.GetCongestionWindow())
+			undoSend(sender, 7)
+			sender.OnCongestionEvent(undoKey(7), 1200, sender.GetCongestionWindow())
+
+			ack := renoTestAcker(sender, 8)
+			for _, size := range tc.acksBeforeProbe {
+				ack(size)
+			}
+			ack(5000)
+			sender.SetMaxDatagramSize(5000)
+			sender.OnSpuriousLoss(undoKey(7))
+			require.EqualValues(t, 10000, sender.GetCongestionWindow())
+
+			ack(5000)
+			ack(tc.bytesToNextIncrease - 5001)
+			require.EqualValues(t, 10000, sender.GetCongestionWindow())
+			ack(1)
+			require.EqualValues(t, 15000, sender.GetCongestionWindow())
+		})
+	}
+}
