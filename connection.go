@@ -702,6 +702,9 @@ func (c *Conn) run() (err error) {
 		c.cryptoStreamHandler.Close()
 		closeErr := &closeError{err: err, immediate: true}
 		c.handleCloseError(closeErr)
+		if c.emission.local != nil {
+			c.emission.local.Close()
+		}
 		if c.qlogger != nil {
 			c.qlogger.Close()
 		}
