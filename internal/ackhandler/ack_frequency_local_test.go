@@ -685,29 +685,45 @@ func TestAckFrequencyRefusedCoverageDisplacedDuringWait(t *testing.T) {
 	require.Zero(t, h.GetAlarmTimeout())
 }
 
-func TestAckFrequencyPeerProofOfSizeRefusal(t *testing.T) {
-	for _, proofFirst := range []bool{true, false} {
-		h := NewReceivedPacketHandler(utils.DefaultLogger)
-		rtt := utils.NewRTTStats()
-		h.EnableAckFrequency(time.Millisecond, rtt)
-		now := monotime.Now()
-		h.QueueImmediateAck()
-		require.NoError(t, h.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, now, true))
-		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-		publishTestSizeRefusal(h.TakeAckSubmission(1), now)
-		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-		receipt := h.TakeAckSubmission(2)
-		proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 2, Largest: 2}}}
-		if proofFirst {
-			require.True(t, h.AcknowledgeAckSubmission(proof, now))
-		}
-		publishTestSizeRefusal(receipt, now)
-		require.False(t, h.AcknowledgeAckSubmission(proof, now))
-		deadline := now.Add(rtt.PTO(true))
-		require.Equal(t, deadline, h.GetAlarmTimeout())
-		ack := h.GetAckFrame(protocol.Encryption1RTT, deadline, true)
-		require.NotNil(t, ack)
-		require.True(t, ack.AcksPacket(4))
+func TestAckFrequencyPeerProofOfUnsubmittedCarrier(t *testing.T) {
+	for _, outcome := range []string{"size refusal", "discard"} {
+		t.Run(outcome, func(t *testing.T) {
+			for _, proofFirst := range []bool{true, false} {
+				h := NewReceivedPacketHandler(utils.DefaultLogger)
+				rtt := utils.NewRTTStats()
+				h.EnableAckFrequency(time.Millisecond, rtt)
+				now := monotime.Now()
+				h.QueueImmediateAck()
+				require.NoError(t, h.ReceivedPacket(4, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				publishTestSizeRefusal(h.TakeAckSubmission(1), now)
+				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				receipt := h.TakeAckSubmission(2)
+				proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 2, Largest: 2}}}
+				if proofFirst {
+					require.True(t, h.AcknowledgeAckSubmission(proof, now))
+				}
+				if outcome == "discard" {
+					receipt.Discarded(now)
+				} else {
+					publishTestSizeRefusal(receipt, now)
+				}
+				require.False(t, h.AcknowledgeAckSubmission(proof, now))
+				if outcome == "discard" {
+					ack := h.GetAckFrame(protocol.Encryption1RTT, now, true)
+					require.NotNil(t, ack)
+					require.True(t, ack.AcksPacket(4))
+					next := h.TakeAckSubmission(3)
+					require.NotNil(t, next)
+					publishTestSizeRefusal(next, now)
+				}
+				deadline := now.Add(rtt.PTO(true))
+				require.Equal(t, deadline, h.GetAlarmTimeout())
+				ack := h.GetAckFrame(protocol.Encryption1RTT, deadline, true)
+				require.NotNil(t, ack)
+				require.True(t, ack.AcksPacket(4))
+			}
+		})
 	}
 }
 

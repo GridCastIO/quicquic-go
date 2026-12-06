@@ -42,6 +42,11 @@ const (
 	ackWriteDiscarded
 )
 
+// A definite local non-submission rules out peer proof for that carrier.
+func ackWritePermitsPeerProof(state uint32) bool {
+	return state != ackWriteSizeRefused && state != ackWriteRefusalHeld && state != ackWriteDiscarded
+}
+
 // Complete publishes the socket outcome from the writer to the connection.
 // The first outcome wins. at is the nonzero socket completion time.
 func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
@@ -104,7 +109,7 @@ func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at 
 	}
 	socket := f.local.socket
 	state := socket.state.Load()
-	if state == ackWriteSizeRefused || state == ackWriteRefusalHeld || !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
+	if !ackWritePermitsPeerProof(state) || !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
 		return false
 	}
 	socket.peerAt = at
@@ -199,7 +204,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 		switch {
 		case state == ackWriteRefusalHeld:
 			return false
-		case !socket.peerAt.IsZero() && state != ackWriteSizeRefused:
+		case !socket.peerAt.IsZero() && ackWritePermitsPeerProof(state):
 			accepted = true
 			if state >= ackWriteAccepted {
 				at = socket.at
