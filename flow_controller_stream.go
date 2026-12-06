@@ -158,6 +158,10 @@ func (c *streamFlowController) SendWindowSize() protocol.ByteCount {
 	return min(c.sendWindow-c.bytesSent, c.connection.SendWindowSize())
 }
 
+func (c *streamFlowController) BytesSent() protocol.ByteCount {
+	return c.bytesSent
+}
+
 func (c *streamFlowController) IsNewlyBlocked() bool {
 	blocked, _ := c.isNewlyBlocked()
 	return blocked
