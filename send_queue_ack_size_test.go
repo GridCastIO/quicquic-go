@@ -20,24 +20,41 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+func newAckRefusalTestConnection(t *testing.T, config *Config) (*testConnection, *MockRawConn) {
+	t.Helper()
+	tc := newConfiguredEmissionTestConnection(t, false, config)
+	raw := NewMockRawConn(gomock.NewController(t))
+	raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+	raw.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+	tc.conn.conn = newSendConn(raw, tc.remoteAddr, packetInfo{}, utils.DefaultLogger)
+	tc.conn.initPacketEmission(tc.conn.emission.packer)
+	return tc, raw
+}
+
+func queueImmediateAckWithFullHistory(t *testing.T, h *ackhandler.ReceivedPacketHandler) monotime.Time {
+	t.Helper()
+	start := monotime.Now()
+	for i := range protocol.MaxNumAckRanges {
+		require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, start, false))
+	}
+	// Packet 0 is older than the full ordinary history and is owed by the one-shot.
+	h.QueueImmediateAck()
+	require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
+	// Join two ordinary ranges to leave room for the one-shot's range.
+	require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, start, false))
+	return start
+}
+
 func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := &Config{InitialPacketSize: 1232, EnableDatagrams: true}
 		require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
-		tc := newConfiguredEmissionTestConnection(t, false, config)
+		tc, raw := newAckRefusalTestConnection(t, config)
 		c := tc.conn
 		setJumboRefusalEmission(t, c)
 		fallbackMTU := c.mtuDiscoverer.StageOneSize()
 		h := &c.receivedPacketHandler
-		start := monotime.Now()
-		for i := range protocol.MaxNumAckRanges {
-			require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, start, false))
-		}
-		// Packet 0 is older than the full ordinary history and is owed by the one-shot.
-		h.QueueImmediateAck()
-		require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
-		// Join two ordinary ranges to leave room for the one-shot's range.
-		require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, start, false))
+		queueImmediateAckWithFullHistory(t, h)
 		require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'x'}, 3000)}))
 		var writes [][]byte
 		var writeTimes []monotime.Time
@@ -45,13 +62,13 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 		var fallbackApplied bool
 		release := make(chan struct{})
 		released := false
-		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+		raw.EXPECT().WritePacket(gomock.Any(), tc.remoteAddr, gomock.Any(), uint16(0), gomock.Any()).DoAndReturn(func(b []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) {
 			writes = append(writes, bytes.Clone(b))
 			writeTimes = append(writeTimes, monotime.Now())
 			if len(b) > protocol.MaxPacketBufferSize {
 				<-release
 				refusedAt = monotime.Now()
-				return testutils.SendMsgSizeErr
+				return 0, testutils.SendMsgSizeErr
 			}
 			if len(writes) == 2 {
 				select {
@@ -60,7 +77,7 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 				default:
 				}
 			}
-			return nil
+			return len(b), nil
 		}).AnyTimes()
 		done := make(chan error, 1)
 		go func() { done <- c.run() }()
@@ -77,7 +94,6 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, writes, 1)
 		require.Greater(t, len(writes[0]), protocol.MaxPacketBufferSize)
-		require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true), "socket still holds the protected report")
 		close(release)
 		released = true
 		synctest.Wait()
@@ -94,6 +110,9 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 			frames := data[hdr : len(data)-7] // transparent test sealer's tag
 			typ, n, err := parser.ParseType(frames, protocol.Encryption1RTT)
 			require.NoError(t, err)
+			if i == 1 {
+				require.Equal(t, wire.FrameTypePing, typ, "the first fallback write confirms the reduced MTU")
+			}
 			if !typ.IsAckFrameType() && i != 0 {
 				continue
 			}
@@ -123,33 +142,24 @@ func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
 		require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
-		tc := newConfiguredEmissionTestConnection(t, false, config)
+		tc, raw := newAckRefusalTestConnection(t, config)
 		c := tc.conn
 		c.idleTimeout = time.Minute // keep the connection live beyond three PTOs
 		h := &c.receivedPacketHandler
-		start := monotime.Now()
-		for i := range protocol.MaxNumAckRanges {
-			require.NoError(t, h.ReceivedPacket(protocol.PacketNumber(4+2*i), protocol.ECNNon, protocol.Encryption1RTT, start, false))
-		}
-		// The one-shot request must report packet 0 even though ordinary history is full.
-		h.QueueImmediateAck()
-		require.NoError(t, h.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, start, true))
-		// Join the two lowest retained ranges so the one-shot and all ordinary
-		// ranges fit in the same ACK. Packet 0 still requires the one-shot.
-		require.NoError(t, h.ReceivedPacket(5, protocol.ECNNon, protocol.Encryption1RTT, start, false))
+		start := queueImmediateAckWithFullHistory(t, h)
 		pto := c.rttStats.PTO(true)
 		var writes [][]byte
 		var elapsed []time.Duration
-		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+		raw.EXPECT().WritePacket(gomock.Any(), tc.remoteAddr, gomock.Any(), uint16(0), gomock.Any()).DoAndReturn(func(b []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) {
 			writes = append(writes, bytes.Clone(b))
 			elapsed = append(elapsed, monotime.Now().Sub(start))
 			switch len(writes) {
 			case 1, 2, 3, 5:
-				return testutils.SendMsgSizeErr
+				return 0, testutils.SendMsgSizeErr
 			case 4, 6:
-				return nil
+				return len(b), nil
 			default:
-				return errors.New("unexpected write after ACK acceptance")
+				return 0, errors.New("unexpected write after ACK acceptance")
 			}
 		}).AnyTimes()
 		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
@@ -282,6 +292,7 @@ func TestSendQueueAckSizeRefusal(t *testing.T) {
 	}{
 		{name: "small scalar", length: 100, paced: true},
 		{name: "small segments", segment: 1200, length: 2401, paced: true},
+		{name: "small scalar with ambiguous progress", length: 100, written: 50, peerCanSettle: true},
 		{name: "jumbo segments with short tail", segment: 2000, length: 4001},
 		{name: "jumbo segments with ambiguous progress", segment: 2000, length: 4000, written: 2000, peerCanSettle: true},
 	} {

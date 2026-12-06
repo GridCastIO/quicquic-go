@@ -88,7 +88,7 @@ func (b *packetBuffer) finishAckReport(accepted bool) {
 
 // failAckWrite settles only the ACK carrier in this socket attempt. An
 // unattempted segment keeps its receipt until buffer release.
-func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, written int, err error) {
+func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, noProgress bool, err error) {
 	if b == nil || b.ackReport == nil || errors.Is(err, errSubmissionDenied) {
 		return
 	}
@@ -101,8 +101,7 @@ func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, written i
 	}
 	report := b.ackReport
 	report.failedAt = monotime.Now()
-	// A jumbo error with reported progress cannot establish non-submission.
-	if isSendMsgSizeErr(err) && (length <= protocol.MaxPacketBufferSize || written == 0) {
+	if noProgress && isSendMsgSizeErr(err) {
 		report.refusedSize = length
 		report.receipt.RecordSizeRefusal(report.failedAt)
 	}
@@ -311,7 +310,7 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
 		if err != nil {
-			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, 0, err)
+			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, false, err)
 		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}

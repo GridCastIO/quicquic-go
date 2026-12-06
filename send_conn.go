@@ -122,7 +122,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 			n, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
 			if err != nil {
 				if carrier != nil {
-					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, n, err)
+					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, n == 0, err)
 				}
 				return err
 			}
@@ -139,7 +139,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		return nil
 	}
 	if err != nil {
-		carrier.failAckWrite(0, len(p), gsoSize, n, err)
+		carrier.failAckWrite(0, len(p), gsoSize, n == 0, err)
 	}
 	return err
 }
