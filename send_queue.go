@@ -77,8 +77,8 @@ type queuedAckReport struct {
 
 	// The writer timestamps a failed attempt. The queue publishes it after
 	// any size feedback, so a woken connection sees its new packet ceiling.
-	failedAt     monotime.Time
-	smallRefusal bool
+	failedAt    monotime.Time
+	refusedSize int
 }
 
 func (b *packetBuffer) finishAckReport(accepted bool) {
@@ -88,7 +88,7 @@ func (b *packetBuffer) finishAckReport(accepted bool) {
 
 // failAckWrite settles only the ACK carrier in this socket attempt. An
 // unattempted segment keeps its receipt until buffer release.
-func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error) {
+func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, written int, err error) {
 	if b == nil || b.ackReport == nil || errors.Is(err, errSubmissionDenied) {
 		return
 	}
@@ -99,19 +99,24 @@ func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error
 	if gsoSize != 0 {
 		length = int(gsoSize) // whole-train errors cannot establish a short tail caused the refusal
 	}
-	b.ackReport.failedAt = monotime.Now()
-	b.ackReport.smallRefusal = length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err)
-	if b.ackReport.smallRefusal {
-		b.ackReport.receipt.RecordSizeRefusal(b.ackReport.failedAt)
+	report := b.ackReport
+	report.failedAt = monotime.Now()
+	// A jumbo error with reported progress cannot establish non-submission.
+	if isSendMsgSizeErr(err) && (length <= protocol.MaxPacketBufferSize || written == 0) {
+		report.refusedSize = length
+		report.receipt.RecordSizeRefusal(report.failedAt)
 	}
 }
 
 func (b *packetBuffer) publishFailedAck() {
 	report := b.ackReport
-	if report.smallRefusal {
-		report.receipt.PublishSizeRefusal()
-	} else {
+	switch {
+	case report.refusedSize == 0:
 		report.receipt.Complete(false, report.failedAt)
+	case report.refusedSize > protocol.MaxPacketBufferSize:
+		report.receipt.PublishJumboSizeRefusal()
+	default:
+		report.receipt.PublishSizeRefusal()
 	}
 	b.wakeAckReportOwner()
 }
@@ -306,7 +311,7 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
 		if err != nil {
-			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, err)
+			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, 0, err)
 		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}

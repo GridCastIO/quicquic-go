@@ -38,13 +38,19 @@ const (
 	ackWriteFailed
 	ackWriteIndeterminate
 	ackWriteSizeRefused
+	ackWriteJumboSizeRefused
 	ackWriteRefusalHeld
 	ackWriteDiscarded
 )
 
 // A definite local non-submission rules out peer proof for that carrier.
 func ackWritePermitsPeerProof(state uint32) bool {
-	return state != ackWriteSizeRefused && state != ackWriteRefusalHeld && state != ackWriteDiscarded
+	switch state {
+	case ackWriteSizeRefused, ackWriteJumboSizeRefused, ackWriteRefusalHeld, ackWriteDiscarded:
+		return false
+	default:
+		return true
+	}
 }
 
 // Complete publishes the socket outcome from the writer to the connection.
@@ -69,6 +75,12 @@ func (s *AckSubmission) RecordSizeRefusal(at monotime.Time) {
 // writer calls it after RecordSizeRefusal and publication of queue feedback.
 func (s *AckSubmission) PublishSizeRefusal() {
 	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteSizeRefused)
+}
+
+// PublishJumboSizeRefusal releases a recorded refusal after queue feedback.
+// The tracker can retry immediately without advancing the small-refusal streak.
+func (s *AckSubmission) PublishJumboSizeRefusal() {
+	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteJumboSizeRefused)
 }
 
 // Discarded releases a carrier that did not reach its socket submission.
@@ -211,10 +223,10 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			}
 		case state < ackWriteAccepted:
 			return false
-		case state == ackWriteSizeRefused:
-			sizeRefused = true
+		case state == ackWriteSizeRefused || state == ackWriteJumboSizeRefused:
+			sizeRefused = state == ackWriteSizeRefused
 			at = socket.at
-			if f.sizeRefused {
+			if sizeRefused && f.sizeRefused {
 				if pending.retryAt.IsZero() {
 					pending.retryAt = at.Add(f.rtt.PTO(true))
 				}
