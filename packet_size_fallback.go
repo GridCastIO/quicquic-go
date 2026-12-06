@@ -76,6 +76,9 @@ func (c *Conn) PathMTUFallbackV1() <-chan struct{} { return c.mtuFallback.droppe
 // applyPacketSizeFallback is the sole owner of a post-discovery size reduction.
 // The same owner reduces to the initial size if transport confirmation fails.
 func (c *Conn) applyPacketSizeFallback(now monotime.Time) {
+	if receipt := c.receivedPacketHandler.JumboAckRefusalAwaitingMTU(); receipt != nil {
+		defer receipt.ReleaseJumboSizeRefusal()
+	}
 	if c.packetSizeFeedback.wakeup == nil {
 		return
 	}

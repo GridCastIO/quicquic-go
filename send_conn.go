@@ -116,13 +116,16 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
 		}
+		// The original count can indicate progress even if a scalar retry
+		// subsequently fails without progress.
+		gsoNoProgress := n == 0
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
 			n, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
 			if err != nil {
 				if carrier != nil {
-					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, n == 0, err)
+					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, gsoNoProgress && n == 0, err)
 				}
 				return err
 			}

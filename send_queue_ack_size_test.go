@@ -138,6 +138,100 @@ func TestOrdinaryAckRetriesRefusedJumboDatagram(t *testing.T) {
 	})
 }
 
+func TestOrdinaryJumboAckWaitsForConnectionMTUFeedback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := &Config{InitialPacketSize: 1232, EnableDatagrams: true}
+		require.NoError(t, config.ConfigureAckFrequencyV1(true, 0))
+		tc, raw := newAckRefusalTestConnection(t, config)
+		c := tc.conn
+		setJumboRefusalEmission(t, c)
+		now := queueImmediateAckWithFullHistory(t, &c.receivedPacketHandler)
+		fallbackMTU := c.mtuDiscoverer.StageOneSize()
+		queueJumboDatagram := func() {
+			t.Helper()
+			require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 3000)}))
+		}
+		queueJumboDatagram()
+
+		type socketWrite struct {
+			data []byte
+			at   monotime.Time
+		}
+		var writes []socketWrite
+		refuse := make(chan struct{})
+		refused := false
+		raw.EXPECT().WritePacket(gomock.Any(), tc.remoteAddr, gomock.Any(), uint16(0), gomock.Any()).DoAndReturn(func(b []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) {
+			if len(writes) == 0 {
+				<-refuse
+				writes = append(writes, socketWrite{bytes.Clone(b), monotime.Now()})
+				return 0, testutils.SendMsgSizeErr
+			}
+			writes = append(writes, socketWrite{bytes.Clone(b), monotime.Now()})
+			return len(b), nil
+		}).AnyTimes()
+		workerDone := make(chan error, 1)
+		go func() { workerDone <- c.emission.run() }()
+		defer func() {
+			if !refused {
+				close(refuse)
+			}
+			c.emission.drain()
+			require.NoError(t, <-workerDone)
+		}()
+
+		require.True(t, c.triggerSending(now).progress)
+		synctest.Wait()
+		queueJumboDatagram()
+		// This send turn has already checked for feedback but has not packed yet.
+		c.applyPacketSizeFallback(now)
+		close(refuse)
+		refused = true
+		synctest.Wait()
+		require.Len(t, writes, 1)
+		require.Greater(t, len(writes[0].data), protocol.MaxPacketBufferSize)
+		require.NotEmpty(t, c.packetSizeFeedback.wakeup)
+		require.NotEmpty(t, c.sendingScheduled)
+
+		parseFirstFrame := func(b []byte) (wire.FrameType, []byte) {
+			t.Helper()
+			hdr, _, _, _, err := wire.ParseShortHeader(b, c.connIDManager.Get().Len())
+			require.NoError(t, err)
+			frames := b[hdr : len(b)-7] // transparent test sealer's tag
+			typ, n, err := wire.NewFrameParser(true, false, true).ParseType(frames, protocol.Encryption1RTT)
+			require.NoError(t, err)
+			return typ, frames[n:]
+		}
+		require.True(t, c.triggerSending(now).progress)
+		synctest.Wait()
+		require.Len(t, writes, 2)
+		require.Greater(t, len(writes[1].data), protocol.MaxPacketBufferSize)
+		typ, _ := parseFirstFrame(writes[1].data)
+		require.True(t, typ.IsDatagramFrameType(), "the old-ceiling send must leave the protected ACK pending")
+
+		c.applyPacketSizeFallback(now)
+		require.Equal(t, fallbackMTU, c.maxPacketSize())
+		require.NoError(t, c.triggerSending(now).err)
+		require.NoError(t, c.triggerSending(now).err) // send after the confirmation PING
+		synctest.Wait()
+		require.GreaterOrEqual(t, len(writes), 4)
+		typ, _ = parseFirstFrame(writes[2].data)
+		require.Equal(t, wire.FrameTypePing, typ)
+		require.EqualValues(t, fallbackMTU, len(writes[2].data))
+		retry := writes[3]
+		require.LessOrEqual(t, len(retry.data), int(fallbackMTU))
+		require.Equal(t, writes[0].at, retry.at, "the ACK retry does not wait for a PTO")
+		typ, frame := parseFirstFrame(retry.data)
+		require.True(t, typ.IsAckFrameType())
+		ack, _, err := wire.NewFrameParser(true, false, true).ParseAckFrame(typ, frame, protocol.Encryption1RTT, protocol.Version1)
+		require.NoError(t, err)
+		require.Len(t, ack.AckRanges, protocol.MaxNumAckRanges)
+		require.True(t, ack.AcksPacket(0), "the retry still owes the one-shot packet")
+		for i := range protocol.MaxNumAckRanges {
+			require.True(t, ack.AcksPacket(protocol.PacketNumber(4+2*i)))
+		}
+	})
+}
+
 func TestOrdinaryAckRepeatedSmallWriteRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := &Config{InitialPacketSize: 1200, DisablePathMTUDiscovery: true}
@@ -224,11 +318,14 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 		accepted        bool
 		paced           bool
 		pacedAfterRetry bool
+		gsoWritten      int
+		peerCanSettle   bool
 	}{
 		{name: "carrier accepted before refusal", segment: 3, carrier: 1, accepted: true},
 		{name: "small carrier refused after accepted prefix", segment: 3, carrier: 2, paced: true},
 		{name: "carrier follows refused segment", segment: 3, carrier: 3, pacedAfterRetry: true},
 		{name: "jumbo carrier refused after accepted prefix", segment: 2000, carrier: 2},
+		{name: "jumbo carrier with progress before scalar refusal", segment: 2000, carrier: 2, gsoWritten: 3000, peerCanSettle: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -249,7 +346,7 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 				require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				buf.ackReport.receipt = h.TakeAckSubmission(1)
 				gomock.InOrder(
-					raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tc.segment, protocol.ECNNon).Return(0, errGSO),
+					raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tc.segment, protocol.ECNNon).Return(tc.gsoWritten, errGSO),
 					raw.EXPECT().WritePacket(buf.Data[:size], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(size, nil),
 					raw.EXPECT().WritePacket(buf.Data[size:2*size], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, testutils.SendMsgSizeErr),
 				)
@@ -257,11 +354,16 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 				startAndFinishQueue(t, q, nil)
 				if !tc.accepted {
 					proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 1, Largest: 1}}}
-					require.False(t, h.AcknowledgeAckSubmission(proof, now))
+					require.Equal(t, tc.peerCanSettle, h.AcknowledgeAckSubmission(proof, now))
+				}
+				if tc.segment > protocol.MaxPacketBufferSize && !tc.peerCanSettle {
+					receipt := h.JumboAckRefusalAwaitingMTU()
+					require.NotNil(t, receipt)
+					receipt.ReleaseJumboSizeRefusal()
 				}
 				alarm := h.GetAlarmTimeout()
 				switch {
-				case tc.accepted:
+				case tc.accepted || tc.peerCanSettle:
 					require.Zero(t, alarm)
 				case tc.paced:
 					require.True(t, alarm.After(now))
@@ -322,6 +424,10 @@ func TestSendQueueAckSizeRefusal(t *testing.T) {
 				case tc.paced:
 					require.Equal(t, now.Add(pto), h.GetAlarmTimeout())
 				default:
+					receipt := h.JumboAckRefusalAwaitingMTU()
+					require.NotNil(t, receipt)
+					require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+					receipt.ReleaseJumboSizeRefusal()
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 					publishTestSizeRefusal(h.TakeAckSubmission(2), now)
 					require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
@@ -329,6 +435,17 @@ func TestSendQueueAckSizeRefusal(t *testing.T) {
 			})
 		})
 	}
+}
+
+type ackRefusalWriteCheckpoint struct {
+	*sconn
+	afterWrite func()
+}
+
+func (w *ackRefusalWriteCheckpoint) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
+	err := w.sconn.writeAuthorized(p, gsoSize, ecn, permit, carrier)
+	w.afterWrite()
+	return err
 }
 
 func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
@@ -353,14 +470,31 @@ func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
 				require.True(t, h.AcknowledgeAckSubmission(proof, now))
 			}
 
+			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+			writer := &ackRefusalWriteCheckpoint{sconn: conn, afterWrite: func() {
+				require.Empty(t, feedback.wakeup)
+				require.Empty(t, wake, "the queue still needs to publish its size feedback")
+				require.False(t, h.AcknowledgeAckSubmission(proof, now), "a recorded refusal rules out peer confirmation")
+				require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+				require.Nil(t, h.JumboAckRefusalAwaitingMTU(), "the connection must capture only published refusals")
+			}}
+			queue := newSendQueue(writer, nil).(*sendQueue)
+			queue.refusals = feedback
 			raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
-			require.ErrorIs(t, conn.writeAuthorized(buf.Data, 0, protocol.ECNNon, submissionPermit{}, buf), testutils.SendMsgSizeErr)
-			require.Empty(t, wake, "the queue still needs to publish its size feedback")
-			require.False(t, h.AcknowledgeAckSubmission(proof, now), "a recorded refusal rules out peer confirmation")
-			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
-			buf.Release()
+			queue.Send(buf, 0, protocol.ECNNon, sendMetadata{pathGeneration: 9})
+			close(queue.closeCalled)
+			require.NoError(t, queue.Run())
+
 			require.Len(t, wake, 1)
 			require.False(t, h.AcknowledgeAckSubmission(proof, now), "a published refusal rules out peer confirmation")
+			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true), "the connection must process feedback before retry")
+			receipt := h.JumboAckRefusalAwaitingMTU()
+			require.NotNil(t, receipt)
+			generation, size, pending := feedback.take()
+			require.True(t, pending, "feedback is available when the ACK owner wakes")
+			require.EqualValues(t, 9, generation)
+			require.EqualValues(t, 2000, size)
+			receipt.ReleaseJumboSizeRefusal()
 			retry := h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true)
 			require.NotNil(t, retry)
 			require.True(t, retry.AcksPacket(0))

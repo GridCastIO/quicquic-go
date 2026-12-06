@@ -39,6 +39,7 @@ const (
 	ackWriteIndeterminate
 	ackWriteSizeRefused
 	ackWriteJumboSizeRefused
+	ackWriteJumboRefusalPublished
 	ackWriteRefusalHeld
 	ackWriteDiscarded
 )
@@ -46,7 +47,7 @@ const (
 // A definite local non-submission rules out peer proof for that carrier.
 func ackWritePermitsPeerProof(state uint32) bool {
 	switch state {
-	case ackWriteSizeRefused, ackWriteJumboSizeRefused, ackWriteRefusalHeld, ackWriteDiscarded:
+	case ackWriteSizeRefused, ackWriteJumboSizeRefused, ackWriteJumboRefusalPublished, ackWriteRefusalHeld, ackWriteDiscarded:
 		return false
 	default:
 		return true
@@ -77,10 +78,16 @@ func (s *AckSubmission) PublishSizeRefusal() {
 	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteSizeRefused)
 }
 
-// PublishJumboSizeRefusal releases a recorded refusal after queue feedback.
-// The tracker can retry immediately without advancing the small-refusal streak.
+// PublishJumboSizeRefusal tells the connection that queue feedback has been
+// published. The report stays held until the connection processes that feedback.
 func (s *AckSubmission) PublishJumboSizeRefusal() {
-	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteJumboSizeRefused)
+	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteJumboRefusalPublished)
+}
+
+// ReleaseJumboSizeRefusal makes the captured receipt eligible for an immediate
+// retry. The connection calls this after its MTU feedback pass.
+func (s *AckSubmission) ReleaseJumboSizeRefusal() {
+	s.state.CompareAndSwap(ackWriteJumboRefusalPublished, ackWriteJumboSizeRefused)
 }
 
 // Discarded releases a carrier that did not reach its socket submission.
@@ -110,6 +117,17 @@ func (h *ReceivedPacketHandler) TakeAckSubmission(pn protocol.PacketNumber) *Ack
 	}
 	f.local.socket = &AckSubmission{pn: pn}
 	return f.local.socket
+}
+
+// JumboAckRefusalAwaitingMTU returns the current receipt if the writer has
+// published its jumbo refusal. Capture it before processing MTU feedback so a
+// refusal published during processing stays held until the next pass.
+func (h *ReceivedPacketHandler) JumboAckRefusalAwaitingMTU() *AckSubmission {
+	f := h.appDataPackets.frequency
+	if f != nil && f.local.socket != nil && f.local.socket.state.Load() == ackWriteJumboRefusalPublished {
+		return f.local.socket
+	}
+	return nil
 }
 
 // AcknowledgeAckSubmission reports whether this validated ACK supplies the first
@@ -214,7 +232,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 		state := socket.state.Load()
 		sizeRefused = f.sizeRefused && state == ackWriteDiscarded
 		switch {
-		case state == ackWriteRefusalHeld:
+		case state == ackWriteRefusalHeld || state == ackWriteJumboRefusalPublished:
 			return false
 		case !socket.peerAt.IsZero() && ackWritePermitsPeerProof(state):
 			accepted = true
