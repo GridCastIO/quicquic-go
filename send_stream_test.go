@@ -3044,3 +3044,331 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 		require.True(t, ctrl.Satisfied())
 	})
 }
+
+func TestSendStreamReliableResetAfterCloseSuppressesConflictingFin(t *testing.T) {
+	t.Run("fresh packetization after Close then CancelWrite", func(t *testing.T) {
+		for _, split := range []bool{false, true} {
+			name := "single frame"
+			if split {
+				name = "multi-frame prefix"
+			}
+			t.Run(name, func(t *testing.T) {
+				const streamID protocol.StreamID = 1337
+				ctrl := gomock.NewController(t)
+				sender := NewMockStreamSender(ctrl)
+				fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+				str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+				sender.EXPECT().onHasStreamData(streamID, str).Times(3)
+				require.NoError(t, str.TryWriteAll([]byte("foobar")))
+				str.SetReliableBoundary()
+				require.NoError(t, str.TryWriteAll([]byte("baz")))
+				require.NoError(t, str.Close())
+
+				sender.EXPECT().onHasStreamControlFrame(streamID, str)
+				str.CancelWrite(42)
+
+				cf, ok, hasMore := str.getControlFrame(monotime.Now())
+				require.True(t, ok)
+				require.False(t, hasMore)
+				require.Equal(t, &wire.ResetStreamFrame{
+					StreamID:     streamID,
+					FinalSize:    9,
+					ErrorCode:    42,
+					ReliableSize: 6,
+				}, cf.Frame)
+
+				var sent []ackhandler.StreamFrame
+				if split {
+					f1, blocked, more := str.popStreamFrame(3+expectedFrameHeaderLen(streamID, 0), protocol.Version1)
+					require.Nil(t, blocked)
+					require.True(t, more)
+					require.EqualExportedValues(t,
+						&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foo"), DataLenPresent: true, Fin: false},
+						f1.Frame,
+					)
+					f2, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+					require.Nil(t, blocked)
+					require.False(t, more)
+					require.EqualExportedValues(t,
+						&wire.StreamFrame{StreamID: streamID, Offset: 3, Data: []byte("bar"), DataLenPresent: true, Fin: false},
+						f2.Frame,
+					)
+					sent = append(sent, f1, f2)
+				} else {
+					f, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+					require.Nil(t, blocked)
+					require.False(t, more)
+					require.EqualExportedValues(t,
+						&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: false},
+						f.Frame,
+					)
+					sent = append(sent, f)
+				}
+
+				// No bare FIN or extra data after the reliable prefix.
+				empty, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+				require.Nil(t, empty.Frame)
+				require.Nil(t, blocked)
+				require.False(t, more)
+
+				cf.Handler.OnAcked(cf.Frame)
+				for i, f := range sent {
+					if i == len(sent)-1 {
+						sender.EXPECT().onStreamCompleted(streamID)
+					}
+					f.Handler.OnAcked(f.Frame)
+				}
+				require.True(t, ctrl.Satisfied())
+			})
+		}
+	})
+
+	t.Run("fresh packetization after CancelWrite then Close", func(t *testing.T) {
+		const streamID protocol.StreamID = 1337
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+		sender.EXPECT().onHasStreamData(streamID, str).Times(2)
+		require.NoError(t, str.TryWriteAll([]byte("foobar")))
+		str.SetReliableBoundary()
+		require.NoError(t, str.TryWriteAll([]byte("baz")))
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelWrite(42)
+		require.ErrorContains(t, str.Close(), "close called for canceled stream")
+
+		cf, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.ResetStreamFrame{
+			StreamID:     streamID,
+			FinalSize:    9,
+			ErrorCode:    42,
+			ReliableSize: 6,
+		}, cf.Frame)
+
+		f, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.Nil(t, blocked)
+		require.False(t, more)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: false},
+			f.Frame,
+		)
+
+		cf.Handler.OnAcked(cf.Frame)
+		sender.EXPECT().onStreamCompleted(streamID)
+		f.Handler.OnAcked(f.Frame)
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("fresh packetization after buffered Write Close CancelWrite suppresses Fin", func(t *testing.T) {
+		const streamID protocol.StreamID = 1337
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+		sender.EXPECT().onHasStreamData(streamID, str).Times(3)
+		_, err := str.Write([]byte("foobar"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		_, err = str.Write([]byte("baz"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelWrite(42)
+
+		cf, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.ResetStreamFrame{
+			StreamID:     streamID,
+			FinalSize:    6,
+			ErrorCode:    42,
+			ReliableSize: 6,
+		}, cf.Frame)
+
+		f, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.Nil(t, blocked)
+		require.False(t, more)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: false},
+			f.Frame,
+		)
+
+		cf.Handler.OnAcked(cf.Frame)
+		sender.EXPECT().onStreamCompleted(streamID)
+		f.Handler.OnAcked(f.Frame)
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("lost FIN frame queued before CancelWrite", func(t *testing.T) {
+		const streamID protocol.StreamID = 1337
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+		sender.EXPECT().onHasStreamData(streamID, str).Times(3)
+		_, err := str.Write([]byte("foobar"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		_, err = str.Write([]byte("baz"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+
+		orig, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.Nil(t, blocked)
+		require.False(t, more)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobarbaz"), DataLenPresent: true, Fin: true},
+			orig.Frame,
+		)
+
+		sender.EXPECT().onHasStreamRetransmission(streamID, str)
+		orig.Handler.OnLost(orig.Frame)
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelWrite(42)
+
+		cf, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.ResetStreamFrame{
+			StreamID:     streamID,
+			FinalSize:    9,
+			ErrorCode:    42,
+			ReliableSize: 6,
+		}, cf.Frame)
+
+		retrans, hasMoreRetrans := str.popRetransmissionFrame(protocol.MaxByteCount, protocol.Version1)
+		require.False(t, hasMoreRetrans)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: false},
+			retrans.Frame,
+		)
+
+		cf.Handler.OnAcked(cf.Frame)
+		sender.EXPECT().onStreamCompleted(streamID)
+		retrans.Handler.OnAcked(retrans.Frame)
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("lost FIN frame after CancelWrite", func(t *testing.T) {
+		const streamID protocol.StreamID = 1337
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+		str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+		sender.EXPECT().onHasStreamData(streamID, str).Times(3)
+		_, err := str.Write([]byte("foobar"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		_, err = str.Write([]byte("baz"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+
+		orig, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.Nil(t, blocked)
+		require.False(t, more)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobarbaz"), DataLenPresent: true, Fin: true},
+			orig.Frame,
+		)
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelWrite(42)
+
+		cf, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.ResetStreamFrame{
+			StreamID:     streamID,
+			FinalSize:    9,
+			ErrorCode:    42,
+			ReliableSize: 6,
+		}, cf.Frame)
+
+		sender.EXPECT().onHasStreamRetransmission(streamID, str)
+		orig.Handler.OnLost(orig.Frame)
+
+		retrans, hasMoreRetrans := str.popRetransmissionFrame(protocol.MaxByteCount, protocol.Version1)
+		require.False(t, hasMoreRetrans)
+		require.EqualExportedValues(t,
+			&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: false},
+			retrans.Frame,
+		)
+
+		cf.Handler.OnAcked(cf.Frame)
+		sender.EXPECT().onStreamCompleted(streamID)
+		retrans.Handler.OnAcked(retrans.Frame)
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("non-truncated lost FIN frame at established FinalSize retains Fin", func(t *testing.T) {
+		for _, cancelFirst := range []bool{false, true} {
+			name := "loss before cancel"
+			if cancelFirst {
+				name = "cancel before loss"
+			}
+			t.Run(name, func(t *testing.T) {
+				const streamID protocol.StreamID = 1337
+				ctrl := gomock.NewController(t)
+				sender := NewMockStreamSender(ctrl)
+				fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+				str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+				sender.EXPECT().onHasStreamData(streamID, str).Times(2)
+				_, err := str.Write([]byte("foobar"))
+				require.NoError(t, err)
+				str.SetReliableBoundary()
+				require.NoError(t, str.Close())
+
+				orig, blocked, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+				require.Nil(t, blocked)
+				require.False(t, more)
+				require.EqualExportedValues(t,
+					&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: true},
+					orig.Frame,
+				)
+
+				sender.EXPECT().onHasStreamControlFrame(streamID, str)
+				sender.EXPECT().onHasStreamRetransmission(streamID, str)
+				if cancelFirst {
+					str.CancelWrite(42)
+					orig.Handler.OnLost(orig.Frame)
+				} else {
+					orig.Handler.OnLost(orig.Frame)
+					str.CancelWrite(42)
+				}
+
+				cf, ok, hasMore := str.getControlFrame(monotime.Now())
+				require.True(t, ok)
+				require.False(t, hasMore)
+				require.Equal(t, &wire.ResetStreamFrame{
+					StreamID:     streamID,
+					FinalSize:    6,
+					ErrorCode:    42,
+					ReliableSize: 6,
+				}, cf.Frame)
+
+				retrans, hasMoreRetrans := str.popRetransmissionFrame(protocol.MaxByteCount, protocol.Version1)
+				require.False(t, hasMoreRetrans)
+				require.EqualExportedValues(t,
+					&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("foobar"), DataLenPresent: true, Fin: true},
+					retrans.Frame,
+				)
+
+				cf.Handler.OnAcked(cf.Frame)
+				sender.EXPECT().onStreamCompleted(streamID)
+				retrans.Handler.OnAcked(retrans.Frame)
+				require.True(t, ctrl.Satisfied())
+			})
+		}
+	})
+}

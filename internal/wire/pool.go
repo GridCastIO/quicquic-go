@@ -41,9 +41,12 @@ func GetStreamFrameForSize(size protocol.ByteCount) *StreamFrame {
 	return jumboStreamFramePool.Get().(*StreamFrame)
 }
 
-// TruncateData keeps the first n bytes, releasing jumbo storage when the
-// retained payload fits the standard tier.
+// TruncateData keeps the first n bytes, clearing Fin when bytes are removed
+// and releasing jumbo storage when the retained payload fits the standard tier.
 func (f *StreamFrame) TruncateData(n protocol.ByteCount) {
+	if n < f.DataLen() {
+		f.Fin = false
+	}
 	f.Data = f.Data[:n]
 	if n > protocol.MaxPacketBufferSize || cap(f.Data) <= int(protocol.MaxPacketBufferSize) {
 		return
