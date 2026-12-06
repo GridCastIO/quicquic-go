@@ -914,7 +914,9 @@ func (e *packetEmission) replacePath(conn sendConn, feedback *handshakeSendFeedb
 	e.connMutex.Unlock()
 	e.queue.Close()
 	queue := newSendQueue(conn, feedback)
-	queue.(*sendQueue).refusals = e.refusals
+	if e.refusals != nil {
+		queue.(*sendQueue).refusals = e.refusals
+	}
 	e.queue = queue
 	e.bindAuthority(e.authority)
 	e.bindQueueSendQoS(queue)

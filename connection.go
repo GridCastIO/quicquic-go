@@ -3177,8 +3177,8 @@ func (c *Conn) initPacketEmission(packer *packetPacker) {
 	var refusals *packetSizeFeedback
 	if c.packetSizeFeedback.wakeup != nil {
 		refusals = &c.packetSizeFeedback
+		queue.(*sendQueue).refusals = refusals
 	}
-	queue.(*sendQueue).refusals = refusals
 	c.emission = packetEmission{
 		packer:        packer,
 		recovery:      &c.sentPacketHandler,

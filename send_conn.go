@@ -91,7 +91,7 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 // write with errSubmissionDenied.
 func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
 	ai := c.remoteAddrInfo.Load()
-	n, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
+	n, noProgress, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
 	if carrier != nil && carrier.ackReport != nil && err == nil {
 		if n == len(p) {
 			carrier.finishAckReport(true)
@@ -116,13 +116,18 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
 		}
+		if !noProgress {
+			// Preserve possible submission if scalar fallback stops before
+			// reaching the carrier. A later scalar result can still settle it.
+			carrier.failAckWrite(0, len(p), gsoSize, false, err)
+		}
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
-			n, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
+			n, scalarNoProgress, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
 			if err != nil {
 				if carrier != nil {
-					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, err)
+					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, noProgress && scalarNoProgress, err)
 				}
 				return err
 			}
@@ -139,7 +144,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		return nil
 	}
 	if err != nil {
-		carrier.failAckWrite(0, len(p), gsoSize, err)
+		carrier.failAckWrite(0, len(p), gsoSize, noProgress, err)
 	}
 	return err
 }
@@ -155,20 +160,24 @@ func scalarZeroMayHaveSubmitted(conn rawConn, addr net.Addr) bool {
 	return ok && reporter.scalarZeroMayHaveSubmitted(addr)
 }
 
-func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) (int, error) {
+// writePacket reports the last write result and whether all attempts recorded
+// zero progress, including a first-send permission retry.
+func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit) (n int, noProgress bool, err error) {
 	if !permit.allows() {
-		return 0, errSubmissionDenied
+		return 0, true, errSubmissionDenied
 	}
-	n, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
+	n, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
+	noProgress = n == 0
 	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
 		if !permit.allows() {
 			c.wroteFirstPacket = true
-			return 0, errSubmissionDenied
+			return 0, noProgress, errSubmissionDenied
 		}
 		n, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
+		noProgress = noProgress && n == 0
 	}
 	c.wroteFirstPacket = true
-	return n, err
+	return n, noProgress, err
 }
 
 func (c *sconn) WriteTo(b []byte, addr net.Addr, info packetInfo) error {
