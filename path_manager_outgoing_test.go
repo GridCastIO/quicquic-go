@@ -669,9 +669,63 @@ func TestPathManagerOutgoingAbandonValidatedPath(t *testing.T) {
 
 func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
 	connErr := errors.New("connection closed")
-	for range 64 {
+	for _, callerMode := range []string{"independent", "conn_context", "conn_child"} {
+		t.Run(callerMode, func(t *testing.T) {
+			for range 64 {
+				synctest.Test(t, func(t *testing.T) {
+					connCtx, cancelConn := context.WithCancelCause(context.Background())
+					pm := newPathManagerOutgoing(
+						func(pathID) (protocol.ConnectionID, bool) {
+							return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
+						},
+						func(pathID) {},
+						func() {},
+						connCtx,
+					)
+					refused := pm.NewPath(&Transport{}, time.Second, func() error {
+						return errConnIDRegistrationFailed
+					})
+					other := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
+
+					var probeCtx context.Context
+					var cancelChild context.CancelFunc
+					switch callerMode {
+					case "independent":
+						probeCtx = context.Background()
+					case "conn_context":
+						probeCtx = connCtx
+					case "conn_child":
+						probeCtx, cancelChild = context.WithCancel(connCtx)
+						defer cancelChild()
+					}
+
+					refusedErr := make(chan error, 1)
+					otherErr := make(chan error, 1)
+					go func() { refusedErr <- refused.Probe(probeCtx) }()
+					synctest.Wait()
+					go func() { otherErr <- other.Probe(probeCtx) }()
+					synctest.Wait()
+
+					_, _, _, ok := pm.NextPathToProbe()
+					require.False(t, ok)
+					// Cancel connection before waiters resume so attachFailed, connDone,
+					// and (for conn_context/conn_child) caller ctx.Done are all ready.
+					cancelConn(connErr)
+					synctest.Wait()
+
+					require.ErrorIs(t, <-refusedErr, errConnIDRegistrationFailed)
+					require.ErrorIs(t, <-otherErr, connErr)
+					// Subsequent Probe on refused handle still reports its specific attachment error.
+					require.ErrorIs(t, refused.Probe(probeCtx), errConnIDRegistrationFailed)
+				})
+			}
+		})
+	}
+
+	t.Run("independent caller cancellation while connection is live", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			connCtx, cancelConn := context.WithCancelCause(context.Background())
+			defer cancelConn(nil)
 			pm := newPathManagerOutgoing(
 				func(pathID) (protocol.ConnectionID, bool) {
 					return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
@@ -680,28 +734,14 @@ func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
 				func() {},
 				connCtx,
 			)
-			refused := pm.NewPath(&Transport{}, time.Second, func() error {
-				return errConnIDRegistrationFailed
-			})
-			other := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
-
-			refusedErr := make(chan error, 1)
-			otherErr := make(chan error, 1)
-			go func() { refusedErr <- refused.Probe(context.Background()) }()
+			p := pm.NewPath(&Transport{}, time.Second, func() error { return nil })
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			errCh := make(chan error, 1)
+			go func() { errCh <- p.Probe(callerCtx) }()
 			synctest.Wait()
-			go func() { otherErr <- other.Probe(context.Background()) }()
+			cancelCaller()
 			synctest.Wait()
-
-			_, _, _, ok := pm.NextPathToProbe()
-			require.False(t, ok)
-			// Cancel connection before waiters resume so both attachFailed and connDone are ready.
-			cancelConn(connErr)
-			synctest.Wait()
-
-			require.ErrorIs(t, <-refusedErr, errConnIDRegistrationFailed)
-			require.ErrorIs(t, <-otherErr, connErr)
-			// Subsequent Probe on refused handle still reports its specific attachment error.
-			require.ErrorIs(t, refused.Probe(context.Background()), errConnIDRegistrationFailed)
+			require.ErrorIs(t, <-errCh, context.Canceled)
 		})
-	}
+	})
 }

@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"math/rand/v2"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -801,5 +802,81 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConnIDGeneratorAddConnRunnerPerCIDValidatesConcreteMap(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 1, 1, 1})
+	second := protocol.ParseConnectionID([]byte{2, 2, 2, 2})
+	alias8B := protocol.ParseConnectionID([]byte{9, 9, 9, 9, 9, 9, 9, 9})
+
+	origin := newTestPacketHandlerMap(4)
+	owner := &mockPacketHandler{}
+	incumbent := &mockPacketHandler{}
+	require.True(t, origin.Add(initial, owner))
+	require.True(t, origin.Add(alias8B, owner))
+
+	perCIDCallbacks := func(r *packetHandlerMap) connRunnerCallbacks {
+		return connRunnerCallbacks{
+			AddConnectionID:    func(c protocol.ConnectionID) bool { return r.Add(c, owner) },
+			RemoveConnectionID: r.Remove,
+			ReplaceWithClosed:  r.ReplaceWithClosed,
+		}
+	}
+
+	aliasCopy := alias8B
+	g := newConnIDGenerator(
+		origin,
+		initial,
+		&aliasCopy,
+		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+		perCIDCallbacks(origin),
+		func(wire.Frame) {},
+		&scriptedConnIDGenerator{
+			connLen: 4,
+			next:    func(int) (protocol.ConnectionID, error) { return second, nil },
+		},
+	)
+	require.NoError(t, g.SetMaxActiveConnIDs(2))
+
+	// Mismatched concrete map via per-CID callback form returns target rejection, installs zero routes, and preserves incumbent.
+	mismatched := newTestPacketHandlerMap(8)
+	incCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22})
+	require.True(t, mismatched.AddPath(incCID, 0, incumbent))
+	err := g.AddConnRunner(mismatched, perCIDCallbacks(mismatched))
+	require.Error(t, err)
+	require.True(t, isLegacyTargetRejection(err))
+	_, attached := g.connRunners[mismatched]
+	require.False(t, attached)
+	for _, cid := range []protocol.ConnectionID{initial, second, alias8B} {
+		_, ok := mismatched.Get(cid)
+		require.False(t, ok)
+	}
+	h, ok := mismatched.Get(incCID)
+	require.True(t, ok)
+	require.Same(t, incumbent, h)
+
+	// Closed concrete map via per-CID callback form returns net.ErrClosed target rejection and installs zero routes.
+	closedMap := newTestPacketHandlerMap(4)
+	(*Transport)(closedMap).transportClosed = true
+	err = g.AddConnRunner(closedMap, perCIDCallbacks(closedMap))
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.True(t, isLegacyTargetRejection(err))
+	_, attached = g.connRunners[closedMap]
+	require.False(t, attached)
+	for _, cid := range []protocol.ConnectionID{initial, second, alias8B} {
+		_, ok := closedMap.Get(cid)
+		require.False(t, ok)
+	}
+
+	// Compatible concrete map via per-CID callback form preserves the 8-byte alias exemption alongside 4-byte local CIDs.
+	compatible := newTestPacketHandlerMap(4)
+	require.NoError(t, g.AddConnRunner(compatible, perCIDCallbacks(compatible)))
+	_, attached = g.connRunners[compatible]
+	require.True(t, attached)
+	for _, cid := range []protocol.ConnectionID{initial, second, alias8B} {
+		h, ok := compatible.Get(cid)
+		require.True(t, ok)
+		require.Same(t, owner, h)
 	}
 }

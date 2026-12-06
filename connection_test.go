@@ -5179,6 +5179,154 @@ func TestAddPathProbeWakesOnOrdinaryConnectionClose(t *testing.T) {
 	})
 }
 
+func TestAddPathProbeRejectsInvalidTargetsWithoutPeerCIDSpares(t *testing.T) {
+	t.Run("zero spare peer CIDs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			tc := newClientTestConnection(t, ctrl, nil, false, connectionOptHandshakeConfirmed())
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+			tc.conn.sentFirstPacket = true
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			synctest.Wait()
+
+			closedTarget := &Transport{
+				conn:            &recordingProbeRawConn{writes: &atomic.Int32{}},
+				connIDLen:       tc.srcConnID.Len(),
+				handlers:        make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:          utils.DefaultLogger,
+				transportClosed: true,
+			}
+			closedTarget.initOnce.Do(func() {})
+			mismatchedTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &atomic.Int32{}},
+				connIDLen: tc.srcConnID.Len() + 2,
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			mismatchedTarget.initOnce.Do(func() {})
+
+			closedPath, err := tc.conn.AddPath(closedTarget)
+			require.NoError(t, err)
+			mismatchedPath, err := tc.conn.AddPath(mismatchedTarget)
+			require.NoError(t, err)
+
+			liveCtx := t.Context()
+			closedErr := make(chan error, 1)
+			mismatchedErr := make(chan error, 1)
+			go func() { closedErr <- closedPath.Probe(liveCtx) }()
+			go func() { mismatchedErr <- mismatchedPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			select {
+			case err := <-closedErr:
+				require.ErrorIs(t, err, net.ErrClosed)
+				require.NoError(t, liveCtx.Err())
+			default:
+				t.Fatal("closed target did not reject with zero spare peer CIDs")
+			}
+			select {
+			case err := <-mismatchedErr:
+				require.Error(t, err)
+				require.True(t, isLegacyTargetRejection(err))
+				require.NoError(t, liveCtx.Err())
+			default:
+				t.Fatal("mismatched target did not reject with zero spare peer CIDs")
+			}
+			require.NoError(t, tc.conn.Context().Err(), "connection must stay alive after target rejections")
+
+			require.NoError(t, tc.conn.CloseWithError(0, "done"))
+			synctest.Wait()
+			<-runErr
+		})
+	})
+
+	t.Run("one spare peer CID preserved for compatible target", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			tc := newClientTestConnection(t, ctrl, nil, false, connectionOptHandshakeConfirmed())
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+			tc.conn.sentFirstPacket = true
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
+				StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+			}))
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			synctest.Wait()
+
+			closedTarget := &Transport{
+				conn:            &recordingProbeRawConn{writes: &atomic.Int32{}},
+				connIDLen:       tc.srcConnID.Len(),
+				handlers:        make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:          utils.DefaultLogger,
+				transportClosed: true,
+			}
+			closedTarget.initOnce.Do(func() {})
+			mismatchedTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &atomic.Int32{}},
+				connIDLen: tc.srcConnID.Len() + 2,
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			mismatchedTarget.initOnce.Do(func() {})
+			var compatWrites atomic.Int32
+			compatTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &compatWrites},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			compatTarget.initOnce.Do(func() {})
+
+			closedPath, err := tc.conn.AddPath(closedTarget)
+			require.NoError(t, err)
+			mismatchedPath, err := tc.conn.AddPath(mismatchedTarget)
+			require.NoError(t, err)
+			compatPath, err := tc.conn.AddPath(compatTarget)
+			require.NoError(t, err)
+
+			liveCtx := t.Context()
+			closedErr := make(chan error, 1)
+			mismatchedErr := make(chan error, 1)
+			go func() { closedErr <- closedPath.Probe(liveCtx) }()
+			go func() { mismatchedErr <- mismatchedPath.Probe(liveCtx) }()
+			synctest.Wait()
+			require.ErrorIs(t, <-closedErr, net.ErrClosed)
+			require.True(t, isLegacyTargetRejection(<-mismatchedErr))
+
+			// Sole spare peer CID must still be available for the compatible target.
+			compatCtx, cancelCompat := context.WithCancel(liveCtx)
+			compatErr := make(chan error, 1)
+			go func() { compatErr <- compatPath.Probe(compatCtx) }()
+			synctest.Wait()
+			require.Positive(t, compatWrites.Load(), "compatible target must probe immediately using the preserved sole spare CID")
+			cancelCompat()
+			synctest.Wait()
+			require.ErrorIs(t, <-compatErr, context.Canceled)
+
+			require.NoError(t, tc.conn.CloseWithError(0, "done"))
+			synctest.Wait()
+			<-runErr
+		})
+	})
+}
+
 type recordingProbeRawConn struct {
 	rawConn
 	writes *atomic.Int32

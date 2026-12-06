@@ -3648,7 +3648,7 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
-	return c.getPathManager().NewPath(
+	path := c.getPathManager().NewPath(
 		t,
 		200*time.Millisecond, // initial RTT estimate
 		func() error {
@@ -3661,7 +3661,11 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 			}
 			return nil
 		},
-	), nil
+	)
+	path.validatePath = func() error {
+		return c.connIDGenerator.validateLegacyRunner((*packetHandlerMap)(t))
+	}
+	return path, nil
 }
 
 // HandshakeComplete returns a channel that is closed when the handshake completes successfully.

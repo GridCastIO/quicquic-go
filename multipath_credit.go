@@ -63,15 +63,16 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 	}
 	if paths, ok := runner.(interface {
 		AddPath(protocol.ConnectionID, protocol.PathID, packetHandler) bool
-		attachLegacyRoutes(*protocol.ConnectionID, []protocol.ConnectionID, int, packetHandler) error
 		ReplaceWithClosedPaths([]protocol.ConnectionID, *closedPaths, bool, time.Duration)
 	}); ok {
 		callbacks.AddConnectionID = func(id protocol.ConnectionID) bool { return paths.AddPath(id, 0, c) }
-		callbacks.AttachConnectionIDs = func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error {
-			return paths.attachLegacyRoutes(alias, localIDs, localLen, c)
-		}
 		callbacks.AddPathConnectionID = func(id protocol.ConnectionID, path protocol.PathID) bool { return paths.AddPath(id, path, c) }
 		callbacks.ReplaceWithClosedPaths = paths.ReplaceWithClosedPaths
+	}
+	if handlerMap, ok := runner.(*packetHandlerMap); ok {
+		callbacks.AttachConnectionIDs = func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error {
+			return handlerMap.attachLegacyRoutes(alias, localIDs, localLen, c)
+		}
 	}
 	return callbacks
 }

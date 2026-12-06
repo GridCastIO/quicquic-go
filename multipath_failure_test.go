@@ -128,6 +128,21 @@ func TestPathFailureReadLossSpares(t *testing.T) {
 		require.Equal(t, 1000, f.targetBytes(t, targetSocket, 1), "the survivor delivers the work")
 		require.Equal(t, protocol.PathID(1), p.primary)
 		require.Equal(t, "endpoint-fault", p.observation(p.members[0]).LastOutcome)
+
+		// While the read-failed origin runner is still attached awaiting detach,
+		// retiring a CID on the surviving path must still renew and route on the survivor.
+		_, originAttached := f.c.connIDGenerator.connRunners[f.route]
+		require.True(t, originAttached, "failed origin runner should still be attached before detach")
+		path1CIDs := f.c.connIDGenerator.pathCIDs[1]
+		require.NotNil(t, path1CIDs)
+		nextSeq := path1CIDs.next
+		require.NoError(t, p.retireCID(&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 0}, path1CIDs.active[1], monotime.Now()))
+		require.Nil(t, f.c.closeErr.Load(), "CID renewal before failed-runner detach must keep the connection alive")
+		replacement, ok := path1CIDs.active[nextSeq]
+		require.True(t, ok, "replacement path CID must be issued")
+		h, ok := (*packetHandlerMap)(f.target).Get(replacement)
+		require.True(t, ok, "replacement path CID must route on the surviving transport")
+		require.Same(t, f.c, h)
 	})
 }
 

@@ -345,6 +345,59 @@ func TestPacketHandlerMapShutdownAndOriginalDestCIDAlias(t *testing.T) {
 		require.Same(t, incumbent, h)
 	})
 
+	t.Run("attachLegacyRoutes refuses in-batch duplicate keys and validates empty-active-set width", func(t *testing.T) {
+		local4BA := protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04})
+		local4BB := protocol.ParseConnectionID([]byte{0x05, 0x06, 0x07, 0x08})
+		owner := &mockPacketHandler{}
+
+		// Equal alias and local CID on a compatible map fails atomically with errConnIDRegistrationFailed.
+		dupAliasMap := newTestPacketHandlerMap(4)
+		aliasEqual := local4BA
+		err := dupAliasMap.attachLegacyRoutes(&aliasEqual, []protocol.ConnectionID{local4BA, local4BB}, -1, owner)
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		require.False(t, isLegacyTargetRejection(err))
+		for _, cid := range []protocol.ConnectionID{local4BA, local4BB} {
+			_, ok := dupAliasMap.Get(cid)
+			require.False(t, ok)
+		}
+
+		// Duplicate local CIDs in one batch also fail atomically with errConnIDRegistrationFailed.
+		dupLocalMap := newTestPacketHandlerMap(4)
+		err = dupLocalMap.attachLegacyRoutes(nil, []protocol.ConnectionID{local4BA, local4BA}, -1, owner)
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		_, ok := dupLocalMap.Get(local4BA)
+		require.False(t, ok)
+
+		// Through AddConnRunner, equal alias and active local CID leaves no routes or runner membership.
+		origin := newTestPacketHandlerMap(4)
+		fakeConn := &Conn{}
+		aliasCopy := local4BA
+		g := newConnIDGenerator(
+			origin,
+			local4BA,
+			&aliasCopy,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connectionRunnerCallbacks(origin, fakeConn),
+			func(wire.Frame) {},
+			&protocol.DefaultConnectionIDGenerator{ConnLen: 4},
+		)
+		target := newTestPacketHandlerMap(4)
+		err = g.AddConnRunner(target, connectionRunnerCallbacks(target, fakeConn))
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		_, attached := g.connRunners[target]
+		require.False(t, attached)
+		_, ok = target.Get(local4BA)
+		require.False(t, ok)
+
+		// Empty active local CID set falls back to generator width: matching succeeds, mismatched rejects.
+		emptyMatch := newTestPacketHandlerMap(4)
+		require.NoError(t, emptyMatch.attachLegacyRoutes(nil, nil, 4, owner))
+		emptyMismatch := newTestPacketHandlerMap(8)
+		err = emptyMismatch.attachLegacyRoutes(nil, nil, 4, owner)
+		require.Error(t, err)
+		require.True(t, isLegacyTargetRejection(err))
+	})
+
 	t.Run("attachLegacyRoutes serializes with concurrent Transport.Close", func(t *testing.T) {
 		local4B := protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04})
 		for range 32 {

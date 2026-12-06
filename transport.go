@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1106,11 +1107,20 @@ func isLegacyTargetRejection(err error) bool {
 	return ok
 }
 
+func (h *packetHandlerMap) hasHandlerLocked(handler packetHandler) bool {
+	for _, entry := range h.handlers {
+		if entry.handler == handler {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	if (*Transport)(h).transportClosed {
+	if t := (*Transport)(h); t.transportClosed && (!t.readFailed || !h.hasHandlerLocked(handler)) {
 		return false
 	}
 	if _, ok := h.handlers[id]; ok {
@@ -1122,14 +1132,7 @@ func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID,
 	return true
 }
 
-// attachLegacyRoutes validates target liveness, short-header decoder width for
-// locally issued CIDs, and route occupancy atomically under h.mutex. The
-// server's original destination-CID alias (when non-nil) is exempt from
-// h.connIDLen because long headers encode its length directly.
-func (h *packetHandlerMap) attachLegacyRoutes(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int, handler packetHandler) error {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
+func (h *packetHandlerMap) validateLegacyTargetLocked(localIDs []protocol.ConnectionID, localLen int) error {
 	if (*Transport)(h).transportClosed {
 		return &legacyTargetRejectionError{err: fmt.Errorf("%w: the target transport is closed", net.ErrClosed)}
 	}
@@ -1139,15 +1142,43 @@ func (h *packetHandlerMap) attachLegacyRoutes(alias *protocol.ConnectionID, loca
 				return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, id.Len())}
 			}
 		}
-	} else if localLen >= 0 && localLen != h.connIDLen {
+		return nil
+	}
+	if localLen >= 0 && localLen != h.connIDLen {
 		return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, localLen)}
+	}
+	return nil
+}
+
+func (h *packetHandlerMap) validateLegacyTarget(localIDs []protocol.ConnectionID, localLen int) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.validateLegacyTargetLocked(localIDs, localLen)
+}
+
+// attachLegacyRoutes validates target liveness, short-header decoder width for
+// locally issued CIDs, and route occupancy atomically under h.mutex. The
+// server's original destination-CID alias (when non-nil) is exempt from
+// h.connIDLen because long headers encode its length directly.
+func (h *packetHandlerMap) attachLegacyRoutes(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int, handler packetHandler) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	if err := h.validateLegacyTargetLocked(localIDs, localLen); err != nil {
+		return err
 	}
 	if alias != nil {
 		if _, ok := h.handlers[*alias]; ok {
 			return errConnIDRegistrationFailed
 		}
 	}
-	for _, id := range localIDs {
+	for i, id := range localIDs {
+		if alias != nil && *alias == id {
+			return errConnIDRegistrationFailed
+		}
+		if slices.Contains(localIDs[:i], id) {
+			return errConnIDRegistrationFailed
+		}
 		if _, ok := h.handlers[id]; ok {
 			return errConnIDRegistrationFailed
 		}

@@ -302,6 +302,29 @@ func (m *connIDGenerator) routedCIDs() []protocol.ConnectionID {
 	return ids
 }
 
+func (m *connIDGenerator) legacyLocalCIDs() ([]protocol.ConnectionID, int) {
+	localIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs))
+	for _, connID := range m.activeSrcConnIDs {
+		localIDs = append(localIDs, connID)
+	}
+	localLen := -1
+	if len(localIDs) == 0 && m.generator != nil {
+		localLen = m.generator.ConnectionIDLen()
+	}
+	return localIDs, localLen
+}
+
+func (m *connIDGenerator) validateLegacyRunner(runner *packetHandlerMap) error {
+	if m.pathCIDs != nil {
+		return fmt.Errorf("legacy migration is unavailable with private multipath credit")
+	}
+	if _, ok := m.connRunners[runner]; ok {
+		return nil
+	}
+	localIDs, localLen := m.legacyLocalCIDs()
+	return runner.validateLegacyTarget(localIDs, localLen)
+}
+
 func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks) error {
 	if m.pathCIDs != nil {
 		return fmt.Errorf("legacy migration is unavailable with private multipath credit")
@@ -311,15 +334,8 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	if _, ok := m.connRunners[runner]; ok {
 		return nil
 	}
+	localIDs, localLen := m.legacyLocalCIDs()
 	if r.AttachConnectionIDs != nil {
-		localIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs))
-		for _, connID := range m.activeSrcConnIDs {
-			localIDs = append(localIDs, connID)
-		}
-		localLen := -1
-		if len(localIDs) == 0 && m.generator != nil {
-			localLen = m.generator.ConnectionIDLen()
-		}
 		if err := r.AttachConnectionIDs(m.initialClientDestConnID, localIDs, localLen); err != nil {
 			return err
 		}
@@ -328,6 +344,11 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	}
 	if r.AddConnectionID == nil {
 		return errConnIDRegistrationFailed
+	}
+	if h, ok := runner.(*packetHandlerMap); ok && h.handlers != nil {
+		if err := h.validateLegacyTarget(localIDs, localLen); err != nil {
+			return err
+		}
 	}
 	added := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
 	add := func(id protocol.ConnectionID) bool {
