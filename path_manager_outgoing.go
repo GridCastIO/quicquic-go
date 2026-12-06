@@ -36,17 +36,18 @@ type Path struct {
 	tr          *Transport
 	initialRTT  time.Duration
 
-	enablePath func() error
-	validated  atomic.Bool
-	abandon    chan struct{}
+	enablePath   func() error
+	validated    atomic.Bool
+	abandon      chan struct{}
+	attachFailed chan struct{}
+	attachErr    error
 }
 
 func (p *Path) Probe(ctx context.Context) error {
 	if p.conn != nil {
 		return ErrMultipathWrongModeV1
 	}
-	probeErr, err := p.pathManager.beginProbe(p)
-	if err != nil {
+	if err := p.pathManager.beginProbe(p); err != nil {
 		return err
 	}
 	nextProbeDur := p.initialRTT
@@ -57,8 +58,8 @@ func (p *Path) Probe(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case err := <-probeErr:
-			return err
+		case <-p.attachFailed:
+			return p.pathManager.attachError(p)
 		case <-validated:
 			p.validated.Store(true)
 			return nil
@@ -125,9 +126,9 @@ type pathOutgoing struct {
 	tr             *Transport
 	isValidated    bool
 	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
-	probeErr       chan error    // receives when path attachment fails before probing
 	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
 	enablePath     func() error
+	failAttach     func(error)
 	// probeEpoch stops queued endpoint probes when the path or its target closes.
 	probeEpoch *responseEpoch
 }
@@ -163,16 +164,19 @@ func newPathManagerOutgoing(
 	}
 }
 
-func (pm *pathManagerOutgoing) beginProbe(p *Path) (<-chan error, error) {
+func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 	pm.mx.Lock()
 	select {
 	case <-p.abandon:
 		pm.mx.Unlock()
-		return nil, ErrPathClosed
+		return ErrPathClosed
+	case <-p.attachFailed:
+		err := p.attachErr
+		pm.mx.Unlock()
+		return err
 	default:
 	}
 
-	probeErr := make(chan error, 1)
 	// path might already exist, and just being re-probed
 	if existingPath, ok := pm.paths[p.id]; ok {
 		// Start a new attempt without revoking the path's switch eligibility.
@@ -180,19 +184,26 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) (<-chan error, error) {
 		existingPath.pathChallenges = nil
 		pm.pathsToProbe = slices.DeleteFunc(pm.pathsToProbe, func(id pathID) bool { return id == p.id })
 		existingPath.validated = make(chan struct{})
-		existingPath.probeErr = probeErr
 		pm.pathsToProbe = append(pm.pathsToProbe, p.id)
 		pm.mx.Unlock()
 		pm.scheduleSending()
-		return probeErr, nil
+		return nil
 	}
 
 	path := &pathOutgoing{
 		tr:         p.tr,
 		probeSent:  make(chan struct{}, 1),
-		probeErr:   probeErr,
 		validated:  make(chan struct{}),
 		enablePath: p.enablePath,
+		failAttach: func(err error) {
+			// Caller holds pm.mx.
+			select {
+			case <-p.attachFailed:
+			default:
+				p.attachErr = err
+				close(p.attachFailed)
+			}
+		},
 		probeEpoch: &responseEpoch{},
 	}
 	if p.tr != nil && p.tr.responses != nil {
@@ -202,7 +213,13 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) (<-chan error, error) {
 	pm.pathsToProbe = append(pm.pathsToProbe, p.id)
 	pm.mx.Unlock()
 	pm.scheduleSending()
-	return probeErr, nil
+	return nil
+}
+
+func (pm *pathManagerOutgoing) attachError(p *Path) error {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+	return p.attachErr
 }
 
 func (pm *pathManagerOutgoing) probeSignals(id pathID) (<-chan struct{}, <-chan struct{}) {
@@ -282,12 +299,13 @@ func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, e
 	id := pm.nextPathID
 	pm.nextPathID++
 	return &Path{
-		pathManager: pm,
-		id:          id,
-		tr:          t,
-		enablePath:  enablePath,
-		initialRTT:  initialRTT,
-		abandon:     make(chan struct{}),
+		pathManager:  pm,
+		id:           id,
+		tr:           t,
+		enablePath:   enablePath,
+		initialRTT:   initialRTT,
+		abandon:      make(chan struct{}),
+		attachFailed: make(chan struct{}),
 	}
 }
 
@@ -320,9 +338,8 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 	if err := p.enablePath(); err != nil {
 		pm.retireConnID(id)
 		delete(pm.paths, id)
-		select {
-		case p.probeErr <- err:
-		default:
+		if p.failAttach != nil {
+			p.failAttach(err)
 		}
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}

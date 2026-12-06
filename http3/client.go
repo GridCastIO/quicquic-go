@@ -322,7 +322,7 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
 		case <-connCtx.Done():
-			return nil, maybeReplaceError(context.Cause(connCtx))
+			return nil, &errConnUnusable{e: maybeReplaceError(context.Cause(connCtx))}
 		}
 	}
 

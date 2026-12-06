@@ -1620,13 +1620,7 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
 		if pathChallenge != nil {
-			frames := []ackhandler.Frame{{
-				Frame:   &wire.PathResponseFrame{Data: pathChallenge.Data},
-				Handler: emptyHandler{},
-			}}
-			if err := c.emission.serverProbe(c.connIDManager.Get(), frames, &path{validated: true}, p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
-				return true, err
-			}
+			c.queueControlFrame(&wire.PathResponseFrame{Data: pathChallenge.Data})
 		}
 		return true, nil
 	}

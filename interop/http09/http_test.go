@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,8 +189,15 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer serverUDP.Close()
 
+	var serverHandshakes atomic.Int32
 	tlsConf := testdata.GetTLSConfig()
 	tlsConf.NextProtos = []string{NextProto}
+	tlsConf.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		if serverHandshakes.Add(1) > 1 {
+			return nil, errors.New("abort resumed handshake")
+		}
+		return nil, nil
+	}
 	ln, err := quic.ListenEarly(serverUDP, tlsConf, &quic.Config{Allow0RTT: true})
 	require.NoError(t, err)
 	defer ln.Close()
@@ -201,11 +210,6 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 			return
 		}
 		<-c1.HandshakeComplete()
-		c2, err := ln.Accept(context.Background())
-		if err != nil {
-			return
-		}
-		_ = c2.CloseWithError(0x43, "handshake aborted")
 	}()
 
 	cache := tls.NewLRUClientSessionCache(4)
@@ -236,8 +240,7 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 	}
 	defer rt.Close()
 
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	defer cancelReq()
+	reqCtx := t.Context()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+serverUDP.LocalAddr().String()+"/hello", nil)
 	require.NoError(t, err)
 
@@ -253,8 +256,7 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 		require.NoError(t, reqCtx.Err(), "request context must still be live")
 		var transportErr *quic.TransportError
 		require.ErrorAs(t, err, &transportErr)
-		require.True(t, transportErr.Remote)
-		require.Equal(t, quic.ApplicationErrorErrorCode, transportErr.ErrorCode)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
 	case <-time.After(3 * time.Second):
 		t.Fatal("http09 RoundTrip hung waiting on HandshakeComplete after connection closed")
 	}

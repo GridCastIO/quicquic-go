@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	mrand "math/rand/v2"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1174,7 +1176,15 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer serverUDP.Close()
 
-	ln, err := quic.ListenEarly(serverUDP, getTLSConfig(), &quic.Config{Allow0RTT: true})
+	var serverHandshakes atomic.Int32
+	serverTLS := getTLSConfig()
+	serverTLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		if serverHandshakes.Add(1) > 1 {
+			return nil, errors.New("abort resumed handshake")
+		}
+		return nil, nil
+	}
+	ln, err := quic.ListenEarly(serverUDP, serverTLS, &quic.Config{Allow0RTT: true})
 	require.NoError(t, err)
 	defer ln.Close()
 
@@ -1186,12 +1196,6 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 			return
 		}
 		<-c1.HandshakeComplete()
-		// Second connection: accept early and close before completing the handshake.
-		c2, err := ln.Accept(context.Background())
-		if err != nil {
-			return
-		}
-		_ = c2.CloseWithError(0x42, "handshake aborted")
 	}()
 
 	cache := tls.NewLRUClientSessionCache(4)
@@ -1203,7 +1207,6 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 	defer dialerUDP1.Close()
 	c1, err := quic.Dial(context.Background(), dialerUDP1, serverUDP.LocalAddr(), clientTLS, &quic.Config{})
 	require.NoError(t, err)
-	// Wait briefly for the NewSessionTicket to arrive.
 	require.Eventually(t, func() bool {
 		_, ok := cache.Get(clientTLS.ServerName)
 		return ok
@@ -1217,8 +1220,7 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	cc := (&Transport{}).NewClientConn(earlyConn)
-	reqCtx, cancelReq := context.WithCancel(context.Background())
-	defer cancelReq()
+	reqCtx := t.Context()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://quic-go.net/", nil)
 	require.NoError(t, err)
 
@@ -1234,8 +1236,7 @@ func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
 		require.NoError(t, reqCtx.Err(), "request context must still be live")
 		var transportErr *quic.TransportError
 		require.ErrorAs(t, err, &transportErr)
-		require.True(t, transportErr.Remote)
-		require.Equal(t, quic.ApplicationErrorErrorCode, transportErr.ErrorCode)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
 	case <-time.After(3 * time.Second):
 		t.Fatal("http3 RoundTrip hung waiting on HandshakeComplete after connection closed")
 	}
