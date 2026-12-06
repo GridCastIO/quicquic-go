@@ -4921,75 +4921,83 @@ func TestConnIDIssuanceFailureRetireReplenishment(t *testing.T) {
 }
 
 func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	tc := newClientTestConnection(
-		t,
-		ctrl,
-		nil,
-		false,
-		connectionOptHandshakeConfirmed(),
-	)
-	tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
-	tc.conn.sentFirstPacket = true
-	require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
-		SequenceNumber:      1,
-		ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
-		StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
-	}))
-	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
-	tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
-	tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
-	tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
-	tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
+		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent})
+		cs.EXPECT().Close().Return(nil)
+		tc := newClientTestConnection(
+			t,
+			ctrl,
+			nil,
+			false,
+			connectionOptCryptoSetup(cs),
+			connectionOptHandshakeConfirmed(),
+		)
+		tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+		tc.conn.sentFirstPacket = true
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
+			StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+		}))
+		tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
-	targetConn := newUDPConnLocalhost(t)
-	target := &Transport{Conn: targetConn}
-	defer target.Close()
-	require.NoError(t, target.init(false))
-	incumbent := &mockPacketHandler{}
-	require.True(t, (*packetHandlerMap)(target).Add(tc.srcConnID, incumbent))
-
-	var targetWrites atomic.Int32
-	targetRaw := target.conn
-	target.conn = &recordingProbeRawConn{rawConn: targetRaw, writes: &targetWrites}
-
-	path, err := tc.conn.AddPath(target)
-	require.NoError(t, err)
-
-	probeCtx := t.Context()
-	// Start two overlapping probes before run() processes NextPathToProbe so both
-	// callers must receive the broadcast attachment error.
-	probeErr1 := make(chan error, 1)
-	probeErr2 := make(chan error, 1)
-	go func() { probeErr1 <- path.Probe(probeCtx) }()
-	go func() { probeErr2 <- path.Probe(probeCtx) }()
-
-	runErr := make(chan error, 1)
-	go func() { runErr <- tc.conn.run() }()
-
-	for i, ch := range []chan error{probeErr1, probeErr2} {
-		select {
-		case err := <-ch:
-			require.ErrorIs(t, err, errConnIDRegistrationFailed, "probe caller %d", i+1)
-			require.NoError(t, probeCtx.Err(), "caller context must still be live")
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Path.Probe caller %d did not return attachment failure", i+1)
+		var targetWrites atomic.Int32
+		target := &Transport{
+			conn:     &recordingProbeRawConn{writes: &targetWrites},
+			handlers: make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:   utils.DefaultLogger,
 		}
-	}
+		target.initOnce.Do(func() {})
+		incumbent := &mockPacketHandler{}
+		require.True(t, (*packetHandlerMap)(target).Add(tc.srcConnID, incumbent))
 
-	select {
-	case err := <-runErr:
-		var transportErr *qerr.TransportError
-		require.ErrorAs(t, err, &transportErr)
-		require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
-	case <-time.After(2 * time.Second):
-		t.Fatal("connection did not close after runner attachment failure")
-	}
+		path, err := tc.conn.AddPath(target)
+		require.NoError(t, err)
 
-	require.Zero(t, targetWrites.Load(), "rejected transport must record zero PATH_CHALLENGE writes")
-	h, ok := (*packetHandlerMap)(target).Get(tc.srcConnID)
-	require.True(t, ok)
-	require.Same(t, incumbent, h, "incumbent route on target transport must stay intact")
+		probeCtx := t.Context()
+		// Start two overlapping probes and wait until both are durably blocked in
+		// Path.Probe before run() processes NextPathToProbe.
+		probeErr1 := make(chan error, 1)
+		probeErr2 := make(chan error, 1)
+		go func() { probeErr1 <- path.Probe(probeCtx) }()
+		go func() { probeErr2 <- path.Probe(probeCtx) }()
+		synctest.Wait()
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- tc.conn.run() }()
+		synctest.Wait()
+
+		for i, ch := range []chan error{probeErr1, probeErr2} {
+			select {
+			case err := <-ch:
+				require.ErrorIs(t, err, errConnIDRegistrationFailed, "probe caller %d", i+1)
+				require.NoError(t, probeCtx.Err(), "caller context must still be live")
+			default:
+				t.Fatalf("Path.Probe caller %d did not return attachment failure", i+1)
+			}
+		}
+
+		select {
+		case err := <-runErr:
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, err, &transportErr)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+		default:
+			t.Fatal("connection did not close after runner attachment failure")
+		}
+
+		require.Zero(t, targetWrites.Load(), "rejected transport must record zero PATH_CHALLENGE writes")
+		h, ok := (*packetHandlerMap)(target).Get(tc.srcConnID)
+		require.True(t, ok)
+		require.Same(t, incumbent, h, "incumbent route on target transport must stay intact")
+	})
 }
 
 type recordingProbeRawConn struct {
@@ -4999,5 +5007,5 @@ type recordingProbeRawConn struct {
 
 func (c *recordingProbeRawConn) WritePacket(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
 	c.writes.Add(1)
-	return c.rawConn.WritePacket(b, addr, oob, gsoSize, ecn)
+	return len(b), nil
 }
