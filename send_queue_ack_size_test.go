@@ -438,15 +438,14 @@ func TestSendQueueAckSizeRefusal(t *testing.T) {
 	}
 }
 
-type ackRefusalWriteCheckpoint struct {
-	*sconn
-	afterWrite func()
+type ackRefusalFeedbackCheckpoint struct {
+	*packetSizeFeedback
+	beforePublish func()
 }
 
-func (w *ackRefusalWriteCheckpoint) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
-	err := w.sconn.writeAuthorized(p, gsoSize, ecn, permit, carrier)
-	w.afterWrite()
-	return err
+func (f *ackRefusalFeedbackCheckpoint) publish(generation uint64, size protocol.ByteCount) {
+	f.beforePublish()
+	f.packetSizeFeedback.publish(generation, size)
 }
 
 func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
@@ -472,15 +471,14 @@ func TestJumboAckRefusalWaitsForQueueFeedback(t *testing.T) {
 			}
 
 			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
-			writer := &ackRefusalWriteCheckpoint{sconn: conn, afterWrite: func() {
+			queue := newSendQueue(conn, nil).(*sendQueue)
+			queue.refusals = &ackRefusalFeedbackCheckpoint{packetSizeFeedback: feedback, beforePublish: func() {
 				require.Empty(t, feedback.wakeup)
 				require.Empty(t, wake, "the queue still needs to publish its size feedback")
 				require.False(t, h.AcknowledgeAckSubmission(proof, now), "a recorded refusal rules out peer confirmation")
 				require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
 				require.Nil(t, h.JumboAckRefusalAwaitingMTU(), "the connection must capture only published refusals")
 			}}
-			queue := newSendQueue(writer, nil).(*sendQueue)
-			queue.refusals = feedback
 			raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, testutils.SendMsgSizeErr)
 			queue.Send(buf, 0, protocol.ECNNon, sendMetadata{pathGeneration: 9})
 			close(queue.closeCalled)

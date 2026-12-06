@@ -165,7 +165,9 @@ type sendQueue struct {
 	// authorized is conn when it authorizes each of several submissions.
 	authorized authorizedWriter
 	feedback   *handshakeSendFeedback
-	refusals   *packetSizeFeedback
+	refusals   interface {
+		publish(generation uint64, size protocol.ByteCount)
+	}
 	// authority is checked again before each socket submission of queued
 	// work; nil is ungrouped.
 	authority *connAuthority
