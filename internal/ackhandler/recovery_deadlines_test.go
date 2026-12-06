@@ -17,6 +17,8 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 	const rtt = 100 * time.Millisecond
 	start := monotime.Time(time.Second)
 	probeAt := start.Add(pathProbePacketLossTimeout)
+	// The 112.5 ms loss threshold lands 7.5 ms after the probe deadline because
+	// the ordinary packets are sent 105 ms before it.
 	lossAt := probeAt.Add(7500 * time.Microsecond)
 	newHandler := func(ackDelay time.Duration, recorder *events.Recorder) *sentPacketHandler {
 		stats := utils.NewRTTStats()
@@ -24,7 +26,7 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 			stats.UpdateRTT(rtt, 0)
 		}
 		stats.SetMaxAckDelay(ackDelay)
-		h := NewSentPacketHandler(0, 1200, stats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, recorder, utils.DefaultLogger).(*sentPacketHandler)
+		h := NewSentPacketHandler(0, 1280, stats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, recorder, utils.DefaultLogger).(*sentPacketHandler)
 		h.DropPackets(protocol.EncryptionInitial, start)
 		h.DropPackets(protocol.EncryptionHandshake, start)
 		return h
@@ -59,11 +61,15 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 		ptoAt := probeAt.Add(2 * rtt) // first RTT sample gives a PTO of three RTTs
 		var rootPackets packetTracker
 		send(h, h, &rootPackets, probeAt.Add(-time.Millisecond), false)
+		rootAlarm := h.PathLossDetectionTimeout(0)
+		require.Greater(t, rootAlarm, ptoAt)
 		require.Equal(t, probeAt, h.GetLossDetectionTimeout())
 		outcome, err := h.OnLossDetectionTimeout(probeAt)
 		require.NoError(t, err)
 		require.Equal(t, []protocol.PacketNumber{probe}, tracker.Lost)
 		require.Empty(t, rootPackets.Lost)
+		require.Equal(t, rootAlarm, h.PathLossDetectionTimeout(0))
+		require.Equal(t, SendAny, h.SendMode(probeAt))
 		require.Zero(t, outcome, "path probe expiry must not report a recovery PTO")
 		require.Equal(t, SendAny, path.SendMode(probeAt))
 		require.Equal(t, ptoAt, h.GetLossDetectionTimeout())
@@ -88,7 +94,7 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 		for _, recorded := range recorder.Events(qlog.LossTimerUpdated{}) {
 			event := recorded.(qlog.LossTimerUpdated)
 			if event.Type == qlog.LossTimerUpdateTypeExpired {
-				require.NotEqual(t, qlog.TimerTypeACK, event.TimerType, "loss deadline has not passed")
+				require.Equal(t, qlog.TimerTypePathProbe, event.TimerType, "only the path-probe deadline has passed")
 			}
 		}
 		require.Equal(t, lossAt, h.GetLossDetectionTimeout())
