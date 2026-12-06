@@ -879,4 +879,28 @@ func TestConnIDGeneratorAddConnRunnerPerCIDValidatesConcreteMap(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, owner, h)
 	}
+
+	// Read failure between per-CID callbacks during enrollment must fail, roll back, and leave no routes or runner membership.
+	racingMap := newTestPacketHandlerMap(4)
+	destroyed := make(chan error, 4)
+	racingOwner := &mockPacketHandler{destruction: destroyed}
+	var addCalls int
+	err = g.AddConnRunner(racingMap, connRunnerCallbacks{
+		AddConnectionID: func(c protocol.ConnectionID) bool {
+			addCalls++
+			if addCalls == 2 {
+				(*Transport)(racingMap).close(errors.New("read failed"))
+			}
+			return racingMap.Add(c, racingOwner)
+		},
+		RemoveConnectionID: racingMap.Remove,
+		ReplaceWithClosed:  racingMap.ReplaceWithClosed,
+	})
+	require.ErrorIs(t, err, errConnIDRegistrationFailed)
+	_, attached = g.connRunners[racingMap]
+	require.False(t, attached)
+	for _, cid := range []protocol.ConnectionID{initial, second, alias8B} {
+		_, ok := racingMap.Get(cid)
+		require.False(t, ok, "route must not survive mid-enrollment read failure")
+	}
 }

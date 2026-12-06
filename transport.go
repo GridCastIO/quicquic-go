@@ -203,7 +203,8 @@ type Transport struct {
 	transportClosed   bool // actual transport shutdown, distinct from single-use listener closure
 	// readFailed means a read failure closed the transport and spared some of its
 	// connections. Transport.Close clears it, by destroying them.
-	readFailed bool
+	readFailed     bool
+	sparedHandlers map[packetHandler]struct{} // handlers spared by endHandlers on read failure; protected by mutex
 	// closingStates keeps retirement reachable from shutdown even when the
 	// owning clock stops before expiry. Protected by mutex.
 	closingStates map[*time.Timer]closingState
@@ -690,6 +691,7 @@ func (t *Transport) close(e error) {
 			return
 		}
 		t.readFailed = false
+		clear(t.sparedHandlers)
 		t.endHandlers(t.closeErr, false)
 		return
 	}
@@ -730,6 +732,10 @@ func (t *Transport) endHandlers(e error, spare bool) {
 	var wg sync.WaitGroup
 	for _, handler := range t.handlers {
 		if owner, ok := handler.handler.(transportFailureOwner); ok && spare && owner.transportFailed(e) {
+			if t.sparedHandlers == nil {
+				t.sparedHandlers = make(map[packetHandler]struct{})
+			}
+			t.sparedHandlers[handler.handler] = struct{}{}
 			continue
 		}
 		wg.Go(func() { handler.handler.destroy(e) })
@@ -1083,7 +1089,7 @@ var _ connRunner = &packetHandlerMap{}
 // Add registers an ordinary path-zero CID, including the server's original
 // destination-CID alias, whose long-header length can differ from connIDLen.
 func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) bool /* was added */ {
-	return h.add(id, 0, handler)
+	return h.add(id, 0, handler, false)
 }
 
 // AddPath registers a locally issued CID under the transport's fixed decoder.
@@ -1092,7 +1098,7 @@ func (h *packetHandlerMap) AddPath(id protocol.ConnectionID, pathID protocol.Pat
 	if id.Len() != h.connIDLen || id.Len() == 0 && pathID != 0 {
 		return false
 	}
-	return h.add(id, pathID, handler)
+	return h.add(id, pathID, handler, true)
 }
 
 type legacyTargetRejectionError struct {
@@ -1107,21 +1113,17 @@ func isLegacyTargetRejection(err error) bool {
 	return ok
 }
 
-func (h *packetHandlerMap) hasHandlerLocked(handler packetHandler) bool {
-	for _, entry := range h.handlers {
-		if entry.handler == handler {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
+func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler, allowSpared bool) bool {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	if t := (*Transport)(h); t.transportClosed && (!t.readFailed || !h.hasHandlerLocked(handler)) {
-		return false
+	if t := (*Transport)(h); t.transportClosed {
+		if !allowSpared || !t.readFailed {
+			return false
+		}
+		if _, spared := t.sparedHandlers[handler]; !spared {
+			return false
+		}
 	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)
@@ -1242,6 +1244,7 @@ func (h *packetHandlerMap) detachRoutes(handler packetHandler, ids []protocol.Co
 	for _, token := range tokens {
 		delete(h.resetTokens, token)
 	}
+	delete(t.sparedHandlers, handler)
 	return true
 }
 
