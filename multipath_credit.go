@@ -57,7 +57,7 @@ type issuedPathCIDs struct {
 
 func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 	callbacks := connRunnerCallbacks{
-		AddConnectionID:    func(id protocol.ConnectionID) { runner.Add(id, c) },
+		AddConnectionID:    func(id protocol.ConnectionID) bool { return runner.Add(id, c) },
 		RemoveConnectionID: runner.Remove,
 		ReplaceWithClosed:  runner.ReplaceWithClosed,
 	}

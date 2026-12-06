@@ -373,6 +373,8 @@ func TestNativeOrdinaryTerminalLifetime(t *testing.T) {
 				} else {
 					crypto.EXPECT().StartHandshake(gomock.Any())
 					crypto.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: &wire.TransportParameters{}})
+					crypto.EXPECT().Close()
+					tc.connRunner.EXPECT().Remove(gomock.Any())
 				}
 				err := c.run()
 				defer c.timer.Stop()

@@ -698,7 +698,14 @@ func (c *Conn) run() (err error) {
 		return err
 	}
 	if err := c.handleHandshakeEvents(monotime.Now()); err != nil {
-		return err
+		c.timer.Stop()
+		c.cryptoStreamHandler.Close()
+		closeErr := &closeError{err: err, immediate: true}
+		c.handleCloseError(closeErr)
+		if c.qlogger != nil {
+			c.qlogger.Close()
+		}
+		return closeErr.err
 	}
 	if c.emission.local == nil {
 		go func() {
@@ -1215,8 +1222,12 @@ func (c *Conn) effectivePacketCeiling() protocol.ByteCount {
 	return maxPacketSize
 }
 
-func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
-	defer close(c.handshakeCompleteChan)
+func (c *Conn) handleHandshakeComplete(now monotime.Time) (err error) {
+	defer func() {
+		if err == nil {
+			close(c.handshakeCompleteChan)
+		}
+	}()
 	c.setup.handshakeFinished()
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
@@ -1235,7 +1246,9 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	// The server applies transport parameters right away, but the client side has to wait for handshake completion.
 	// During a 0-RTT connection, the client is only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveClient {
-		c.applyTransportParameters()
+		if err := c.applyTransportParameters(); err != nil {
+			return err
+		}
 		return c.activateMultipath()
 	}
 
@@ -1603,6 +1616,9 @@ func (c *Conn) handleShortHeaderPacket(
 		return true, nil
 	}
 	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
+		if pathChallenge != nil {
+			c.queueControlFrame(&wire.PathResponseFrame{Data: pathChallenge.Data})
+		}
 		return true, nil
 	}
 
@@ -2504,8 +2520,9 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 		case handshake.EventReceivedTransportParameters:
 			err = c.handleTransportParameters(ev.TransportParameters)
 		case handshake.EventRestoredTransportParameters:
-			c.restoreTransportParameters(ev.TransportParameters)
-			close(c.earlyConnReadyChan)
+			if err = c.restoreTransportParameters(ev.TransportParameters); err == nil {
+				close(c.earlyConnReadyChan)
+			}
 		case handshake.EventReceived0RTTReadKeys,
 			handshake.EventReceivedHandshakeReadKeys,
 			handshake.EventReceived1RTTReadKeys:
@@ -2924,7 +2941,7 @@ func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monoti
 }
 
 // is called for the client, when restoring transport parameters saved for 0-RTT
-func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
+func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) error {
 	if c.logger.Debug() {
 		c.logger.Debugf("Restoring Transport Parameters: %s", params)
 	}
@@ -2962,10 +2979,13 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
 	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
 	if c.pathSurface == nil {
-		c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
+		if err := c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit); err != nil {
+			return err
+		}
 	}
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
+	return nil
 }
 
 func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error {
@@ -2994,7 +3014,9 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveServer {
-		c.applyTransportParameters()
+		if err := c.applyTransportParameters(); err != nil {
+			return err
+		}
 		// On the server side, the early connection is ready as soon as we processed
 		// the client's transport parameters.
 		close(c.earlyConnReadyChan)
@@ -3041,7 +3063,7 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 	return nil
 }
 
-func (c *Conn) applyTransportParameters() {
+func (c *Conn) applyTransportParameters() error {
 	params := c.peerParams
 	// Our local idle timeout will always be > 0.
 	c.idleTimeout = c.config.MaxIdleTimeout
@@ -3055,7 +3077,9 @@ func (c *Conn) applyTransportParameters() {
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.rttStats.SetMaxAckDelay(params.MaxAckDelay)
 	if !c.negotiatesMultipath(params) { // activation issues path zero's CIDs
-		c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
+		if err := c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit); err != nil {
+			return err
+		}
 	}
 	if params.StatelessResetToken != nil {
 		c.connIDManager.SetStatelessResetToken(*params.StatelessResetToken)
@@ -3074,6 +3098,7 @@ func (c *Conn) applyTransportParameters() {
 	c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
 	c.zeroRTTParamsActive = false
 	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
+	return nil
 }
 
 // newPathMTUFinder attaches the connection's settled signal to every finder, so a
