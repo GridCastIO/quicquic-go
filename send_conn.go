@@ -97,6 +97,8 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 			carrier.finishAckReport(true)
 		} else if n == 0 && gsoSize == 0 && scalarZeroMayHaveSubmitted(c.rawConn, ai.addr) {
 			carrier.uncertainAckReport()
+		} else {
+			carrier.finishAckReport(false)
 		}
 	}
 	// Only a write with a segment size can fail for GSO. Without one, the
@@ -119,12 +121,15 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 			l := min(len(p), int(gsoSize))
 			n, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
 			if err != nil {
+				if carrier != nil {
+					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, err)
+				}
 				return err
 			}
 			if carrier != nil && carrier.ackReport != nil {
 				start := len(carrier.Data) - len(p)
-				if end := carrier.ackReport.end; end > start && end <= start+l && n == l {
-					carrier.finishAckReport(true)
+				if end := carrier.ackReport.end; end > start && end <= start+l {
+					carrier.finishAckReport(n == l)
 				}
 			}
 			p = p[l:]
@@ -132,6 +137,9 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		// Every scalar submission succeeded, so segmentation itself failed.
 		c.gotGSOError.Store(true)
 		return nil
+	}
+	if err != nil {
+		carrier.failAckWrite(0, len(p), gsoSize, err)
 	}
 	return err
 }

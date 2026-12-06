@@ -3,6 +3,7 @@ package quic
 import (
 	"sync"
 
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 )
 
@@ -56,8 +57,13 @@ func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
 func (b *packetBuffer) putBack() {
-	if b.ackReport != nil {
-		b.finishAckReport(false)
+	if report := b.ackReport; report != nil {
+		if !report.failedAt.IsZero() {
+			b.publishFailedAck()
+		} else {
+			report.receipt.Discarded(monotime.Now())
+			b.wakeAckReportOwner()
+		}
 	}
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
 		bufferPool.Put(b)

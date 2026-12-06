@@ -74,10 +74,45 @@ type queuedAckReport struct {
 	receipt *ackhandler.AckSubmission
 	wake    chan<- struct{}
 	end     int
+
+	// The writer timestamps a failed attempt. The queue publishes it after
+	// any size feedback, so a woken connection sees its new packet ceiling.
+	failedAt     monotime.Time
+	smallRefusal bool
 }
 
 func (b *packetBuffer) finishAckReport(accepted bool) {
 	b.ackReport.receipt.Complete(accepted, monotime.Now())
+	b.wakeAckReportOwner()
+}
+
+// failAckWrite settles only the ACK carrier in this socket attempt. An
+// unattempted segment keeps its receipt until buffer release.
+func (b *packetBuffer) failAckWrite(start, length int, gsoSize uint16, err error) {
+	if b == nil || b.ackReport == nil || errors.Is(err, errSubmissionDenied) {
+		return
+	}
+	end := b.ackReport.end - start
+	if end <= 0 || end > length {
+		return
+	}
+	if gsoSize != 0 {
+		length = int(gsoSize) // whole-train errors cannot establish a short tail caused the refusal
+	}
+	b.ackReport.failedAt = monotime.Now()
+	b.ackReport.smallRefusal = length <= protocol.MaxPacketBufferSize && isSendMsgSizeErr(err)
+	if b.ackReport.smallRefusal {
+		b.ackReport.receipt.RecordSizeRefusal(b.ackReport.failedAt)
+	}
+}
+
+func (b *packetBuffer) publishFailedAck() {
+	report := b.ackReport
+	if report.smallRefusal {
+		report.receipt.PublishSizeRefusal()
+	} else {
+		report.receipt.Complete(false, report.failedAt)
+	}
 	b.wakeAckReportOwner()
 }
 
@@ -270,7 +305,9 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
-		if err == nil && e.buf.ackReport != nil {
+		if err != nil {
+			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, err)
+		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
 		}
 	}
@@ -298,6 +335,9 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		if h.feedback != nil && e.metadata.handshake && e.gsoSize == 0 && e.buf.Len() > protocol.MinInitialPacketSize {
 			h.feedback.publish(e.metadata.pathGeneration)
 		}
+	}
+	if report := e.buf.ackReport; report != nil && !report.failedAt.IsZero() {
+		e.buf.publishFailedAck()
 	}
 	return nil
 }
@@ -357,7 +397,11 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 			accepted, err := bs.sendBatch(bufs, remaining[0].ecn)
 			clear(bufs)
 			h.bufsScratch = bufs[:0]
-			if accepted < 0 || accepted > len(remaining) {
+			valid := accepted >= 0 && accepted <= len(remaining)
+			if ackIndex >= 0 && (!valid || (err != nil && ackIndex >= accepted)) {
+				remaining[ackIndex].buf.finishAckReport(false)
+			}
+			if !valid {
 				// Invalid progress cannot identify a safe remainder to retry.
 				if err != nil {
 					return err

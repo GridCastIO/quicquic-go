@@ -28,13 +28,15 @@ type ackFrequencyReceiver struct {
 	drainingRanges   bool
 	immediateReport  bool
 	retryPing        bool
+	sizeRefused      bool                  // last attempted ordinary write had a definite small size refusal
+	lowestRefused    protocol.PacketNumber // lowest ordinary coverage owed by a refused one-shot
 	immediateBelow   protocol.PacketNumber // one-shot carrier older than ordinary history
 	savedAck         *wire.AckFrame        // reused only when regular feedback overlaps an indeterminate write
 	probeAt          monotime.Time
 }
 
 func (f *ackFrequencyReceiver) protectsRanges() bool {
-	return f != nil && (f.active || f.drainingRanges || f.immediateReport || !f.local.packedAt.IsZero() || !f.probeAt.IsZero())
+	return f != nil && (f.active || f.drainingRanges || f.lowestRefused != protocol.InvalidPacketNumber || f.immediateReport || !f.local.packedAt.IsZero() || !f.probeAt.IsZero())
 }
 
 // Draft-14 §6.2 asks for feedback when a gap first becomes large enough for
@@ -63,6 +65,7 @@ func (h *ReceivedPacketHandler) EnableAckFrequency(localMinDelay time.Duration, 
 		lowestUnreported: protocol.InvalidPacketNumber,
 		largestReported:  protocol.InvalidPacketNumber,
 		immediateBelow:   protocol.InvalidPacketNumber,
+		lowestRefused:    protocol.InvalidPacketNumber,
 	}
 }
 

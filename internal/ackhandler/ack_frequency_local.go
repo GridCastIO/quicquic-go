@@ -37,7 +37,15 @@ const (
 	ackWriteAccepted
 	ackWriteFailed
 	ackWriteIndeterminate
+	ackWriteSizeRefused
+	ackWriteRefusalHeld
+	ackWriteDiscarded
 )
+
+// A definite local non-submission rules out peer proof for that carrier.
+func ackWritePermitsPeerProof(state uint32) bool {
+	return state != ackWriteSizeRefused && state != ackWriteRefusalHeld && state != ackWriteDiscarded
+}
 
 // Complete publishes the socket outcome from the writer to the connection.
 // The first outcome wins. at is the nonzero socket completion time.
@@ -47,6 +55,25 @@ func (s *AckSubmission) Complete(accepted bool, at monotime.Time) {
 	} else {
 		s.complete(ackWriteFailed, at)
 	}
+}
+
+// RecordSizeRefusal rules out peer confirmation as soon as the writer knows
+// the carrier was refused. Selection waits for the queue's size feedback.
+func (s *AckSubmission) RecordSizeRefusal(at monotime.Time) {
+	if s.state.CompareAndSwap(ackWritePending, ackWriteRefusalHeld) {
+		s.at = at
+	}
+}
+
+// PublishSizeRefusal makes the recorded refusal eligible for retry. The same
+// writer calls it after RecordSizeRefusal and publication of queue feedback.
+func (s *AckSubmission) PublishSizeRefusal() {
+	s.state.CompareAndSwap(ackWriteRefusalHeld, ackWriteSizeRefused)
+}
+
+// Discarded releases a carrier that did not reach its socket submission.
+func (s *AckSubmission) Discarded(at monotime.Time) {
+	s.complete(ackWriteDiscarded, at)
 }
 
 // Uncertain records a wrapper return that supplies no evidence of submission.
@@ -81,7 +108,8 @@ func (h *ReceivedPacketHandler) AcknowledgeAckSubmission(ack *wire.AckFrame, at 
 		return false
 	}
 	socket := f.local.socket
-	if !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
+	state := socket.state.Load()
+	if !ackWritePermitsPeerProof(state) || !socket.peerAt.IsZero() || !ack.AcksPacket(socket.pn) {
 		return false
 	}
 	socket.peerAt = at
@@ -102,8 +130,8 @@ func (h *ReceivedPacketHandler) SelectedAckSubmissionNeedsPing() bool {
 	return f != nil && f.retryPing && f.local.socket == nil
 }
 
-// When the socket outcome is indeterminate, the next regular ACK can
-// carry the retained ranges. Idle retries wait one application-space PTO.
+// Fresh feedback can become due before an idle retry of an indeterminate
+// write or a repeatedly refused small datagram.
 func (h *appDataReceivedPacketTracker) pendingAckDeadline() monotime.Time {
 	pending := &h.frequency.local
 	if !pending.retryAt.IsZero() && h.hasNewAck {
@@ -127,10 +155,31 @@ func (h *ReceivedPacketHandler) TrackLocalAckSubmission(sent LocalSentPacketHand
 	sent.(*sentPacketHandler).local.ackReport = &f.local
 }
 
+// Only the oldest ordinary range can be displaced by the one-shot packet.
+func (h *appDataReceivedPacketTracker) rememberRefusedCoverage() {
+	f := h.frequency
+	if f.active || !f.local.immediate || f.immediateBelow == protocol.InvalidPacketNumber {
+		return
+	}
+	ranges := h.protectedAck().AckRanges
+	oldest := ranges[len(ranges)-1]
+	if oldest.Largest == f.immediateBelow {
+		if len(ranges) == 1 {
+			return
+		}
+		oldest = ranges[len(ranges)-2]
+	}
+	if f.lowestRefused == protocol.InvalidPacketNumber || oldest.Largest < f.lowestRefused {
+		f.lowestRefused = oldest.Largest
+	}
+}
+
 // readyForLocalAck resolves an earlier selection before admitting new ranges or
 // selecting another ACK. A selection with no registration was discarded during
 // construction. An unsubmitted registration can be retried even after recovery
 // disposed of its packet. Neither case ever advertised the selected ranges.
+// After consecutive small refusals the report waits for its PTO or for fresh
+// feedback to become independently due.
 func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool {
 	f := h.frequency
 	if f == nil || f.local.packedAt.IsZero() {
@@ -139,6 +188,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 	pending := &f.local
 	at := pending.packedAt
 	var accepted bool
+	sizeRefused := f.sizeRefused // An unattempted selection leaves the last write outcome intact.
 	if r := pending.carrier; r != nil {
 		if !r.acked && r.outcome == localPacketPending {
 			return false
@@ -147,16 +197,33 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			at = r.eligibleAt
 		}
 		accepted = r.acked || r.outcome == LocalPacketAccepted
+		sizeRefused = false
 	} else if socket := pending.socket; socket != nil {
 		state := socket.state.Load()
+		sizeRefused = f.sizeRefused && state == ackWriteDiscarded
 		switch {
-		case !socket.peerAt.IsZero():
+		case state == ackWriteRefusalHeld:
+			return false
+		case !socket.peerAt.IsZero() && ackWritePermitsPeerProof(state):
 			accepted = true
 			if state >= ackWriteAccepted {
 				at = socket.at
 			}
 		case state < ackWriteAccepted:
 			return false
+		case state == ackWriteSizeRefused:
+			sizeRefused = true
+			at = socket.at
+			if f.sizeRefused {
+				if pending.retryAt.IsZero() {
+					pending.retryAt = at.Add(f.rtt.PTO(true))
+				}
+				freshAckDue := h.hasNewAck && h.due(now)
+				if now.IsZero() || (now.Before(pending.retryAt) && !freshAckDue) {
+					return false
+				}
+			}
+			h.rememberRefusedCoverage()
 		case state == ackWriteIndeterminate:
 			if pending.retryAt.IsZero() {
 				pending.retryAt = socket.at.Add(f.rtt.PTO(true))
@@ -174,6 +241,7 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 			at = socket.at
 		}
 	}
+	f.sizeRefused = !accepted && sizeRefused
 	if !accepted {
 		h.hasNewAck, h.ackQueued = true, true
 		f.immediateReport = f.immediateReport || pending.immediate
@@ -181,9 +249,13 @@ func (h *appDataReceivedPacketTracker) readyForLocalAck(now monotime.Time) bool 
 		f.retryPing = false
 		f.lowestUnreported = pending.lowestSincePack
 		f.immediateBelow = protocol.InvalidPacketNumber
+		owesDisplaced := f.lowestRefused != protocol.InvalidPacketNumber && pending.displacedRange && !h.protectedAck().AcksPacket(f.lowestRefused)
+		if !owesDisplaced {
+			f.lowestRefused = protocol.InvalidPacketNumber
+		}
 		h.finishFrequencyAck(at, pending.retireBelow)
-		if pending.displacedRange && f.active {
-			// The one-shot and the activating request each elicit feedback.
+		if owesDisplaced || (pending.displacedRange && f.active) {
+			// A refused one-shot or an activating request can owe two ACKs.
 			// Finish their split report now that the one-shot reached the
 			// socket and the next ACK has room for the displaced range.
 			h.hasNewAck, h.ackQueued = true, true
