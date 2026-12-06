@@ -561,3 +561,26 @@ func TestDeliverySamplerNoDataReasons(t *testing.T) {
 		})
 	})
 }
+
+func TestDeliveryLimitationPendingMaxStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  protocol.StreamType
+	}{
+		{name: "uni", typ: protocol.StreamTypeUni},
+		{name: "bidi", typ: protocol.StreamTypeBidi},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+			f.enableDeliveryObservations()
+			require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+
+			f.QueueMaxStreams(tc.typ, 12)
+			require.Equal(t, congestion.SendUnknown, f.deliveryLimitation())
+
+			frames, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+			require.Len(t, frames, 1)
+			require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+		})
+	}
+}

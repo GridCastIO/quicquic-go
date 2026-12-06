@@ -173,7 +173,7 @@ func (f *framer) deliveryLimitation() congestion.SendLimitation {
 	defer f.controlFrameMutex.Unlock()
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
-	if f.deliveryStreams == nil || len(f.controlFrames) > 0 || len(f.streamsWithControlFrames) > 0 || len(f.pathResponses) > 0 || len(f.retransmissionStreams) > 0 {
+	if f.deliveryStreams == nil || len(f.controlFrames) > 0 || len(f.streamsWithControlFrames) > 0 || len(f.pathResponses) > 0 || len(f.retransmissionStreams) > 0 || f.maxStreamsUniQueued || f.maxStreamsBidiQueued {
 		return congestion.SendUnknown
 	}
 	reason := congestion.SendApplicationLimited

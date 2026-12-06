@@ -7,7 +7,6 @@ import (
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
-	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
 type incomingStream interface {
@@ -33,8 +32,8 @@ type incomingStreamsMap[T incomingStream] struct {
 	nextStreamToOpen   protocol.StreamID // one stream past the highest stream that the peer opened, including implicit streams
 	maxStream          protocol.StreamID // the highest stream that the peer is allowed to open
 
-	newStream        func(protocol.StreamID) T
-	queueMaxStreamID func(*wire.MaxStreamsFrame)
+	newStream       func(protocol.StreamID) T
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum)
 
 	closeErr error
 }
@@ -43,7 +42,7 @@ func newIncomingStreamsMap[T incomingStream](
 	streamType protocol.StreamType,
 	newStream func(protocol.StreamID) T,
 	maxStreams uint64,
-	queueControlFrame func(wire.Frame),
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum),
 	pers protocol.Perspective,
 ) *incomingStreamsMap[T] {
 	var nextStreamToAccept protocol.StreamID
@@ -65,7 +64,7 @@ func newIncomingStreamsMap[T incomingStream](
 		newStream:          newStream,
 		nextStreamToOpen:   nextStreamToAccept,
 		nextStreamToAccept: nextStreamToAccept,
-		queueMaxStreamID:   func(f *wire.MaxStreamsFrame) { queueControlFrame(f) },
+		queueMaxStreams:    queueMaxStreams,
 	}
 }
 
@@ -204,10 +203,7 @@ func (m *incomingStreamsMap[T]) deleteStream(id protocol.StreamID) error {
 	// implicitly opened streams, which still consume credit until completed.
 	if m.maxStream <= protocol.MaxStreamID-4 {
 		m.maxStream += 4
-		m.queueMaxStreamID(&wire.MaxStreamsFrame{
-			Type:         m.streamType,
-			MaxStreamNum: m.maxStream.StreamNum(),
-		})
+		m.queueMaxStreams(m.streamType, m.maxStream.StreamNum())
 	}
 	return nil
 }
