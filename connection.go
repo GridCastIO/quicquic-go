@@ -1620,7 +1620,13 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
 		if pathChallenge != nil {
-			c.queueControlFrame(&wire.PathResponseFrame{Data: pathChallenge.Data})
+			frames := []ackhandler.Frame{{
+				Frame:   &wire.PathResponseFrame{Data: pathChallenge.Data},
+				Handler: emptyHandler{},
+			}}
+			if err := c.emission.serverProbe(c.connIDManager.Get(), frames, &path{validated: true}, p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
+				return true, err
+			}
 		}
 		return true, nil
 	}
@@ -3644,16 +3650,21 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	return c.getPathManager().NewPath(
 		t,
 		200*time.Millisecond, // initial RTT estimate
-		func() {
+		func() error {
 			runner := (*packetHandlerMap)(t)
 			if err := c.connIDGenerator.AddConnRunner(runner, connectionRunnerCallbacks(runner, c)); err != nil {
 				c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+				return err
 			}
+			return nil
 		},
 	), nil
 }
 
-// HandshakeComplete blocks until the handshake completes (or fails).
+// HandshakeComplete returns a channel that is closed when the handshake completes successfully.
+// If the connection closes before the handshake completes, this channel remains open and
+// [Conn.Context] is canceled with the terminal error; callers waiting for either outcome
+// should select on both HandshakeComplete and Context().Done().
 // For the client, data sent before completion of the handshake is encrypted with 0-RTT keys.
 // For the server, data sent before completion of the handshake is encrypted with 1-RTT keys,
 // however the client's identity is only verified once the handshake completes.

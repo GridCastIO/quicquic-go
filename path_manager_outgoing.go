@@ -36,7 +36,7 @@ type Path struct {
 	tr          *Transport
 	initialRTT  time.Duration
 
-	enablePath func()
+	enablePath func() error
 	validated  atomic.Bool
 	abandon    chan struct{}
 }
@@ -45,7 +45,8 @@ func (p *Path) Probe(ctx context.Context) error {
 	if p.conn != nil {
 		return ErrMultipathWrongModeV1
 	}
-	if err := p.pathManager.beginProbe(p); err != nil {
+	probeErr, err := p.pathManager.beginProbe(p)
+	if err != nil {
 		return err
 	}
 	nextProbeDur := p.initialRTT
@@ -56,6 +57,8 @@ func (p *Path) Probe(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		case err := <-probeErr:
+			return err
 		case <-validated:
 			p.validated.Store(true)
 			return nil
@@ -122,8 +125,9 @@ type pathOutgoing struct {
 	tr             *Transport
 	isValidated    bool
 	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
+	probeErr       chan error    // receives when path attachment fails before probing
 	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
-	enablePath     func()
+	enablePath     func() error
 	// probeEpoch stops queued endpoint probes when the path or its target closes.
 	probeEpoch *responseEpoch
 }
@@ -159,15 +163,16 @@ func newPathManagerOutgoing(
 	}
 }
 
-func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
+func (pm *pathManagerOutgoing) beginProbe(p *Path) (<-chan error, error) {
 	pm.mx.Lock()
 	select {
 	case <-p.abandon:
 		pm.mx.Unlock()
-		return ErrPathClosed
+		return nil, ErrPathClosed
 	default:
 	}
 
+	probeErr := make(chan error, 1)
 	// path might already exist, and just being re-probed
 	if existingPath, ok := pm.paths[p.id]; ok {
 		// Start a new attempt without revoking the path's switch eligibility.
@@ -175,15 +180,17 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 		existingPath.pathChallenges = nil
 		pm.pathsToProbe = slices.DeleteFunc(pm.pathsToProbe, func(id pathID) bool { return id == p.id })
 		existingPath.validated = make(chan struct{})
+		existingPath.probeErr = probeErr
 		pm.pathsToProbe = append(pm.pathsToProbe, p.id)
 		pm.mx.Unlock()
 		pm.scheduleSending()
-		return nil
+		return probeErr, nil
 	}
 
 	path := &pathOutgoing{
 		tr:         p.tr,
 		probeSent:  make(chan struct{}, 1),
+		probeErr:   probeErr,
 		validated:  make(chan struct{}),
 		enablePath: p.enablePath,
 		probeEpoch: &responseEpoch{},
@@ -195,7 +202,7 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 	pm.pathsToProbe = append(pm.pathsToProbe, p.id)
 	pm.mx.Unlock()
 	pm.scheduleSending()
-	return nil
+	return probeErr, nil
 }
 
 func (pm *pathManagerOutgoing) probeSignals(id pathID) (<-chan struct{}, <-chan struct{}) {
@@ -268,7 +275,7 @@ func (pm *pathManagerOutgoing) switchToPath(id pathID) error {
 	return nil
 }
 
-func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func()) *Path {
+func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, enablePath func() error) *Path {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
@@ -309,12 +316,19 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
 
+	pm.pathsToProbe = pm.pathsToProbe[1:]
+	if err := p.enablePath(); err != nil {
+		pm.retireConnID(id)
+		delete(pm.paths, id)
+		select {
+		case p.probeErr <- err:
+		default:
+		}
+		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+	}
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	p.pathChallenges = append(p.pathChallenges, b)
-
-	pm.pathsToProbe = pm.pathsToProbe[1:]
-	p.enablePath()
 	select {
 	case p.probeSent <- struct{}{}:
 	default:

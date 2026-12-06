@@ -4700,21 +4700,30 @@ func TestServerActivePathChallengeResponse(t *testing.T) {
 			connectionOptRTT(time.Second),
 		)
 		useSchedulingPacketPacker(t, mockCtrl, tc, nil)
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID: tc.conn.handshakeDestConnID,
+			MaxUDPPayloadSize:         1456,
+		}))
 		connIDLen := tc.conn.connIDManager.Get().Len()
+		localInfo := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
 
-		var written [][]byte
+		type writtenDatagram struct {
+			data []byte
+			addr net.Addr
+			info packetInfo
+		}
+		var written []writtenDatagram
 		writtenChan := make(chan struct{}, 4)
-		// Only active-path Write is expected; strict gomock fails on any WriteTo candidate probe.
-		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(data []byte, _ uint16, _ protocol.ECN) error {
-				written = append(written, bytes.Clone(data))
+		tc.sendConn.EXPECT().WriteTo(gomock.Any(), tc.remoteAddr, localInfo).DoAndReturn(
+			func(data []byte, addr net.Addr, info packetInfo) error {
+				written = append(written, writtenDatagram{data: bytes.Clone(data), addr: addr, info: info})
 				select {
 				case writtenChan <- struct{}{}:
 				default:
 				}
 				return nil
 			},
-		).AnyTimes()
+		)
 
 		errChan := make(chan error, 1)
 		defer func() {
@@ -4736,6 +4745,7 @@ func TestServerActivePathChallengeResponse(t *testing.T) {
 			data:       make([]byte, 100),
 			buffer:     getPacketBuffer(),
 			remoteAddr: tc.remoteAddr,
+			info:       localInfo,
 			rcvTime:    monotime.Now(),
 		})
 		synctest.Wait()
@@ -4746,19 +4756,136 @@ func TestServerActivePathChallengeResponse(t *testing.T) {
 			t.Fatal("expected PATH_RESPONSE packet on active path")
 		}
 
+		require.Len(t, written, 1)
+		require.Equal(t, tc.remoteAddr, written[0].addr)
+		require.Equal(t, localInfo, written[0].info)
+		frames, err := decodeSchedulingFrames(written[0].data, connIDLen)
+		require.NoError(t, err)
 		var responses []*wire.PathResponseFrame
-		for i, pkt := range written {
-			frames, err := decodeSchedulingFrames(pkt, connIDLen)
-			require.NoError(t, err, "packet %d", i)
-			for _, f := range frames {
-				if pr, ok := f.(*wire.PathResponseFrame); ok {
-					responses = append(responses, pr)
-				}
+		for _, f := range frames {
+			if pr, ok := f.(*wire.PathResponseFrame); ok {
+				responses = append(responses, pr)
 			}
 		}
 		require.Len(t, responses, 1)
 		require.Equal(t, challenge, responses[0].Data)
 		require.Nil(t, tc.conn.pathManager, "active-path challenge must not create candidate path state")
+	})
+}
+
+func TestServerActivePathChallengeResponsePinnedAcrossRebind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		unpacker := NewMockUnpacker(mockCtrl)
+		tc := newServerTestConnection(
+			t,
+			mockCtrl,
+			nil,
+			false,
+			connectionOptUnpacker(unpacker),
+			connectionOptHandshakeConfirmed(),
+			connectionOptRTT(time.Second),
+		)
+		useSchedulingPacketPacker(t, mockCtrl, tc, nil)
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID: tc.conn.handshakeDestConnID,
+			MaxUDPPayloadSize:         1456,
+		}))
+		connIDLen := tc.conn.connIDManager.Get().Len()
+
+		origInfo := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		newRemoteAddr := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 2), Port: 5555}
+		newInfo := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+
+		// Pre-install an already-validated candidate path so a non-probing packet
+		// in the same receive batch immediately rebinds the active path.
+		tc.conn.pathManager = newPathManager(
+			tc.conn.connIDManager.GetConnIDForPath,
+			tc.conn.connIDManager.RetireConnIDForPath,
+			func() time.Duration { return tc.conn.rttStats.PTO(true) },
+			tc.conn.logger,
+		)
+		tc.conn.pathManager.paths = append(tc.conn.pathManager.paths, &path{
+			id:           0,
+			addr:         newRemoteAddr,
+			validated:    true,
+			mtuValidated: true,
+		})
+
+		challenge := [8]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02}
+		challengePayload, err := (&wire.PathChallengeFrame{Data: challenge}).Append(nil, protocol.Version1)
+		require.NoError(t, err)
+		nonProbingPayload := []byte{1} // PING frame
+
+		var responsePkt []byte
+		var responseAddr net.Addr
+		var responseInfo packetInfo
+		rebound := make(chan struct{})
+		gomock.InOrder(
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, challengePayload, nil,
+			),
+			tc.sendConn.EXPECT().WriteTo(gomock.Any(), tc.remoteAddr, origInfo).DoAndReturn(
+				func(data []byte, addr net.Addr, info packetInfo) error {
+					responsePkt = bytes.Clone(data)
+					responseAddr = addr
+					responseInfo = info
+					return nil
+				},
+			),
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(11), protocol.PacketNumberLen2, protocol.KeyPhaseZero, nonProbingPayload, nil,
+			),
+			tc.sendConn.EXPECT().ChangeRemoteAddr(newRemoteAddr, newInfo).Do(
+				func(net.Addr, packetInfo) { close(rebound) },
+			),
+		)
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		// Queue both packets before starting run() so both arrive in one receive batch.
+		now := monotime.Now()
+		tc.conn.handlePacket(receivedPacket{
+			data:       make([]byte, 100),
+			buffer:     getPacketBuffer(),
+			remoteAddr: tc.remoteAddr,
+			info:       origInfo,
+			rcvTime:    now,
+		})
+		tc.conn.handlePacket(receivedPacket{
+			data:       make([]byte, 100),
+			buffer:     getPacketBuffer(),
+			remoteAddr: newRemoteAddr,
+			info:       newInfo,
+			rcvTime:    now,
+		})
+
+		errChan := make(chan error, 1)
+		defer func() {
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		select {
+		case <-rebound:
+		default:
+			t.Fatal("expected candidate path rebind")
+		}
+		require.Equal(t, tc.remoteAddr, responseAddr)
+		require.Equal(t, origInfo, responseInfo)
+		frames, err := decodeSchedulingFrames(responsePkt, connIDLen)
+		require.NoError(t, err)
+		var responses []*wire.PathResponseFrame
+		for _, f := range frames {
+			if pr, ok := f.(*wire.PathResponseFrame); ok {
+				responses = append(responses, pr)
+			}
+		}
+		require.Len(t, responses, 1)
+		require.Equal(t, challenge, responses[0].Data)
 	})
 }
 
@@ -4918,4 +5045,81 @@ func TestConnIDIssuanceFailureRetireReplenishment(t *testing.T) {
 		require.EqualValues(t, 1, tc.conn.connIDGenerator.highestSeq, "failed replacement must not advance sequence")
 		require.NotContains(t, tc.conn.connIDGenerator.activeSrcConnIDs, uint64(2))
 	})
+}
+
+func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tc := newClientTestConnection(
+		t,
+		ctrl,
+		nil,
+		false,
+		connectionOptHandshakeConfirmed(),
+	)
+	tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+	tc.conn.sentFirstPacket = true
+	require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
+		StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+	}))
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+	tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+	tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+	tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	targetConn := newUDPConnLocalhost(t)
+	target := &Transport{Conn: targetConn}
+	defer target.Close()
+	require.NoError(t, target.init(false))
+	incumbent := &mockPacketHandler{}
+	require.True(t, (*packetHandlerMap)(target).Add(tc.srcConnID, incumbent))
+
+	var targetWrites atomic.Int32
+	targetRaw := target.conn
+	target.conn = &recordingProbeRawConn{rawConn: targetRaw, writes: &targetWrites}
+
+	path, err := tc.conn.AddPath(target)
+	require.NoError(t, err)
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- tc.conn.run() }()
+
+	probeCtx, cancelProbe := context.WithCancel(context.Background())
+	defer cancelProbe()
+	probeErr := make(chan error, 1)
+	go func() { probeErr <- path.Probe(probeCtx) }()
+
+	select {
+	case err := <-probeErr:
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		require.NoError(t, probeCtx.Err(), "caller context must still be live")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Path.Probe did not return attachment failure")
+	}
+
+	select {
+	case err := <-runErr:
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, err, &transportErr)
+		require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+	case <-time.After(2 * time.Second):
+		t.Fatal("connection did not close after runner attachment failure")
+	}
+
+	require.Zero(t, targetWrites.Load(), "rejected transport must record zero PATH_CHALLENGE writes")
+	h, ok := (*packetHandlerMap)(target).Get(tc.srcConnID)
+	require.True(t, ok)
+	require.Same(t, incumbent, h, "incumbent route on target transport must stay intact")
+}
+
+type recordingProbeRawConn struct {
+	rawConn
+	writes *atomic.Int32
+}
+
+func (c *recordingProbeRawConn) WritePacket(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
+	c.writes.Add(1)
+	return c.rawConn.WritePacket(b, addr, oob, gsoSize, ecn)
 }

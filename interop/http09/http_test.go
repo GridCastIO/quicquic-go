@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"testing"
+	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
 	"github.com/GridCastIO/quicquic-go/internal/testdata"
@@ -179,4 +180,90 @@ func TestServerFixtureClosesSocket(t *testing.T) {
 	conn, err := net.ListenUDP("udp", addr.(*net.UDPAddr))
 	require.NoError(t, err, "server fixture must release its UDP socket")
 	require.NoError(t, conn.Close())
+}
+
+func TestClientRoundTripReturnsCloseCauseOnHandshakeFailure(t *testing.T) {
+	serverUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer serverUDP.Close()
+
+	tlsConf := testdata.GetTLSConfig()
+	tlsConf.NextProtos = []string{NextProto}
+	ln, err := quic.ListenEarly(serverUDP, tlsConf, &quic.Config{Allow0RTT: true})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		c1, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		<-c1.HandshakeComplete()
+		c2, err := ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		_ = c2.CloseWithError(0x43, "handshake aborted")
+	}()
+
+	cache := tls.NewLRUClientSessionCache(4)
+	clientTLS := &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "localhost",
+		NextProtos:         []string{NextProto},
+		ClientSessionCache: cache,
+	}
+
+	c1, err := dialLocalhost(context.Background(), quic.Dial, serverUDP.LocalAddr().String(), clientTLS, &quic.Config{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, ok := cache.Get("localhost")
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+	_ = c1.CloseWithError(0, "")
+
+	var earlyConn *quic.Conn
+	rt := &RoundTripper{
+		TLSClientConfig: clientTLS,
+		QuicConfig:      &quic.Config{},
+		dialEarly: func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			c, err := dialLocalhost(ctx, quic.DialEarly, addr, tc, qc)
+			earlyConn = c
+			return c, err
+		},
+	}
+	defer rt.Close()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+serverUDP.LocalAddr().String()+"/hello", nil)
+	require.NoError(t, err)
+
+	errChan := make(chan error, 1)
+	go func() {
+		_, err := rt.RoundTrip(req)
+		errChan <- err
+	}()
+
+	select {
+	case err := <-errChan:
+		require.Error(t, err)
+		require.NoError(t, reqCtx.Err(), "request context must still be live")
+		var transportErr *quic.TransportError
+		require.ErrorAs(t, err, &transportErr)
+		require.True(t, transportErr.Remote)
+		require.Equal(t, quic.ApplicationErrorErrorCode, transportErr.ErrorCode)
+	case <-time.After(3 * time.Second):
+		t.Fatal("http09 RoundTrip hung waiting on HandshakeComplete after connection closed")
+	}
+
+	require.NotNil(t, earlyConn)
+	select {
+	case <-earlyConn.HandshakeComplete():
+		t.Fatal("HandshakeComplete must stay open when handshake failed")
+	default:
+	}
+	<-serverDone
 }
