@@ -863,7 +863,7 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.queuedResetStreamFrame == nil {
+	if s.closedForShutdown || s.queuedResetStreamFrame == nil {
 		return ackhandler.Frame{}, false, false
 	}
 	// The Final Size of a RESET_STREAM_AT frame must not exceed the peer's flow control limits.
@@ -951,6 +951,7 @@ func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
 	s.closedForShutdown = true
+	s.queuedResetStreamFrame = nil
 	if s.shutdownErr == nil && !s.finishedWriting {
 		s.shutdownErr = err
 		s.returnFramesToPool()
@@ -1074,7 +1075,7 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, we don't care about the acknowledgment of this frame.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.closedForShutdown || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}
@@ -1103,7 +1104,7 @@ func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, the loss of the RESET_STREAM_AT frame can be ignored.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.closedForShutdown || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}

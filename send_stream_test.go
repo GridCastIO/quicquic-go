@@ -2914,4 +2914,133 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 		cf.Handler.OnAcked(cf.Frame)
 		require.True(t, ctrl.Satisfied())
 	})
+
+	t.Run("shutdown clears pending reset and stops polling without charging credit", func(t *testing.T) {
+		for _, limitLevel := range []string{"stream", "connection"} {
+			t.Run(limitLevel, func(t *testing.T) {
+				const streamID protocol.StreamID = 1337
+				ctrl := gomock.NewController(t)
+				sender := NewMockStreamSender(ctrl)
+				connWin := protocol.ByteCount(100)
+				streamWin := protocol.ByteCount(100)
+				if limitLevel == "stream" {
+					streamWin = 3
+				} else {
+					connWin = 3
+				}
+				connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+				connFC.UpdateSendWindow(connWin)
+				streamFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, streamWin, utils.NewRTTStats(), utils.DefaultLogger)
+				str := newSendStream(context.Background(), streamID, sender, streamFC, true)
+
+				sender.EXPECT().onHasStreamData(streamID, str)
+				_, err := str.Write([]byte("foobar"))
+				require.NoError(t, err)
+				str.SetReliableBoundary()
+
+				sender.EXPECT().onHasStreamControlFrame(streamID, str)
+				str.CancelWrite(42)
+				_, ok, hasMore := str.getControlFrame(monotime.Now())
+				require.False(t, ok)
+				require.True(t, hasMore)
+
+				str.closeForShutdown(assert.AnError)
+				if limitLevel == "stream" {
+					str.updateSendWindow(6)
+				} else {
+					require.True(t, connFC.UpdateSendWindow(6))
+				}
+				_, ok, hasMore = str.getControlFrame(monotime.Now())
+				require.False(t, ok)
+				require.False(t, hasMore)
+				require.Zero(t, streamFC.BytesSent())
+				if limitLevel == "stream" {
+					require.Equal(t, protocol.ByteCount(6), streamFC.SendWindowSize())
+					require.Equal(t, connWin, connFC.SendWindowSize())
+				} else {
+					require.Equal(t, protocol.ByteCount(6), connFC.SendWindowSize())
+				}
+				require.True(t, ctrl.Satisfied())
+			})
+		}
+	})
+
+	t.Run("stale reset notification after 0-RTT rejection evicts without charging credit", func(t *testing.T) {
+		const streamID protocol.StreamID = 2
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+		connFC.UpdateSendWindow(100)
+		fr := newFramer(connFC)
+
+		oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
+		oldStr := newSendStream(context.Background(), streamID, sender, oldFC, true)
+		sender.EXPECT().onHasStreamData(streamID, oldStr)
+		_, err := oldStr.Write([]byte("foobar"))
+		require.NoError(t, err)
+		oldStr.SetReliableBoundary()
+
+		// Capture the stale CancelWrite notification and deliver it only after 0-RTT rejection.
+		var staleNotify func()
+		sender.EXPECT().onHasStreamControlFrame(streamID, oldStr).Do(func(id protocol.StreamID, g streamControlFrameGetter) {
+			staleNotify = func() { fr.AddStreamWithControlFrames(id, g) }
+		})
+		oldStr.CancelWrite(42)
+		require.NotNil(t, staleNotify)
+
+		// 0-RTT rejection shuts down old streams and resets framer + connection flow controller.
+		oldStr.closeForShutdown(Err0RTTRejected)
+		fr.Handle0RTTRejection()
+		connFC.Reset()
+		connFC.UpdateSendWindow(100)
+
+		// Deliver stale notification after 0-RTT rejection; first poll evicts it cleanly.
+		staleNotify()
+		require.True(t, fr.HasData())
+		frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+		require.Empty(t, frames)
+		require.False(t, fr.HasData())
+		require.Zero(t, oldFC.BytesSent())
+		require.Equal(t, protocol.ByteCount(100), connFC.SendWindowSize())
+
+		// Replacement stream with the same ID can now emit its control frame.
+		newFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 100, utils.NewRTTStats(), utils.DefaultLogger)
+		newStr := newSendStream(context.Background(), streamID, sender, newFC, true)
+		sender.EXPECT().onHasStreamControlFrame(streamID, newStr).Do(func(id protocol.StreamID, g streamControlFrameGetter) {
+			fr.AddStreamWithControlFrames(id, g)
+		})
+		newStr.CancelWrite(77)
+		frames, _ = fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Equal(t, &wire.ResetStreamFrame{StreamID: streamID, FinalSize: 0, ErrorCode: 77}, frames[0].Frame)
+		require.False(t, fr.HasData())
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("reset OnLost after shutdown does not requeue", func(t *testing.T) {
+		const streamID protocol.StreamID = 1337
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		fc := newTestStreamFlowControllerWithSendWindow(streamID, 100)
+		str := newSendStream(context.Background(), streamID, sender, fc, true)
+
+		sender.EXPECT().onHasStreamData(streamID, str)
+		_, err := str.Write([]byte("foobar"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelWrite(42)
+		cf, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.False(t, hasMore)
+
+		str.closeForShutdown(assert.AnError)
+		// OnLost after shutdown must not requeue or notify sender.
+		cf.Handler.OnLost(cf.Frame)
+		_, ok, hasMore = str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		require.False(t, hasMore)
+		require.True(t, ctrl.Satisfied())
+	})
 }
