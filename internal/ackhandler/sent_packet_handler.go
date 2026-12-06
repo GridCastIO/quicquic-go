@@ -1084,12 +1084,15 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 			EncryptionLevel: encLevel,
 		}
 	}
-	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
-	if !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
-		return alarmTimer{
-			Time:            ptoTime,
-			TimerType:       qlog.TimerTypePTO,
-			EncryptionLevel: encLevel,
+	// A pending time-threshold loss deadline takes precedence over PTO.
+	if lossTime.IsZero() {
+		ptoTime, encLevel := h.getPTOTimeAndSpace(now)
+		if !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
+			return alarmTimer{
+				Time:            ptoTime,
+				TimerType:       qlog.TimerTypePTO,
+				EncryptionLevel: encLevel,
+			}
 		}
 	}
 	if !pathProbeLossTime.IsZero() {
@@ -1248,6 +1251,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) (TimeoutOu
 
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
 	if !earliestLossTime.IsZero() {
+		if earliestLossTime.After(now) {
+			return TimeoutOutcome{}, nil
+		}
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
@@ -1272,7 +1278,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) (TimeoutOu
 	// actually packets outstanding.
 	if !h.hasPendingLocal() && h.bytesInFlight == 0 && !h.peerCompletedAddressValidation {
 		// A client with nothing in flight sends one probe, so that the server isn't
-		// stuck at its amplification limit. This branch emits no qlog event.
+		// stuck at its amplification limit. Its armed deadline was relative
+		// to the arming time, so re-evaluating the PTO from now would defer it.
+		// This branch emits no qlog event.
 		h.ptoCount++
 		h.numProbesToSend++
 		switch {
@@ -1287,7 +1295,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) (TimeoutOu
 	}
 
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
-	if ptoTime.IsZero() {
+	if ptoTime.IsZero() || ptoTime.After(now) {
 		return TimeoutOutcome{}, nil
 	}
 	ps := h.getPacketNumberSpace(encLevel)
@@ -1655,6 +1663,7 @@ func (h *sentPacketHandler) resetForPacketSize(now monotime.Time, initialMaxData
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
 	h.lostPackets.Reset()
+	h.appDataPackets.lossTime = 0
 	for pn, p := range h.appDataPackets.history.Packets() {
 		h.retainAckCarrier(pn, p, now)
 		h.retireLocal(p, false)
