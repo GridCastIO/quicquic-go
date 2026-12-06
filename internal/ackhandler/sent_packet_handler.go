@@ -1057,8 +1057,10 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 	if h.local != nil && h.local.closed {
 		return alarmTimer{}
 	}
-	// cancel the alarm if no packets are outstanding
-	if h.peerCompletedAddressValidation && !h.hasOutstandingCryptoPackets() &&
+	lossTime, encLevel := h.getLossTimeAndSpace()
+	// An MTU discovery probe can have a loss deadline without counting as
+	// an outstanding packet for PTO.
+	if lossTime.IsZero() && h.peerCompletedAddressValidation && !h.hasOutstandingCryptoPackets() &&
 		!h.appDataPackets.history.HasOutstandingPackets() && !h.appDataPackets.history.HasOutstandingPathProbes() {
 		return alarmTimer{}
 	}
@@ -1070,13 +1072,11 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 
 	var pathProbeLossTime monotime.Time
 	if h.appDataPackets.history.HasOutstandingPathProbes() {
-		if _, p := h.appDataPackets.history.FirstOutstandingPathProbe(); p != nil {
+		if _, p := h.appDataPackets.history.EarliestOutstandingPathProbe(); p != nil {
 			pathProbeLossTime = p.SendTime.Add(pathProbePacketLossTimeout)
 		}
 	}
 
-	// early retransmit timer or time loss detection
-	lossTime, encLevel := h.getLossTimeAndSpace()
 	if !lossTime.IsZero() && (pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime)) {
 		return alarmTimer{
 			Time:            lossTime,

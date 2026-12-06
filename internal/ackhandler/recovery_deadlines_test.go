@@ -113,6 +113,44 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 		require.Equal(t, probeAt, h.GetLossDetectionTimeout(), "pending loss suppresses the PTO")
 	})
 
+	t.Run("discovery probe retains its pending loss deadline", func(t *testing.T) {
+		var recorder events.Recorder
+		h := newHandler(0, &recorder)
+		var tracker packetTracker
+		probe := send(h, h, &tracker, start, true)
+		sentAt := probeAt.Add(-rtt - 5*time.Millisecond)
+		mtu := h.PopPacketNumber(protocol.Encryption1RTT)
+		h.SentPacket(sentAt, mtu, protocol.InvalidPacketNumber, nil, []Frame{tracker.NewPingFrame(mtu)}, protocol.Encryption1RTT, protocol.ECNNon, 1280, true, false)
+		acked := send(h, h, &tracker, sentAt, false)
+		_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(acked)}, protocol.Encryption1RTT, sentAt.Add(rtt))
+		require.NoError(t, err)
+		require.Equal(t, probeAt, h.GetLossDetectionTimeout())
+		outcome, err := h.OnLossDetectionTimeout(probeAt)
+		require.NoError(t, err)
+		require.Zero(t, outcome)
+		require.Equal(t, []protocol.PacketNumber{probe}, tracker.Lost)
+		require.Equal(t, lossAt, h.GetLossDetectionTimeout())
+		outcome, err = h.OnLossDetectionTimeout(lossAt)
+		require.NoError(t, err)
+		require.Zero(t, outcome)
+		require.Equal(t, []protocol.PacketNumber{probe, mtu}, tracker.Lost)
+	})
+
+	t.Run("path probes can be registered out of timestamp order", func(t *testing.T) {
+		var recorder events.Recorder
+		h := newHandler(0, &recorder)
+		var tracker packetTracker
+		send(h, h, &tracker, start.Add(20*time.Millisecond), true)
+		earlier := send(h, h, &tracker, start, true)
+		armLoss(t, h, &tracker)
+		require.Equal(t, probeAt, h.GetLossDetectionTimeout())
+		outcome, err := h.OnLossDetectionTimeout(probeAt)
+		require.NoError(t, err)
+		require.Zero(t, outcome)
+		require.Equal(t, []protocol.PacketNumber{earlier}, tracker.Lost)
+		require.Equal(t, lossAt, h.GetLossDetectionTimeout())
+	})
+
 	for _, tc := range []struct {
 		name  string
 		reset func(*sentPacketHandler, monotime.Time)

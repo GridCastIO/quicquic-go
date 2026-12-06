@@ -310,7 +310,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	pn, p := hist.FirstOutstanding()
 	require.Equal(t, protocol.PacketNumber(4), pn)
 	require.NotNil(t, p)
-	pn, p = hist.FirstOutstandingPathProbe()
+	pn, p = hist.EarliestOutstandingPathProbe()
 	require.NotNil(t, p)
 	require.Equal(t, protocol.PacketNumber(2), pn)
 
@@ -318,7 +318,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	require.Equal(t, []protocol.PacketNumber{4, 5}, getPacketsInHistory(t))
 	require.Equal(t, []protocol.PacketNumber{5}, getPacketsInPathProbeHistory(t))
 	require.True(t, hist.HasOutstandingPathProbes())
-	pn, p = hist.FirstOutstandingPathProbe()
+	pn, p = hist.EarliestOutstandingPathProbe()
 	require.NotNil(t, p)
 	require.Equal(t, protocol.PacketNumber(5), pn)
 
@@ -327,7 +327,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	require.Empty(t, getPacketsInPathProbeHistory(t))
 	require.True(t, hist.HasOutstandingPackets())
 	require.False(t, hist.HasOutstandingPathProbes())
-	pn, p = hist.FirstOutstandingPathProbe()
+	pn, p = hist.EarliestOutstandingPathProbe()
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 
@@ -342,7 +342,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	hist.SentPathProbePacket(6, ackElicitingPacket())
 	require.False(t, hist.HasOutstandingPackets())
 	require.True(t, hist.HasOutstandingPathProbes())
-	pn, p = hist.FirstOutstandingPathProbe()
+	pn, p = hist.EarliestOutstandingPathProbe()
 	require.NotNil(t, p)
 	require.Equal(t, protocol.PacketNumber(6), pn)
 
@@ -352,7 +352,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 	require.False(t, hist.HasOutstandingPathProbes())
-	pn, p = hist.FirstOutstandingPathProbe()
+	pn, p = hist.EarliestOutstandingPathProbe()
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 }
