@@ -326,6 +326,7 @@ func TestSendQueueAckGSOFallback(t *testing.T) {
 		{name: "carrier follows refused segment", segment: 3, carrier: 3, pacedAfterRetry: true},
 		{name: "jumbo carrier refused after accepted prefix", segment: 2000, carrier: 2},
 		{name: "jumbo carrier with progress before scalar refusal", segment: 2000, carrier: 2, gsoWritten: 3000, peerCanSettle: true},
+		{name: "jumbo carrier with progress before scalar fallback reaches it", segment: 2000, carrier: 3, gsoWritten: 5000, peerCanSettle: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
