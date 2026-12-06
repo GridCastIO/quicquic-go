@@ -64,3 +64,20 @@ func renoTestAcker(sender *cubicSender, pn protocol.PacketNumber) func(protocol.
 		pn++
 	}
 }
+
+func TestRenoCutbackClearsActiveByteCredit(t *testing.T) {
+	sender := newRenoUndoSender()
+	undoSend(sender, 0)
+	sender.OnCongestionEvent(undoKey(0), 1200, 1200)
+	ackBeforeCut := renoTestAcker(sender, 1)
+	for range 10 {
+		ackBeforeCut(1200)
+	}
+	undoSend(sender, 11)
+	sender.OnCongestionEvent(undoKey(11), 1200, 1200)
+	ackAfterCut := renoTestAcker(sender, 12)
+	for range 6 {
+		ackAfterCut(1200)
+	}
+	require.EqualValues(t, 18816, sender.GetCongestionWindow(), "only the new flight earns credit")
+}
