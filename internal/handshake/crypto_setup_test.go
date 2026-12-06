@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"testing"
@@ -21,6 +22,26 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestInstalledLongHeaderOpenersEnforceIntegrityLimit(t *testing.T) {
+	for _, level := range []tls.QUICEncryptionLevel{tls.QUICEncryptionLevelEarly, tls.QUICEncryptionLevelHandshake} {
+		t.Run(fmt.Sprint(level), func(t *testing.T) {
+			setup := newCryptoSetup(protocol.ParseConnectionID([]byte("initial")), nil, utils.NewRTTStats(), nil, utils.DefaultLogger, protocol.PerspectiveServer, protocol.Version1)
+			setup.setReadKey(level, tls.TLS_AES_128_GCM_SHA256, []byte("traffic secret"))
+			var opener LongHeaderOpener
+			var err error
+			if level == tls.QUICEncryptionLevelEarly {
+				opener, err = setup.Get0RTTOpener()
+			} else {
+				opener, err = setup.GetHandshakeOpener()
+			}
+			require.NoError(t, err)
+			opener.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 1
+			_, err = opener.Open(nil, nil, 1, nil)
+			require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+		})
+	}
+}
 
 const (
 	typeClientHello      = 1
