@@ -81,3 +81,26 @@ func TestRenoCutbackClearsActiveByteCredit(t *testing.T) {
 	}
 	require.EqualValues(t, 18816, sender.GetCongestionWindow(), "only the new flight earns credit")
 }
+
+func TestRenoJumboProbeRaisesMinimumWindow(t *testing.T) {
+	sender := newRenoUndoSender()
+	for i := range 8 {
+		pn := protocol.PacketNumber(i)
+		undoSend(sender, pn)
+		sender.OnCongestionEvent(undoKey(pn), 1200, sender.GetCongestionWindow())
+	}
+	require.EqualValues(t, 2400, sender.GetCongestionWindow())
+
+	// ACK processing credits the probe before applying the discovered MTU.
+	ack := renoTestAcker(sender, 8)
+	ack(5000)
+	sender.SetMaxDatagramSize(5000)
+	require.EqualValues(t, 10000, sender.GetCongestionWindow())
+
+	// The probe left 2,600 bytes after spending the old 2,400-byte window.
+	ack(5000)
+	ack(2399)
+	require.EqualValues(t, 10000, sender.GetCongestionWindow())
+	ack(1)
+	require.EqualValues(t, 15000, sender.GetCongestionWindow(), "retain credit across the minimum-window increase")
+}

@@ -389,8 +389,9 @@ func (c *cubicSender) SetMaxDatagramSize(s protocol.ByteCount) {
 	}
 	cwndIsMinCwnd := c.congestionWindow == c.minCongestionWindow()
 	c.maxDatagramSize = s
-	if cwndIsMinCwnd {
-		c.congestionWindow = c.minCongestionWindow()
+	// A Reno probe ACK may have grown the window using the previous size.
+	if c.reno || cwndIsMinCwnd {
+		c.congestionWindow = max(c.congestionWindow, c.minCongestionWindow())
 	}
 	c.pacer.SetMaxDatagramSize(s)
 }
