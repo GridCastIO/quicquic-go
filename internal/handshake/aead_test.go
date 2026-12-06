@@ -4,9 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/qerr"
+	"github.com/GridCastIO/quicquic-go/internal/utils"
 
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +48,57 @@ func TestEncryptAndDecryptMessage(t *testing.T) {
 				require.Equal(t, ErrDecryptionFailed, err)
 			})
 		}
+	}
+}
+
+func TestLongHeaderAEADLimitReached(t *testing.T) {
+	sealer, opener := getSealerAndOpener(t, getCipherSuite(tls.TLS_AES_128_GCM_SHA256), protocol.Version1)
+	opener.(*longHeaderOpener).invalidPackets = math.MaxUint32 - 2
+
+	_, err := opener.Open(nil, nil, 1, nil)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+
+	packet := sealer.Seal(nil, []byte("valid payload"), 2, nil)
+	_, err = opener.Open(nil, packet, 2, nil)
+	require.NoError(t, err)
+
+	_, err = opener.Open(nil, nil, 3, nil)
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+}
+
+func TestInitialAEADLimitAcrossRetry(t *testing.T) {
+	setup := newCryptoSetup(protocol.ParseConnectionID([]byte("initial")), nil, utils.NewRTTStats(), nil, utils.DefaultLogger, protocol.PerspectiveClient, protocol.Version1)
+	before, err := setup.GetInitialOpener()
+	require.NoError(t, err)
+	before.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 1
+	_, err = before.Open(nil, nil, 1, nil)
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+
+	setup.ChangeConnectionID(protocol.ParseConnectionID([]byte("retry")))
+	after, err := setup.GetInitialOpener()
+	require.NoError(t, err)
+	require.NotSame(t, before, after)
+	after.(*longHeaderOpener).invalidPackets = protocol.InvalidPacketLimitLongHeader - 2
+	_, err = after.Open(nil, nil, 1, nil)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+	_, err = after.Open(nil, nil, 2, nil)
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+}
+
+func TestLongHeaderBudgetReservedFromOneRTT(t *testing.T) {
+	for _, test := range []struct {
+		suite uint16
+		limit uint64
+	}{
+		{tls.TLS_AES_128_GCM_SHA256, protocol.InvalidPacketLimitAES},
+		{tls.TLS_AES_256_GCM_SHA384, protocol.InvalidPacketLimitAES},
+		{tls.TLS_CHACHA20_POLY1305_SHA256, protocol.InvalidPacketLimitChaCha},
+	} {
+		t.Run(tls.CipherSuiteName(test.suite), func(t *testing.T) {
+			a := newUpdatableAEAD(utils.NewRTTStats(), nil, utils.DefaultLogger, protocol.Version1)
+			a.SetReadKey(getCipherSuite(test.suite), []byte("read traffic secret"))
+			require.Equal(t, test.limit, a.invalidPacketLimit+4*uint64(protocol.InvalidPacketLimitLongHeader))
+		})
 	}
 }
 

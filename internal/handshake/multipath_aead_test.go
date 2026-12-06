@@ -125,6 +125,24 @@ func TestMultipathAggregateFailedTrials(t *testing.T) {
 	require.Equal(t, qerr.AEADLimitReached, transportErr.ErrorCode)
 }
 
+func TestMultipathIntegrityBudgetSurvivesPathAndKeyChanges(t *testing.T) {
+	client, _ := multipathEndpoints(t)
+	client.invalidPacketLimit = 3
+	require.NoError(t, client.admitPath(3, utils.NewRTTStats()))
+
+	_, err := client.Open(nil, []byte("invalid"), monotime.Now(), 1, protocol.KeyPhaseZero, nil)
+	require.ErrorIs(t, err, ErrDecryptionFailed)
+	require.NoError(t, client.retirePath(3))
+	require.NoError(t, client.removePath(3))
+	require.NoError(t, client.admitPath(4, utils.NewRTTStats()))
+	path, err := client.path(4)
+	require.NoError(t, err)
+	client.rollKeys()
+
+	_, err = path.Open(nil, []byte("invalid"), monotime.Now(), 1, protocol.KeyPhaseZero, nil)
+	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.AEADLimitReached})
+}
+
 func TestMultipathRetiredPathProtection(t *testing.T) {
 	client, server := multipathEndpoints(t)
 	require.NoError(t, client.admitPath(3, utils.NewRTTStats()))
