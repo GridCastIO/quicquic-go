@@ -168,13 +168,17 @@ func (h *sentPacketHistory) FirstOutstanding() (protocol.PacketNumber, *packet) 
 	return protocol.InvalidPacketNumber, nil
 }
 
-// FirstOutstandingPathProbe returns the first outstanding path probe packet
-func (h *sentPacketHistory) FirstOutstandingPathProbe() (protocol.PacketNumber, *packet) {
-	el := h.pathProbePackets.Front()
-	if el == nil {
-		return protocol.InvalidPacketNumber, nil
+// EarliestOutstandingPathProbe returns the probe with the earliest send time.
+// Buffered packet processing can register probes out of timestamp order.
+func (h *sentPacketHistory) EarliestOutstandingPathProbe() (protocol.PacketNumber, *packet) {
+	earliestPN := protocol.InvalidPacketNumber
+	var earliest *packet
+	for pn, p := range h.PathProbes() {
+		if earliest == nil || p.SendTime.Before(earliest.SendTime) {
+			earliestPN, earliest = pn, p
+		}
 	}
-	return el.Value.PacketNumber, el.Value.packet
+	return earliestPN, earliest
 }
 
 func (h *sentPacketHistory) SkippedPackets() iter.Seq[protocol.PacketNumber] {
