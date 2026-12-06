@@ -37,13 +37,13 @@ func appendFramerFrames(
 
 func TestFramerControlFrames(t *testing.T) {
 	pc := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 6, 7, 8}}
-	msf := &wire.MaxStreamsFrame{MaxStreamNum: 0x1337}
+	mdf := &wire.MaxDataFrame{MaximumData: 1337}
 
 	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
 	require.False(t, framer.HasData())
 	framer.QueueControlFrame(pc)
 	require.True(t, framer.HasData())
-	framer.QueueControlFrame(msf)
+	framer.QueueControlFrame(mdf)
 	frames, streamFrames, length := appendFramerFrames(framer,
 		[]ackhandler.Frame{{Frame: &wire.PingFrame{}}},
 		nil,
@@ -55,9 +55,113 @@ func TestFramerControlFrames(t *testing.T) {
 	require.Empty(t, streamFrames)
 	require.Contains(t, frames, ackhandler.Frame{Frame: &wire.PingFrame{}})
 	require.Contains(t, frames, ackhandler.Frame{Frame: pc})
-	require.Contains(t, frames, ackhandler.Frame{Frame: msf})
-	require.Equal(t, length, pc.Length(protocol.Version1)+msf.Length(protocol.Version1))
+	require.Contains(t, frames, ackhandler.Frame{Frame: mdf})
+	require.Equal(t, length, pc.Length(protocol.Version1)+mdf.Length(protocol.Version1))
 	require.False(t, framer.HasData())
+}
+
+func TestFramerMaxStreams(t *testing.T) {
+	now := monotime.Now()
+	uni17 := &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 17}
+	bidi20 := &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 20}
+
+	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	require.False(t, f.HasData())
+
+	// Multiple increases per type coalesce to the highest limit; lower/equal updates are ignored.
+	f.QueueMaxStreams(protocol.StreamTypeUni, 14)
+	f.QueueMaxStreams(protocol.StreamTypeUni, 17)
+	f.QueueMaxStreams(protocol.StreamTypeUni, 15)
+	f.QueueMaxStreams(protocol.StreamTypeUni, 17)
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 10)
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 20)
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 19)
+	require.True(t, f.HasData())
+
+	// Insufficient room keeps both updates pending.
+	frames, length := f.AppendControlFrames(nil, uni17.Length(protocol.Version1)-1, now, protocol.Version1)
+	require.Empty(t, frames)
+	require.Zero(t, length)
+	require.True(t, f.HasData())
+
+	// Room for only one frame packs uni and leaves bidi pending for the next packet.
+	frames, length = f.AppendControlFrames(nil, uni17.Length(protocol.Version1), now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, uni17, frames[0].Frame)
+	require.Equal(t, uni17.Length(protocol.Version1), length)
+	require.True(t, f.HasData())
+	uniFrame := frames[0]
+
+	frames, length = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, bidi20, frames[0].Frame)
+	require.Equal(t, bidi20.Length(protocol.Version1), length)
+	require.False(t, f.HasData())
+	bidiFrame := frames[0]
+
+	// When both fit in one packet, both types appear.
+	uniFrame.Handler.OnLost(uniFrame.Frame)
+	bidiFrame.Handler.OnLost(bidiFrame.Frame)
+	require.True(t, f.HasData())
+	retransmitted, length := f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, retransmitted, 2)
+	require.Equal(t, uni17, retransmitted[0].Frame)
+	require.Equal(t, bidi20, retransmitted[1].Frame)
+	require.Equal(t, uni17.Length(protocol.Version1)+bidi20.Length(protocol.Version1), length)
+	require.False(t, f.HasData())
+
+	// Lower/equal updates after sending do not regress the latest limit or queue stale frames.
+	f.QueueMaxStreams(protocol.StreamTypeUni, 16)
+	f.QueueMaxStreams(protocol.StreamTypeUni, 17)
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 20)
+	require.False(t, f.HasData())
+
+	// Loss of current limit for one type still re-arms that type and leaves the other untouched.
+	uniFrame.Handler.OnLost(uniFrame.Frame)
+	require.True(t, f.HasData())
+	retransmitted, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Equal(t, []ackhandler.Frame{uniFrame}, retransmitted)
+	require.False(t, f.HasData())
+
+	// Loss of an older limit while a higher limit is queued leaves the higher limit queued.
+	f.QueueMaxStreams(protocol.StreamTypeUni, 23)
+	uniFrame.Handler.OnLost(uniFrame.Frame)
+	require.True(t, f.HasData())
+	frames, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 23}, frames[0].Frame)
+	require.False(t, f.HasData())
+
+	// Loss of a superseded limit after the higher limit was sent produces no stale frame.
+	uniFrame.Handler.OnLost(uniFrame.Frame)
+	require.False(t, f.HasData())
+
+	// Same check for bidi: loss of superseded bidi leaves uni untouched, and loss of current bidi re-arms only bidi.
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 25)
+	frames, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 25}, frames[0].Frame)
+	bidiFrame.Handler.OnLost(bidiFrame.Frame)
+	require.False(t, f.HasData())
+	frames[0].Handler.OnLost(frames[0].Frame)
+	require.True(t, f.HasData())
+	retransmitted, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Equal(t, frames, retransmitted)
+	require.False(t, f.HasData())
+
+	// If uni doesn't fit due to a larger varint limit, a smaller bidi still packs in the same packet.
+	f.QueueMaxStreams(protocol.StreamTypeUni, 1<<14) // 1 + 4 = 5 bytes
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 26)   // 1 + 1 = 2 bytes
+	frames, length = f.AppendControlFrames(nil, 2, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 26}, frames[0].Frame)
+	require.Equal(t, protocol.ByteCount(2), length)
+	require.True(t, f.HasData())
+	frames, length = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 1 << 14}, frames[0].Frame)
+	require.Equal(t, protocol.ByteCount(5), length)
+	require.False(t, f.HasData())
 }
 
 func TestFramerControlFrameSizing(t *testing.T) {
@@ -854,6 +958,8 @@ func TestFramer0RTTRejection(t *testing.T) {
 	framer.QueueControlFrame(&wire.StreamDataBlockedFrame{StreamID: 42, MaximumStreamData: 1337})
 	framer.QueueControlFrame(ping)
 	framer.QueueControlFrame(&wire.StreamsBlockedFrame{StreamLimit: 13})
+	framer.QueueMaxStreams(protocol.StreamTypeBidi, 14)
+	framer.QueueMaxStreams(protocol.StreamTypeUni, 15)
 	framer.QueueControlFrame(pc)
 
 	str := NewMockStreamFrameGetter(gomock.NewController(t))
@@ -869,6 +975,23 @@ func TestFramer0RTTRejection(t *testing.T) {
 	require.Contains(t, controlFrames, ackhandler.Frame{Frame: pc})
 	require.Contains(t, controlFrames, ackhandler.Frame{Frame: ping})
 	require.Contains(t, controlFrames, ackhandler.Frame{Frame: ncid})
+	require.False(t, framer.HasData())
+
+	// A stale pre-rejection loss callback must not resurrect cleared limits.
+	(*framerMaxStreamsHandler)(framer).OnLost(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 14})
+	(*framerMaxStreamsHandler)(framer).OnLost(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 15})
+	require.False(t, framer.HasData())
+
+	// Fresh credit updates (even numerically lower than pre-rejection limits) work after the reset.
+	framer.QueueMaxStreams(protocol.StreamTypeBidi, 5)
+	framer.QueueMaxStreams(protocol.StreamTypeUni, 6)
+	require.True(t, framer.HasData())
+	controlFrames, streamFrames, _ = appendFramerFrames(framer, nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Empty(t, streamFrames)
+	require.Len(t, controlFrames, 2)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 6}, controlFrames[0].Frame)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 5}, controlFrames[1].Frame)
+	require.False(t, framer.HasData())
 }
 
 func TestFramerCloseClearsStreamsAndRejectsLateAdds(t *testing.T) {

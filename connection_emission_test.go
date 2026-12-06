@@ -2,6 +2,7 @@ package quic
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -336,4 +337,194 @@ func setJumboRefusalEmission(t *testing.T, c *Conn, controller ...string) {
 	}
 	c.sentPacketHandler.SetMaxDatagramSize(c.maxPacketSize())
 	c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(c.maxPacketSize())))
+}
+
+func TestEmissionMaxStreamsCoalescingAndRecovery(t *testing.T) {
+	const initialLimit = 8
+	c := newConfiguredEmissionTestConnection(t, false, &Config{
+		InitialPacketSize:       1200,
+		DisablePathMTUDiscovery: true,
+		MaxIncomingStreams:      initialLimit,
+		MaxIncomingUniStreams:   initialLimit,
+	}).conn
+	now := monotime.Now()
+	ctx := context.Background()
+	c.peerParams = &wire.TransportParameters{}
+
+	compose := func() payload {
+		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+	}
+
+	// Peer client streamsMap tracks the cumulative credit received from the server.
+	peer := newConfiguredEmissionTestConnection(t, false, &Config{
+		InitialPacketSize:       1200,
+		DisablePathMTUDiscovery: true,
+	}).conn
+	peer.peerParams = &wire.TransportParameters{}
+	peer.streamsMap.HandleTransportParameters(&wire.TransportParameters{
+		MaxBidiStreamNum: initialLimit,
+		MaxUniStreamNum:  initialLimit,
+	})
+
+	// Open the highest allowed bidi and uni stream IDs first (sparse sequence),
+	// implicitly opening the lower 7 streams of each type.
+	highestBidi := protocol.StreamNum(initialLimit).StreamID(protocol.StreamTypeBidi, protocol.PerspectiveClient)
+	highestUni := protocol.StreamNum(initialLimit).StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient)
+	_, err := c.streamsMap.getReceiveStream(highestBidi)
+	require.NoError(t, err)
+	_, err = c.streamsMap.getReceiveStream(highestUni)
+	require.NoError(t, err)
+
+	// Accept and delete all 8 incoming streams per type before packing.
+	for i := range initialLimit {
+		str, err := c.streamsMap.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.Equal(t, protocol.FirstIncomingBidiStreamServer+4*protocol.StreamID(i), str.StreamID())
+		require.NoError(t, c.streamsMap.DeleteStream(str.StreamID()))
+
+		ustr, err := c.streamsMap.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		require.Equal(t, protocol.FirstIncomingUniStreamServer+4*protocol.StreamID(i), ustr.StreamID())
+		require.NoError(t, c.streamsMap.DeleteStream(ustr.StreamID()))
+	}
+
+	// Only one coalesced MAX_STREAMS frame per stream type should be packed.
+	pkt1 := compose()
+	require.Empty(t, pkt1.streamFrames)
+	require.Len(t, pkt1.frames, 2)
+	var uni16, bidi16 ackhandler.Frame
+	for _, f := range pkt1.frames {
+		msf, ok := f.Frame.(*wire.MaxStreamsFrame)
+		require.True(t, ok)
+		switch msf.Type {
+		case protocol.StreamTypeUni:
+			require.Equal(t, protocol.StreamNum(16), msf.MaxStreamNum)
+			uni16 = f
+		case protocol.StreamTypeBidi:
+			require.Equal(t, protocol.StreamNum(16), msf.MaxStreamNum)
+			bidi16 = f
+		}
+	}
+	require.NotNil(t, uni16.Frame)
+	require.NotNil(t, bidi16.Frame)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.False(t, c.framer.HasData())
+
+	// Open, accept, and delete one more stream of each type (limit 17) and pack it.
+	nextBidi := protocol.StreamNum(initialLimit+1).StreamID(protocol.StreamTypeBidi, protocol.PerspectiveClient)
+	nextUni := protocol.StreamNum(initialLimit+1).StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient)
+	_, err = c.streamsMap.getReceiveStream(nextBidi)
+	require.NoError(t, err)
+	_, err = c.streamsMap.getReceiveStream(nextUni)
+	require.NoError(t, err)
+	bstr, err := c.streamsMap.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.streamsMap.DeleteStream(bstr.StreamID()))
+	ustr, err := c.streamsMap.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.streamsMap.DeleteStream(ustr.StreamID()))
+
+	pkt2 := compose()
+	require.Len(t, pkt2.frames, 2)
+	var uni17, bidi17 ackhandler.Frame
+	for _, f := range pkt2.frames {
+		msf, ok := f.Frame.(*wire.MaxStreamsFrame)
+		require.True(t, ok)
+		switch msf.Type {
+		case protocol.StreamTypeUni:
+			require.Equal(t, protocol.StreamNum(17), msf.MaxStreamNum)
+			uni17 = f
+		case protocol.StreamTypeBidi:
+			require.Equal(t, protocol.StreamNum(17), msf.MaxStreamNum)
+			bidi17 = f
+		}
+	}
+
+	// Loss of superseded limits (16) produces no stale frame and does not touch retransmissionQueue.
+	uni16.Handler.OnLost(uni16.Frame)
+	bidi16.Handler.OnLost(bidi16.Frame)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.False(t, c.framer.HasData())
+	require.Empty(t, compose().frames)
+
+	// Loss of the current bidi limit (17) re-arms only bidi and leaves uni untouched.
+	bidi17.Handler.OnLost(bidi17.Frame)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.True(t, c.framer.HasData())
+	retransmit := compose()
+	require.Len(t, retransmit.frames, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 17}, retransmit.frames[0].Frame)
+	require.False(t, c.framer.HasData())
+
+	// Deliver the latest updates (uni17 + retransmitted bidi17) to the peer and verify cumulative credit.
+	peer.streamsMap.HandleMaxStreamsFrame(uni17.Frame.(*wire.MaxStreamsFrame))
+	peer.streamsMap.HandleMaxStreamsFrame(retransmit.frames[0].Frame.(*wire.MaxStreamsFrame))
+	for range 17 {
+		_, err := peer.OpenStream()
+		require.NoError(t, err)
+		_, err = peer.OpenUniStream()
+		require.NoError(t, err)
+	}
+	_, err = peer.OpenStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+	_, err = peer.OpenUniStream()
+	require.ErrorIs(t, err, &StreamLimitReachedError{})
+}
+
+func TestEmissionDropsMaxStreamsOn0RTTRejection(t *testing.T) {
+	const initialLimit = 8
+	c := newConfiguredEmissionTestConnection(t, false, &Config{
+		InitialPacketSize:       1200,
+		DisablePathMTUDiscovery: true,
+		MaxIncomingStreams:      initialLimit,
+		MaxIncomingUniStreams:   initialLimit,
+	}).conn
+	now := monotime.Now()
+	ctx := context.Background()
+
+	compose := func() payload {
+		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+	}
+
+	// Queue two credit increases per type (limits 9 -> 10) before 0-RTT rejection.
+	c.peerParams = &wire.TransportParameters{}
+	for i := range 2 {
+		bidiID := protocol.FirstIncomingBidiStreamServer + 4*protocol.StreamID(i)
+		uniID := protocol.FirstIncomingUniStreamServer + 4*protocol.StreamID(i)
+		_, err := c.streamsMap.getReceiveStream(bidiID)
+		require.NoError(t, err)
+		_, err = c.streamsMap.getReceiveStream(uniID)
+		require.NoError(t, err)
+		bstr, err := c.streamsMap.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, c.streamsMap.DeleteStream(bstr.StreamID()))
+		ustr, err := c.streamsMap.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, c.streamsMap.DeleteStream(ustr.StreamID()))
+	}
+	require.True(t, c.framer.HasData())
+
+	// 0-RTT rejection discards the pending MAX_STREAMS state.
+	c.dropEncryptionLevel(protocol.Encryption0RTT, now)
+	require.False(t, c.framer.HasData())
+	require.Empty(t, compose().frames)
+
+	// Fresh credit updates (limit 9, lower than pre-rejection 10) pack cleanly after reset.
+	c.streamsMap.UseResetMaps()
+	_, err := c.streamsMap.getReceiveStream(protocol.FirstIncomingBidiStreamServer)
+	require.NoError(t, err)
+	_, err = c.streamsMap.getReceiveStream(protocol.FirstIncomingUniStreamServer)
+	require.NoError(t, err)
+	bstr, err := c.streamsMap.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.streamsMap.DeleteStream(bstr.StreamID()))
+	ustr, err := c.streamsMap.AcceptUniStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.streamsMap.DeleteStream(ustr.StreamID()))
+
+	pkt := compose()
+	require.Len(t, pkt.frames, 2)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 9}, pkt.frames[0].Frame)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 9}, pkt.frames[1].Frame)
+	require.False(t, c.framer.HasData())
 }

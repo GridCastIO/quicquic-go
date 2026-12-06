@@ -627,6 +627,7 @@ func (c *Conn) preSetup() {
 		c.ctx,
 		c,
 		c.queueControlFrame,
+		c.queueMaxStreams,
 		c.newFlowController,
 		uint64(c.config.MaxIncomingStreams),
 		uint64(c.config.MaxIncomingUniStreams),
@@ -3428,6 +3429,11 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 
 func (c *Conn) queueControlFrame(f wire.Frame) {
 	c.framer.QueueControlFrame(f)
+	c.scheduleSending()
+}
+
+func (c *Conn) queueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
+	c.framer.QueueMaxStreams(t, num)
 	c.scheduleSending()
 }
 

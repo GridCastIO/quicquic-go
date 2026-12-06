@@ -167,7 +167,9 @@ func TestStreamBlockedWriteResetReturnsCredit(t *testing.T) {
 				var credits []wire.Frame
 				streams := newIncomingStreamsMap(protocol.StreamTypeBidi, func(id protocol.StreamID) *Stream {
 					return newStream(context.Background(), id, sender, newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount), false)
-				}, 1, func(f wire.Frame) { credits = append(credits, f) }, protocol.PerspectiveServer)
+				}, 1, func(typ protocol.StreamType, num protocol.StreamNum) {
+					credits = append(credits, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+				}, protocol.PerspectiveServer)
 				str, err := streams.GetOrOpenStream(streamID)
 				require.NoError(t, err)
 				accepted, err := streams.AcceptStream(context.Background())
