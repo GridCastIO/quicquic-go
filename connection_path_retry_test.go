@@ -102,7 +102,7 @@ func TestConnectionPathValidationExpiry(t *testing.T) {
 					func(id pathID) { retired <- id },
 					func() time.Duration { return 200 * time.Millisecond }, c.logger,
 				)
-				_, frames, _ := c.pathManager.HandlePacket(&net.UDPAddr{Port: 4242}, monotime.Now(), 1200, nil, true)
+				_, frames, _ := c.pathManager.HandlePacket(&net.UDPAddr{Port: 4242}, packetInfo{}, monotime.Now(), 1200, nil, true)
 				require.Len(t, frames, 1)
 				q := c.emission.queue.(*sendQueue)
 				release := make(chan struct{})

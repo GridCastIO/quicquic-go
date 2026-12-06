@@ -4705,9 +4705,10 @@ func TestServerActivePathChallengeResponse(t *testing.T) {
 
 		var written [][]byte
 		writtenChan := make(chan struct{}, 4)
-		// Only active-path Write is expected; strict gomock fails on any WriteTo candidate probe.
-		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(data []byte, _ uint16, _ protocol.ECN) error {
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		// Active-path PATH_RESPONSE is submitted asynchronously with its receiving tuple.
+		tc.sendConn.EXPECT().WriteTo(gomock.Any(), tc.remoteAddr, packetInfo{}).DoAndReturn(
+			func(data []byte, _ net.Addr, _ packetInfo) error {
 				written = append(written, bytes.Clone(data))
 				select {
 				case writtenChan <- struct{}{}:
@@ -4715,7 +4716,7 @@ func TestServerActivePathChallengeResponse(t *testing.T) {
 				}
 				return nil
 			},
-		).AnyTimes()
+		)
 
 		errChan := make(chan error, 1)
 		defer func() {

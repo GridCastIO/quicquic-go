@@ -173,6 +173,19 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 			}
 		}
 	}()
+	if len(e.pendingPathResponses) > 0 {
+		sent, blocked, err := e.sendPendingPathResponse(now)
+		if err != nil {
+			return emissionResult{err: err}
+		}
+		if blocked {
+			return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+		}
+		if sent {
+			turn = pathTurnSignaling
+			return emissionResult{progress: true, retry: true}
+		}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 	}

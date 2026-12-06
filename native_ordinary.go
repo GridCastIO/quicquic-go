@@ -621,6 +621,17 @@ func (s *nativeOrdinarySender) reserveTarget(target *Transport) error {
 // every charge and leaves the next attempt to the validation budget. Results stay
 // best effort; the endpoint fault channel reports endpoint-wide failure.
 func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch) error {
+	return s.sendProbeWithGeneration(buffer, target, address, info, epoch, s.generation)
+}
+
+// sendPathResponse submits a pinned active-path PATH_RESPONSE on the control lane
+// with generation 0 so a later path rebind does not revoke it via cancelGeneration,
+// while endpoint close, detach, sealing, faulting, and deadlines still apply.
+func (s *nativeOrdinarySender) sendPathResponse(buffer *packetBuffer, address net.Addr, info packetInfo) error {
+	return s.sendProbeWithGeneration(buffer, nil, address, info, nil, 0)
+}
+
+func (s *nativeOrdinarySender) sendProbeWithGeneration(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch, generation uint64) error {
 	participant := s.origin
 	if target != nil {
 		participant = s.probeParticipant(nativeTransportEndpoint(target))
@@ -631,7 +642,7 @@ func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport
 		return errLocalPacketRoute
 	}
 	err := participant.endpoint.offer(participant, nativeProbeLane, endpointRequest{
-		identity:    endpointIdentity{connection: participant.id, generation: s.generation, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
+		identity:    endpointIdentity{connection: participant.id, generation: generation, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
 		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}}, epoch: epoch,
 	})
 	if err == nil {
@@ -947,7 +958,7 @@ func (s *nativeOrdinarySender) rebind(address net.Addr, info packetInfo) bool {
 		return false
 	}
 	s.reset()
-	s.destination, s.oob = destination, info.OOB()
+	s.destination, s.oob, s.info = destination, info.OOB(), info
 	return true
 }
 
@@ -1129,6 +1140,8 @@ func (c *nativeOrdinaryConn) ChangeRemoteAddr(address net.Addr, info packetInfo)
 		c.sendConn.ChangeRemoteAddr(address, info)
 	}
 }
+
+func (c *nativeOrdinaryConn) localPacketInfo() packetInfo { return c.sender.routeInfo() }
 
 func (c *nativeOrdinaryConn) capabilities() connCapabilities {
 	capabilities := c.sendConn.capabilities()

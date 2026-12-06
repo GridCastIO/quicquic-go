@@ -16,21 +16,28 @@ import (
 	"github.com/GridCastIO/quicquic-go/qlog"
 )
 
+type pinnedPathResponse struct {
+	data [8]byte
+	addr net.Addr
+	info packetInfo
+}
+
 // packetEmission owns packet construction, registration, output handoff and
 // temporary storage. The closed handler retains an immutable close payload.
 type packetEmission struct {
-	pathCredit       *pathCreditRegistry
-	route            *pathRoute // the current opportunity's; nil is path zero
-	steered          bool       // the route was chosen to carry the next DATAGRAM
-	held             bool       // no path may carry ordinary work now
-	terminalReceipts []*pathAbandonReceipt
-	ackReportSource  *ackhandler.ReceivedPacketHandler
-	ackReportWake    chan<- struct{}
-	bbr              *bbrSendPolicy
-	reservation      *sendReservation // connection-owned until handoff
-	paceReservation  bool
-	pacingBytes      protocol.ByteCount
-	reservationTime  monotime.Time
+	pathCredit           *pathCreditRegistry
+	pendingPathResponses []pinnedPathResponse
+	route                *pathRoute // the current opportunity's; nil is path zero
+	steered              bool       // the route was chosen to carry the next DATAGRAM
+	held                 bool       // no path may carry ordinary work now
+	terminalReceipts     []*pathAbandonReceipt
+	ackReportSource      *ackhandler.ReceivedPacketHandler
+	ackReportWake        chan<- struct{}
+	bbr                  *bbrSendPolicy
+	reservation          *sendReservation // connection-owned until handoff
+	paceReservation      bool
+	pacingBytes          protocol.ByteCount
+	reservationTime      monotime.Time
 	// One capability snapshot per BBR opportunity, taken on first use.
 	inOpportunity, capsTaken bool
 	caps                     connCapabilities
@@ -142,11 +149,74 @@ func (e *packetEmission) setToken(token []byte) { e.packer.SetToken(token) }
 func (e *packetEmission) run() error            { return e.queue.Run() }
 
 func (e *packetEmission) drain() {
+	clear(e.pendingPathResponses)
+	e.pendingPathResponses = e.pendingPathResponses[:0]
 	if e.local != nil {
 		e.local.drain()
 		return
 	}
 	e.queue.Close()
+}
+
+// queuePathResponse records an ordinary server active-path PATH_RESPONSE with
+// its receiving (peer, local) tuple so later rebinding cannot redirect it.
+func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info packetInfo) {
+	if len(e.pendingPathResponses) >= maxPathResponses {
+		return
+	}
+	e.pendingPathResponses = append(e.pendingPathResponses, pinnedPathResponse{
+		data: data,
+		addr: addr,
+		info: info,
+	})
+}
+
+func (e *packetEmission) popPendingPathResponse() {
+	if len(e.pendingPathResponses) == 0 {
+		return
+	}
+	if len(e.pendingPathResponses) == 1 {
+		e.pendingPathResponses[0] = pinnedPathResponse{}
+		e.pendingPathResponses = e.pendingPathResponses[:0]
+		return
+	}
+	copy(e.pendingPathResponses, e.pendingPathResponses[1:])
+	e.pendingPathResponses[len(e.pendingPathResponses)-1] = pinnedPathResponse{}
+	e.pendingPathResponses = e.pendingPathResponses[:len(e.pendingPathResponses)-1]
+}
+
+// sendPendingPathResponse packs, registers, and asynchronously hands off one
+// tuple-pinned active-path PATH_RESPONSE.
+func (e *packetEmission) sendPendingPathResponse(now monotime.Time) (sent, blocked bool, err error) {
+	if len(e.pendingPathResponses) == 0 || !(*e.recovery).CanSendPathProbe() {
+		return false, false, nil
+	}
+	if e.local == nil && e.queue.WouldBlock() {
+		return false, true, nil
+	}
+	resp := e.pendingPathResponses[0]
+	p, buf, err := e.packer.PackPathProbePacket(
+		e.packer.getDestConnID(),
+		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
+		e.version,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	e.policy.logPathProbe(p, resp.addr, buf.Len(), 0)
+	if err := e.registerPacket(p, protocol.ECNNon, now); err != nil {
+		buf.Release()
+		return false, false, err
+	}
+	e.popPendingPathResponse()
+	if e.local != nil {
+		return true, false, e.local.sendPathResponse(buf, resp.addr, resp.info)
+	}
+	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
+		pathGeneration: e.policy.sendPathGeneration(),
+		target:         newSendTarget(resp.addr, resp.info),
+	})
+	return true, false, nil
 }
 
 func (e *packetEmission) capacity() <-chan struct{} {
@@ -190,6 +260,18 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 	for {
 		if !confirmed {
 			e.policy.applyHandshakeMTUFallback()
+		}
+		if len(e.pendingPathResponses) > 0 {
+			sent, blocked, err := e.sendPendingPathResponse(now)
+			if err != nil {
+				return emissionResult{err: err}
+			}
+			if blocked {
+				return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+			}
+			if sent {
+				return emissionResult{progress: true, retry: true}
+			}
 		}
 		if e.pathCredit != nil {
 			sent, err := e.pathProbeOpportunity(now)

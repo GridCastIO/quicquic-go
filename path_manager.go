@@ -37,6 +37,7 @@ type pathChallengeRecord struct {
 type path struct {
 	id                 pathID
 	addr               net.Addr
+	info               packetInfo
 	lastPacketTime     monotime.Time
 	validated          bool
 	mtuValidated       bool
@@ -141,6 +142,7 @@ func newPathManager(
 // May return nil.
 func (pm *pathManager) HandlePacket(
 	remoteAddr net.Addr,
+	info packetInfo,
 	t monotime.Time,
 	size protocol.ByteCount,
 	pathChallenge *wire.PathChallengeFrame, // may be nil if the packet didn't contain a PATH_CHALLENGE
@@ -149,7 +151,7 @@ func (pm *pathManager) HandlePacket(
 	pm.Expire(t)
 	var p *path
 	for i, path := range pm.paths {
-		if addrsEqual(path.addr, remoteAddr) {
+		if pathTupleEqual(path.addr, path.info, remoteAddr, info) {
 			p = path
 			p.lastPacketTime = t
 			p.bytesReceived += size
@@ -212,7 +214,7 @@ func (pm *pathManager) HandlePacket(
 			timeout = max(pathTimeout, 3*base)
 		}
 		p = &path{
-			id: pm.nextPathID, addr: remoteAddr, lastPacketTime: t,
+			id: pm.nextPathID, addr: remoteAddr, info: info, lastPacketTime: t,
 			bytesReceived: size, rcvdNonProbing: isNonProbing,
 			baseProbeInterval: base, probeInterval: base, validationTimeout: timeout,
 			nextProbeTime: t, validationDeadline: pathDeadline(t, timeout),
@@ -307,9 +309,9 @@ func (pm *pathManager) Close() {
 	pm.paths = pm.paths[:0]
 }
 
-func (pm *pathManager) getPath(addr net.Addr) *path {
+func (pm *pathManager) getPath(addr net.Addr, info packetInfo) *path {
 	for _, p := range pm.paths {
-		if addrsEqual(p.addr, addr) {
+		if pathTupleEqual(p.addr, p.info, addr, info) {
 			return p
 		}
 	}
@@ -317,11 +319,11 @@ func (pm *pathManager) getPath(addr net.Addr) *path {
 }
 
 // SwitchToPath is called when the connection switches to a new path
-func (pm *pathManager) SwitchToPath(addr net.Addr) {
+func (pm *pathManager) SwitchToPath(addr net.Addr, info packetInfo) {
 	// retire all other paths
 	for _, path := range pm.paths {
 		path.retire()
-		if addrsEqual(path.addr, addr) {
+		if pathTupleEqual(path.addr, path.info, addr, info) {
 			pm.logger.Debugf("switching to path %d (%s)", path.id, addr)
 			continue
 		}
@@ -329,6 +331,16 @@ func (pm *pathManager) SwitchToPath(addr net.Addr) {
 	}
 	clear(pm.paths)
 	pm.paths = pm.paths[:0]
+}
+
+func packetInfoEqual(a, b packetInfo) bool {
+	a.addr = a.addr.Unmap()
+	b.addr = b.addr.Unmap()
+	return a == b
+}
+
+func pathTupleEqual(addr1 net.Addr, info1 packetInfo, addr2 net.Addr, info2 packetInfo) bool {
+	return addrsEqual(addr1, addr2) && packetInfoEqual(info1, info2)
 }
 
 func addrsEqual(addr1, addr2 net.Addr) bool {

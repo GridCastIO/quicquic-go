@@ -21,6 +21,7 @@ type localPacketSender interface {
 	registerMTUProbe(*mtuFinderAckHandler)
 	probeTargetReady(*Transport) (bool, error)
 	sendProbe(*packetBuffer, *Transport, net.Addr, packetInfo, *responseEpoch) error
+	sendPathResponse(*packetBuffer, net.Addr, packetInfo) error
 	probesPending(*Transport, *responseEpoch) bool
 	useRoute(*pathRoute)
 	steer(*pathRoute) bool

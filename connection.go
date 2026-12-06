@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"slices"
@@ -1619,9 +1620,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
-	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
+	if c.isActivePathTuple(p.remoteAddr, p.info) {
 		if pathChallenge != nil {
-			c.queueControlFrame(&wire.PathResponseFrame{Data: pathChallenge.Data})
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
 		}
 		return true, nil
 	}
@@ -1636,9 +1637,9 @@ func (c *Conn) handleShortHeaderPacket(
 		)
 	}
 	now := monotime.Now()
-	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, now, p.Size(), pathChallenge, isNonProbing)
+	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
 	if len(frames) > 0 {
-		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
+		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr, p.info), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
 			return true, err
 		}
 	}
@@ -1647,13 +1648,40 @@ func (c *Conn) handleShortHeaderPacket(
 	if !shouldSwitchPath || pn != c.largestRcvdAppData {
 		return true, nil
 	}
-	c.pathManager.SwitchToPath(p.remoteAddr)
+	c.pathManager.SwitchToPath(p.remoteAddr, p.info)
 	c.resetPathPacketSize(p.rcvTime, monotime.Now())
 	c.startMTUDiscovery(p.rcvTime)
 	c.pathGeneration++
 	c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
 	c.emission.rebindPath(p.remoteAddr, p.info)
 	return true, nil
+}
+
+func (c *Conn) activeLocalInfo() packetInfo {
+	if infoConn, ok := c.conn.(interface{ localPacketInfo() packetInfo }); ok {
+		return infoConn.localPacketInfo()
+	}
+	return packetInfo{}
+}
+
+// isActivePathTuple reports whether (remoteAddr, info) matches the connection's
+// active path tuple, incorporating receiving local endpoint identity when available.
+func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
+	if !addrsEqual(remoteAddr, c.RemoteAddr()) {
+		return false
+	}
+	if !info.addr.IsValid() {
+		return true
+	}
+	if activeInfo := c.activeLocalInfo(); activeInfo.addr.IsValid() {
+		return packetInfoEqual(activeInfo, info)
+	}
+	if localUDP, ok := c.LocalAddr().(*net.UDPAddr); ok && localUDP != nil {
+		if localIP, ok := netip.AddrFromSlice(localUDP.IP); ok && !localIP.IsUnspecified() {
+			return localIP.Unmap() == info.addr.Unmap()
+		}
+	}
+	return false
 }
 
 func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagramPayloadChecksum qlog.DatagramPayloadChecksum) (wasProcessed bool, _ error) {
