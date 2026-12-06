@@ -3903,7 +3903,7 @@ func TestConnectionAddPathConcurrentPathSwitch(t *testing.T) {
 	oldQueue := NewMockSender(ctrl)
 	oldQueue.EXPECT().Close()
 	c.emission.queue = oldQueue
-	c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}))
+	c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}, nil))
 	target := &Transport{Conn: newUDPConnLocalhost(t)}
 	defer target.Close()
 
@@ -3943,8 +3943,9 @@ func testConnectionMigration(t *testing.T, enabled bool) {
 	}))
 
 	tr := &Transport{
-		Conn:              newUDPConnLocalhost(t),
-		StatelessResetKey: &StatelessResetKey{},
+		Conn:               newUDPConnLocalhost(t),
+		ConnectionIDLength: tc.srcConnID.Len(),
+		StatelessResetKey:  &StatelessResetKey{},
 	}
 	defer tr.Close()
 	path, err := tc.conn.AddPath(tr)
@@ -4950,9 +4951,10 @@ func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {
 
 		var targetWrites atomic.Int32
 		target := &Transport{
-			conn:     &recordingProbeRawConn{writes: &targetWrites},
-			handlers: make(map[protocol.ConnectionID]packetHandlerEntry),
-			logger:   utils.DefaultLogger,
+			conn:      &recordingProbeRawConn{writes: &targetWrites},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
 		}
 		target.initOnce.Do(func() {})
 		incumbent := &mockPacketHandler{}
@@ -4997,6 +4999,183 @@ func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {
 		h, ok := (*packetHandlerMap)(target).Get(tc.srcConnID)
 		require.True(t, ok)
 		require.Same(t, incumbent, h, "incumbent route on target transport must stay intact")
+	})
+}
+
+func TestAddPathProbeWakesDistinctHandleOnRunnerAttachmentRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		cs := mocks.NewMockCryptoSetup(ctrl)
+		cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
+		cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent})
+		cs.EXPECT().Close().Return(nil)
+		tc := newClientTestConnection(
+			t,
+			ctrl,
+			nil,
+			false,
+			connectionOptCryptoSetup(cs),
+			connectionOptHandshakeConfirmed(),
+		)
+		tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+		tc.conn.sentFirstPacket = true
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
+			StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+		}))
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      2,
+			ConnectionID:        protocol.ParseConnectionID([]byte{0x50, 0x60, 0x70, 0x80}),
+			StatelessResetToken: protocol.StatelessResetToken{5, 6, 7, 8},
+		}))
+		tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		var target1Writes, target2Writes atomic.Int32
+		target1 := &Transport{
+			conn:      &recordingProbeRawConn{writes: &target1Writes},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		target1.initOnce.Do(func() {})
+		incumbent := &mockPacketHandler{}
+		require.True(t, (*packetHandlerMap)(target1).Add(tc.srcConnID, incumbent))
+
+		target2 := &Transport{
+			conn:      &recordingProbeRawConn{writes: &target2Writes},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		target2.initOnce.Do(func() {})
+
+		path1, err := tc.conn.AddPath(target1)
+		require.NoError(t, err)
+		path2, err := tc.conn.AddPath(target2)
+		require.NoError(t, err)
+
+		probeCtx1 := t.Context()
+		probeCtx2 := t.Context()
+		probeErr1 := make(chan error, 1)
+		probeErr2 := make(chan error, 1)
+		go func() { probeErr1 <- path1.Probe(probeCtx1) }()
+		synctest.Wait()
+		go func() { probeErr2 <- path2.Probe(probeCtx2) }()
+		synctest.Wait()
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- tc.conn.run() }()
+		synctest.Wait()
+
+		var connCause error
+		select {
+		case err := <-runErr:
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, err, &transportErr)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+			connCause = context.Cause(tc.conn.Context())
+			require.ErrorAs(t, connCause, &transportErr)
+		default:
+			t.Fatal("connection did not close after runner attachment failure")
+		}
+
+		select {
+		case err := <-probeErr1:
+			require.ErrorIs(t, err, errConnIDRegistrationFailed)
+			require.NoError(t, probeCtx1.Err(), "refused handle caller context must remain live")
+		default:
+			t.Fatal("refused handle Path.Probe did not return")
+		}
+
+		select {
+		case err := <-probeErr2:
+			require.Equal(t, connCause, err, "distinct handle must wake with Conn.Context cause")
+			require.NoError(t, probeCtx2.Err(), "distinct handle caller context must remain live")
+		default:
+			t.Fatal("distinct handle Path.Probe remained blocked after connection close")
+		}
+
+		require.Zero(t, target1Writes.Load())
+		require.Zero(t, target2Writes.Load())
+		h, ok := (*packetHandlerMap)(target1).Get(tc.srcConnID)
+		require.True(t, ok)
+		require.Same(t, incumbent, h)
+		_, ok = (*packetHandlerMap)(target2).Get(tc.srcConnID)
+		require.False(t, ok)
+	})
+}
+
+func TestAddPathProbeWakesOnOrdinaryConnectionClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tc := newClientTestConnection(
+			t,
+			ctrl,
+			nil,
+			false,
+			connectionOptHandshakeConfirmed(),
+		)
+		useSchedulingPacketPacker(t, ctrl, tc, nil)
+		tc.conn.droppedInitialKeys = true
+		tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+		tc.conn.sentFirstPacket = true
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40}),
+			StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+		}))
+		tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		var targetWrites atomic.Int32
+		target := &Transport{
+			conn:      &recordingProbeRawConn{writes: &targetWrites},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		target.initOnce.Do(func() {})
+
+		path, err := tc.conn.AddPath(target)
+		require.NoError(t, err)
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- tc.conn.run() }()
+		synctest.Wait()
+
+		probeCtx := t.Context()
+		probeErr := make(chan error, 1)
+		go func() { probeErr <- path.Probe(probeCtx) }()
+		synctest.Wait()
+		require.Positive(t, targetWrites.Load(), "probe should be in flight before connection close")
+
+		require.NoError(t, tc.conn.CloseWithError(0x42, "ordinary close"))
+		synctest.Wait()
+
+		<-runErr
+		connCause := context.Cause(tc.conn.Context())
+		var appErr *qerr.ApplicationError
+		require.ErrorAs(t, connCause, &appErr)
+		require.Equal(t, qerr.ApplicationErrorCode(0x42), appErr.ErrorCode)
+
+		select {
+		case err := <-probeErr:
+			require.Equal(t, connCause, err)
+			require.NoError(t, probeCtx.Err())
+		default:
+			t.Fatal("in-flight Path.Probe did not wake on ordinary connection close")
+		}
+
+		// Probing after the connection has already closed must also return its cause immediately.
+		require.Equal(t, connCause, path.Probe(probeCtx))
 	})
 }
 

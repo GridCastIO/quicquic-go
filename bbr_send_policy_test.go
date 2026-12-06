@@ -487,7 +487,7 @@ func TestBBRQuantumDeadlineExemptions(t *testing.T) {
 				raw.EXPECT().WritePacket(gomock.Any(), gomock.Any(), gomock.Any(), uint16(0), gomock.Any()).DoAndReturn(
 					func(b []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) { return len(b), nil })
 				connID := protocol.ParseConnectionID([]byte{8, 7, 6, 5})
-				pm := newPathManagerOutgoing(func(pathID) (protocol.ConnectionID, bool) { return connID, true }, nil, func() {})
+				pm := newPathManagerOutgoing(func(pathID) (protocol.ConnectionID, bool) { return connID, true }, nil, func() {}, nil)
 				pm.paths[1] = &pathOutgoing{tr: tr, probeSent: make(chan struct{}, 1), validated: make(chan struct{}), enablePath: func() error { return nil }}
 				pm.pathsToProbe = []pathID{1}
 				c.pathManagerOutgoing.Store(pm)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -609,4 +610,193 @@ func TestConnIDGeneratorAddConnRunnerRollbackPreservesIncumbent(t *testing.T) {
 	h, ok = routeB.Get(second)
 	require.True(t, ok)
 	require.Same(t, incumbent, h, "later teardown must not touch failed runner's incumbent route")
+}
+
+func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 1, 1, 1})
+	initialClientDest := protocol.ParseConnectionID([]byte{9, 9, 9, 9, 9, 9, 9, 9})
+	retiringActive := protocol.ParseConnectionID([]byte{2, 2, 2, 2})
+	replacement := protocol.ParseConnectionID([]byte{3, 3, 3, 3})
+
+	setup := func(t *testing.T) (
+		g *connIDGenerator,
+		origin, preRunner, postRunner *packetHandlerMap,
+		owner, incumbent *mockPacketHandler,
+		expiry monotime.Time,
+	) {
+		t.Helper()
+		origin = newTestPacketHandlerMap(4)
+		preRunner = newTestPacketHandlerMap(4)
+		postRunner = newTestPacketHandlerMap(4)
+		owner = &mockPacketHandler{}
+		incumbent = &mockPacketHandler{}
+		require.True(t, origin.Add(initial, owner))
+		require.True(t, origin.Add(initialClientDest, owner))
+
+		callbacksFor := func(r *packetHandlerMap) connRunnerCallbacks {
+			return connRunnerCallbacks{
+				AddConnectionID:    func(c protocol.ConnectionID) bool { return r.Add(c, owner) },
+				RemoveConnectionID: r.Remove,
+				ReplaceWithClosed:  r.ReplaceWithClosed,
+			}
+		}
+
+		clientDestCopy := initialClientDest
+		g = newConnIDGenerator(
+			origin,
+			initial,
+			&clientDestCopy,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			callbacksFor(origin),
+			func(wire.Frame) {},
+			&scriptedConnIDGenerator{
+				connLen: 4,
+				next: func(call int) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return retiringActive, nil
+					}
+					return replacement, nil
+				},
+			},
+		)
+		require.NoError(t, g.SetMaxActiveConnIDs(2))
+		// Attach a control runner before retirement begins.
+		require.NoError(t, g.AddConnRunner(preRunner, callbacksFor(preRunner)))
+
+		expiry = monotime.Now().Add(time.Second)
+		require.NoError(t, g.Retire(1, initial, expiry))
+		g.SetHandshakeComplete(expiry)
+
+		// Install unrelated incumbent routes for the retiring CIDs on a later-attached runner.
+		require.True(t, postRunner.Add(retiringActive, incumbent))
+		require.True(t, postRunner.Add(initialClientDest, incumbent))
+		require.NoError(t, g.AddConnRunner(postRunner, callbacksFor(postRunner)))
+
+		// Sanity-check pre-cleanup ownership.
+		for _, r := range []*packetHandlerMap{origin, preRunner} {
+			for _, cid := range []protocol.ConnectionID{initial, retiringActive, initialClientDest, replacement} {
+				h, ok := r.Get(cid)
+				require.True(t, ok)
+				require.Same(t, owner, h)
+			}
+		}
+		for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+			h, ok := postRunner.Get(cid)
+			require.True(t, ok)
+			require.Same(t, incumbent, h)
+		}
+		for _, cid := range []protocol.ConnectionID{initial, replacement} {
+			h, ok := postRunner.Get(cid)
+			require.True(t, ok)
+			require.Same(t, owner, h)
+		}
+		return g, origin, preRunner, postRunner, owner, incumbent, expiry
+	}
+
+	t.Run("retirement expiry", func(t *testing.T) {
+		g, origin, preRunner, postRunner, owner, incumbent, expiry := setup(t)
+
+		g.RemoveRetiredConnIDs(expiry)
+
+		for _, r := range []*packetHandlerMap{origin, preRunner} {
+			for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+				_, ok := r.Get(cid)
+				require.False(t, ok, "expired retiring CID must be removed from owning runner")
+			}
+			for _, cid := range []protocol.ConnectionID{initial, replacement} {
+				h, ok := r.Get(cid)
+				require.True(t, ok)
+				require.Same(t, owner, h)
+			}
+		}
+		for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+			h, ok := postRunner.Get(cid)
+			require.True(t, ok, "incumbent retiring CID must remain on later-attached runner")
+			require.Same(t, incumbent, h)
+		}
+		for _, cid := range []protocol.ConnectionID{initial, replacement} {
+			h, ok := postRunner.Get(cid)
+			require.True(t, ok, "active route must stay usable on later-attached runner")
+			require.Same(t, owner, h)
+		}
+	})
+
+	t.Run("immediate teardown", func(t *testing.T) {
+		g, origin, preRunner, postRunner, _, incumbent, _ := setup(t)
+
+		g.RemoveAll()
+
+		for _, r := range []*packetHandlerMap{origin, preRunner} {
+			for _, cid := range []protocol.ConnectionID{initial, retiringActive, initialClientDest, replacement} {
+				_, ok := r.Get(cid)
+				require.False(t, ok)
+			}
+		}
+		for _, cid := range []protocol.ConnectionID{initial, replacement} {
+			_, ok := postRunner.Get(cid)
+			require.False(t, ok, "owned active CIDs must be removed from later-attached runner")
+		}
+		for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+			h, ok := postRunner.Get(cid)
+			require.True(t, ok, "incumbent retiring CID must survive RemoveAll on later-attached runner")
+			require.Same(t, incumbent, h)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		connClose []byte
+	}{
+		{name: "local close with cached packet", connClose: []byte("connection-close")},
+		{name: "remote close with nil packet", connClose: nil},
+	} {
+		t.Run("close and drain/"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g, origin, preRunner, postRunner, owner, incumbent, _ := setup(t)
+
+				const drainExpiry = time.Second
+				g.ReplaceWithClosed(tc.connClose, drainExpiry)
+
+				// Owning runners replace both active and retiring routes with closed handlers.
+				for _, r := range []*packetHandlerMap{origin, preRunner} {
+					for _, cid := range []protocol.ConnectionID{initial, retiringActive, initialClientDest, replacement} {
+						h, ok := r.Get(cid)
+						require.True(t, ok)
+						require.NotSame(t, owner, h)
+					}
+				}
+				// Later-attached runner replaces only its owned active routes and preserves incumbents.
+				for _, cid := range []protocol.ConnectionID{initial, replacement} {
+					h, ok := postRunner.Get(cid)
+					require.True(t, ok)
+					require.NotSame(t, owner, h)
+				}
+				for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+					h, ok := postRunner.Get(cid)
+					require.True(t, ok)
+					require.Same(t, incumbent, h, "incumbent must survive close installation")
+				}
+
+				// Advance past drain expiry: closed entries disappear while incumbents remain intact.
+				time.Sleep(2 * drainExpiry)
+				synctest.Wait()
+
+				for _, r := range []*packetHandlerMap{origin, preRunner} {
+					for _, cid := range []protocol.ConnectionID{initial, retiringActive, initialClientDest, replacement} {
+						_, ok := r.Get(cid)
+						require.False(t, ok)
+					}
+				}
+				for _, cid := range []protocol.ConnectionID{initial, replacement} {
+					_, ok := postRunner.Get(cid)
+					require.False(t, ok)
+				}
+				for _, cid := range []protocol.ConnectionID{retiringActive, initialClientDest} {
+					h, ok := postRunner.Get(cid)
+					require.True(t, ok)
+					require.Same(t, incumbent, h, "incumbent must survive closed-entry expiry")
+				}
+			})
+		})
+	}
 }

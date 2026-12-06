@@ -145,7 +145,7 @@ func TestExternalPacketIOLateRegistration(t *testing.T) {
 			case "AddPath":
 				c := &Conn{peerParams: &wire.TransportParameters{}}
 				c.emission.conn = &c.conn
-				c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}))
+				c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}, nil))
 				_, err := c.AddPath(tr)
 				require.NoError(t, err)
 			}

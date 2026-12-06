@@ -1094,10 +1094,25 @@ func (h *packetHandlerMap) AddPath(id protocol.ConnectionID, pathID protocol.Pat
 	return h.add(id, pathID, handler)
 }
 
+type legacyTargetRejectionError struct {
+	err error
+}
+
+func (e *legacyTargetRejectionError) Error() string { return e.err.Error() }
+func (e *legacyTargetRejectionError) Unwrap() error { return e.err }
+
+func isLegacyTargetRejection(err error) bool {
+	_, ok := errors.AsType[*legacyTargetRejectionError](err)
+	return ok
+}
+
 func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if (*Transport)(h).transportClosed {
+		return false
+	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)
 		return false
@@ -1105,6 +1120,45 @@ func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID,
 	h.handlers[id] = packetHandlerEntry{handler: handler, pathID: pathID}
 	h.logger.Debugf("Adding connection ID %s.", id)
 	return true
+}
+
+// attachLegacyRoutes validates target liveness, short-header decoder width for
+// locally issued CIDs, and route occupancy atomically under h.mutex. The
+// server's original destination-CID alias (when non-nil) is exempt from
+// h.connIDLen because long headers encode its length directly.
+func (h *packetHandlerMap) attachLegacyRoutes(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int, handler packetHandler) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	if (*Transport)(h).transportClosed {
+		return &legacyTargetRejectionError{err: fmt.Errorf("%w: the target transport is closed", net.ErrClosed)}
+	}
+	if len(localIDs) > 0 {
+		for _, id := range localIDs {
+			if id.Len() != h.connIDLen {
+				return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, id.Len())}
+			}
+		}
+	} else if localLen >= 0 && localLen != h.connIDLen {
+		return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, localLen)}
+	}
+	if alias != nil {
+		if _, ok := h.handlers[*alias]; ok {
+			return errConnIDRegistrationFailed
+		}
+	}
+	for _, id := range localIDs {
+		if _, ok := h.handlers[id]; ok {
+			return errConnIDRegistrationFailed
+		}
+	}
+	if alias != nil {
+		h.handlers[*alias] = packetHandlerEntry{handler: handler}
+	}
+	for _, id := range localIDs {
+		h.handlers[id] = packetHandlerEntry{handler: handler}
+	}
+	return nil
 }
 
 // pathRouteEntry is one locally issued CID and the path it binds.
@@ -1183,6 +1237,9 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if (*Transport)(h).transportClosed {
+		return false
+	}
 	if _, ok := h.handlers[clientDestConnID]; ok {
 		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", clientDestConnID)
 		return false

@@ -3621,6 +3621,7 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 		c.connIDManager.GetConnIDForPath,
 		c.connIDManager.RetireConnIDForPath,
 		c.scheduleSending,
+		c.Context(),
 	)
 	if c.pathManagerOutgoing.CompareAndSwap(old, new) {
 		return new
@@ -3653,7 +3654,9 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 		func() error {
 			runner := (*packetHandlerMap)(t)
 			if err := c.connIDGenerator.AddConnRunner(runner, connectionRunnerCallbacks(runner, c)); err != nil {
-				c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+				if !isLegacyTargetRejection(err) {
+					c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+				}
 				return err
 			}
 			return nil

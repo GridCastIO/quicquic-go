@@ -52,7 +52,13 @@ func (p *Path) Probe(ctx context.Context) error {
 	}
 	nextProbeDur := p.initialRTT
 	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	var timerChan <-chan time.Time
+	connDone := p.pathManager.connDone()
 	for {
 		probeSent, validated := p.pathManager.probeSignals(p.id)
 		select {
@@ -60,6 +66,13 @@ func (p *Path) Probe(ctx context.Context) error {
 			return context.Cause(ctx)
 		case <-p.attachFailed:
 			return p.pathManager.attachError(p)
+		case <-connDone:
+			select {
+			case <-p.attachFailed:
+				return p.pathManager.attachError(p)
+			default:
+			}
+			return context.Cause(p.pathManager.connCtx)
 		case <-validated:
 			p.validated.Store(true)
 			return nil
@@ -137,6 +150,7 @@ type pathManagerOutgoing struct {
 	getConnID       func(pathID) (_ protocol.ConnectionID, ok bool)
 	retireConnID    func(pathID)
 	scheduleSending func()
+	connCtx         context.Context
 
 	mx             sync.Mutex
 	activePath     pathID
@@ -153,6 +167,7 @@ func newPathManagerOutgoing(
 	getConnID func(pathID) (_ protocol.ConnectionID, ok bool),
 	retireConnID func(pathID),
 	scheduleSending func(),
+	connCtx context.Context,
 ) *pathManagerOutgoing {
 	return &pathManagerOutgoing{
 		activePath:      0, // at initialization time, we're guaranteed to be using the handshake path
@@ -160,8 +175,16 @@ func newPathManagerOutgoing(
 		getConnID:       getConnID,
 		retireConnID:    retireConnID,
 		scheduleSending: scheduleSending,
+		connCtx:         connCtx,
 		paths:           make(map[pathID]*pathOutgoing, 4),
 	}
+}
+
+func (pm *pathManagerOutgoing) connDone() <-chan struct{} {
+	if pm.connCtx == nil {
+		return nil
+	}
+	return pm.connCtx.Done()
 }
 
 func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
@@ -175,6 +198,14 @@ func (pm *pathManagerOutgoing) beginProbe(p *Path) error {
 		pm.mx.Unlock()
 		return err
 	default:
+	}
+	if pm.connCtx != nil {
+		select {
+		case <-pm.connCtx.Done():
+			pm.mx.Unlock()
+			return context.Cause(pm.connCtx)
+		default:
+		}
 	}
 
 	// path might already exist, and just being re-probed
@@ -311,7 +342,6 @@ func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, e
 
 func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Transport, hasPath bool) {
 	pm.mx.Lock()
-	defer pm.mx.Unlock()
 
 	var p *pathOutgoing
 	id := invalidPathID
@@ -326,11 +356,13 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		pm.pathsToProbe = pm.pathsToProbe[1:]
 	}
 	if id == invalidPathID {
+		pm.mx.Unlock()
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
 
 	connID, ok := pm.getConnID(id)
 	if !ok {
+		pm.mx.Unlock()
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
 
@@ -340,6 +372,11 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		delete(pm.paths, id)
 		if p.failAttach != nil {
 			p.failAttach(err)
+		}
+		hasMore := len(pm.pathsToProbe) > 0
+		pm.mx.Unlock()
+		if hasMore {
+			pm.scheduleSending()
 		}
 		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 	}
@@ -354,7 +391,9 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		Frame:   &wire.PathChallengeFrame{Data: b},
 		Handler: &pathProbeHandler{epoch: p.probeEpoch},
 	}
-	return connID, frame, p.tr, true
+	tr := p.tr
+	pm.mx.Unlock()
+	return connID, frame, tr, true
 }
 
 func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame) {
