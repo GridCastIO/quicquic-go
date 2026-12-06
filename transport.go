@@ -203,8 +203,7 @@ type Transport struct {
 	transportClosed   bool // actual transport shutdown, distinct from single-use listener closure
 	// readFailed means a read failure closed the transport and spared some of its
 	// connections. Transport.Close clears it, by destroying them.
-	readFailed     bool
-	sparedHandlers map[packetHandler]struct{} // handlers spared by endHandlers on read failure; protected by mutex
+	readFailed bool
 	// closingStates keeps retirement reachable from shutdown even when the
 	// owning clock stops before expiry. Protected by mutex.
 	closingStates map[*time.Timer]closingState
@@ -691,7 +690,6 @@ func (t *Transport) close(e error) {
 			return
 		}
 		t.readFailed = false
-		clear(t.sparedHandlers)
 		t.endHandlers(t.closeErr, false)
 		return
 	}
@@ -713,7 +711,7 @@ func (t *Transport) close(e error) {
 		t.mutex.Lock()
 	}
 
-	t.endHandlers(e, readFailed)
+	t.endHandlers(e, t.readFailed)
 
 	if t.Tracer != nil {
 		t.Tracer.Close()
@@ -732,10 +730,6 @@ func (t *Transport) endHandlers(e error, spare bool) {
 	var wg sync.WaitGroup
 	for _, handler := range t.handlers {
 		if owner, ok := handler.handler.(transportFailureOwner); ok && spare && owner.transportFailed(e) {
-			if t.sparedHandlers == nil {
-				t.sparedHandlers = make(map[packetHandler]struct{})
-			}
-			t.sparedHandlers[handler.handler] = struct{}{}
 			continue
 		}
 		wg.Go(func() { handler.handler.destroy(e) })
@@ -1113,15 +1107,40 @@ func isLegacyTargetRejection(err error) bool {
 	return ok
 }
 
+func handlerConn(h packetHandler) *Conn {
+	switch h := h.(type) {
+	case *wrappedConn:
+		return h.Conn
+	case *Conn:
+		return h
+	default:
+		return nil
+	}
+}
+
+func (h *packetHandlerMap) canRenewAfterReadFailureLocked(handler packetHandler) bool {
+	c := handlerConn(handler)
+	if c == nil {
+		return false
+	}
+	p := c.failureOwner.Load()
+	if p == nil || p.failures.isSealed() {
+		return false
+	}
+	for _, entry := range h.handlers {
+		if handlerConn(entry.handler) == c {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler, allowSpared bool) bool {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
 	if t := (*Transport)(h); t.transportClosed {
-		if !allowSpared || !t.readFailed {
-			return false
-		}
-		if _, spared := t.sparedHandlers[handler]; !spared {
+		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
 			return false
 		}
 	}
@@ -1244,7 +1263,6 @@ func (h *packetHandlerMap) detachRoutes(handler packetHandler, ids []protocol.Co
 	for _, token := range tokens {
 		delete(h.resetTokens, token)
 	}
-	delete(t.sparedHandlers, handler)
 	return true
 }
 
