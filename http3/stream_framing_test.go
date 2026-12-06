@@ -408,8 +408,9 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 		wire              []byte
 		initialTruncated  bool
 		separateRead      bool
+		finAfterResponse  bool
 		closeBodyOnEOF    bool
-		coalesceHeaderEOF bool
+		coalesceParserEOF bool
 		wantBody          string
 		wantErr           error
 		wantErrContains   string
@@ -482,13 +483,15 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 		{
 			name:              "inconsistent-length GOAWAY with FIN retires final stream before Body.Close",
 			wire:              []byte{0x07, 0x02, 0x00},
+			finAfterResponse:  true,
+			coalesceParserEOF: true,
 			wantErrContains:   "GOAWAY frame: inconsistent length",
 			wantPeerCloseCode: ErrCodeNoError,
 		},
 		{
 			name:              "oversized trailer header with FIN retires final stream before Body.Close",
 			wire:              (&headersFrame{Length: defaultMaxResponseHeaderBytes + 1}).Append(nil),
-			coalesceHeaderEOF: true,
+			coalesceParserEOF: true,
 			wantErrContains:   "HEADERS frame too large",
 			wantPeerCloseCode: ErrCodeNoError,
 		},
@@ -555,18 +558,23 @@ func TestClientConnGoAwayFinalFrameOrdering(t *testing.T) {
 			} else {
 				_, err = srvStr.Write(append(encodeResponse(t, http.StatusOK), tc.wire...))
 				require.NoError(t, err)
-				require.NoError(t, srvStr.Close())
+				if !tc.finAfterResponse {
+					require.NoError(t, srvStr.Close())
+				}
 
 				rsp, err := reqStr.ReadResponse()
 				require.NoError(t, err)
 				defer rsp.Body.Close()
 
+				if tc.finAfterResponse {
+					require.NoError(t, srvStr.Close())
+				}
 				_, peekErr := reqStr.str.QUICStream().Peek(make([]byte, len(tc.wire)+16))
 				require.ErrorIs(t, peekErr, io.EOF)
 
-				if tc.coalesceHeaderEOF {
-					// Peek established that FIN is buffered. Have the frame parser's
-					// last header read consume it before the trailer size check.
+				if tc.coalesceParserEOF {
+					// Peek established that FIN is buffered. Consume it with the
+					// final parser byte before the framing error is returned.
 					sts := reqStr.str.datagramStream.(*stateTrackingStream)
 					reader := reqStr.str.frameParser.r.(*tracingReader)
 					reader.Reader = unclassifiedReader{r: &coalesceEOFStream{stateTrackingStream: sts}}
