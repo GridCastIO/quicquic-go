@@ -180,6 +180,9 @@ type sendQueue struct {
 	authorized authorizedWriter
 	// targeted is conn when it authorizes submissions to an explicit tuple.
 	targeted targetedAuthorizedWriter
+	// routes is conn when it exposes an immutable route snapshot binding
+	// untargeted generation checks and socket submissions together.
+	routes   routeSnapshotSender
 	feedback *handshakeSendFeedback
 	refusals interface {
 		publish(generation uint64, size protocol.ByteCount)
@@ -226,12 +229,24 @@ type targetedAuthorizedWriter interface {
 	writeAuthorizedTo(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error
 }
 
+// routeSnapshotSender is a sendConn whose active destination and path
+// generation are published atomically as one immutable snapshot.
+type routeSnapshotSender interface {
+	routeSnapshot() *remoteAddrInfo
+	rebindRoute(addr net.Addr, info packetInfo, generation uint64)
+	writeAuthorizedSnapshot(b []byte, route *remoteAddrInfo, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error)
+	batchSendAvailableForRoute(route *remoteAddrInfo) bool
+	sendBatchForRoute(bufs [][]byte, ecn protocol.ECN, route *remoteAddrInfo) (int, error)
+}
+
 func newSendQueue(conn sendConn, feedback *handshakeSendFeedback) sender {
 	authorized, _ := conn.(authorizedWriter)
 	targeted, _ := conn.(targetedAuthorizedWriter)
+	routes, _ := conn.(routeSnapshotSender)
 	return &sendQueue{
 		authorized:  authorized,
 		targeted:    targeted,
+		routes:      routes,
 		conn:        conn,
 		feedback:    feedback,
 		runStopped:  make(chan struct{}),
@@ -328,9 +343,24 @@ func (h *sendQueue) Run() error {
 // 2. Path MTU discovery, and
 // 3. Eventual detection of loss PingFrame.
 // The caller keeps ownership of the entry's buffer. A fenced candidate's
-// entry is discarded here, before any of its submissions.
+// entry or an untargeted entry superseded by a newer path generation is
+// discarded here, before any of its submissions.
 func (h *sendQueue) writeEntry(e queueEntry) error {
+	var route *remoteAddrInfo
+	if e.metadata.target == nil && h.routes != nil {
+		route = h.routes.routeSnapshot()
+	}
+	return h.writeEntryWithRoute(e, route)
+}
+
+func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) error {
 	if !h.authority.permitsWork() {
+		return nil
+	}
+	if e.metadata.target == nil && route != nil && e.metadata.pathGeneration < route.generation {
+		// Superseded before submission; the caller's release retires storage,
+		// local send credit, and any unsubmitted protected ACK as discarded,
+		// without publishing terminal receipts or size feedback.
 		return nil
 	}
 	var (
@@ -347,6 +377,8 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 			return err
 		}
 		return nil
+	} else if route != nil {
+		size, err = h.routes.writeAuthorizedSnapshot(e.buf.Data, route, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else if h.authorized != nil {
 		size, err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
@@ -391,7 +423,7 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 }
 
 // runBatched drains entries already queued behind e that share its
-// (gsoSize, ecn) into one group and sends each group through
+// (gsoSize, ecn, pathGeneration) into one group and sends each group through
 // sendBatchEntries. An entry that differs flushes the current group and
 // starts a new one, preserving submission order.
 func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
@@ -400,6 +432,7 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 	for len(h.queue) > 0 && len(group) < maxSendBatch {
 		next := <-h.queue
 		if next.gsoSize != group[0].gsoSize || next.ecn != group[0].ecn ||
+			(h.routes != nil && next.metadata.pathGeneration != group[0].metadata.pathGeneration) ||
 			next.metadata.hasTerminalReceipt() || group[0].metadata.hasTerminalReceipt() ||
 			next.metadata.target != nil || group[0].metadata.target != nil {
 			if err := h.sendBatchEntries(group, bs); err != nil {
@@ -414,11 +447,40 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 	return h.sendBatchEntries(group, bs)
 }
 
+func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAddrInfo, bs batchSender) []queueEntry {
+	if len(remaining) < 2 || remaining[0].gsoSize != 0 || remaining[0].metadata.target != nil || remaining[0].metadata.hasTerminalReceipt() {
+		return nil
+	}
+	if route != nil {
+		if !h.routes.batchSendAvailableForRoute(route) {
+			return nil
+		}
+	} else if !bs.batchSendAvailable() {
+		return nil
+	}
+	ecn := remaining[0].ecn
+	gen := remaining[0].metadata.pathGeneration
+	end := 1
+	for end < len(remaining) {
+		e := remaining[end]
+		if e.gsoSize != 0 || e.ecn != ecn || e.metadata.target != nil || e.metadata.hasTerminalReceipt() ||
+			(route != nil && e.metadata.pathGeneration != gen) {
+			break
+		}
+		end++
+	}
+	if end < 2 {
+		return nil
+	}
+	return remaining[:end]
+}
+
 // sendBatchEntries owns every entry in the group: it releases all their
 // buffers and signals availability before returning. Accepted entries are
 // never resent; after every batched submission the first unaccepted entry is
-// retried through the per-packet path so error attribution lands on the
-// correct entry, and the remaining tail re-enters batching. Each iteration
+// retried through the per-packet path against a fresh route snapshot so error
+// attribution and generation staleness land on the correct entry, and the
+// remaining tail re-enters the loop against fresh snapshots. Each iteration
 // consumes at least one entry, so the loop terminates.
 func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 	defer func() {
@@ -435,31 +497,54 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 		if !h.authority.permitsWork() {
 			return nil // the deferred release retires the revoked remainder
 		}
-		if remaining := group[i:]; len(remaining) >= 2 && remaining[0].gsoSize == 0 && remaining[0].metadata.target == nil && bs.batchSendAvailable() {
+		if group[i].metadata.target != nil {
+			if err := h.writeEntryWithRoute(group[i], nil); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		var route *remoteAddrInfo
+		if h.routes != nil {
+			route = h.routes.routeSnapshot()
+			if group[i].metadata.pathGeneration < route.generation {
+				i++
+				continue
+			}
+		}
+		if batch := h.eligibleBatchPrefix(group[i:], route, bs); len(batch) >= 2 {
 			bufs := h.bufsScratch[:0]
 			ackIndex := -1
-			for j, e := range remaining {
+			for j, e := range batch {
 				bufs = append(bufs, e.buf.Data)
 				if e.buf.ackReport != nil {
 					ackIndex = j
 				}
 			}
-			accepted, err := bs.sendBatch(bufs, remaining[0].ecn)
+			var (
+				accepted int
+				err      error
+			)
+			if route != nil {
+				accepted, err = h.routes.sendBatchForRoute(bufs, batch[0].ecn, route)
+			} else {
+				accepted, err = bs.sendBatch(bufs, batch[0].ecn)
+			}
 			clear(bufs)
 			h.bufsScratch = bufs[:0]
-			valid := accepted >= 0 && accepted <= len(remaining)
+			valid := accepted >= 0 && accepted <= len(batch)
 			if ackIndex >= 0 && (!valid || (err != nil && ackIndex >= accepted)) {
-				remaining[ackIndex].buf.finishAckReport(false)
+				batch[ackIndex].buf.finishAckReport(false)
 			}
 			if !valid {
 				// Invalid progress cannot identify a safe remainder to retry.
 				if err != nil {
 					return err
 				}
-				return fmt.Errorf("quic: invalid send batch accepted count %d of %d", accepted, len(remaining))
+				return fmt.Errorf("quic: invalid send batch accepted count %d of %d", accepted, len(batch))
 			}
 			if ackIndex >= 0 && ackIndex < accepted {
-				remaining[ackIndex].buf.finishAckReport(true)
+				batch[ackIndex].buf.finishAckReport(true)
 			}
 			i += accepted
 			if err != nil {
@@ -470,11 +555,16 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 				// duplicate.
 				return err
 			}
-			if accepted == len(remaining) {
+			if accepted == len(batch) {
 				continue
 			}
+			if err := h.writeEntry(group[i]); err != nil {
+				return err
+			}
+			i++
+			continue
 		}
-		if err := h.writeEntry(group[i]); err != nil {
+		if err := h.writeEntryWithRoute(group[i], route); err != nil {
 			return err
 		}
 		i++

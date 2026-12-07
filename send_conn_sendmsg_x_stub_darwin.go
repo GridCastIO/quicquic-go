@@ -12,6 +12,6 @@ package quic
 
 import "github.com/GridCastIO/quicquic-go/internal/protocol"
 
-func (c *sconn) nativeBatchSendAvailable() bool { return false }
+func (c *sconn) nativeBatchSendAvailableForRoute(*remoteAddrInfo) bool { return false }
 
-func (c *sconn) sendNativeBatch([][]byte, protocol.ECN) (int, error) { return 0, nil }
+func (c *sconn) sendNativeBatch([][]byte, protocol.ECN, *remoteAddrInfo) (int, error) { return 0, nil }
