@@ -1024,10 +1024,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		return nil
 	}
 	conn.handlePacket(p)
-	// Adding the connection will fail if the client's chosen Destination Connection ID is already in use.
-	// This is very unlikely: Even if an attacker chooses a connection ID that's already in use,
-	// under normal circumstances the packet would just be routed to that connection.
-	// The only time this collision will occur if we receive the two Initial packets at the same time.
+	// Claim the Initial's destination alias and the generated CID together.
 	if added := s.tr.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
 		conn.abortUnstarted(&qerr.TransportError{ErrorCode: ConnectionRefused})
 		s.retireZeroRTTQueue(hdr.DestConnectionID)
