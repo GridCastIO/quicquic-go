@@ -178,7 +178,7 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 		if err != nil {
 			return emissionResult{err: err}
 		}
-		if blocked {
+		if blocked && e.local == nil {
 			return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 		}
 		if sent {
@@ -274,7 +274,7 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 		return result
 	}
 	e.confirmSupplyGap(now)
-	if len(e.pendingPathResponses) > 0 {
+	if len(e.pendingPathResponses) > 0 && e.policy.isActivePathTuple(e.pendingPathResponses[0].addr, e.pendingPathResponses[0].info) {
 		if !e.reserveLocal(protocol.MinInitialPacketSize, true, false, now) {
 			return e.waitForReservation(now, confirmed, size, protocol.MinInitialPacketSize, true, false)
 		}

@@ -598,7 +598,6 @@ func TestServerPathResponseNativeControlLaneBackpressure(t *testing.T) {
 		synctest.Wait()
 
 		// Deliver same-batch active-path PATH_CHALLENGE + rebind to (peerB, localB).
-		beforePN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
 		challenge := [8]byte{0xc9, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 		chPayload := makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: challenge})
 		rebindPayload := makeShortHeaderPayload(t, &wire.PingFrame{})
@@ -614,13 +613,23 @@ func TestServerPathResponseNativeControlLaneBackpressure(t *testing.T) {
 		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
 		synctest.Wait()
 
-		// Control-lane capacity is exhausted: response stays pending, no PN consumed, readiness armed.
+		// Control-lane capacity is exhausted: response stays pending, no response written, readiness armed.
 		require.Len(t, tc.conn.emission.pendingPathResponses, 1, "response must remain pending while control lane is full")
-		afterPN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
-		require.Equal(t, beforePN, afterPN, "capacity refusal must not consume a packet number")
+		require.Equal(t, challenge, tc.conn.emission.pendingPathResponses[0].data)
 		sender.endpoint.do(func(*endpointState) {
 			require.True(t, sender.participant.wait[nativeProbeLane].pending, "control-lane readiness must stay armed")
 		})
+		for _, w := range socket.snapshot() {
+			if bytes.HasPrefix(w.data, []byte("occupy-")) {
+				continue
+			}
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				_, isResp := f.(*wire.PathResponseFrame)
+				require.False(t, isResp, "no PATH_RESPONSE may leave while writer is held")
+			}
+		}
 
 		// Release writer: retained slots drain, readiness wakes Conn.run(), and the response emits once.
 		socket.release()
@@ -646,5 +655,95 @@ func TestServerPathResponseNativeControlLaneBackpressure(t *testing.T) {
 		require.Equal(t, challenge, found[0].Data)
 		require.Equal(t, wantDestA, foundWrite.destination)
 		require.Equal(t, localA.OOB(), foundWrite.oob)
+	})
+}
+
+func TestServerPathResponseNativeControlLaneBackpressureAllowsOrdinaryWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		// Start already rebound on (peerB, localB) so a pending (peerA, localA) response
+		// takes the native control lane while data-class capacity remains available.
+		tc, _, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerB, localB)
+		connIDLen := tc.conn.connIDManager.Get().Len()
+		wantDestA, ok := nativeDestination(peerA)
+		require.True(t, ok)
+		wantDestB, ok := nativeDestination(peerB)
+		require.True(t, ok)
+
+		// Exhaust shared control-class capacity (endpointClassCounts[endpointControl] == 8)
+		// using separate participants so this connection's data lane still has full room.
+		socket.hold = func(w recordedNativeWrite) bool {
+			return bytes.HasPrefix(w.data, []byte("ctrl-fill-"))
+		}
+		var fillers []*endpointParticipant
+		for i := range 2 {
+			p, err := sender.endpoint.attach(nextNativeOrdinary.Add(1))
+			require.NoError(t, err)
+			fillers = append(fillers, p)
+			for j := range 4 {
+				req := endpointTestRequest(p.id, "ctrl-fill-"+string(rune('0'+i*4+j)))
+				require.NoError(t, sender.endpoint.offer(p, nativeProbeLane, req))
+			}
+		}
+		t.Cleanup(func() {
+			socket.release()
+			for _, p := range fillers {
+				sender.endpoint.detach(p)
+			}
+		})
+
+		errChan := make(chan error, 1)
+		defer func() {
+			socket.release()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Queue an old-tuple response AND an ordinary PING on the replacement path.
+		challenge := [8]byte{0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89}
+		tc.conn.emission.queuePathResponse(challenge, peerA, localA)
+		tc.conn.framer.QueueControlFrame(&wire.PingFrame{})
+		tc.conn.scheduleSending()
+		synctest.Wait()
+
+		// Control-lane backpressure must NOT hard-block ordinary replacement-path work:
+		// the old-tuple response stays pending while the ordinary PING is already admitted/staged.
+		require.Len(t, tc.conn.emission.pendingPathResponses, 1)
+		require.NotEqual(t, blockModeHardBlocked, tc.conn.blocked, "control-lane refusal must not hard-block replacement-path ACKs/PTOs")
+		sender.endpoint.do(func(*endpointState) {
+			require.True(t, sender.participant.wait[nativeProbeLane].pending)
+		})
+
+		// Release control-lane fillers: both the replacement-path PING and the old-tuple response write cleanly.
+		socket.release()
+		synctest.Wait()
+
+		require.Empty(t, tc.conn.emission.pendingPathResponses)
+		var gotPingOnB, gotRespOnA bool
+		for _, w := range socket.snapshot() {
+			if bytes.HasPrefix(w.data, []byte("ctrl-fill-")) {
+				continue
+			}
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				if _, ok := f.(*wire.PingFrame); ok && w.destination == wantDestB && bytes.Equal(w.oob, localB.OOB()) {
+					gotPingOnB = true
+				}
+				if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == challenge && w.destination == wantDestA && bytes.Equal(w.oob, localA.OOB()) {
+					gotRespOnA = true
+				}
+			}
+		}
+		require.True(t, gotPingOnB, "ordinary replacement-path PING must emit to (peerB, localB)")
+		require.True(t, gotRespOnA, "old-tuple PATH_RESPONSE must emit to (peerA, localA) once control lane clears")
 	})
 }

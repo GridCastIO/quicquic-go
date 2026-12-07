@@ -296,11 +296,10 @@ func (e *packetEmission) capacity() <-chan struct{} {
 // Finish capacity accounting here, including ACK, coalesced and final GSO batches.
 func (e *packetEmission) finish(result emissionResult) emissionResult {
 	if result.err == nil && (result.progress || result.stop == emissionQueueFull) {
+		result.available = nil
 		if available := e.capacity(); available != nil {
 			result.stop, result.available, result.deadline = emissionQueueFull, available, 0
 			result.blocked = blockModeHardBlocked
-		} else if result.stop != emissionQueueFull {
-			result.available = nil
 		}
 	}
 	return result
@@ -328,7 +327,10 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 			if err != nil {
 				return emissionResult{err: err}
 			}
-			if blocked {
+			// On legacy, blocked means the shared sendQueue is full. On native,
+			// control-lane refusal leaves probe-lane readiness armed while letting
+			// replacement-path ACKs, PTOs, and ordinary traffic proceed.
+			if blocked && e.local == nil {
 				return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 			}
 			if sent {
@@ -362,7 +364,7 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		}
 		switch result.stop {
 		case emissionSendAny:
-			if len(e.pendingPathResponses) > 0 {
+			if len(e.pendingPathResponses) > 0 && e.policy.isActivePathTuple(e.pendingPathResponses[0].addr, e.pendingPathResponses[0].info) {
 				result = e.sendActivePathResponse(now)
 				result.progress = result.progress || progress
 				return result
