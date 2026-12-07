@@ -40,7 +40,7 @@ type RoundTripOpt struct {
 
 type clientConn interface {
 	OpenRequestStream(context.Context) (*RequestStream, error)
-	roundTrip(*http.Request, *requestLifetime) (*http.Response, error)
+	roundTrip(*http.Request, *requestLifetime) (*http.Response, roundTripMeta, error)
 	handleUnidirectionalStream(*quic.ReceiveStream)
 }
 
@@ -294,7 +294,8 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	}
 	traceGotConn(trace, cl.conn, isReused)
 	dispatched = true
-	rsp, err = cl.clientConn.roundTrip(req, lifetime)
+	var meta roundTripMeta
+	rsp, meta, err = cl.clientConn.roundTrip(req, lifetime)
 	if err != nil {
 		// request aborted due to context cancellation
 		select {
@@ -302,7 +303,14 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
+		nonRejectionRemoteReset := meta.remoteStreamErr && !isRequestRejectedError(err)
 		if isRetried {
+			if nonRejectionRemoteReset && !meta.connUsable {
+				t.removeClient(hostname, cl)
+			}
+			return nil, err
+		}
+		if nonRejectionRemoteReset && meta.connUsable {
 			return nil, err
 		}
 
@@ -317,6 +325,11 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	return rsp, nil
 }
 
+func isRequestRejectedError(err error) bool {
+	e, ok := errors.AsType[*Error](err)
+	return ok && e.ErrorCode == ErrCodeRequestRejected
+}
+
 func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
 	// error occurred while opening the stream, we can be sure that the request wasn't sent out
 	if _, ok := errors.AsType[*errConnUnusable](err); ok {
@@ -325,8 +338,7 @@ func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
 
 	// If the request stream is reset, we can only be sure that the request wasn't processed
 	// if the error code is H3_REQUEST_REJECTED.
-	e, ok := errors.AsType[*Error](err)
-	if !ok || e.ErrorCode != ErrCodeRequestRejected {
+	if !isRequestRejectedError(err) {
 		return nil, err
 	}
 	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
