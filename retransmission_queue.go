@@ -125,12 +125,15 @@ func (q *retransmissionQueue) DropPackets(encLevel protocol.EncryptionLevel) {
 	}
 }
 
-// discardEarlyBlockedFrames removes reports tied to the rejected send windows.
-// At rejection, queued application-data reports came from 0-RTT packets.
-func (q *retransmissionQueue) discardEarlyBlockedFrames() {
+// Handle0RTTRejection removes queued 0-RTT stream-scoped and flow-control/stream-limit
+// frames that are invalidated when 0-RTT is rejected. Non-stream connection-level frames
+// remain queued for 1-RTT retransmission.
+func (q *retransmissionQueue) Handle0RTTRejection() {
 	q.appData.other = slices.DeleteFunc(q.appData.other, func(f wire.Frame) bool {
 		switch f.(type) {
-		case *wire.DataBlockedFrame, *wire.StreamDataBlockedFrame:
+		case *wire.StopSendingFrame, *wire.MaxStreamDataFrame,
+			*wire.MaxDataFrame, *wire.MaxStreamsFrame,
+			*wire.DataBlockedFrame, *wire.StreamDataBlockedFrame, *wire.StreamsBlockedFrame:
 			return true
 		default:
 			return false

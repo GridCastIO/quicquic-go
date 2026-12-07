@@ -129,3 +129,62 @@ func testRetransmissionQueueDropEncLevel(t *testing.T, encLevel protocol.Encrypt
 	ah.OnLost(&wire.PingFrame{})
 	require.False(t, q.HasData(encLevel))
 }
+
+func TestRetransmissionQueueHandle0RTTRejection(t *testing.T) {
+	t.Run("discards stream and flow-control frames while preserving non-stream frames", func(t *testing.T) {
+		q := newRetransmissionQueue()
+		earlyAH := q.AckHandler(protocol.Encryption0RTT)
+		initialAH := q.AckHandler(protocol.EncryptionInitial)
+		handshakeAH := q.AckHandler(protocol.EncryptionHandshake)
+
+		ping := &wire.PingFrame{}
+		ncid := &wire.NewConnectionIDFrame{
+			SequenceNumber: 2,
+			ConnectionID:   protocol.ParseConnectionID([]byte{0xde, 0xad, 0xbe, 0xef}),
+		}
+		retire := &wire.RetireConnectionIDFrame{SequenceNumber: 1}
+		initialPing := &wire.PingFrame{}
+		handshakePing := &wire.PingFrame{}
+
+		initialAH.OnLost(initialPing)
+		handshakeAH.OnLost(handshakePing)
+
+		earlyAH.OnLost(&wire.StopSendingFrame{StreamID: 0, ErrorCode: 42})
+		earlyAH.OnLost(ping)
+		earlyAH.OnLost(&wire.MaxStreamDataFrame{StreamID: 0, MaximumStreamData: 1024})
+		earlyAH.OnLost(&wire.MaxDataFrame{MaximumData: 4096})
+		earlyAH.OnLost(ncid)
+		earlyAH.OnLost(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 4})
+		earlyAH.OnLost(&wire.DataBlockedFrame{MaximumData: 0})
+		earlyAH.OnLost(&wire.StreamDataBlockedFrame{StreamID: 4, MaximumStreamData: 0})
+		earlyAH.OnLost(&wire.StreamsBlockedFrame{Type: protocol.StreamTypeUni, StreamLimit: 2})
+		earlyAH.OnLost(retire)
+
+		q.Handle0RTTRejection()
+
+		require.True(t, q.HasData(protocol.Encryption1RTT))
+		require.Same(t, ping, q.GetFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1))
+		require.Same(t, ncid, q.GetFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1))
+		require.Same(t, retire, q.GetFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1))
+		require.False(t, q.HasData(protocol.Encryption1RTT))
+		require.Nil(t, q.GetFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1))
+
+		// Initial and Handshake queues remain untouched.
+		require.Same(t, initialPing, q.GetFrame(protocol.EncryptionInitial, protocol.MaxByteCount, protocol.Version1))
+		require.Same(t, handshakePing, q.GetFrame(protocol.EncryptionHandshake, protocol.MaxByteCount, protocol.Version1))
+	})
+
+	t.Run("empties queue when only discarded frames are present", func(t *testing.T) {
+		q := newRetransmissionQueue()
+		earlyAH := q.AckHandler(protocol.Encryption0RTT)
+		earlyAH.OnLost(&wire.StopSendingFrame{StreamID: 0, ErrorCode: 1})
+		earlyAH.OnLost(&wire.MaxStreamDataFrame{StreamID: 0, MaximumStreamData: 512})
+		earlyAH.OnLost(&wire.StreamsBlockedFrame{Type: protocol.StreamTypeBidi, StreamLimit: 1})
+		require.True(t, q.HasData(protocol.Encryption1RTT))
+
+		q.Handle0RTTRejection()
+
+		require.False(t, q.HasData(protocol.Encryption1RTT))
+		require.Nil(t, q.GetFrame(protocol.Encryption1RTT, protocol.MaxByteCount, protocol.Version1))
+	})
+}
