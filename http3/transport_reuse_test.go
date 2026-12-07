@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,18 +18,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newLoopbackQUICListener(t *testing.T) (*quic.EarlyListener, *Transport, *atomic.Int32) {
+func newLoopbackQUICListener(t *testing.T, enablePartialReset ...bool) (*quic.EarlyListener, *Transport, *atomic.Int32) {
 	t.Helper()
+	partialReset := len(enablePartialReset) > 0 && enablePartialReset[0]
 	ln, err := quic.ListenEarly(newUDPConnLocalhost(t), getTLSConfig(), &quic.Config{
-		InitialStreamReceiveWindow:     maxByteCount,
-		InitialConnectionReceiveWindow: maxByteCount,
+		InitialStreamReceiveWindow:       maxByteCount,
+		InitialConnectionReceiveWindow:   maxByteCount,
+		EnableStreamResetPartialDelivery: partialReset,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { ln.Close() })
 
+	var clientQUICCfg *quic.Config
+	if partialReset {
+		clientQUICCfg = &quic.Config{EnableStreamResetPartialDelivery: true}
+	}
 	var dials atomic.Int32
 	tr := &Transport{
 		TLSClientConfig: getTLSClientConfig(),
+		QUICConfig:      clientQUICCfg,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			dials.Add(1)
 			return quic.DialEarly(ctx, newUDPConnLocalhost(t), ln.Addr(), tlsCfg, cfg)
@@ -68,28 +76,16 @@ func TestTransportRemoteStreamResetReusesConnection(t *testing.T) {
 			name = "mid-headers"
 		}
 		t.Run(name, func(t *testing.T) {
-			ln, tr, dials := newLoopbackQUICListener(t)
+			ln, tr, dials := newLoopbackQUICListener(t, midHeaders)
 			url := "https://" + ln.Addr().String()
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 
 			var attempts atomic.Int32
-			gotFirstRespByte := make(chan struct{}, 1)
-			req1Ctx := ctx
-			if midHeaders {
-				req1Ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-					GotFirstResponseByte: func() {
-						select {
-						case gotFirstRespByte <- struct{}{}:
-						default:
-						}
-					},
-				})
-			}
 			req1Err := make(chan error, 1)
 			go func() {
-				_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/reset", nil).WithContext(req1Ctx))
+				_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/reset", nil).WithContext(ctx))
 				req1Err <- err
 			}()
 
@@ -104,12 +100,13 @@ func TestTransportRemoteStreamResetReusesConnection(t *testing.T) {
 			decodeHeader(t, str1)
 			attempts.Add(1)
 			if midHeaders {
-				// Send HEADERS frame prefix plus one payload byte in one write and wait for
-				// the client to read past the frame header into io.CopyN before resetting.
+				// Deliver the 2-byte HEADERS frame prefix plus 1 payload byte reliably
+				// before RESET_STREAM so ParseNext finishes both varints with nil error
+				// and io.CopyN deterministically observes the stream reset.
 				partial := append((&headersFrame{Length: 32}).Append(nil), 0x00)
 				_, err = str1.Write(partial)
 				require.NoError(t, err)
-				receiveExchange(t, gotFirstRespByte)
+				str1.SetReliableBoundary()
 			}
 			str1.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
 			str1.CancelRead(quic.StreamErrorCode(ErrCodeInternalError))
@@ -593,4 +590,283 @@ func TestTransportCloseWithCustomDialClosesRetiredAndReplacement(t *testing.T) {
 	require.NoError(t, tr.Close())
 	receiveExchange(t, oldClient.Context().Done())
 	receiveExchange(t, newClient.Context().Done())
+}
+
+func TestTransportSecondRequestRejectedPreservesLiveReplacement(t *testing.T) {
+	t.Run("second-rejection-keeps-live-replacement", func(t *testing.T) {
+		ln, tr, dials := newLoopbackQUICListener(t)
+		url := "https://" + ln.Addr().String()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		var attempts atomic.Int32
+		reqErr := make(chan error, 1)
+		go func() {
+			_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/reject-twice", nil).WithContext(ctx))
+			reqErr <- err
+		}()
+
+		// Attempt 1 on conn1 is rejected with H3_REQUEST_REJECTED.
+		serverConn1, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { serverConn1.CloseWithError(0, "") })
+		openServerControlStream(t, serverConn1)
+
+		str1, err := serverConn1.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str1.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, str1)
+		attempts.Add(1)
+		str1.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
+		str1.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
+
+		// Attempt 2 on live replacement conn2 is also rejected with H3_REQUEST_REJECTED.
+		serverConn2, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { serverConn2.CloseWithError(0, "") })
+		openServerControlStream(t, serverConn2)
+
+		str2, err := serverConn2.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str2.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, str2)
+		attempts.Add(1)
+		str2.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
+		str2.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
+
+		err = receiveExchange(t, reqErr)
+		require.ErrorIs(t, err, &Error{ErrorCode: ErrCodeRequestRejected, Remote: true})
+		require.EqualValues(t, 2, attempts.Load())
+		require.EqualValues(t, 2, dials.Load())
+
+		// The live replacement remains cached for a subsequent OnlyCachedConn request.
+		type response struct {
+			rsp *http.Response
+			err error
+		}
+		cachedRes := make(chan response, 1)
+		go func() {
+			rsp, err := tr.RoundTripOpt(
+				httptest.NewRequest(http.MethodGet, url+"/cached", nil).WithContext(ctx),
+				RoundTripOpt{OnlyCachedConn: true},
+			)
+			cachedRes <- response{rsp, err}
+		}()
+
+		str3, err := serverConn2.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str3.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, str3)
+		writeLoopbackResponse(t, str3, http.StatusOK, "replacement-cached")
+
+		res := receiveExchange(t, cachedRes)
+		require.NoError(t, res.err)
+		body, err := io.ReadAll(res.rsp.Body)
+		require.NoError(t, err)
+		require.NoError(t, res.rsp.Body.Close())
+		require.Equal(t, "replacement-cached", string(body))
+		require.EqualValues(t, 2, dials.Load())
+	})
+
+	t.Run("retry-reset-on-draining-replacement-evicts", func(t *testing.T) {
+		ln, tr, dials := newLoopbackQUICListener(t)
+		url := "https://" + ln.Addr().String()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		reqErr := make(chan error, 1)
+		go func() {
+			_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/retry-drain", nil).WithContext(ctx))
+			reqErr <- err
+		}()
+
+		// Attempt 1 on conn1 is rejected with H3_REQUEST_REJECTED.
+		serverConn1, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { serverConn1.CloseWithError(0, "") })
+		openServerControlStream(t, serverConn1)
+
+		str1, err := serverConn1.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str1.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, str1)
+		str1.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
+		str1.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
+
+		// Attempt 2 lands on replacement conn2; start a sibling active exchange so conn2
+		// stays open after GOAWAY, then deliver GOAWAY and reset the retry stream.
+		serverConn2, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		t.Cleanup(func() { serverConn2.CloseWithError(0, "") })
+		ctrl2 := openServerControlStream(t, serverConn2)
+
+		retryStr, err := serverConn2.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, retryStr.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, retryStr)
+
+		type response struct {
+			rsp *http.Response
+			err error
+		}
+		activeRes := make(chan response, 1)
+		go func() {
+			rsp, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/active", nil).WithContext(ctx))
+			activeRes <- response{rsp, err}
+		}()
+		activeStr, err := serverConn2.AcceptStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, activeStr.SetReadDeadline(time.Now().Add(time.Second)))
+		decodeHeader(t, activeStr)
+		_, err = activeStr.Write(encodeResponse(t, http.StatusOK))
+		require.NoError(t, err)
+		active := receiveExchange(t, activeRes)
+		require.NoError(t, active.err)
+		t.Cleanup(func() { active.rsp.Body.Close() })
+
+		entry := func() *roundTripperWithCount {
+			tr.mutex.Lock()
+			defer tr.mutex.Unlock()
+			return tr.clients[ln.Addr().String()]
+		}()
+		require.NotNil(t, entry)
+		cc2 := entry.clientConn.(*ClientConn)
+
+		_, err = ctrl2.Write((&goAwayFrame{StreamID: activeStr.StreamID() + 4}).Append(nil))
+		require.NoError(t, err)
+		receiveExchange(t, cc2.goAwayCtx.Done())
+
+		retryStr.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
+		retryStr.CancelRead(quic.StreamErrorCode(ErrCodeInternalError))
+		require.ErrorIs(t, receiveExchange(t, reqErr), &Error{ErrorCode: ErrCodeInternalError, Remote: true})
+		require.EqualValues(t, 2, dials.Load())
+
+		var gotCachedConn atomic.Bool
+		cachedCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { gotCachedConn.Store(true) },
+		})
+		_, err = tr.RoundTripOpt(
+			httptest.NewRequest(http.MethodGet, url+"/cached", nil).WithContext(cachedCtx),
+			RoundTripOpt{OnlyCachedConn: true},
+		)
+		require.ErrorIs(t, err, ErrNoCachedConn)
+		require.False(t, gotCachedConn.Load(), "draining replacement should already be evicted from pool")
+	})
+}
+
+type blockingCloseBody struct {
+	readEntered  chan struct{}
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	readOnce     sync.Once
+	closeOnce    sync.Once
+}
+
+func newBlockingCloseBody() *blockingCloseBody {
+	return &blockingCloseBody{
+		readEntered:  make(chan struct{}),
+		closeEntered: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+	}
+}
+
+func (b *blockingCloseBody) Read([]byte) (int, error) {
+	b.readOnce.Do(func() { close(b.readEntered) })
+	<-b.releaseClose
+	return 0, io.EOF
+}
+
+func (b *blockingCloseBody) Close() error {
+	b.closeOnce.Do(func() { close(b.closeEntered) })
+	<-b.releaseClose
+	return nil
+}
+
+func TestTransportRemoteStreamResetGoAwayDuringBodyCloseEvictsConnection(t *testing.T) {
+	ln, tr, dials := newLoopbackQUICListener(t)
+	url := "https://" + ln.Addr().String()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	type response struct {
+		rsp *http.Response
+		err error
+	}
+	// Keep another exchange active so conn1 stays open after GOAWAY.
+	activeRes := make(chan response, 1)
+	go func() {
+		rsp, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/active", nil).WithContext(ctx))
+		activeRes <- response{rsp, err}
+	}()
+
+	serverConn, err := ln.Accept(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { serverConn.CloseWithError(0, "") })
+	ctrlStr := openServerControlStream(t, serverConn)
+
+	activeStr, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, activeStr.SetReadDeadline(time.Now().Add(time.Second)))
+	decodeHeader(t, activeStr)
+	_, err = activeStr.Write(encodeResponse(t, http.StatusOK))
+	require.NoError(t, err)
+	active := receiveExchange(t, activeRes)
+	require.NoError(t, active.err)
+	t.Cleanup(func() { active.rsp.Body.Close() })
+
+	body := newBlockingCloseBody()
+	var releaseOnce sync.Once
+	releaseBody := func() { releaseOnce.Do(func() { close(body.releaseClose) }) }
+	t.Cleanup(releaseBody)
+
+	resetErr := make(chan error, 1)
+	go func() {
+		_, err := tr.RoundTrip(httptest.NewRequest(http.MethodPost, url+"/upload", body).WithContext(ctx))
+		resetErr <- err
+	}()
+
+	resetStr, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	require.NoError(t, resetStr.SetReadDeadline(time.Now().Add(time.Second)))
+	decodeHeader(t, resetStr)
+	receiveExchange(t, body.readEntered)
+
+	entry := func() *roundTripperWithCount {
+		tr.mutex.Lock()
+		defer tr.mutex.Unlock()
+		return tr.clients[ln.Addr().String()]
+	}()
+	require.NotNil(t, entry)
+	cc := entry.clientConn.(*ClientConn)
+
+	// Reset the upload request stream with H3_INTERNAL_ERROR; roundTrip's defer blocks in Body.Close.
+	resetStr.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
+	resetStr.CancelRead(quic.StreamErrorCode(ErrCodeInternalError))
+	receiveExchange(t, body.closeEntered)
+
+	// Deliver GOAWAY while Body.Close is still running, before releasing cleanup.
+	_, err = ctrlStr.Write((&goAwayFrame{StreamID: resetStr.StreamID() + 4}).Append(nil))
+	require.NoError(t, err)
+	receiveExchange(t, cc.goAwayCtx.Done())
+	require.NoError(t, entry.conn.Context().Err())
+
+	releaseBody()
+
+	require.ErrorIs(t, receiveExchange(t, resetErr), &Error{ErrorCode: ErrCodeInternalError, Remote: true})
+	require.EqualValues(t, 1, dials.Load())
+
+	// Usability must be evaluated after deferred cleanup, evicting the draining connection.
+	var gotCachedConn atomic.Bool
+	cachedCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { gotCachedConn.Store(true) },
+	})
+	_, err = tr.RoundTripOpt(
+		httptest.NewRequest(http.MethodGet, url+"/cached", nil).WithContext(cachedCtx),
+		RoundTripOpt{OnlyCachedConn: true},
+	)
+	require.ErrorIs(t, err, ErrNoCachedConn)
+	require.False(t, gotCachedConn.Load(), "draining connection should already be evicted from pool")
 }

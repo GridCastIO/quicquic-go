@@ -288,11 +288,20 @@ func (c *ClientConn) isUsable() bool {
 	return c.conn.Context().Err() == nil && c.goAwayCtx.Err() == nil
 }
 
-// roundTrip executes one request attempt on c. When err != nil, connUsable
-// reports whether the failure was isolated to a remote request-stream reset
-// while the connection remains open and outside GOAWAY shutdown.
-func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rsp *http.Response, connUsable bool, err error) {
+// roundTripMeta describes failure provenance and connection usability for a
+// failed ClientConn.roundTrip attempt. It is only populated when err != nil
+// and the error was not replaced by request context cancellation.
+type roundTripMeta struct {
+	remoteStreamErr bool
+	connUsable      bool
+}
+
+// roundTrip executes one request attempt on c. When err != nil and the request
+// context was not canceled, meta reports whether the failure came from a remote
+// request-stream reset and whether the connection remained usable after cleanup.
+func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rsp *http.Response, meta roundTripMeta, err error) {
 	requestStarted := false
+	remoteStreamErr := false
 	defer func() {
 		if err != nil {
 			if _, retryable := errors.AsType[*errConnUnusable](err); retryable {
@@ -307,6 +316,14 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		}
 		if err != nil && req.Context().Err() != nil {
 			err = req.Context().Err()
+			meta = roundTripMeta{}
+			return
+		}
+		if err != nil && remoteStreamErr {
+			meta = roundTripMeta{
+				remoteStreamErr: true,
+				connUsable:      c.isUsable(),
+			}
 		}
 	}()
 	// Immediately send out this request, if this is a 0-RTT request.
@@ -326,7 +343,7 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		select {
 		case <-c.conn.HandshakeComplete():
 		case <-req.Context().Done():
-			return nil, false, req.Context().Err()
+			return nil, roundTripMeta{}, req.Context().Err()
 		}
 	}
 
@@ -338,12 +355,12 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		select {
 		case <-c.rawConn.ReceivedSettings():
 		case <-req.Context().Done():
-			return nil, false, req.Context().Err()
+			return nil, roundTripMeta{}, req.Context().Err()
 		case <-connCtx.Done():
-			return nil, false, maybeReplaceError(context.Cause(connCtx))
+			return nil, roundTripMeta{}, maybeReplaceError(context.Cause(connCtx))
 		}
 		if !c.rawConn.Settings().EnableExtendedConnect {
-			return nil, false, errors.New("http3: server didn't enable Extended CONNECT")
+			return nil, roundTripMeta{}, errors.New("http3: server didn't enable Extended CONNECT")
 		}
 	}
 
@@ -355,18 +372,17 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		c.maxResponseHeaderBytes,
 	)
 	if err != nil {
-		return nil, false, &errConnUnusable{e: err}
+		return nil, roundTripMeta{}, &errConnUnusable{e: err}
 	}
 
 	lifetime.observe(req.Context(), c.conn.Context(), str)
 	requestStarted = true
-	var remoteStreamErr bool
 	rsp, remoteStreamErr, err = c.doRequest(req, str, lifetime)
 	if err != nil {
-		return nil, remoteStreamErr && c.isUsable(), err
+		return nil, roundTripMeta{}, err
 	}
 	rsp.Body = &exchangeBody{ReadCloser: rsp.Body, lifetime: lifetime}
-	return rsp, false, nil
+	return rsp, roundTripMeta{}, nil
 }
 
 // ReceivedSettings returns a channel that is closed once the server's HTTP/3 settings were received.

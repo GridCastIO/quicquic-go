@@ -40,7 +40,7 @@ type RoundTripOpt struct {
 
 type clientConn interface {
 	OpenRequestStream(context.Context) (*RequestStream, error)
-	roundTrip(*http.Request, *requestLifetime) (*http.Response, bool, error)
+	roundTrip(*http.Request, *requestLifetime) (*http.Response, roundTripMeta, error)
 	handleUnidirectionalStream(*quic.ReceiveStream)
 }
 
@@ -294,8 +294,8 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	}
 	traceGotConn(trace, cl.conn, isReused)
 	dispatched = true
-	var connUsable bool
-	rsp, connUsable, err = cl.clientConn.roundTrip(req, lifetime)
+	var meta roundTripMeta
+	rsp, meta, err = cl.clientConn.roundTrip(req, lifetime)
 	if err != nil {
 		// request aborted due to context cancellation
 		select {
@@ -303,14 +303,18 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
-		if connUsable && !isRequestRejectedError(err) {
+		nonRejectionRemoteReset := meta.remoteStreamErr && !isRequestRejectedError(err)
+		if isRetried {
+			if nonRejectionRemoteReset && !meta.connUsable {
+				t.removeClient(hostname, cl)
+			}
+			return nil, err
+		}
+		if nonRejectionRemoteReset && meta.connUsable {
 			return nil, err
 		}
 
 		t.removeClient(hostname, cl)
-		if isRetried {
-			return nil, err
-		}
 		req, err = canRetryRequest(err, req)
 		if err != nil {
 			return nil, err
