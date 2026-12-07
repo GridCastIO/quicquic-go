@@ -595,6 +595,20 @@ func TestMultipathPublicSchedulerActivation(t *testing.T) {
 	}
 }
 
+// Activation already populated the fixture with generated CIDs. Choose a free
+// candidate from the requested prefix so scripted outcomes are deterministic.
+func unusedCreditTestCID(route *packetHandlerMap, prefix byte) protocol.ConnectionID {
+	b := make([]byte, route.connIDLen)
+	b[0] = prefix
+	for {
+		cid := protocol.ParseConnectionID(b)
+		if _, used := route.handlers[cid]; !used {
+			return cid
+		}
+		b[len(b)-1]++
+	}
+}
+
 func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	tc, routeA, _ := newCreditTestConnection(t, 2, 1)
 	_ = packedCreditFrames(t, tc) // drain initial activation frames
@@ -609,8 +623,8 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	}
 	seqBefore := set.next
 
-	firstNew := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6})
-	colliding := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6})
+	firstNew := unusedCreditTestCID(routeA, 0xa1)
+	colliding := unusedCreditTestCID(routeA, 0xb1)
 	incumbent := &mockPacketHandler{}
 
 	var firstAccepted, declining *packetHandlerMap
@@ -682,7 +696,7 @@ func TestMultipathPathCIDRetriesCollision(t *testing.T) {
 	_ = packedCreditFrames(t, tc)
 	set := tc.conn.connIDGenerator.pathCIDs[1]
 	seq := set.next
-	fresh := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6})
+	fresh := unusedCreditTestCID(route, 1)
 	generator := &scriptedConnIDGenerator{
 		connLen: tc.srcConnID.Len(),
 		next: func(call int) (protocol.ConnectionID, error) {
