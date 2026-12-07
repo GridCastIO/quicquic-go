@@ -66,23 +66,14 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 		RemoveConnectionID: runner.Remove,
 		ReplaceWithClosed:  runner.ReplaceWithClosed,
 	}
-	if paths, ok := runner.(interface {
-		AddPath(protocol.ConnectionID, protocol.PathID, packetHandler) bool
-		ReplaceWithClosedPaths([]protocol.ConnectionID, *closedPaths, bool, time.Duration)
-	}); ok {
-		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
-			if !paths.AddPath(id, 0, c) {
-				return errConnIDRegistrationFailed
-			}
-			return nil
-		}
-		callbacks.AddPathConnectionID = func(id protocol.ConnectionID, path protocol.PathID) bool { return paths.AddPath(id, path, c) }
-		callbacks.ReplaceWithClosedPaths = paths.ReplaceWithClosedPaths
-	}
 	if handlerMap, ok := runner.(*packetHandlerMap); ok {
 		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
 			return handlerMap.addPath(id, 0, c)
 		}
+		callbacks.AddPathConnectionID = func(id protocol.ConnectionID, path protocol.PathID) error {
+			return handlerMap.addPath(id, path, c)
+		}
+		callbacks.ReplaceWithClosedPaths = handlerMap.ReplaceWithClosedPaths
 		callbacks.ReplaceWithClosedTuple = handlerMap.ReplaceWithClosedTuple
 		callbacks.ShutdownError = func() error {
 			return handlerMap.shutdownError(c)
@@ -112,7 +103,11 @@ func (c *Conn) enableMultipathCredit(capacity int, peerMax protocol.PathID, peer
 			// Once publication begins, rollback would erase routing obligations.
 			// Fence the activation and let ordinary close own cleanup.
 			p.close()
-			c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+			if isRunnerShutdownError(err) {
+				c.closeLocal(err)
+			} else {
+				c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+			}
 		}
 	}()
 	c.emission.pathCredit = p
@@ -222,19 +217,9 @@ func (m *connIDGenerator) issuePathCIDs(id protocol.PathID, target uint64) error
 		if len(set.active)+len(set.retiring) >= maxPathCIDRecords {
 			return errPathCIDCapacity
 		}
-		cid, err := m.generator.GenerateConnectionID()
+		cid, err := m.generateRegisteredCID(&id)
 		if err != nil {
 			return err
-		}
-		var added []connRunnerCallbacks
-		for _, callbacks := range m.connRunners {
-			if callbacks.AddPathConnectionID == nil || !callbacks.AddPathConnectionID(cid, id) {
-				for _, previous := range added {
-					previous.RemoveConnectionID(cid)
-				}
-				return fmt.Errorf("cannot register path %d connection ID", id)
-			}
-			added = append(added, callbacks)
 		}
 		seq := set.next
 		set.next++

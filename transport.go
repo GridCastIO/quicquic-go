@@ -1104,7 +1104,7 @@ func (h *packetHandlerMap) addPath(id protocol.ConnectionID, pathID protocol.Pat
 }
 
 // runnerShutdownError marks a terminal transport shutdown reported by a runner
-// during ordinary CID issuance, distinguishing it from application-supplied
+// during CID issuance, distinguishing it from application-supplied
 // errors (such as a custom ConnectionIDGenerator returning ErrTransportClosed).
 type runnerShutdownError struct {
 	err error
