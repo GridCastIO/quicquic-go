@@ -42,6 +42,44 @@ func (m *MockStreamFrameGetter) EXPECT() *MockStreamFrameGetterMockRecorder {
 	return m.recorder
 }
 
+// isClosedForShutdown mocks base method.
+func (m *MockStreamFrameGetter) isClosedForShutdown() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "isClosedForShutdown")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// isClosedForShutdown indicates an expected call of isClosedForShutdown.
+func (mr *MockStreamFrameGetterMockRecorder) isClosedForShutdown() *MockStreamFrameGetterisClosedForShutdownCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "isClosedForShutdown", reflect.TypeOf((*MockStreamFrameGetter)(nil).isClosedForShutdown))
+	return &MockStreamFrameGetterisClosedForShutdownCall{Call: call}
+}
+
+// MockStreamFrameGetterisClosedForShutdownCall wrap *gomock.Call
+type MockStreamFrameGetterisClosedForShutdownCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockStreamFrameGetterisClosedForShutdownCall) Return(arg0 bool) *MockStreamFrameGetterisClosedForShutdownCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockStreamFrameGetterisClosedForShutdownCall) Do(f func() bool) *MockStreamFrameGetterisClosedForShutdownCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockStreamFrameGetterisClosedForShutdownCall) DoAndReturn(f func() bool) *MockStreamFrameGetterisClosedForShutdownCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // popRetransmissionFrame mocks base method.
 func (m *MockStreamFrameGetter) popRetransmissionFrame(arg0 protocol.ByteCount, arg1 protocol.Version) (ackhandler.StreamFrame, bool) {
 	m.ctrl.T.Helper()
