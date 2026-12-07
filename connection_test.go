@@ -5626,6 +5626,124 @@ func TestCryptoClosePreservedWhenCallbackWrapsRecreateError(t *testing.T) {
 	})
 }
 
+func TestCryptoClosePreservedWhenWrapSessionFails(t *testing.T) {
+	for _, tcCase := range []struct {
+		name string
+		err  func() error
+	}{
+		{
+			name: "plain error",
+			err:  func() error { return errors.New("wrap session failed") },
+		},
+		{
+			name: "wrapped remote ApplicationError",
+			err: func() error {
+				return fmt.Errorf("wrap session failed: %w", &qerr.ApplicationError{
+					Remote:       true,
+					ErrorCode:    42,
+					ErrorMessage: "remote app",
+				})
+			},
+		},
+		{
+			name: "wrapped foreign errCloseForRecreating",
+			err: func() error {
+				return fmt.Errorf("wrap session failed: %w", &errCloseForRecreating{
+					nextPacketNumber: 7,
+					nextVersion:      protocol.Version2,
+				})
+			},
+		},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			serverRecorder := newClosingEventRecorder()
+			budget := newSetupBudget(1, 0, time.Minute)
+			serverTr := newSetupTransport(t, budget)
+			defer serverTr.Close()
+
+			serverTLS := testdata.GetTLSConfig()
+			serverTLS.NextProtos = []string{"hq-interop"}
+			serverTLS.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+				return nil, tcCase.err()
+			}
+			ln, err := serverTr.Listen(serverTLS, &Config{
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: serverRecorder}
+				},
+			})
+			require.NoError(t, err)
+			defer ln.Close()
+
+			clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+			defer clientTr.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+			defer cancel()
+			conn, dialErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         []string{"hq-interop"},
+			}, nil)
+			var peerErr error
+			if dialErr != nil {
+				peerErr = dialErr
+			} else {
+				defer conn.CloseWithError(0, "")
+				select {
+				case <-conn.Context().Done():
+					peerErr = context.Cause(conn.Context())
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for client to observe server CONNECTION_CLOSE")
+				}
+			}
+			require.NoError(t, ctx.Err(), "client must observe remote TLS alert before deadline")
+
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, peerErr, &transportErr)
+			require.True(t, transportErr.Remote)
+			require.Equal(t, qerr.TransportErrorCode(0x150), transportErr.ErrorCode)
+			require.Empty(t, transportErr.ErrorMessage)
+
+			select {
+			case <-serverRecorder.closed:
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for server connection qlog recorder to close")
+			}
+
+			wantCode := qlog.TransportErrorCode(0x150)
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{
+					Initiator:       qlog.InitiatorLocal,
+					ConnectionError: &wantCode,
+				}},
+				serverRecorder.Events(qlog.ConnectionClosed{}),
+			)
+
+			var sentCryptoClose bool
+			for _, ev := range serverRecorder.Events(qlog.PacketSent{}) {
+				ps := ev.(qlog.PacketSent)
+				for _, f := range ps.Frames {
+					if ccf, ok := f.Frame.(*qlog.ConnectionCloseFrame); ok {
+						require.False(t, ccf.IsApplicationError)
+						require.Equal(t, uint64(0x150), ccf.ErrorCode)
+						sentCryptoClose = true
+					}
+				}
+			}
+			require.True(t, sentCryptoClose, "server must send transport CONNECTION_CLOSE with TLS alert 0x150")
+
+			select {
+			case transferred := <-budget.settled:
+				require.False(t, transferred)
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for server setup reservation teardown")
+			}
+			st := budget.state(t)
+			require.Zero(t, st.held, "server setup reservation must be torn down, not leaked")
+			require.Equal(t, []bool{false}, st.settlements)
+		})
+	}
+}
+
 type atomicScriptedConnIDGenerator struct {
 	connLen int
 	calls   atomic.Int32
