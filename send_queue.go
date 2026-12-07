@@ -171,8 +171,9 @@ type batchSender interface {
 
 type sendQueue struct {
 	queue       chan queueEntry
-	closeCalled chan struct{} // runStopped when Close() is called
-	runStopped  chan struct{} // runStopped when the run loop returns
+	closeOnce   sync.Once
+	closeCalled chan struct{} // closed when drain/Close is initiated
+	runStopped  chan struct{} // closed when the run loop returns
 	available   chan struct{}
 	conn        sendConn
 	// authorized is conn when it authorizes each of several submissions.
@@ -288,13 +289,14 @@ func (h *sendQueue) Run() error {
 	qos := h.qos.begin()
 	defer qos.release()
 	var shouldClose bool
+	closeCalled := h.closeCalled
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
 		}
 		select {
-		case <-h.closeCalled:
-			h.closeCalled = nil // prevent this case from being selected again
+		case <-closeCalled:
+			closeCalled = nil // prevent this case from being selected again
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
@@ -476,8 +478,21 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 	return nil
 }
 
+// startClose initiates draining without blocking on the worker. It returns
+// runStopped while the worker is still running, or nil once the worker has
+// stopped. Calling startClose repeatedly or calling Close afterward is safe.
+func (h *sendQueue) startClose() <-chan struct{} {
+	h.closeOnce.Do(func() { close(h.closeCalled) })
+	select {
+	case <-h.runStopped:
+		return nil
+	default:
+		return h.runStopped
+	}
+}
+
 func (h *sendQueue) Close() {
-	close(h.closeCalled)
+	h.closeOnce.Do(func() { close(h.closeCalled) })
 	// wait until the run loop returned
 	<-h.runStopped
 	// The producer has stopped and the worker can no longer own a queued entry.

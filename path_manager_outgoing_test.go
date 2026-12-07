@@ -103,14 +103,18 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: pc.Data})
 
 		// now switch to the other path
+		require.False(t, pm.HasPendingSwitch())
 		_, ok = pm.ShouldSwitchPath()
 		require.False(t, ok)
 		require.NoError(t, p.Switch())
+		require.True(t, pm.HasPendingSwitch())
+		require.True(t, pm.HasPendingSwitch(), "HasPendingSwitch must not consume the request")
 		// the active path can't be closed
 		require.EqualError(t, p.Close(), "cannot close active path")
 		switchToTransport, ok := pm.ShouldSwitchPath()
 		require.True(t, ok)
 		require.Equal(t, tr1, switchToTransport)
+		require.False(t, pm.HasPendingSwitch())
 	})
 }
 

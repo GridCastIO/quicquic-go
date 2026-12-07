@@ -312,3 +312,78 @@ func TestSendQueueSendProbe(t *testing.T) {
 		addr: localAddr,
 	})
 }
+
+func TestSendQueueStartCloseIdempotentAndReclaimsOnError(t *testing.T) {
+	t.Run("drains cleanly across repeated startClose and Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := NewMockSendConn(gomock.NewController(t))
+			q := newSendQueue(c, nil).(*sendQueue)
+			active := getPacketWithContents([]byte("active"))
+			pending := getPacketWithContents([]byte("pending"))
+			release := make(chan struct{})
+			c.EXPECT().Write(active.Data, uint16(0), protocol.ECNNon).DoAndReturn(func([]byte, uint16, protocol.ECN) error {
+				<-release
+				return nil
+			})
+			c.EXPECT().Write(pending.Data, uint16(0), protocol.ECNNon).Return(nil)
+			q.Send(active, 0, protocol.ECNNon, sendMetadata{})
+			q.Send(pending, 0, protocol.ECNNon, sendMetadata{})
+
+			result := make(chan error, 1)
+			go func() { result <- q.Run() }()
+			synctest.Wait()
+
+			done1 := q.startClose()
+			require.NotNil(t, done1)
+			done2 := q.startClose()
+			require.Equal(t, done1, done2)
+			select {
+			case <-done1:
+				t.Fatal("runStopped closed while write is still blocked")
+			default:
+			}
+
+			close(release)
+			synctest.Wait()
+			<-done1
+			require.Nil(t, q.startClose())
+			q.Close()
+			require.NoError(t, <-result)
+			require.Zero(t, active.refCount)
+			require.Zero(t, pending.refCount)
+		})
+	})
+
+	t.Run("Close reclaims leftover buffers after startClose and fatal write error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := NewMockSendConn(gomock.NewController(t))
+			q := newSendQueue(c, nil).(*sendQueue)
+			active := getPacketWithContents([]byte("active"))
+			pending := getPacketWithContents([]byte("pending"))
+			release := make(chan struct{})
+			c.EXPECT().Write(active.Data, uint16(0), protocol.ECNNon).DoAndReturn(func([]byte, uint16, protocol.ECN) error {
+				<-release
+				return assert.AnError
+			})
+			q.Send(active, 0, protocol.ECNNon, sendMetadata{})
+			q.Send(pending, 0, protocol.ECNNon, sendMetadata{})
+
+			result := make(chan error, 1)
+			go func() { result <- q.Run() }()
+			synctest.Wait()
+
+			done := q.startClose()
+			require.NotNil(t, done)
+			close(release)
+			synctest.Wait()
+			<-done
+			require.Nil(t, q.startClose())
+			require.Equal(t, 1, pending.refCount, "Close still owns reclaiming entries left by a fatal write")
+
+			q.Close()
+			require.ErrorIs(t, <-result, assert.AnError)
+			require.Zero(t, active.refCount)
+			require.Zero(t, pending.refCount)
+		})
+	})
+}
