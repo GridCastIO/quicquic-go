@@ -53,6 +53,8 @@ func TestAckFrequencyDirectionalAdvertisement(t *testing.T) {
 				defer cancel()
 				clientSocket, serverSocket, closeLink := newSimnetLink(t, 10*time.Millisecond)
 				defer closeLink()
+				defer clientSocket.Close()
+				defer serverSocket.Close()
 				var clientEvents, serverEvents events.Recorder
 				config := func(side string, enabled bool, recorder *events.Recorder) *Config {
 					t.Helper()
