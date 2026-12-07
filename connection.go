@@ -3784,6 +3784,27 @@ func (c *Conn) SealDatagramAdmissionV1(reason error) {
 	}
 }
 
+// SealAndDiscardUnsentDatagramsV1 permanently seals send admission, discards
+// every queued unsent best-effort DATAGRAM frame, and wakes blocked Datagram
+// senders without closing reliable streams. It returns the number of queued
+// unsent DATAGRAM frames discarded.
+//
+// Blocked and subsequent sends observe reason; nil defaults to
+// [ErrDatagramAdmissionSealedV1]. Like [Conn.SealDatagramAdmissionV1], the
+// first terminal cause wins: if connection shutdown or an earlier seal already
+// closed the queue, that original cause is preserved while any remaining queued
+// unsent frames are still discarded. Enabled receives can continue draining
+// already-queued payloads before observing the first terminal cause.
+func (c *Conn) SealAndDiscardUnsentDatagramsV1(reason error) int {
+	if reason == nil {
+		reason = ErrDatagramAdmissionSealedV1
+	}
+	if q := c.datagramQueue; q != nil {
+		return q.sealAndDiscardUnsent(reason)
+	}
+	return 0
+}
+
 func (c *Conn) sendDatagram(ctx context.Context, p []byte, copyPayload bool) error {
 	maxFrameSize := c.peerDatagramLimit()
 	if maxFrameSize <= 0 {
