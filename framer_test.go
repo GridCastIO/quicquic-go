@@ -192,7 +192,7 @@ func TestFramerStreamControlFrames(t *testing.T) {
 	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
 	framer.QueueControlFrame(ping)
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
-	framer.AddStreamWithControlFrames(streamID, str)
+	framer.AddStreamWithControlFrames(str)
 	now := monotime.Now()
 	str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: mdf1}, true, true)
 	str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: mdf2}, true, false)
@@ -212,7 +212,7 @@ func TestFramerStreamControlFramesSizing(t *testing.T) {
 
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
 	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
-	framer.AddStreamWithControlFrames(10, str)
+	framer.AddStreamWithControlFrames(str)
 	str.EXPECT().getControlFrame(gomock.Any()).Return(ackhandler.Frame{Frame: mdf1}, true, true).AnyTimes()
 	frames, _, l := appendFramerFrames(framer, nil, nil, 100, monotime.Now(), protocol.Version1)
 	require.Equal(t, protocol.ByteCount(len(frames))*mdf1.Length(protocol.Version1), l)
@@ -966,7 +966,7 @@ func TestFramer0RTTRejection(t *testing.T) {
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
 	framer.AddActiveStream(10, str)
 	framer.AddStreamWithRetransmission(10, str)
-	framer.AddStreamWithControlFrames(10, NewMockStreamControlFrameGetter(gomock.NewController(t)))
+	framer.AddStreamWithControlFrames(NewMockStreamControlFrameGetter(gomock.NewController(t)))
 
 	framer.Handle0RTTRejection()
 	controlFrames, streamFrames, _ := appendFramerFrames(framer, nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
@@ -1004,7 +1004,7 @@ func TestFramerCloseClearsStreamsAndRejectsLateAdds(t *testing.T) {
 
 	f.AddActiveStream(4, str)
 	f.AddStreamWithRetransmission(4, str)
-	f.AddStreamWithControlFrames(4, ctrlStr)
+	f.AddStreamWithControlFrames(ctrlStr)
 	require.Len(t, f.activeStreams, 1)
 	require.Len(t, f.retransmissionStreams, 1)
 	require.Len(t, f.deliveryStreams, 1)
@@ -1019,7 +1019,7 @@ func TestFramerCloseClearsStreamsAndRejectsLateAdds(t *testing.T) {
 	// Late concurrent callbacks after Close must not re-pin streams.
 	f.AddActiveStream(8, str)
 	f.AddStreamWithRetransmission(8, str)
-	f.AddStreamWithControlFrames(8, ctrlStr)
+	f.AddStreamWithControlFrames(ctrlStr)
 	require.Empty(t, f.activeStreams)
 	require.Empty(t, f.retransmissionStreams)
 	require.Empty(t, f.streamsWithControlFrames)
@@ -1071,4 +1071,57 @@ func TestFramerAppendStreamFramesControlMutexOnlyOnOverflow(t *testing.T) {
 	require.Len(t, frames, 1)
 	require.IsType(t, &wire.StreamDataBlockedFrame{}, frames[0].Frame)
 	require.Equal(t, frames[0].Frame.Length(protocol.Version1), controlLen)
+}
+
+func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
+	t.Run("deduplicates same getter instance", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		str := NewMockStreamControlFrameGetter(ctrl)
+		rsf := &wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 11}
+
+		f.AddStreamWithControlFrames(str)
+		f.AddStreamWithControlFrames(str)
+		require.Len(t, f.streamsWithControlFrames, 1)
+
+		now := monotime.Now()
+		str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: rsf}, true, false)
+		frames, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+		require.Equal(t, []ackhandler.Frame{{Frame: rsf}}, frames)
+		require.Empty(t, f.streamsWithControlFrames)
+	})
+
+	t.Run("tight maxLen still emits live getter alongside retired getter", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		retired := NewMockStreamControlFrameGetter(ctrl)
+		live := NewMockStreamControlFrameGetter(ctrl)
+		rsf := &wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 77}
+		frameLen := rsf.Length(protocol.Version1)
+		// Tight budget: enough room to start polling (> maxStreamControlFrameSize),
+		// but once the live frame is packed remainingLen <= maxStreamControlFrameSize.
+		tightMaxLen := maxStreamControlFrameSize + frameLen
+
+		f.AddStreamWithControlFrames(retired)
+		f.AddStreamWithControlFrames(live)
+		require.Len(t, f.streamsWithControlFrames, 2)
+
+		now := monotime.Now()
+		retired.EXPECT().getControlFrame(now).Return(ackhandler.Frame{}, false, false)
+		live.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: rsf}, true, false)
+
+		frames, l := f.AppendControlFrames(nil, tightMaxLen, now, protocol.Version1)
+		require.Equal(t, []ackhandler.Frame{{Frame: rsf}}, frames)
+		require.Equal(t, frameLen, l)
+
+		// If the live getter was visited first under random map iteration, the retired
+		// getter remains until the next poll and evicts cleanly without emitting anything.
+		if f.HasData() {
+			frames, l = f.AppendControlFrames(nil, tightMaxLen, now, protocol.Version1)
+			require.Empty(t, frames)
+			require.Zero(t, l)
+		}
+		require.False(t, f.HasData())
+		require.True(t, ctrl.Satisfied())
+	})
 }

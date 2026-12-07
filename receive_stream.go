@@ -686,7 +686,7 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if !s.queuedStopSending && !s.queuedMaxStreamData {
+	if s.closeForShutdownErr != nil || (!s.queuedStopSending && !s.queuedMaxStreamData) {
 		return ackhandler.Frame{}, false, false
 	}
 	if s.queuedStopSending {
@@ -772,6 +772,8 @@ func (s *ReceiveStream) closeForShutdownLocked(err error, allowDrain bool) (func
 		return nil, false
 	}
 	s.closeForShutdownErr = err
+	s.queuedStopSending = false
+	s.queuedMaxStreamData = false
 	s.drainAfterShutdown = allowDrain &&
 		canDrainCompleteReceiveStreamOnShutdown(err) &&
 		s.canDrainCompleteLocked()

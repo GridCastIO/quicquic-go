@@ -2982,8 +2982,8 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 
 		// Capture the stale CancelWrite notification and deliver it only after 0-RTT rejection.
 		var staleNotify func()
-		sender.EXPECT().onHasStreamControlFrame(streamID, oldStr).Do(func(id protocol.StreamID, g streamControlFrameGetter) {
-			staleNotify = func() { fr.AddStreamWithControlFrames(id, g) }
+		sender.EXPECT().onHasStreamControlFrame(streamID, oldStr).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+			staleNotify = func() { fr.AddStreamWithControlFrames(g) }
 		})
 		oldStr.CancelWrite(42)
 		require.NotNil(t, staleNotify)
@@ -3006,8 +3006,8 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 		// Replacement stream with the same ID can now emit its control frame.
 		newFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 100, utils.NewRTTStats(), utils.DefaultLogger)
 		newStr := newSendStream(context.Background(), streamID, sender, newFC, true)
-		sender.EXPECT().onHasStreamControlFrame(streamID, newStr).Do(func(id protocol.StreamID, g streamControlFrameGetter) {
-			fr.AddStreamWithControlFrames(id, g)
+		sender.EXPECT().onHasStreamControlFrame(streamID, newStr).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+			fr.AddStreamWithControlFrames(g)
 		})
 		newStr.CancelWrite(77)
 		frames, _ = fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
@@ -3371,4 +3371,67 @@ func TestSendStreamReliableResetAfterCloseSuppressesConflictingFin(t *testing.T)
 			})
 		}
 	})
+}
+
+func TestSendStreamReplacementResetAfter0RTTRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		retiredBeforeLive bool
+	}{
+		{name: "retired notification arrives before replacement reset", retiredBeforeLive: true},
+		{name: "retired notification arrives after replacement reset", retiredBeforeLive: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const streamID protocol.StreamID = 2
+			ctrl := gomock.NewController(t)
+			sender := NewMockStreamSender(ctrl)
+			connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+			connFC.UpdateSendWindow(100)
+			fr := newFramer(connFC)
+
+			oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
+			oldStr := newSendStream(context.Background(), streamID, sender, oldFC, true)
+			sender.EXPECT().onHasStreamData(streamID, oldStr)
+			_, err := oldStr.Write([]byte("foobar"))
+			require.NoError(t, err)
+			oldStr.SetReliableBoundary()
+
+			var retiredNotify func()
+			sender.EXPECT().onHasStreamControlFrame(streamID, oldStr).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+				retiredNotify = func() { fr.AddStreamWithControlFrames(g) }
+			})
+			oldStr.CancelWrite(42)
+			require.NotNil(t, retiredNotify)
+
+			oldStr.closeForShutdown(Err0RTTRejected)
+			fr.Handle0RTTRejection()
+			connFC.Reset()
+			connFC.UpdateSendWindow(100)
+
+			newFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 100, utils.NewRTTStats(), utils.DefaultLogger)
+			newStr := newSendStream(context.Background(), streamID, sender, newFC, true)
+			sender.EXPECT().onHasStreamControlFrame(streamID, newStr).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+				fr.AddStreamWithControlFrames(g)
+			})
+
+			if tc.retiredBeforeLive {
+				retiredNotify()
+				newStr.CancelWrite(77)
+			} else {
+				newStr.CancelWrite(77)
+				retiredNotify()
+			}
+
+			frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+			require.Len(t, frames, 1)
+			require.Equal(t, &wire.ResetStreamFrame{StreamID: streamID, FinalSize: 0, ErrorCode: 77}, frames[0].Frame)
+			require.False(t, fr.HasData())
+			require.Zero(t, oldFC.BytesSent())
+			require.Equal(t, protocol.ByteCount(100), connFC.SendWindowSize())
+
+			sender.EXPECT().onStreamCompleted(streamID)
+			frames[0].Handler.OnAcked(frames[0].Frame)
+			require.True(t, ctrl.Satisfied())
+		})
+	}
 }
