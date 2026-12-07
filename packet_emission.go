@@ -208,7 +208,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 	}
 	resp := e.pendingPathResponses[idx]
 	p, buf, err := e.packer.PackPathProbePacket(
-		e.packer.getDestConnID(),
+		e.packer.destConnID.Get(),
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
 		e.version,
 	)
@@ -241,7 +241,7 @@ func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emis
 	}
 	resp := e.pendingPathResponses[idx]
 	p, buf, err := e.packer.PackPathProbePacket(
-		e.packer.getDestConnID(),
+		e.packer.destConnID.Get(),
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
 		e.version,
 	)
