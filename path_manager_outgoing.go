@@ -485,6 +485,13 @@ func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame
 	}
 }
 
+func (pm *pathManagerOutgoing) HasPendingSwitch() bool {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+
+	return pm.pathToSwitchTo != nil
+}
+
 func (pm *pathManagerOutgoing) ShouldSwitchPath() (*Transport, bool) {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()

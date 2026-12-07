@@ -1036,6 +1036,19 @@ func (e *packetEmission) activeConn() sendConn {
 	return conn
 }
 
+// beginPathDrain starts draining a legacy sendQueue worker before path cutover
+// without blocking the connection loop. It returns a channel that closes when
+// the worker stops, or nil when replacePath/replaceLocalPath can run immediately.
+func (e *packetEmission) beginPathDrain() <-chan struct{} {
+	if e.local != nil {
+		return nil
+	}
+	if q, ok := e.queue.(*sendQueue); ok {
+		return q.startClose()
+	}
+	return nil
+}
+
 // The connection still starts workers and owns failure/lifecycle policy. Publish
 // the path as before, then drain and join the old worker before replacing its queue.
 func (e *packetEmission) replacePath(conn sendConn, feedback *handshakeSendFeedback) sender {
