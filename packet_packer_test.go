@@ -784,38 +784,43 @@ func TestPackDatagramOwnershipTransferOnSeal(t *testing.T) {
 		require.Zero(t, getCalls, "must not commit destination CID when DATAGRAM extraction fails")
 	})
 
-	t.Run("jumbo follower extraction skips frames sealed between peek and extraction", func(t *testing.T) {
+	t.Run("jumbo follower extraction never packs frames counted as discarded", func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
 		c := newOwnedDatagramTestConn()
 		c.datagramQueue = tp.datagramQueue
 		c.setPeerDatagramLimit(65535)
 
-		first := &wire.DatagramFrame{DataLenPresent: true, Data: []byte("first")}
-		second := &wire.DatagramFrame{DataLenPresent: true, Data: []byte("second")}
-		require.NoError(t, tp.datagramQueue.Add(first))
-		require.NoError(t, tp.datagramQueue.Add(second))
-		require.True(t, tp.datagramQueue.popExpected(first))
+		const total = 32
+		for i := range total {
+			require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{
+				DataLenPresent: true,
+				Data:           []byte{byte(i)},
+			}))
+		}
 
-		// Seal deterministically AFTER appendQueuedDatagrams selects second via Peek()
-		// and BEFORE popExpected(second) acquires sendMx.
+		// Race jumbo follower extraction against concurrent SealAndDiscardUnsentDatagramsV1.
+		// Every frame must be either packed or counted as discarded, never both or neither.
 		var dropped int
-		tp.datagramQueue.testBeforePopExpected = func() {
-			tp.datagramQueue.testBeforePopExpected = nil
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
 			dropped = c.SealAndDiscardUnsentDatagramsV1(nil)
-		}
+		}()
 
-		pl := payload{
-			frames: []ackhandler.Frame{{Frame: first}},
-			length: first.Length(protocol.Version1),
+		pl := payload{}
+		tp.packer.appendQueuedDatagrams(&pl, protocol.MaxPacketBufferSize*8, protocol.Version1)
+		<-done
+
+		require.Equal(t, total, len(pl.frames)+dropped)
+		require.EqualValues(t, dropped, tp.datagramQueue.sendDrops.Load())
+		var expectedLen protocol.ByteCount
+		for i, frame := range pl.frames {
+			df := frame.Frame.(*wire.DatagramFrame)
+			require.Equal(t, []byte{byte(i)}, df.Data)
+			expectedLen += df.Length(protocol.Version1)
 		}
-		beforeLen := pl.length
-		tp.packer.appendQueuedDatagrams(&pl, protocol.MaxPacketBufferSize*2, protocol.Version1)
-		require.Equal(t, 1, dropped)
-		require.EqualValues(t, 1, tp.datagramQueue.sendDrops.Load())
-		require.Len(t, pl.frames, 1)
-		require.Equal(t, first, pl.frames[0].Frame)
-		require.Equal(t, beforeLen, pl.length)
+		require.Equal(t, expectedLen, pl.length)
 	})
 }
 

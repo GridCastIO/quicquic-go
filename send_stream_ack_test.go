@@ -1293,6 +1293,97 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		require.ErrorIs(t, werr, connErr)
 	})
 
+	t.Run("SetReliableBoundary still advances boundary after clean FIN ACK for legacy CancelWrite", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, true)
+		_, err := str.Write([]byte("prefix"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		_, err = str.Write([]byte("suffix"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		f.Handler.OnAcked(f.Frame)
+
+		// Advancing reliable boundary on a live stream after FIN ACK must take effect for legacy CancelWrite.
+		str.SetReliableBoundary()
+		str.CancelWrite(61)
+		rf, ok, _ := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		rsf := rf.Frame.(*wire.ResetStreamFrame)
+		require.Equal(t, protocol.ByteCount(12), rsf.ReliableSize)
+		require.Equal(t, protocol.ByteCount(12), rsf.FinalSize)
+
+		// First WaitFINAckedV1 still reports the earlier confirmed clean FIN.
+		st, werr := str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINAckedV1, st)
+		require.NoError(t, werr)
+	})
+
+	t.Run("STOP_SENDING superseding acknowledged RESET_STREAM_AT waits for replacement RESET_STREAM ACK", func(t *testing.T) {
+		for _, outcome := range []string{"replacement_acked", "shutdown_before_replacement_ack"} {
+			t.Run(outcome, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					str := newTestAckBidiStream(protocol.MaxByteCount, true)
+					_, err := str.Write([]byte("prefix"))
+					require.NoError(t, err)
+					fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+					require.NotNil(t, fPrefix.Frame)
+
+					str.SetReliableBoundary()
+					_, err = str.Write([]byte("suffix"))
+					require.NoError(t, err)
+					fSuffix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+					require.NotNil(t, fSuffix.Frame)
+
+					// Cancel with RESET_STREAM_AT and ACK both control frame and prefix while suffix stays in flight.
+					str.CancelWrite(71)
+					rfAt, ok, _ := str.getControlFrame(monotime.Now())
+					require.True(t, ok)
+					rfAt.Handler.OnAcked(rfAt.Frame)
+					fPrefix.Handler.OnAcked(fPrefix.Frame)
+
+					// Before any waiter registers, peer STOP_SENDING replaces RESET_STREAM_AT with plain RESET_STREAM.
+					str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
+					rfPlain, ok, _ := str.getControlFrame(monotime.Now())
+					require.True(t, ok)
+					require.Zero(t, rfPlain.Frame.(*wire.ResetStreamFrame).ReliableSize)
+
+					type res struct {
+						state StreamFINAckStateV1
+						err   error
+					}
+					done := make(chan res, 1)
+					go func() {
+						st, werr := str.WaitFINAckedV1(context.Background())
+						done <- res{state: st, err: werr}
+					}()
+					synctest.Wait()
+					select {
+					case got := <-done:
+						t.Fatalf("unblocked before replacement RESET_STREAM was acknowledged: %+v", got)
+					default:
+					}
+
+					if outcome == "replacement_acked" {
+						rfPlain.Handler.OnAcked(rfPlain.Frame)
+						got := <-done
+						require.Equal(t, StreamFINResetAckedV1, got.state)
+						var se *StreamError
+						require.ErrorAs(t, got.err, &se)
+						require.Equal(t, StreamErrorCode(71), se.ErrorCode)
+					} else {
+						connErr := errors.New("shutdown before replacement reset ack")
+						str.closeForShutdown(connErr)
+						got := <-done
+						require.Equal(t, StreamFINConnectionClosedV1, got.state)
+						require.ErrorIs(t, got.err, connErr)
+					}
+				})
+			})
+		}
+	})
+
 	t.Run("RESET_STREAM_AT boundary-crossing frame must be acknowledged before reset completion", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			str := newTestAckBidiStream(protocol.MaxByteCount, true)

@@ -669,7 +669,7 @@ func (s *SendStream) SetReliableBoundary() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.resetErr != nil || s.closedForShutdown || s.hasAckFlag(sendAckFlagFINAcked) {
+	if s.resetErr != nil || s.closedForShutdown {
 		return
 	}
 
@@ -865,7 +865,7 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
 	s.numReliableInFlight = 0
-	s.clearAckFlag(sendAckFlagResetFrameAcked | sendAckFlagStandaloneFINOutstanding)
+	s.clearAckFlag(sendAckFlagResetFrameAcked | sendAckFlagResetAcked | sendAckFlagStandaloneFINOutstanding)
 	finalSize := max(s.writeOffset, s.flowController.BytesSent())
 	s.returnFramesToPool()
 	if s.resetErr == nil {
