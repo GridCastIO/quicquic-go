@@ -217,6 +217,32 @@ func TestPathManagerNATRebinding(t *testing.T) {
 	require.True(t, shouldSwitch)
 }
 
+func TestPathManagerZeroPacketNumberNonProbing(t *testing.T) {
+	cid := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	pm := newPathManager(
+		func(pathID) (protocol.ConnectionID, bool) { return cid, true },
+		func(pathID) {},
+		func() time.Duration { return 200 * time.Millisecond },
+		utils.DefaultLogger,
+	)
+	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}
+	now := monotime.Now()
+	_, frames, shouldSwitch := pm.HandlePacket(addr, packetInfo{}, now, 0, protocol.MinInitialPacketSize, nil, true)
+	require.False(t, shouldSwitch)
+	require.Len(t, frames, 1)
+	p := pm.getPath(addr, packetInfo{})
+	require.NotNil(t, p)
+	require.Equal(t, protocol.PacketNumber(0), p.largestNonProbingPN, "packet number 0 is valid and must be recorded")
+	require.True(t, p.reserveProbe(protocol.MinInitialPacketSize))
+	pc := frames[0].Frame.(*wire.PathChallengeFrame)
+	p.commitChallenge(pc.Data, protocol.MinInitialPacketSize, now)
+
+	pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: pc.Data}, now)
+	_, _, shouldSwitch = pm.HandlePacket(addr, packetInfo{}, now, 1, 100, nil, false)
+	require.True(t, shouldSwitch)
+	require.Equal(t, protocol.PacketNumber(0), p.largestNonProbingPN)
+}
+
 func TestPathManagerLimits(t *testing.T) {
 	var connIDs []protocol.ConnectionID
 	for range 2*maxPaths + 2 {
@@ -371,7 +397,7 @@ func TestAddrsEqual(t *testing.T) {
 // covered at the concrete emission and connection boundaries.
 func handlePathPacket(t *testing.T, pm *pathManager, addr net.Addr, now monotime.Time, size protocol.ByteCount, challenge *wire.PathChallengeFrame, nonProbing bool) (protocol.ConnectionID, []ackhandler.Frame, bool) {
 	t.Helper()
-	id, frames, switchPath := pm.HandlePacket(addr, packetInfo{}, now, size, challenge, nonProbing)
+	id, frames, switchPath := pm.HandlePacket(addr, packetInfo{}, now, 1, size, challenge, nonProbing)
 	for _, f := range frames {
 		if probe, ok := f.Frame.(*wire.PathChallengeFrame); ok {
 			p := pm.getPath(addr, packetInfo{})

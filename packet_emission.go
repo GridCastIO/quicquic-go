@@ -16,6 +16,8 @@ import (
 	"github.com/GridCastIO/quicquic-go/qlog"
 )
 
+var errActiveDestConnIDUnavailable = errors.New("active destination connection ID unavailable")
+
 type pinnedPathResponseKind uint8
 
 const (
@@ -139,6 +141,7 @@ type emissionPolicy interface {
 	coalescedSendMetadata(bool) sendMetadata
 	sendPathGeneration() uint64
 	isActivePathTuple(net.Addr, packetInfo) bool
+	hasActiveDestConnID() bool
 	checkOldTuplePathResponseCID(pinnedPathResponse) pathResponseCIDStatus
 	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, bool)
 	releaseDisplacedPathResponseCID(displacedCIDID)
@@ -192,8 +195,10 @@ func (e *packetEmission) drain() {
 
 // queuePathResponse records an ordinary server active-path PATH_RESPONSE with
 // its receiving (peer, local) tuple so later rebinding cannot redirect it.
+// At the global cap, it reclaims an obsolete entry or evicts the oldest
+// withheld candidate entry so active-tuple responses are not starved.
 func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info packetInfo) {
-	if len(e.pendingPathResponses) >= maxPathResponses {
+	if len(e.pendingPathResponses) >= maxPathResponses && !e.reclaimPendingPathResponseForActive() {
 		return
 	}
 	e.pendingPathResponses = append(e.pendingPathResponses, pinnedPathResponse{
@@ -202,6 +207,29 @@ func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info pac
 		info: info,
 		kind: pathResponseActive,
 	})
+}
+
+func (e *packetEmission) reclaimPendingPathResponseForActive() bool {
+	withheldIdx := -1
+	for i, resp := range e.pendingPathResponses {
+		if e.policy.isActivePathTuple(resp.addr, resp.info) {
+			continue
+		}
+		switch e.policy.checkOldTuplePathResponseCID(resp) {
+		case pathResponseCIDOmit:
+			e.removePendingPathResponse(i)
+			return true
+		case pathResponseCIDWithhold:
+			if withheldIdx < 0 {
+				withheldIdx = i
+			}
+		}
+	}
+	if withheldIdx >= 0 {
+		e.removePendingPathResponse(withheldIdx)
+		return true
+	}
+	return false
 }
 
 // queueCandidatePathResponse records a validated, unpromoted server candidate's
@@ -351,6 +379,9 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 // still active. Callers invoke this only when active-path send allowance and
 // pacing permit sending.
 func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emissionResult {
+	if !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.local != nil {
 		e.local.finish()
 	}
@@ -455,6 +486,9 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 				result.progress = result.progress || progress
 				return result
 			}
+		}
+		if e.route == nil && !e.policy.hasActiveDestConnID() {
+			return emissionResult{progress: progress, stop: emissionHardBlocked, blocked: blockModeHardBlocked}
 		}
 		if intent := e.policy.preparePacketSizeRecovery(now); intent.probe != nil {
 			return e.packetSizeRecovery(intent, now)
@@ -805,6 +839,9 @@ func (e *packetEmission) dispatch(now monotime.Time, confirmed bool) emissionRes
 }
 
 func (e *packetEmission) coalesced(now monotime.Time) emissionResult {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available()}
 	}
@@ -828,6 +865,9 @@ func (e *packetEmission) coalesced(now monotime.Time) emissionResult {
 }
 
 func (e *packetEmission) maybeSendAckOnlyPacket(now monotime.Time, confirmed bool) (bool, error) {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return false, nil
+	}
 	if !confirmed {
 		ecn := (*e.recovery).ECNMode(false)
 		packet, err := e.packer.PackCoalescedPacket(true, e.policy.maxPacketSize(), now, e.version)
@@ -1124,6 +1164,9 @@ func (e *packetEmission) clientProbe(connID protocol.ConnectionID, frame ackhand
 }
 
 func (e *packetEmission) mtuProbe(finder *mtuFinder, now monotime.Time) emissionResult {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available()}
 	}
@@ -1233,6 +1276,9 @@ func (e *packetEmission) close(cause error) ([]byte, error) {
 	// would be wrong, so this still refuses for any other caller.
 	if e.pathCredit != nil && e.pathCredit.zeroRetired() {
 		return nil, errPathZeroRetired
+	}
+	if e.pathCredit == nil && !e.policy.hasActiveDestConnID() {
+		return nil, errActiveDestConnIDUnavailable
 	}
 	var packet *coalescedPacket
 	var err error

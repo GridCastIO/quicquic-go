@@ -1224,106 +1224,138 @@ func TestServerPathResponseNativeSameBatchPromotionPreservesPriorTupleCID(t *tes
 }
 
 func TestServerPathResponseNativeCandidateRetirePriorToExhaustion(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
-		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
-		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
-		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
-		cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
-		cidC := protocol.ParseConnectionID([]byte{0xc1, 0xc2, 0xc3, 0xc4})
-		cidD := protocol.ParseConnectionID([]byte{0xd1, 0xd2, 0xd3, 0xd4})
-		const connIDLen = 4
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+				localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+				localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+				cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+				cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+				cidC := protocol.ParseConnectionID([]byte{0xc1, 0xc2, 0xc3, 0xc4})
+				cidD := protocol.ParseConnectionID([]byte{0xd1, 0xd2, 0xd3, 0xd4})
+				const connIDLen = 4
+				wantDestA, ok := nativeDestination(peerA)
+				require.True(t, ok)
 
-		tc, unpacker, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerA, localA)
-		configureServerDestConnIDs(t, tc, cidA, cidB)
+				conf := &Config{DisablePathMTUDiscovery: true}
+				require.NoError(t, conf.SetCongestionControlV1(controller))
+				unpacker := NewMockUnpacker(ctrl)
+				tc := newServerTestConnection(
+					t,
+					ctrl,
+					conf,
+					false,
+					connectionOptUnpacker(unpacker),
+					connectionOptHandshakeConfirmed(),
+					connectionOptRTT(time.Second),
+				)
+				useSchedulingPacketPacker(t, ctrl, tc, nil)
+				raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+				tc.conn.conn = newSendConn(raw, peerA, localA, utils.DefaultLogger)
+				tc.remoteAddr = peerA
+				require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+				socket := newRecordingNativeEndpointSocket()
+				endpoint := startNativeEndpoint(socket, 100*time.Millisecond, nil)
+				t.Cleanup(func() {
+					socket.release()
+					<-endpoint.stop()
+				})
+				require.NoError(t, tc.conn.useNativeOrdinary(endpoint, wantDestA, localA))
+				sender := tc.conn.emission.local.(*nativeOrdinarySender)
+				configureServerDestConnIDs(t, tc, cidA, cidB)
 
-		errChan := make(chan error, 1)
-		defer func() {
-			socket.release()
-			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
-			tc.conn.destroy(nil)
-			synctest.Wait()
-			require.NoError(t, <-errChan)
-		}()
-		go func() { errChan <- tc.conn.run() }()
-		synctest.Wait()
+				errChan := make(chan error, 1)
+				defer func() {
+					socket.release()
+					tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+					tc.conn.destroy(nil)
+					synctest.Wait()
+					require.NoError(t, <-errChan)
+				}()
+				go func() { errChan <- tc.conn.run() }()
+				synctest.Wait()
 
-		validateNativeCandidate(t, tc, unpacker, socket, peerA, localB, connIDLen, cidB, 10, 11)
+				validateNativeCandidate(t, tc, unpacker, socket, peerA, localB, connIDLen, cidB, 10, 11)
 
-		// Retire seq 1 and seq 2 with only seq 3 arriving -> active becomes cidC, queue empty.
-		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-			protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
-			makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
-				SequenceNumber:      3,
-				RetirePriorTo:       3,
-				ConnectionID:        cidC,
-				StatelessResetToken: protocol.StatelessResetToken{0xcc, 3},
-			}), nil,
-		)
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		synctest.Wait()
-		require.Equal(t, cidC, tc.conn.connIDManager.Get())
+				// Retire seq 1 and seq 2 with only seq 3 arriving -> active becomes cidC, queue empty.
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+						SequenceNumber:      3,
+						RetirePriorTo:       3,
+						ConnectionID:        cidC,
+						StatelessResetToken: protocol.StatelessResetToken{0xcc, 3},
+					}), nil,
+				)
+				enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+				synctest.Wait()
+				require.Equal(t, cidC, tc.conn.connIDManager.Get())
 
-		// Challenge + non-probing promotion attempt on exhausted localB must withhold & defer.
-		withheldCh := [8]byte{0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68}
-		gomock.InOrder(
-			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
-				makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: withheldCh}), nil,
-			),
-			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-				protocol.PacketNumber(14), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
-				makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
-			),
-		)
-		beforeExhausted := len(socket.snapshot())
-		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-		synctest.Wait()
+				// Challenge + non-probing promotion attempt on exhausted localB must withhold & defer.
+				withheldCh := [8]byte{0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68}
+				gomock.InOrder(
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: withheldCh}), nil,
+					),
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						protocol.PacketNumber(14), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+					),
+				)
+				beforeExhausted := len(socket.snapshot())
+				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+				synctest.Wait()
 
-		require.Equal(t, localA, sender.routeInfo(), "exhausted candidate must not promote on native sender")
-		require.Equal(t, cidC, tc.conn.connIDManager.Get())
-		for _, w := range socket.snapshot()[beforeExhausted:] {
-			require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on exhausted localB")
-		}
+				require.Equal(t, localA, sender.routeInfo(), "exhausted candidate must not promote on native sender")
+				require.Equal(t, cidC, tc.conn.connIDManager.Get())
+				for _, w := range socket.snapshot()[beforeExhausted:] {
+					require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on exhausted localB")
+				}
 
-		// Replenish with seq 4 (cidD): withheld response emits with cidD, then promotion succeeds with cidD.
-		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-			protocol.PacketNumber(15), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
-			makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
-				SequenceNumber:      4,
-				RetirePriorTo:       3,
-				ConnectionID:        cidD,
-				StatelessResetToken: protocol.StatelessResetToken{0xdd, 4},
-			}), nil,
-		)
-		beforeReplenish := len(socket.snapshot())
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		synctest.Wait()
+				// Replenish with seq 4 (cidD): withheld response emits with cidD on (peerA, localB),
+				// then promotion succeeds with cidD.
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(15), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+						SequenceNumber:      4,
+						RetirePriorTo:       3,
+						ConnectionID:        cidD,
+						StatelessResetToken: protocol.StatelessResetToken{0xdd, 4},
+					}), nil,
+				)
+				beforeReplenish := len(socket.snapshot())
+				enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+				synctest.Wait()
 
-		var sawResumed bool
-		for _, w := range socket.snapshot()[beforeReplenish:] {
-			if bytes.Equal(w.oob, localB.OOB()) {
-				require.Equal(t, cidD, shortHeaderDestConnID(t, w.data, connIDLen))
-				frames, err := decodeSchedulingFrames(w.data, connIDLen)
-				require.NoError(t, err)
-				for _, f := range frames {
-					if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == withheldCh {
-						sawResumed = true
+				var sawResumed bool
+				for _, w := range socket.snapshot()[beforeReplenish:] {
+					if bytes.Equal(w.oob, localB.OOB()) {
+						require.Equal(t, wantDestA, w.destination)
+						require.Equal(t, cidD, shortHeaderDestConnID(t, w.data, connIDLen))
+						frames, err := decodeSchedulingFrames(w.data, connIDLen)
+						require.NoError(t, err)
+						for _, f := range frames {
+							if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == withheldCh {
+								sawResumed = true
+							}
+						}
 					}
 				}
-			}
-		}
-		require.True(t, sawResumed)
+				require.True(t, sawResumed)
 
-		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-			protocol.PacketNumber(16), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
-			makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
-		)
-		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-		synctest.Wait()
-		require.Equal(t, localB, sender.routeInfo())
-		require.Equal(t, cidD, tc.conn.connIDManager.Get())
-	})
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(16), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+				)
+				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+				synctest.Wait()
+				require.Equal(t, localB, sender.routeInfo())
+				require.Equal(t, cidD, tc.conn.connIDManager.Get())
+			})
+		})
+	}
 }

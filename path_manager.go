@@ -33,22 +33,22 @@ type pathChallengeRecord struct {
 }
 
 type path struct {
-	id                 pathID
-	addr               net.Addr
-	info               packetInfo
-	lastPacketTime     monotime.Time
-	validated          bool
-	mtuValidated       bool
-	bytesReceived      protocol.ByteCount
-	bytesSent          protocol.ByteCount
-	rcvdNonProbing     bool
-	challenges         [maxPathChallenges]pathChallengeRecord
-	numChallenges      int
-	baseProbeInterval  time.Duration
-	probeInterval      time.Duration
-	validationTimeout  time.Duration
-	nextProbeTime      monotime.Time
-	validationDeadline monotime.Time
+	id                  pathID
+	addr                net.Addr
+	info                packetInfo
+	lastPacketTime      monotime.Time
+	validated           bool
+	mtuValidated        bool
+	bytesReceived       protocol.ByteCount
+	bytesSent           protocol.ByteCount
+	largestNonProbingPN protocol.PacketNumber
+	challenges          [maxPathChallenges]pathChallengeRecord
+	numChallenges       int
+	baseProbeInterval   time.Duration
+	probeInterval       time.Duration
+	validationTimeout   time.Duration
+	nextProbeTime       monotime.Time
+	validationDeadline  monotime.Time
 	// probeEpoch stops this path's queued endpoint probes once the path retires.
 	probeEpoch responseEpoch
 	// unlimited marks a client's own target: the anti-amplification limit protects
@@ -142,6 +142,7 @@ func (pm *pathManager) HandlePacket(
 	remoteAddr net.Addr,
 	info packetInfo,
 	t monotime.Time,
+	pn protocol.PacketNumber,
 	size protocol.ByteCount,
 	pathChallenge *wire.PathChallengeFrame, // may be nil if the packet didn't contain a PATH_CHALLENGE
 	isNonProbing bool,
@@ -153,13 +154,13 @@ func (pm *pathManager) HandlePacket(
 			p = path
 			p.lastPacketTime = t
 			p.bytesReceived += size
-			if isNonProbing {
-				path.rcvdNonProbing = true
+			if isNonProbing && (path.largestNonProbingPN == protocol.InvalidPacketNumber || pn > path.largestNonProbingPN) {
+				path.largestNonProbingPN = pn
 			}
 			if pm.logger.Debug() {
 				pm.logger.Debugf("received packet for path %s that was already probed, validated: %t", remoteAddr, path.validated)
 			}
-			shouldSwitch = path.validated && path.mtuValidated && path.rcvdNonProbing
+			shouldSwitch = path.validated && path.mtuValidated && path.largestNonProbingPN != protocol.InvalidPacketNumber
 			if i != len(pm.paths)-1 {
 				// move the path to the end of the list
 				pm.paths = slices.Delete(pm.paths, i, i+1)
@@ -211,9 +212,13 @@ func (pm *pathManager) HandlePacket(
 		if base <= math.MaxInt64/3 {
 			timeout = max(pathTimeout, 3*base)
 		}
+		largestNonProbingPN := protocol.InvalidPacketNumber
+		if isNonProbing {
+			largestNonProbingPN = pn
+		}
 		p = &path{
 			id: pm.nextPathID, addr: remoteAddr, info: info, lastPacketTime: t,
-			bytesReceived: size, rcvdNonProbing: isNonProbing,
+			bytesReceived: size, largestNonProbingPN: largestNonProbingPN,
 			baseProbeInterval: base, probeInterval: base, validationTimeout: timeout,
 			nextProbeTime: t, validationDeadline: pathDeadline(t, timeout),
 		}

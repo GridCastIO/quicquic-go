@@ -2,6 +2,7 @@ package quic
 
 import (
 	"crypto/rand"
+	"sync"
 	"testing"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -530,7 +531,7 @@ func TestConnIDManagerHasConnIDForPath(t *testing.T) {
 	require.False(t, m.HasConnIDForPath(1))
 
 	// Adding one spare makes HasConnIDForPath true without consuming the spare,
-	// arming its reset token, queueing retirements, or advancing highestProbingID.
+	// arming its reset token, queueing retirements, or advancing horizon.
 	spareCID := protocol.ParseConnectionID([]byte{4, 3, 2, 1})
 	spareToken := protocol.StatelessResetToken{4, 3, 2, 1}
 	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
@@ -544,7 +545,7 @@ func TestConnIDManagerHasConnIDForPath(t *testing.T) {
 	require.Empty(t, removedTokens)
 	require.Empty(t, frameQueue)
 	require.False(t, m.IsActiveStatelessResetToken(spareToken))
-	require.Zero(t, m.highestProbingID)
+	require.Zero(t, m.horizon)
 
 	// Committing the sole spare to path 1 keeps HasConnIDForPath true for path 1
 	// and makes it false for another path.
@@ -1110,13 +1111,269 @@ func TestConnIDManagerDisplacedLeaseAndDuplicates(t *testing.T) {
 		require.True(t, ok)
 		frameQueue = nil
 
-		// Reordered unowned frame seq=2 with RetirePriorTo=2 (< highestProbingID=3):
-		// must retire seq 2 and return without partially retiring displaced seq 0 while active seq 1 stays unretired.
+		// Reordered unowned frame seq=2 with RetirePriorTo=2:
+		// must retire displaced seq 0 and active seq 1, install seq 2 as active,
+		// and keep seq 3 reserved for candidate 2.
 		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
-		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 2}}, frameQueue)
-		require.True(t, m.HasDisplacedConnID(lease0), "reordered unowned frame must not split-brain retire displaced seq 0")
-		got, ok := m.GetDisplacedConnID(lease0)
+		require.ElementsMatch(t, []wire.Frame{
+			&wire.RetireConnectionIDFrame{SequenceNumber: 0},
+			&wire.RetireConnectionIDFrame{SequenceNumber: 1},
+		}, frameQueue)
+		require.False(t, m.HasDisplacedConnID(lease0), "displaced seq 0 must be retired by RetirePriorTo=2")
+		require.Equal(t, cid2, m.Get(), "eligible seq 2 must become active")
+		got, ok := m.GetConnIDForPath(2)
 		require.True(t, ok)
-		require.Equal(t, cid0, got)
+		require.Equal(t, cid3, got, "candidate 2 reservation seq 3 must remain intact")
+	})
+}
+
+func TestConnIDManagerRetirementHorizonAndLimits(t *testing.T) {
+	mkCID := func(b byte) protocol.ConnectionID {
+		return protocol.ParseConnectionID([]byte{b, b, b, b})
+	}
+	mkTok := func(b byte) protocol.StatelessResetToken {
+		return protocol.StatelessResetToken{b, b, b, b}
+	}
+
+	t.Run("C-008: intermediate spare survives duplicate and obeys peer RetirePriorTo after higher displaced lease retires", func(t *testing.T) {
+		for _, path := range []string{"duplicate-preserves-spare", "peer-threshold-retires-spare"} {
+			t.Run(path, func(t *testing.T) {
+				var frameQueue []wire.Frame
+				m := newConnIDManager(
+					mkCID(0),
+					func(protocol.StatelessResetToken) {},
+					func(protocol.StatelessResetToken) {},
+					func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+					nil,
+				)
+				m.SetHandshakeComplete()
+				// Active becomes seq 1 (via promotion), then seq 4 (via promotion), while candidate 1 reserves seq 2.
+				require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+				require.Equal(t, mkCID(1), m.Get())
+				require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+				got2, ok := m.GetConnIDForPath(1)
+				require.True(t, ok)
+				require.Equal(t, mkCID(2), got2)
+
+				// Skip seq 3; promote seq 4 to active via candidate 2, retiring seq 1.
+				require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 4, ConnectionID: mkCID(4), StatelessResetToken: mkTok(4)}))
+				got4, ok := m.GetConnIDForPath(2)
+				require.True(t, ok)
+				require.Equal(t, mkCID(4), got4)
+				_, ok = m.PromoteConnIDForPath(2, false)
+				require.True(t, ok)
+				require.Equal(t, mkCID(4), m.Get())
+
+				// Promote lower-seq candidate 1 (seq 2) while retaining seq 4 in a displaced lease.
+				lease4, ok := m.PromoteConnIDForPath(1, true)
+				require.True(t, ok)
+				require.Equal(t, mkCID(2), m.Get())
+
+				// Delayed intermediate seq 3 arrives and enters the spare queue while seq 4 is still live in displaced.
+				require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+				require.True(t, m.HasConnIDForPath(9))
+
+				// Releasing displaced seq 4 advances local horizon past seq 3, while peerRetirePriorTo is still 0.
+				m.RetireDisplacedConnID(lease4)
+				frameQueue = nil
+
+				if path == "duplicate-preserves-spare" {
+					// Duplicate NEW_CONNECTION_ID(seq=3) must NOT retire seq 3 while it remains live in queue,
+					// and conflict detection must still apply.
+					require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+					require.Empty(t, frameQueue, "duplicate of live queued spare must not queue RETIRE_CONNECTION_ID")
+					require.Error(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(99), StatelessResetToken: mkTok(3)}))
+
+					// Allocation still yields unretired seq 3.
+					got3, ok := m.GetConnIDForPath(9)
+					require.True(t, ok)
+					require.Equal(t, mkCID(3), got3)
+					// Retired seq 4 cannot be re-admitted.
+					require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 4, ConnectionID: mkCID(4), StatelessResetToken: mkTok(4)}))
+					require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 4}}, frameQueue)
+					require.False(t, m.HasConnIDForPath(10))
+				} else {
+					// Peer RetirePriorTo=4 must retire seq 3 from queue even though local horizon is already 5.
+					require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 5, RetirePriorTo: 4, ConnectionID: mkCID(5), StatelessResetToken: mkTok(5)}))
+					require.Contains(t, frameQueue, &wire.RetireConnectionIDFrame{SequenceNumber: 3})
+					require.Contains(t, frameQueue, &wire.RetireConnectionIDFrame{SequenceNumber: 2})
+					// Active rotated to seq 5 and queue is now empty (retired seq 3 must never be allocated).
+					require.Equal(t, mkCID(5), m.Get())
+					require.False(t, m.HasConnIDForPath(9), "retired seq 3 must not remain allocatable")
+				}
+			})
+		}
+	})
+
+	t.Run("C-006: live CID limit counts active, queued, probing, and displaced CIDs", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		m := newConnIDManager(
+			mkCID(0),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		// Add seq 1 -> reserve candidate 1 -> promote with displaced lease holding seq 0.
+		// Live = 2 (active seq 1, displaced seq 0).
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		lease0, ok := m.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		require.NotZero(t, lease0)
+
+		// Add seq 2 (probing candidate 2) and seq 3 (queued): total live = 4 (at MaxActiveConnectionIDs).
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		_, ok = m.GetConnIDForPath(2)
+		require.True(t, ok)
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+
+		// Retirement + replacement at limit 4 succeeds: RetirePriorTo=1 retires displaced seq 0, seq 4 enters -> live = 4.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 4, RetirePriorTo: 1, ConnectionID: mkCID(4), StatelessResetToken: mkTok(4)}))
+		require.Contains(t, frameQueue, &wire.RetireConnectionIDFrame{SequenceNumber: 0})
+
+		// 5th live CID exceeds MaxActiveConnectionIDs -> ConnectionIDLimitError.
+		err := m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 5, ConnectionID: mkCID(5), StatelessResetToken: mkTok(5)})
+		require.Equal(t, &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}, err)
+	})
+
+	t.Run("C-015: peer withdrawal marks active CID ineligible until spare or candidate promotion restores it", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			mkCID(0),
+			func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.Equal(t, mkCID(1), m.Get())
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		got2, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, mkCID(2), got2)
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+
+		// Peer re-advertises owned candidate seq 2 with RetirePriorTo=2 while queue is empty:
+		// active seq 1 is retired and becomes ineligible; candidate seq 2 stays reserved.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{mkTok(1)}, removedTokens)
+		require.False(t, m.IsActiveStatelessResetToken(mkTok(1)))
+		_, ok = m.currentDestConnID()
+		require.False(t, ok, "withdrawn active CID must report unavailable via currentDestConnID")
+		got2, ok = m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, mkCID(2), got2, "candidate reservation must stay intact during active withdrawal")
+
+		// Later frame with smaller RetirePriorTo=0 carrying seq 1 (below remembered peerRetirePriorTo=2) is declined;
+		// frame with smaller RetirePriorTo=0 carrying eligible seq 3 restores active CID.
+		frameQueue = nil
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, RetirePriorTo: 0, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		_, ok = m.currentDestConnID()
+		require.False(t, ok)
+
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, RetirePriorTo: 0, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+		require.Empty(t, frameQueue, "already-retired active seq 1 must not be retired a second time")
+		require.Equal(t, []protocol.StatelessResetToken{mkTok(3)}, addedTokens)
+		require.Empty(t, removedTokens)
+		cid, ok := m.currentDestConnID()
+		require.True(t, ok)
+		require.Equal(t, mkCID(3), cid)
+	})
+
+	t.Run("C-015: candidate promotion during active withdrawal restores active without displaced lease or double retire", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			mkCID(0),
+			func(protocol.StatelessResetToken) {},
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.Equal(t, mkCID(1), m.Get())
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		_, ok = m.currentDestConnID()
+		require.False(t, ok)
+		frameQueue, removedTokens = nil, nil
+
+		lease, ok := m.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		require.Zero(t, lease, "withdrawn active CID must not produce a displaced lease")
+		require.Empty(t, frameQueue, "withdrawn active CID must not be retired twice")
+		require.Empty(t, removedTokens)
+		cid, ok := m.currentDestConnID()
+		require.True(t, ok)
+		require.Equal(t, mkCID(2), cid)
+	})
+
+	t.Run("C-007: concurrent RetireConnIDForPath and Get rotation is race-free", func(t *testing.T) {
+		var controlMx sync.Mutex
+		m := newConnIDManager(
+			mkCID(0),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(wire.Frame) {
+				controlMx.Lock()
+				controlMx.Unlock()
+			},
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+
+		start := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			<-start
+			m.RetireConnIDForPath(1)
+		}()
+		close(start)
+		_ = m.Get() // rotates seq 0 -> seq 2 concurrently with RetireConnIDForPath(1)
+		<-done
+	})
+
+	t.Run("delayed never-seen sequence below candidate reservation is admitted as spare", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		m := newConnIDManager(
+			mkCID(0),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.Equal(t, mkCID(1), m.Get())
+		frameQueue = nil
+
+		// Skip seq 2, reserve seq 3 for candidate 1 (reserving does not advance horizon).
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+		got3, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, mkCID(3), got3)
+
+		// Delayed never-seen seq 2 arrives (>= horizon=1): deliberately admitted as a spare.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		require.Empty(t, frameQueue)
+		got2, ok := m.GetConnIDForPath(2)
+		require.True(t, ok)
+		require.Equal(t, mkCID(2), got2)
 	})
 }

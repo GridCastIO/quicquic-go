@@ -170,9 +170,10 @@ type Conn struct {
 	pathGeneration        uint64
 
 	// lazily initialzed: most connections never migrate
-	pathManager         *pathManager
-	largestRcvdAppData  protocol.PacketNumber
-	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
+	pathManager                  *pathManager
+	largestRcvdAppData           protocol.PacketNumber
+	largestRcvdNonProbingAppData protocol.PacketNumber
+	pathManagerOutgoing          atomic.Pointer[pathManagerOutgoing]
 
 	streamsMap      *streamsMap
 	connIDManager   *connIDManager
@@ -601,6 +602,7 @@ func (c *Conn) preSetup() {
 		c.mtuFallback.dropped = make(chan struct{})
 	}
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
+	c.largestRcvdNonProbingAppData = protocol.InvalidPacketNumber
 	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
@@ -1104,7 +1106,7 @@ func (c *Conn) maybeResetTimer() {
 			deadline = t
 		}
 	}
-	if t := c.packetSizeRecoveryTime(); !t.IsZero() && t.Before(deadline) {
+	if t := c.packetSizeRecoveryTime(); c.hasActiveDestConnID() && !t.IsZero() && t.Before(deadline) {
 		deadline = t
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
@@ -1639,6 +1641,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
+	if isNonProbing && (c.largestRcvdNonProbingAppData == protocol.InvalidPacketNumber || pn > c.largestRcvdNonProbingAppData) {
+		c.largestRcvdNonProbingAppData = pn
+	}
 	if c.isActivePathTuple(p.remoteAddr, p.info) {
 		if pathChallenge != nil {
 			info := p.info
@@ -1660,14 +1665,14 @@ func (c *Conn) handleShortHeaderPacket(
 		)
 	}
 	now := monotime.Now()
-	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
+	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, pn, p.Size(), pathChallenge, isNonProbing)
 	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
-	// We only switch paths in response to the highest-numbered non-probing packet,
-	// see section 9.3 of RFC 9000.
-	if shouldSwitchPath && pn == c.largestRcvdAppData && candidate != nil {
+	// We only switch paths when the validated candidate still owns the
+	// highest-numbered admitted non-probing packet, see section 9.3 of RFC 9000.
+	if shouldSwitchPath && candidate != nil && candidate.largestNonProbingPN == c.largestRcvdNonProbingAppData {
 		hasActiveResponses := c.emission.hasActivePendingPathResponses()
 		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
-			if displacedLease != 0 {
+			if hasActiveResponses {
 				c.emission.bindActivePendingPathResponses(displacedLease)
 			}
 			c.pathManager.SwitchToPath(p.remoteAddr, p.info)
@@ -1725,6 +1730,11 @@ func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
 		}
 	}
 	return false
+}
+
+func (c *Conn) hasActiveDestConnID() bool {
+	_, ok := c.activeDestConnID()
+	return ok
 }
 
 func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathResponseCIDStatus {
