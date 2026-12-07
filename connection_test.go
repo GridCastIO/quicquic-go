@@ -9134,3 +9134,204 @@ func (r *admissionOrderRecorder) Close() error {
 	}
 	return r.Recorder.Close()
 }
+
+func TestPostRunLoopCloseSealsPacketAdmission(t *testing.T) {
+	t.Run("seals packet admission before closing qlog so late dispatch on saturated queue does not log during Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			var late receivedPacket
+			var conn *Conn
+			recorder := &admissionOrderRecorder{
+				onClose: func() {
+					// Simulate a transport reader that captured the handler before CID
+					// removal and dispatches a packet while qlog.Close is running.
+					conn.handlePacket(late)
+				},
+			}
+			tc := newClientTestConnection(t, ctrl, nil, false, connectionOptTracer(recorder))
+			conn = tc.conn
+			useLifecyclePacketPacker(t, ctrl, tc)
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			queuedBufs := make([]*packetBuffer, 0, protocol.MaxConnUnprocessedPackets)
+			for range protocol.MaxConnUnprocessedPackets {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0)
+				queuedBufs = append(queuedBufs, buf)
+			}
+
+			lateBuf := getPacketBuffer()
+			lateBuf.Data = append(lateBuf.Data, 0)
+			late = receivedPacket{
+				data:       lateBuf.Data,
+				buffer:     lateBuf,
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			}
+
+			tc.connRunner.EXPECT().Remove(tc.srcConnID).Do(func(protocol.ConnectionID) {
+				// Saturate the unprocessed-packet queue after runLoop exits, before
+				// post-runLoop teardown seals admission and closes qlog.
+				for _, buf := range queuedBufs {
+					conn.handlePacket(receivedPacket{
+						data:       buf.Data,
+						buffer:     buf,
+						remoteAddr: tc.remoteAddr,
+						rcvTime:    monotime.Now(),
+					})
+				}
+			})
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			synctest.Wait()
+
+			wantErr := errors.New("post-runLoop close")
+			tc.conn.destroyImpl(wantErr)
+			synctest.Wait()
+
+			select {
+			case err := <-runErr:
+				require.ErrorIs(t, err, wantErr)
+			default:
+				t.Fatal("Conn.run did not exit after destroyImpl")
+			}
+			require.True(t, recorder.closed, "qlog recorder must be closed")
+			require.Zero(t, recorder.eventsDuringOrAfterClose, "late dispatch must not record qlog events during or after Close")
+			require.Empty(t, recorder.Events(qlog.PacketDropped{}), "late dispatch must not emit PacketDropped after post-runLoop teardown")
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			for i, buf := range queuedBufs {
+				require.Zero(t, buf.refCount, "queued packet %d must be released when admission is sealed", i)
+			}
+			require.Zero(t, late.buffer.refCount, "late packet must be released when admission is sealed")
+		})
+	})
+
+	t.Run("seals packet admission before closing qlog when DATAGRAM receive queue is at capacity", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			var late receivedPacket
+			var conn *Conn
+			recorder := &admissionOrderRecorder{
+				onClose: func() {
+					// With receivedPackets empty, the retained DATAGRAM receive queue
+					// backlog would still trigger unprocessedPacketDropped unless
+					// admission was sealed before qlog.Close.
+					conn.handlePacket(late)
+				},
+			}
+			tc := newClientTestConnection(t, ctrl, &Config{EnableDatagrams: true}, false, connectionOptTracer(recorder))
+			conn = tc.conn
+			useLifecyclePacketPacker(t, ctrl, tc)
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			tc.connRunner.EXPECT().Remove(tc.srcConnID)
+
+			for range maxDatagramRcvQueueLen {
+				tc.conn.datagramQueue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte{1}})
+			}
+			require.Equal(t, maxDatagramRcvQueueLen, tc.conn.datagramQueue.receiveQueueLen())
+
+			lateBuf := getPacketBuffer()
+			lateBuf.Data = append(lateBuf.Data, 0)
+			late = receivedPacket{
+				data:       lateBuf.Data,
+				buffer:     lateBuf,
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			}
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			synctest.Wait()
+
+			wantErr := errors.New("post-runLoop datagram close")
+			tc.conn.destroyImpl(wantErr)
+			synctest.Wait()
+
+			select {
+			case err := <-runErr:
+				require.ErrorIs(t, err, wantErr)
+			default:
+				t.Fatal("Conn.run did not exit after destroyImpl")
+			}
+			require.True(t, recorder.closed, "qlog recorder must be closed")
+			require.Zero(t, recorder.eventsDuringOrAfterClose, "late dispatch must not record qlog events during or after Close")
+			require.Empty(t, recorder.Events(qlog.PacketDropped{}), "late dispatch must not emit PacketDropped after post-runLoop teardown")
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			require.Zero(t, late.buffer.refCount, "late packet must be released when admission is sealed")
+		})
+	})
+
+	t.Run("genuine Version Negotiation recreation seals admission while keeping qlog open", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			recorder := &admissionOrderRecorder{}
+			tc := newClientTestConnection(t, ctrl, nil, false, connectionOptTracer(recorder))
+			useLifecyclePacketPacker(t, ctrl, tc)
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+			queuedBufs := make([]*packetBuffer, 0, protocol.MaxConnUnprocessedPackets)
+			for range protocol.MaxConnUnprocessedPackets {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0)
+				queuedBufs = append(queuedBufs, buf)
+			}
+
+			tc.connRunner.EXPECT().Remove(tc.srcConnID).Do(func(protocol.ConnectionID) {
+				for _, buf := range queuedBufs {
+					tc.conn.handlePacket(receivedPacket{
+						data:       buf.Data,
+						buffer:     buf,
+						remoteAddr: tc.remoteAddr,
+						rcvTime:    monotime.Now(),
+					})
+				}
+			})
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			synctest.Wait()
+
+			vnp := getVersionNegotiationPacket(
+				tc.destConnID,
+				tc.srcConnID,
+				[]protocol.Version{1234, protocol.Version2},
+			)
+			tc.conn.handlePacket(vnp)
+			synctest.Wait()
+
+			select {
+			case err := <-runErr:
+				var recreateErr *errCloseForRecreating
+				require.ErrorAs(t, err, &recreateErr)
+				require.Equal(t, protocol.Version2, recreateErr.nextVersion)
+				require.True(t, tc.conn.isRecreateError(err))
+			default:
+				t.Fatal("Conn.run did not exit for Version Negotiation recreation")
+			}
+
+			require.False(t, recorder.closed, "genuine Version Negotiation recreation must keep qlog recorder open")
+			require.Empty(t, recorder.Events(qlog.ConnectionClosed{}), "genuine Version Negotiation recreation must not record ConnectionClosed")
+			for i, buf := range queuedBufs {
+				require.Zero(t, buf.refCount, "queued packet %d must be released when admission is sealed", i)
+			}
+
+			lateBuf := getPacketBuffer()
+			lateBuf.Data = append(lateBuf.Data, 0)
+			tc.conn.handlePacket(receivedPacket{
+				data:       lateBuf.Data,
+				buffer:     lateBuf,
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			require.Empty(t, recorder.Events(qlog.PacketDropped{}), "late dispatch to retiring pre-VN connection must not emit PacketDropped")
+			require.Zero(t, lateBuf.refCount, "late packet must be released when admission is sealed")
+		})
+	})
+}

@@ -952,6 +952,7 @@ runLoop:
 	c.cryptoStreamHandler.Close()
 	c.emission.drain() // close the send queue before sending the CONNECTION_CLOSE
 	c.handleCloseError(closeErr)
+	c.closePacketAdmission()
 	if c.emission.local != nil {
 		// Closing local recovery can record, so it precedes the recorder's Close.
 		// The defer covers only the exits before the run loop.
