@@ -26,15 +26,17 @@ func TestExternalPacketIOMessageSizeFeedback(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	defer tr.Close()
 	feedback := &handshakeSendFeedback{wakeup: make(chan struct{}, 1)}
-	q := newSendQueue(newSendConn(tr.conn, receiver.LocalAddr(), packetInfo{}, utils.DefaultLogger), feedback)
+	sc := newSendConn(tr.conn, receiver.LocalAddr(), packetInfo{}, utils.DefaultLogger)
+	sc.rebindRoute(receiver.LocalAddr(), packetInfo{}, 9)
+	q := newSendQueue(sc, feedback)
 	// Use the large receive-storage tier solely to force an actual UDP size
 	// rejection on loopback. Production QUIC packets are smaller than this.
 	oversized := getCoalescedPacketBuffer()
 	oversized.Data = oversized.Data[:65535]
 	bufs := []*packetBuffer{getPacketWithContents([]byte("prefix")), oversized, getPacketWithContents([]byte("suffix"))}
-	q.Send(bufs[0], 0, protocol.ECNUnsupported, sendMetadata{})
+	q.Send(bufs[0], 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 9})
 	q.Send(bufs[1], 0, protocol.ECNUnsupported, sendMetadata{handshake: true, pathGeneration: 9})
-	q.Send(bufs[2], 0, protocol.ECNUnsupported, sendMetadata{})
+	q.Send(bufs[2], 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 9})
 	done := make(chan error, 1)
 	go func() { done <- q.Run() }()
 	// Close joins after the queued entries have been handled, including on error.

@@ -246,3 +246,198 @@ func TestSealDatagramAdmissionConcurrentConnectionClose(t *testing.T) {
 		}
 	})
 }
+
+func TestSealAndDiscardUnsentDatagramsV1(t *testing.T) {
+	t.Run("discards queued frames wakes blocked sender with distinct sentinel and notifies packer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			hasDataCalls := 0
+			c := newOwnedDatagramTestConn()
+			c.datagramQueue = newDatagramQueue(func() { hasDataCalls++ }, utils.DefaultLogger)
+			c.setPeerDatagramLimit(65535)
+
+			for range maxDatagramSendQueueLen {
+				if err := c.SendDatagramOwnedContextV1(context.Background(), []byte("queued")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeHasData := hasDataCalls
+
+			blocked := make(chan error, 1)
+			go func() {
+				blocked <- c.SendDatagram([]byte("blocked"))
+			}()
+			synctest.Wait()
+
+			dropped := c.SealAndDiscardUnsentDatagramsV1(nil)
+			if dropped != maxDatagramSendQueueLen {
+				t.Fatalf("dropped frames: got %d, want %d", dropped, maxDatagramSendQueueLen)
+			}
+			if hasDataCalls <= beforeHasData {
+				t.Fatalf("hasData after discard: got %d, want > %d", hasDataCalls, beforeHasData)
+			}
+			if got := c.datagramQueue.Peek(); got != nil {
+				t.Fatalf("peek after discard: got %v, want nil", got)
+			}
+			if got := c.datagramQueue.sendDrops.Load(); got != maxDatagramSendQueueLen {
+				t.Fatalf("sendDrops: got %d, want %d", got, maxDatagramSendQueueLen)
+			}
+
+			err := <-blocked
+			if !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("blocked sender: got %v, want ErrDatagramAdmissionSealedV1", err)
+			}
+			if errors.Is(err, net.ErrClosed) {
+				t.Fatalf("sentinel must be distinct from net.ErrClosed: got %v", err)
+			}
+			if err := c.SendDatagram([]byte("after")); !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("post-seal send: got %v, want ErrDatagramAdmissionSealedV1", err)
+			}
+			if again := c.SealAndDiscardUnsentDatagramsV1(nil); again != 0 {
+				t.Fatalf("second discard: got %d, want 0", again)
+			}
+		})
+	})
+
+	t.Run("preserves genuine transport close error while still discarding queued frames", func(t *testing.T) {
+		c := newOwnedDatagramTestConn()
+		for range 4 {
+			if err := c.SendDatagramOwnedContextV1(t.Context(), []byte("queued")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		transportErr := errors.New("genuine transport failure")
+		c.datagramQueue.CloseWithError(transportErr)
+
+		dropped := c.SealAndDiscardUnsentDatagramsV1(nil)
+		if dropped != 4 {
+			t.Fatalf("dropped after transport close: got %d, want 4", dropped)
+		}
+		if got := c.datagramQueue.Peek(); got != nil {
+			t.Fatalf("peek after discard: got %v, want nil", got)
+		}
+		if err := c.SendDatagram([]byte("after")); !errors.Is(err, transportErr) {
+			t.Fatalf("first cause must remain transport error: got %v, want %v", err, transportErr)
+		}
+	})
+
+	t.Run("discards queued frames after earlier SealDatagramAdmissionV1 while preserving first cause", func(t *testing.T) {
+		c := newOwnedDatagramTestConn()
+		for range 3 {
+			if err := c.SendDatagramOwnedContextV1(t.Context(), []byte("queued")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		priorReason := errors.New("prior seal")
+		c.SealDatagramAdmissionV1(priorReason)
+		if got := c.datagramQueue.sendQueue.Len(); got != 3 {
+			t.Fatalf("queue after SealDatagramAdmissionV1: got %d, want 3", got)
+		}
+
+		dropped := c.SealAndDiscardUnsentDatagramsV1(nil)
+		if dropped != 3 {
+			t.Fatalf("dropped after prior seal: got %d, want 3", dropped)
+		}
+		if err := c.SendDatagram([]byte("after")); err != priorReason {
+			t.Fatalf("first seal cause: got %v, want %v", err, priorReason)
+		}
+	})
+
+	t.Run("pop and dropUnfit remain safe after concurrent discard", func(t *testing.T) {
+		c := newOwnedDatagramTestConn()
+		if err := c.SendDatagramOwnedContextV1(t.Context(), []byte("in-flight")); err != nil {
+			t.Fatal(err)
+		}
+		peeked := c.datagramQueue.Peek()
+		if peeked == nil || string(peeked.Data) != "in-flight" {
+			t.Fatalf("peeked frame: got %v, want in-flight", peeked)
+		}
+		if dropped := c.SealAndDiscardUnsentDatagramsV1(nil); dropped != 1 {
+			t.Fatalf("dropped: got %d, want 1", dropped)
+		}
+		// Must not panic or double-count sendDrops when packer finishes the peeked frame.
+		c.datagramQueue.Pop()
+		c.datagramQueue.dropUnfit()
+		if got := c.datagramQueue.sendDrops.Load(); got != 1 {
+			t.Fatalf("sendDrops after Pop/dropUnfit: got %d, want 1", got)
+		}
+		if string(peeked.Data) != "in-flight" {
+			t.Fatalf("peeked payload mutated: got %q, want in-flight", peeked.Data)
+		}
+	})
+
+	t.Run("absent queue is harmless no-op and receive draining remains available", func(t *testing.T) {
+		emptyConn := new(Conn)
+		if dropped := emptyConn.SealAndDiscardUnsentDatagramsV1(nil); dropped != 0 {
+			t.Fatalf("nil queue drop count: got %d, want 0", dropped)
+		}
+
+		c := newOwnedDatagramTestConn()
+		c.datagramQueue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("queued-rx")})
+		c.SealAndDiscardUnsentDatagramsV1(nil)
+		payload, err := c.ReceiveDatagram(t.Context())
+		if err != nil || string(payload) != "queued-rx" {
+			t.Fatalf("queued receive: got %q/%v, want queued-rx/nil", payload, err)
+		}
+		payload, err = c.ReceiveDatagram(t.Context())
+		if payload != nil || !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+			t.Fatalf("empty receive after seal: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", payload, err)
+		}
+	})
+
+	t.Run("wakes parked empty receiver and drains later inbound payload under first cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newOwnedDatagramTestConn()
+			type rxResult struct {
+				payload []byte
+				err     error
+			}
+			rxDone := make(chan rxResult, 1)
+			go func() {
+				p, err := c.ReceiveDatagram(context.Background())
+				rxDone <- rxResult{payload: p, err: err}
+			}()
+			synctest.Wait()
+
+			c.SealAndDiscardUnsentDatagramsV1(nil)
+			synctest.Wait()
+
+			got := <-rxDone
+			if got.payload != nil || !errors.Is(got.err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("parked empty receive: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", got.payload, got.err)
+			}
+
+			c.datagramQueue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("late-inbound")})
+			payload, err := c.ReceiveDatagram(context.Background())
+			if err != nil || string(payload) != "late-inbound" {
+				t.Fatalf("late inbound receive: got %q/%v, want late-inbound/nil", payload, err)
+			}
+			payload, err = c.ReceiveDatagram(context.Background())
+			if payload != nil || !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("subsequent empty receive: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", payload, err)
+			}
+		})
+	})
+
+	t.Run("post-seal pre-admission precedence preserves canceled context and oversized error", func(t *testing.T) {
+		c := newOwnedDatagramTestConn()
+		c.SealAndDiscardUnsentDatagramsV1(nil)
+
+		// Valid payload reaches queue check and observes first seal cause.
+		if err := c.SendDatagram([]byte("valid")); !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+			t.Fatalf("valid post-seal send: got %v, want ErrDatagramAdmissionSealedV1", err)
+		}
+
+		// Oversized payload fails size validation before queue admission check.
+		var tooLarge *DatagramTooLargeError
+		if err := c.SendDatagram(make([]byte, 2000)); !errors.As(err, &tooLarge) {
+			t.Fatalf("oversized post-seal send: got %v, want *DatagramTooLargeError", err)
+		}
+
+		// Already-canceled context fails before payload validation and queue check.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := c.SendDatagramContext(ctx, []byte("canceled")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled post-seal send: got %v, want context.Canceled", err)
+		}
+	})
+}

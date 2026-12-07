@@ -736,6 +736,94 @@ func TestPackDatagramFrames(t *testing.T) {
 	require.NotEmpty(t, buffer.Data)
 }
 
+type trackingDestConnID struct {
+	cid   protocol.ConnectionID
+	onGet func()
+}
+
+func (t *trackingDestConnID) Peek() (protocol.ConnectionID, bool) { return t.cid, true }
+func (t *trackingDestConnID) Get() protocol.ConnectionID {
+	if t.onGet != nil {
+		t.onGet()
+	}
+	return t.cid
+}
+
+func TestPackDatagramOwnershipTransferOnSeal(t *testing.T) {
+	t.Run("DATAGRAM-only extraction fails cleanly without clearing ping count or committing DCID", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+		c := newOwnedDatagramTestConn()
+		c.datagramQueue = tp.datagramQueue
+		c.setPeerDatagramLimit(65535)
+
+		cid := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+		getCalls := 0
+		tp.packer.destConnID = &trackingDestConnID{cid: cid, onGet: func() { getCalls++ }}
+
+		require.NoError(t, c.SendDatagramOwnedContextV1(t.Context(), []byte("discarded-head")))
+		tp.packer.numNonAckElicitingAcks = 3
+
+		var dropped int
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+		// Seal deterministically after datagramQueue.Peek() and before datagramPayload()'s popExpected().
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).DoAndReturn(func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
+			dropped = c.SealAndDiscardUnsentDatagramsV1(nil)
+			return protocol.PacketNumber(0x42), protocol.PacketNumberLen2
+		})
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		p, err := tp.packer.AppendDatagramPacket(nil, buf, protocol.MaxPacketBufferSize, protocol.Version1)
+		require.ErrorIs(t, err, errNothingToPack)
+		require.Empty(t, p.Frames)
+		require.Empty(t, buf.Data)
+		require.Equal(t, 1, dropped)
+		require.EqualValues(t, 1, tp.datagramQueue.sendDrops.Load())
+		require.Equal(t, 3, tp.packer.numNonAckElicitingAcks)
+		require.Zero(t, getCalls, "must not commit destination CID when DATAGRAM extraction fails")
+	})
+
+	t.Run("jumbo follower extraction never packs frames counted as discarded", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
+		c := newOwnedDatagramTestConn()
+		c.datagramQueue = tp.datagramQueue
+		c.setPeerDatagramLimit(65535)
+
+		const total = 32
+		for i := range total {
+			require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{
+				DataLenPresent: true,
+				Data:           []byte{byte(i)},
+			}))
+		}
+
+		// Race jumbo follower extraction against concurrent SealAndDiscardUnsentDatagramsV1.
+		// Every frame must be either packed or counted as discarded, never both or neither.
+		var dropped int
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dropped = c.SealAndDiscardUnsentDatagramsV1(nil)
+		}()
+
+		pl := payload{}
+		tp.packer.appendQueuedDatagrams(&pl, protocol.MaxPacketBufferSize*8, protocol.Version1)
+		<-done
+
+		require.Equal(t, total, len(pl.frames)+dropped)
+		require.EqualValues(t, dropped, tp.datagramQueue.sendDrops.Load())
+		var expectedLen protocol.ByteCount
+		for i, frame := range pl.frames {
+			df := frame.Frame.(*wire.DatagramFrame)
+			require.Equal(t, []byte{byte(i)}, df.Data)
+			expectedLen += df.Length(protocol.Version1)
+		}
+		require.Equal(t, expectedLen, pl.length)
+	})
+}
+
 func TestPackCopiedDatagramReusesPayload(t *testing.T) {
 	for _, mode := range []string{"copied", "owned", "debug"} {
 		t.Run(mode, func(t *testing.T) {

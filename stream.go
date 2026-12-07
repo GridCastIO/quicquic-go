@@ -199,6 +199,14 @@ func (s *Stream) Close() error {
 	return s.sendStr.Close()
 }
 
+// WaitFINAckedV1 waits until every written byte and the stream FIN are
+// acknowledged by the peer's QUIC transport, a terminal reset is acknowledged,
+// the connection shuts down, or ctx expires.
+// See [SendStream.WaitFINAckedV1] for details.
+func (s *Stream) WaitFINAckedV1(ctx context.Context) (StreamFINAckStateV1, error) {
+	return s.sendStr.WaitFINAckedV1(ctx)
+}
+
 func (s *Stream) handleResetStreamFrame(frame *wire.ResetStreamFrame, rcvTime monotime.Time) error {
 	return s.receiveStr.handleResetStreamFrame(frame, rcvTime)
 }

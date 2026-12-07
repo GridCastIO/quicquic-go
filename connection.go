@@ -271,6 +271,10 @@ type Conn struct {
 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
+	// activeCIDUnavailableDeadline is the fixed deadline bounding one continuous
+	// period without a usable nonzero active destination CID on an ordinary
+	// connection (Conn.run only; zero when an active destination CID is usable).
+	activeCIDUnavailableDeadline monotime.Time
 
 	// peerParams is written solely on Conn.run under connStateMutex; published
 	// structs are immutable. Off-run-loop readers must hold connStateMutex or
@@ -785,9 +789,13 @@ runLoop:
 		}
 
 		// 2nd: receive packets.
+		prevBlocked := c.blocked
 		processed, err := c.handlePackets() // don't check receivedPackets.Len() in the run loop to avoid locking the mutex
 		if err != nil {
 			c.setCloseError(&closeError{err: err})
+			break runLoop
+		}
+		if c.closeErr.Load() != nil {
 			break runLoop
 		}
 
@@ -796,6 +804,12 @@ runLoop:
 		// * the pacer allows us to send more packets immediately
 		shouldProceedImmediately := sendQueueAvailable == nil && (processed || c.pacingDeadline.Equal(deadlineSendImmediately))
 		if !shouldProceedImmediately {
+			if processed {
+				if sendQueueAvailable != nil {
+					c.blocked = prevBlocked
+				}
+				c.maybeResetTimer()
+			}
 			// 3rd: wait for something to happen:
 			// * closing of the connection
 			// * timer firing
@@ -818,6 +832,9 @@ runLoop:
 				wasProcessed, err := c.handlePackets()
 				if err != nil {
 					c.setCloseError(&closeError{err: err})
+					break runLoop
+				}
+				if c.closeErr.Load() != nil {
 					break runLoop
 				}
 				// if we processed any undecryptable packets, jump to the resetting of the timers directly
@@ -872,6 +889,9 @@ runLoop:
 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
 				c.destroyImpl(qerr.ErrIdleTimeout)
+				break runLoop
+			}
+			if c.checkActiveCIDUnavailableExpiry(now) {
 				break runLoop
 			}
 		}
@@ -1059,16 +1079,71 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 	}
 }
 
+func (c *Conn) effectiveIdleTimeout() time.Duration {
+	return max(c.idleTimeout, c.observedRTT().PTO(true)*3)
+}
+
 // Time when the connection should time out
 func (c *Conn) nextIdleTimeoutTime() monotime.Time {
-	idleTimeout := max(c.idleTimeout, c.observedRTT().PTO(true)*3)
-	return c.idleTimeoutStartTime().Add(idleTimeout)
+	return c.idleTimeoutStartTime().Add(c.effectiveIdleTimeout())
+}
+
+// syncActiveCIDUnavailableDeadline arms a fixed deadline when peer retirement
+// leaves an ordinary connection without a usable nonzero active destination CID
+// and clears it as soon as a usable active destination CID is restored.
+// Both the start instant and the effective idle-timeout duration are sampled
+// when retirement processing leaves the active route unavailable.
+func (c *Conn) syncActiveCIDUnavailableDeadline() {
+	if c.pathCredit != nil || c.hasActiveDestConnID() {
+		c.activeCIDUnavailableDeadline = 0
+		return
+	}
+	if !c.activeCIDUnavailableDeadline.IsZero() {
+		return
+	}
+	c.activeCIDUnavailableDeadline = monotime.Now().Add(c.effectiveIdleTimeout())
+}
+
+func (c *Conn) activeCIDUnavailableTime() monotime.Time {
+	if c.pathCredit != nil || c.activeCIDUnavailableDeadline.IsZero() || c.hasActiveDestConnID() {
+		return 0
+	}
+	return c.activeCIDUnavailableDeadline
+}
+
+// checkActiveCIDUnavailableExpiry enforces the fixed withdrawal deadline while
+// honoring any already-recorded explicit close or earlier ordinary timeout.
+// It returns true when the connection has terminated and must not process
+// further packets or install a late recovered active destination CID.
+func (c *Conn) checkActiveCIDUnavailableExpiry(now monotime.Time) bool {
+	deadline := c.activeCIDUnavailableTime()
+	if deadline.IsZero() {
+		return false
+	}
+	if c.closeErr.Load() != nil {
+		return true
+	}
+	if now.Before(deadline) {
+		return false
+	}
+	if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
+		c.destroyImpl(qerr.ErrHandshakeTimeout)
+		return true
+	}
+	idleTimeoutStartTime := c.idleTimeoutStartTime()
+	if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
+		(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
+		c.destroyImpl(qerr.ErrIdleTimeout)
+		return true
+	}
+	c.destroyImpl(qerr.ErrIdleTimeout)
+	return true
 }
 
 // Time when the next keep-alive packet should be sent.
 // It returns a zero time if no keep-alive should be sent.
 func (c *Conn) nextKeepAliveTime() monotime.Time {
-	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
+	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent || !c.activeCIDUnavailableTime().IsZero() {
 		return 0
 	}
 	keepAliveInterval := max(c.keepAliveInterval, c.observedRTT().PTO(true)*3/2)
@@ -1125,6 +1200,9 @@ func (c *Conn) maybeResetTimer() {
 				deadline = t
 			}
 		}
+	}
+	if t := c.activeCIDUnavailableTime(); !t.IsZero() && t.Before(deadline) {
+		deadline = t
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
@@ -1373,6 +1451,10 @@ func (c *Conn) handlePackets() (wasProcessed bool, _ error) {
 
 	var hasMorePackets bool
 	for range maxPacketsToProcess {
+		if !c.activeCIDUnavailableDeadline.IsZero() && c.checkActiveCIDUnavailableExpiry(monotime.Now()) {
+			c.receivedPacketMx.Unlock()
+			return false, nil
+		}
 		p := c.receivedPackets.PopFront()
 		c.receivedPacketMx.Unlock()
 
@@ -1648,6 +1730,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if err != nil {
 		return false, err
 	}
+	if !c.activeCIDUnavailableDeadline.IsZero() && c.closeErr.Load() != nil {
+		return false, nil
+	}
 
 	if c.pathCredit != nil && c.pathCredit.hasAdmission() {
 		c.pathCredit.receivedTuple(p.pathID, pn, p.transport, p.remoteAddr, p.info, p.Size(), pathChallenge, isNonProbing, monotime.Now())
@@ -1687,8 +1772,12 @@ func (c *Conn) handleShortHeaderPacket(
 	// We only switch paths when the validated candidate still owns the
 	// highest-numbered admitted non-probing packet, see section 9.3 of RFC 9000.
 	if shouldSwitchPath && candidate != nil && candidate.largestNonProbingPN == c.largestRcvdNonProbingAppData {
+		if !c.activeCIDUnavailableDeadline.IsZero() && c.checkActiveCIDUnavailableExpiry(monotime.Now()) {
+			return false, nil
+		}
 		hasActiveResponses := c.emission.hasActivePendingPathResponses()
 		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
+			c.syncActiveCIDUnavailableDeadline()
 			if hasActiveResponses {
 				c.emission.bindActivePendingPathResponses(displacedLease)
 			}
@@ -2302,6 +2391,9 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	if err != nil {
 		return false, nil, err
 	}
+	if !c.activeCIDUnavailableDeadline.IsZero() && c.closeErr.Load() != nil {
+		return false, nil, nil
+	}
 	c.sentPacketHandler.ReceivedPacket(protocol.Encryption1RTT, rcvTime)
 	if err := c.receivedPacketHandler.ReceivedPacketOnPath(c.ingressPath, pn, ecn, rcvTime, isAckEliciting); err != nil {
 		return false, nil, err
@@ -2428,6 +2520,12 @@ func (c *Conn) handleFrames(
 				pathChallenge = pc
 			}
 			handleErr = err
+			if handleErr == nil && !c.activeCIDUnavailableDeadline.IsZero() && c.closeErr.Load() != nil {
+				skipHandling = true
+				if log == nil {
+					return false, false, nil, nil
+				}
+			}
 		}
 
 		if handleErr != nil {
@@ -2499,7 +2597,13 @@ func (c *Conn) handleFrame(
 		err = c.handleNewTokenFrame(frame)
 	case *wire.NewConnectionIDFrame:
 		if c.pathCredit == nil {
+			if !c.activeCIDUnavailableDeadline.IsZero() && c.checkActiveCIDUnavailableExpiry(monotime.Now()) {
+				return nil, nil
+			}
 			err = c.connIDManager.Add(frame)
+			if err == nil {
+				c.syncActiveCIDUnavailableDeadline()
+			}
 		} else {
 			err = c.pathCredit.receiveCID(&wire.PathNewConnectionIDFrame{PathID: 0, SequenceNumber: frame.SequenceNumber, RetirePriorTo: frame.RetirePriorTo, ConnectionID: frame.ConnectionID, StatelessResetToken: frame.StatelessResetToken}, rcvTime)
 		}
@@ -3784,6 +3888,38 @@ func (c *Conn) SealDatagramAdmissionV1(reason error) {
 	}
 }
 
+// SealAndDiscardUnsentDatagramsV1 permanently seals send admission, discards
+// every queued unsent best-effort DATAGRAM frame, and wakes blocked Datagram
+// operations without closing reliable streams. It returns the number of queued
+// unsent DATAGRAM frames discarded.
+//
+// Blocked and subsequent senders that reach the queue admission check observe
+// reason; nil defaults to [ErrDatagramAdmissionSealedV1]. Existing
+// pre-admission precedence still applies before the queue check: an
+// already-canceled context returns ctx.Err(), disabled DATAGRAM support or a
+// peer max_datagram_frame_size below 2 returns its validation error, and
+// oversized payloads return [*DatagramTooLargeError]. Like
+// [Conn.SealDatagramAdmissionV1], the first terminal cause wins: if connection
+// shutdown or an earlier seal already closed the queue, that original cause is
+// preserved while any remaining queued unsent frames are still discarded.
+//
+// Because sealing closes the shared queue channel, a ReceiveDatagram call
+// parked on an empty queue with a live context wakes with the first terminal
+// cause (subject to concurrent payload arrival or context cancellation).
+// Enabled receives can still drain already-queued or later incoming payloads;
+// once empty, ReceiveDatagram returns the first terminal cause. An owner
+// keeping the connection live must continue draining incoming DATAGRAMs or
+// proceed with teardown to avoid filling the shared receive and packet bound.
+func (c *Conn) SealAndDiscardUnsentDatagramsV1(reason error) int {
+	if reason == nil {
+		reason = ErrDatagramAdmissionSealedV1
+	}
+	if q := c.datagramQueue; q != nil {
+		return q.sealAndDiscardUnsent(reason)
+	}
+	return 0
+}
+
 func (c *Conn) sendDatagram(ctx context.Context, p []byte, copyPayload bool) error {
 	maxFrameSize := c.peerDatagramLimit()
 	if maxFrameSize <= 0 {
@@ -3985,6 +4121,7 @@ func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
 // connIDManager.Add invokes this callback while holding pathMx, so it must never
 // call back into connIDManager.
 func (c *Conn) onActiveConnIDChange(connID protocol.ConnectionID) {
+	c.activeCIDUnavailableDeadline = 0
 	c.pathZeroDestConnIDLen = connID.Len()
 	c.publishPathZeroDatagramLimit(c.maxPacketSize(), c.pathZeroDestConnIDLen)
 }

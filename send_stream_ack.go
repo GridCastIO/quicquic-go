@@ -12,6 +12,47 @@ import (
 
 var errStreamClosedForShutdown = errors.New("quic: stream closed for shutdown")
 
+// StreamFINAckStateV1 classifies the terminal send-side disposition observed by
+// [SendStream.WaitFINAckedV1] and [Stream.WaitFINAckedV1].
+type StreamFINAckStateV1 uint8
+
+const (
+	// StreamFINAckedV1 reports that every written byte and the stream FIN were
+	// acknowledged by the peer's QUIC transport without any stream reset.
+	StreamFINAckedV1 StreamFINAckStateV1 = iota + 1
+	// StreamFINResetAckedV1 reports that the send side terminated via stream
+	// reset (local CancelWrite or peer STOP_SENDING) and RESET_STREAM /
+	// RESET_STREAM_AT (plus any required reliable prefix) was acknowledged.
+	// The returned error is the underlying *StreamError.
+	StreamFINResetAckedV1
+	// StreamFINConnectionClosedV1 reports that the parent connection shut down
+	// before all written bytes and FIN (or a terminal reset) were acknowledged,
+	// or that a 0-RTT early stream was invalidated by server rejection
+	// (err matches [Err0RTTRejected], and callers can open a replacement stream
+	// on the reusable connection via [Conn.NextConnection]).
+	StreamFINConnectionClosedV1
+	// StreamFINExpiredV1 reports that the caller context expired or was
+	// canceled before transport acknowledgement arrived. Peer receipt remains
+	// uncertain.
+	StreamFINExpiredV1
+)
+
+// String returns a stable label for s.
+func (s StreamFINAckStateV1) String() string {
+	switch s {
+	case StreamFINAckedV1:
+		return "fin_acked"
+	case StreamFINResetAckedV1:
+		return "reset_acked"
+	case StreamFINConnectionClosedV1:
+		return "connection_closed"
+	case StreamFINExpiredV1:
+		return "expired"
+	default:
+		return fmt.Sprintf("StreamFINAckStateV1(%d)", uint8(s))
+	}
+}
+
 func init() {
 	streamack.Register(
 		waitSendStreamWrittenAckedBridge,
@@ -82,11 +123,37 @@ func (s *ReceiveStream) notifyReceiveDone(onDone func(err error, abrupt bool)) {
 	s.mutex.Unlock()
 }
 
+const (
+	sendAckFlagFINAcked uint8 = 1 << iota
+	sendAckFlagResetFrameAcked
+	sendAckFlagResetAcked
+	sendAckFlagStandaloneFINOutstanding
+)
+
+func (s *SendStream) hasAckFlag(flag uint8) bool { return s.ackFlags&flag != 0 }
+func (s *SendStream) setAckFlag(flag uint8)      { s.ackFlags |= flag }
+func (s *SendStream) clearAckFlag(flag uint8)    { s.ackFlags &^= flag }
+
+func (s *SendStream) syncReliableInFlightLocked() {
+	outstanding := s.numOutstandingFrames
+	if s.hasAckFlag(sendAckFlagStandaloneFINOutstanding) && outstanding > 0 {
+		outstanding--
+	}
+	s.numReliableInFlight = outstanding
+}
+
+type streamFINAckResult struct {
+	state StreamFINAckStateV1
+	err   error
+}
+
 type sendStreamAckWaiter struct {
-	terminal bool               // true: wait for FIN or terminal reset ACK; false: wait for offset ACK
-	offset   protocol.ByteCount // used when !terminal
-	ch       chan error         // used by waitWrittenAcked
-	onDone   func(error)        // used by notifyTerminalAck
+	terminal bool                    // true: wait for FIN or terminal reset ACK; false: wait for offset ACK
+	finAck   bool                    // true: WaitFINAckedV1 waiter distinguishing FIN, reset, and shutdown
+	offset   protocol.ByteCount      // used when !terminal && !finAck
+	ch       chan error              // used by waitWrittenAcked
+	finCh    chan streamFINAckResult // used by WaitFINAckedV1
+	onDone   func(error)             // used by notifyTerminalAck
 }
 
 type sendStreamAckState struct {
@@ -95,7 +162,9 @@ type sendStreamAckState struct {
 
 type ackWaiterNotification struct {
 	ch     chan error
+	finCh  chan streamFINAckResult
 	onDone func(error)
+	state  StreamFINAckStateV1
 	err    error
 }
 
@@ -150,23 +219,96 @@ func (s *SendStream) isTerminalAckedLocked() bool {
 	return s.finSent
 }
 
-func (s *SendStream) evalAckWaiterLocked(w sendStreamAckWaiter) (ready bool, err error) {
+func (s *SendStream) ensureAckStateLocked() *sendStreamAckState {
+	if s.ackState == nil {
+		s.ackState = &sendStreamAckState{}
+	}
+	return s.ackState
+}
+
+func (s *SendStream) maybeReleaseAckStateLocked() {
+	if s.ackState != nil && len(s.ackState.waiters) == 0 {
+		s.ackState = nil
+	}
+}
+
+func (s *SendStream) isReliablePrefixAckedLocked(reliableOffset protocol.ByteCount) bool {
+	if s.writeOffset < reliableOffset {
+		return false
+	}
+	if s.nextFrame != nil && s.nextFrame.Offset < reliableOffset && s.nextFrame.DataLen() > 0 {
+		return false
+	}
+	for _, rf := range s.retransmissionQueue {
+		if rf.Offset < reliableOffset && rf.DataLen() > 0 {
+			return false
+		}
+	}
+	return s.numReliableInFlight == 0
+}
+
+// isCleanFINAckedLocked reports whether every written byte and the stream FIN
+// were sent and transport-acknowledged before shutdown without any stream reset.
+func (s *SendStream) isCleanFINAckedLocked() bool {
+	return s.hasAckFlag(sendAckFlagFINAcked)
+}
+
+func (s *SendStream) updateCleanFINAckedLocked() {
+	if s.hasAckFlag(sendAckFlagFINAcked) || s.closedForShutdown || s.resetErr != nil {
+		return
+	}
+	if s.finSent &&
+		len(s.dataForWriting) == 0 &&
+		s.queuedResetStreamFrame == nil &&
+		s.numOutstandingFrames == 0 &&
+		len(s.retransmissionQueue) == 0 &&
+		(s.nextFrame == nil || s.nextFrame.DataLen() == 0) {
+		s.setAckFlag(sendAckFlagFINAcked)
+		s.numReliableInFlight = 0
+	}
+}
+
+func (s *SendStream) updateResetAckedLocked() {
+	if s.hasAckFlag(sendAckFlagResetAcked) || s.closedForShutdown || s.resetErr == nil || s.queuedResetStreamFrame != nil || !s.hasAckFlag(sendAckFlagResetFrameAcked) {
+		return
+	}
+	if reliableOffset := s.reliableOffset(); reliableOffset > 0 {
+		if !s.isReliablePrefixAckedLocked(reliableOffset) {
+			return
+		}
+	}
+	s.setAckFlag(sendAckFlagResetAcked)
+}
+
+func (s *SendStream) evalAckWaiterLocked(w sendStreamAckWaiter) (ready bool, state StreamFINAckStateV1, err error) {
+	if w.finAck {
+		if s.isCleanFINAckedLocked() {
+			return true, StreamFINAckedV1, nil
+		}
+		if s.hasAckFlag(sendAckFlagResetAcked) {
+			return true, StreamFINResetAckedV1, s.resetErr
+		}
+		if s.closedForShutdown {
+			return true, StreamFINConnectionClosedV1, s.shutdownWaiterErrLocked()
+		}
+		return false, 0, nil
+	}
 	if s.closedForShutdown {
-		return true, s.shutdownWaiterErrLocked()
+		return true, 0, s.shutdownWaiterErrLocked()
 	}
 	if w.terminal {
 		if s.isTerminalAckedLocked() {
-			return true, nil
+			return true, 0, nil
 		}
-		return false, nil
+		return false, 0, nil
 	}
 	if s.resetErr != nil {
-		return true, s.resetErr
+		return true, 0, s.resetErr
 	}
 	if s.isOffsetAckedLocked(w.offset) {
-		return true, nil
+		return true, 0, nil
 	}
-	return false, nil
+	return false, 0, nil
 }
 
 func (s *SendStream) takeSatisfiedAckWaitersLocked() []ackWaiterNotification {
@@ -176,11 +318,13 @@ func (s *SendStream) takeSatisfiedAckWaitersLocked() []ackWaiterNotification {
 	var notifications []ackWaiterNotification
 	remaining := s.ackState.waiters[:0]
 	for _, w := range s.ackState.waiters {
-		ready, err := s.evalAckWaiterLocked(w)
+		ready, state, err := s.evalAckWaiterLocked(w)
 		if ready {
 			notifications = append(notifications, ackWaiterNotification{
 				ch:     w.ch,
+				finCh:  w.finCh,
 				onDone: w.onDone,
+				state:  state,
 				err:    err,
 			})
 		} else {
@@ -188,7 +332,9 @@ func (s *SendStream) takeSatisfiedAckWaitersLocked() []ackWaiterNotification {
 		}
 	}
 	if len(remaining) == 0 {
-		s.ackState = nil
+		clear(s.ackState.waiters)
+		s.ackState.waiters = nil
+		s.maybeReleaseAckStateLocked()
 	} else {
 		clear(s.ackState.waiters[len(remaining):])
 		s.ackState.waiters = remaining
@@ -197,7 +343,11 @@ func (s *SendStream) takeSatisfiedAckWaitersLocked() []ackWaiterNotification {
 }
 
 func (s *SendStream) takeAllAckWaitersForShutdownLocked(err error) []ackWaiterNotification {
-	if s.ackState == nil || len(s.ackState.waiters) == 0 {
+	if s.ackState == nil {
+		return nil
+	}
+	if len(s.ackState.waiters) == 0 {
+		s.ackState = nil
 		return nil
 	}
 	if err == nil {
@@ -205,9 +355,15 @@ func (s *SendStream) takeAllAckWaitersForShutdownLocked(err error) []ackWaiterNo
 	}
 	notifications := make([]ackWaiterNotification, len(s.ackState.waiters))
 	for i, w := range s.ackState.waiters {
+		var state StreamFINAckStateV1
+		if w.finAck {
+			state = StreamFINConnectionClosedV1
+		}
 		notifications[i] = ackWaiterNotification{
 			ch:     w.ch,
+			finCh:  w.finCh,
 			onDone: w.onDone,
+			state:  state,
 			err:    err,
 		}
 	}
@@ -220,6 +376,9 @@ func notifyAckWaiters(notifications []ackWaiterNotification) {
 		if n.ch != nil {
 			n.ch <- n.err
 		}
+		if n.finCh != nil {
+			n.finCh <- streamFINAckResult{state: n.state, err: n.err}
+		}
 		if n.onDone != nil {
 			n.onDone(n.err)
 		}
@@ -227,10 +386,8 @@ func notifyAckWaiters(notifications []ackWaiterNotification) {
 }
 
 func (s *SendStream) addAckWaiterLocked(w sendStreamAckWaiter) {
-	if s.ackState == nil {
-		s.ackState = &sendStreamAckState{}
-	}
-	s.ackState.waiters = append(s.ackState.waiters, w)
+	st := s.ensureAckStateLocked()
+	st.waiters = append(st.waiters, w)
 }
 
 func (s *SendStream) removeAckWaiter(ch chan error) {
@@ -245,12 +402,29 @@ func (s *SendStream) removeAckWaiter(ch chan error) {
 			s.ackState.waiters[i] = s.ackState.waiters[last]
 			s.ackState.waiters[last] = sendStreamAckWaiter{}
 			s.ackState.waiters = s.ackState.waiters[:last]
-			if len(s.ackState.waiters) == 0 {
-				s.ackState = nil
-			}
+			s.maybeReleaseAckStateLocked()
 			return
 		}
 	}
+}
+
+func (s *SendStream) removeFINAckWaiter(finCh chan streamFINAckResult) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.ackState == nil {
+		return false
+	}
+	for i, w := range s.ackState.waiters {
+		if w.finCh == finCh {
+			last := len(s.ackState.waiters) - 1
+			s.ackState.waiters[i] = s.ackState.waiters[last]
+			s.ackState.waiters[last] = sendStreamAckWaiter{}
+			s.ackState.waiters = s.ackState.waiters[:last]
+			s.maybeReleaseAckStateLocked()
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
@@ -262,7 +436,7 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 	w := sendStreamAckWaiter{
 		offset: s.writtenOffsetLocked(),
 	}
-	if ready, err := s.evalAckWaiterLocked(w); ready {
+	if ready, _, err := s.evalAckWaiterLocked(w); ready {
 		s.mutex.Unlock()
 		return err
 	}
@@ -281,6 +455,99 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 	}
 }
 
+// WaitFINAckedV1 waits until every written byte and the stream FIN are
+// acknowledged by the peer's QUIC transport, a terminal reset is acknowledged,
+// the connection shuts down (or a 0-RTT early stream is rejected), or ctx
+// expires.
+//
+// Unlike internal terminal-drain tracking, WaitFINAckedV1 never classifies an
+// acknowledged RESET_STREAM / RESET_STREAM_AT (such as after peer STOP_SENDING
+// or local CancelWrite) as clean FIN delivery:
+//   - [StreamFINAckedV1] (err == nil): all written bytes and FIN were
+//     acknowledged without any stream reset. Once confirmed, this disposition
+//     is irreversible against later local CancelWrite, peer STOP_SENDING, or
+//     connection shutdown.
+//   - [StreamFINResetAckedV1] (err is *StreamError): the stream terminated via
+//     reset and the active RESET_STREAM or RESET_STREAM_AT control frame (plus
+//     any required reliable prefix, independent of suffix-only frames) was
+//     acknowledged. Once confirmed, this disposition is preserved across later
+//     connection shutdown; a queued or unacknowledged reset at shutdown reports
+//     [StreamFINConnectionClosedV1].
+//   - [StreamFINConnectionClosedV1] (err != nil): the parent connection shut
+//     down before FIN or reset acknowledgement completed, or a 0-RTT early
+//     stream was invalidated by server rejection (err matches [Err0RTTRejected],
+//     and callers can retry on a replacement stream via [Conn.NextConnection]).
+//     The underlying shutdown or rejection error is preserved for both
+//     pre-registered and late waiters, including after [SendStream.Close].
+//   - [StreamFINExpiredV1] (err == ctx.Err()): ctx expired or was canceled
+//     before transport acknowledgement arrived; peer receipt remains uncertain.
+//
+// Because QUIC loss recovery retires packets declared lost from active
+// frame-ACK tracking, confirmation of data or FIN carried in a packet
+// previously declared lost can depend on acknowledgement of its retransmission
+// rather than a late ACK of the original packet.
+//
+// ctx must not be nil. An already-canceled ctx returns StreamFINExpiredV1
+// immediately.
+func (s *SendStream) WaitFINAckedV1(ctx context.Context) (StreamFINAckStateV1, error) {
+	if err := ctx.Err(); err != nil {
+		return StreamFINExpiredV1, err
+	}
+
+	s.mutex.Lock()
+	s.terminalAckTracked = true
+	w := sendStreamAckWaiter{
+		finAck: true,
+	}
+	if ready, state, err := s.evalAckWaiterLocked(w); ready {
+		completed := false
+		if state == StreamFINResetAckedV1 && !s.closedForShutdown && s.resetErr != nil && !s.cancellationFlagged {
+			s.cancellationFlagged = true
+			completed = s.isNewlyCompleted()
+		}
+		s.mutex.Unlock()
+		if completed {
+			s.sender.onStreamCompleted(s.streamID)
+		}
+		return state, err
+	}
+	finCh := make(chan streamFINAckResult, 1)
+	w.finCh = finCh
+	s.addAckWaiterLocked(w)
+	s.mutex.Unlock()
+
+	select {
+	case res := <-finCh:
+		if res.state == StreamFINResetAckedV1 {
+			s.markResetObservedAndComplete()
+		}
+		return res.state, res.err
+	case <-ctx.Done():
+		if !s.removeFINAckWaiter(finCh) {
+			res := <-finCh
+			if res.state == StreamFINResetAckedV1 {
+				s.markResetObservedAndComplete()
+			}
+			return res.state, res.err
+		}
+		return StreamFINExpiredV1, ctx.Err()
+	}
+}
+
+func (s *SendStream) markResetObservedAndComplete() {
+	s.mutex.Lock()
+	if s.closedForShutdown || s.resetErr == nil || s.cancellationFlagged {
+		s.mutex.Unlock()
+		return
+	}
+	s.cancellationFlagged = true
+	completed := s.isNewlyCompleted()
+	s.mutex.Unlock()
+	if completed {
+		s.sender.onStreamCompleted(s.streamID)
+	}
+}
+
 func (s *SendStream) notifyTerminalAck(onDone func(error)) {
 	s.mutex.Lock()
 	s.terminalAckTracked = true
@@ -288,7 +555,7 @@ func (s *SendStream) notifyTerminalAck(onDone func(error)) {
 		terminal: true,
 		onDone:   onDone,
 	}
-	if ready, err := s.evalAckWaiterLocked(w); ready {
+	if ready, _, err := s.evalAckWaiterLocked(w); ready {
 		s.mutex.Unlock()
 		onDone(err)
 		return

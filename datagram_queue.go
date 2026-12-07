@@ -57,6 +57,11 @@ func decodePeerFrameLimit(encoded int64) protocol.ByteCount {
 var (
 	errDatagramSupportDisabled     = errors.New("datagram support disabled")
 	errDatagramPeerFrameLimitSmall = errors.New("peer DATAGRAM frame limit is too small for length-prefixed framing")
+
+	// ErrDatagramAdmissionSealedV1 is the default nonfatal sentinel error used by
+	// [Conn.SealAndDiscardUnsentDatagramsV1] when sealing DATAGRAM admission and
+	// discarding queued unsent DATAGRAM frames during graceful close.
+	ErrDatagramAdmissionSealedV1 = errors.New("quic: datagram admission sealed")
 )
 
 func validatePeerDatagramFrameLimit(limit protocol.ByteCount, f *wire.DatagramFrame, version protocol.Version) error {
@@ -77,7 +82,7 @@ type datagramQueue struct {
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
 	sent      chan struct{} // signals blocked Add callers that send capacity is available
-	sendDrops atomic.Uint64 // queued frames no eligible path could carry
+	sendDrops atomic.Uint64 // queued frames dropped due to path fit, peer-limit pruning, or owner-requested discard
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
 	sendPayloadCache []*[maxReusableDatagramPayloadSize]byte
@@ -251,10 +256,32 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
 }
 
 func (h *datagramQueue) Pop() {
+	_ = h.pop()
+}
+
+func (h *datagramQueue) pop() bool {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
+	if h.sendQueue.Empty() {
+		return false
+	}
 	_ = h.sendQueue.PopFront()
 	h.signalSendCapacityLocked()
+	return true
+}
+
+// popExpected atomically transfers ownership of expected from the front of
+// sendQueue. It returns false if expected is no longer at the queue head
+// (for example, after SealAndDiscardUnsentDatagramsV1 cleared the queue).
+func (h *datagramQueue) popExpected(expected *wire.DatagramFrame) bool {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	if h.sendQueue.Empty() || h.sendQueue.PeekFront() != expected {
+		return false
+	}
+	_ = h.sendQueue.PopFront()
+	h.signalSendCapacityLocked()
+	return true
 }
 
 // popFitting returns the first queued DATAGRAM frame that fits within maxLen.
@@ -288,7 +315,9 @@ func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool,
 // dropUnfit discards the next frame, which no eligible path can carry. It is
 // single-shot and awaits no future path growth.
 func (h *datagramQueue) dropUnfit() {
-	h.Pop()
+	if !h.pop() {
+		return
+	}
 	h.sendDrops.Add(1)
 	if h.logger.Debug() {
 		h.logger.Debugf("Dropping queued DATAGRAM frame: no eligible path can carry it")
@@ -391,6 +420,25 @@ func (h *datagramQueue) sealAdmission(reason error) {
 	h.CloseWithError(reason)
 	h.sendPayloadCache = nil
 	h.sendMx.Unlock()
+}
+
+// sealAndDiscardUnsent fences new sends, wakes blocked senders with reason
+// (preserving any earlier terminal close cause), and discards every queued
+// unsent DATAGRAM frame so reliable STREAM and FIN frames are not starved.
+func (h *datagramQueue) sealAndDiscardUnsent(reason error) int {
+	h.sendMx.Lock()
+	h.CloseWithError(reason)
+	dropped := h.sendQueue.Len()
+	if dropped > 0 {
+		h.sendQueue.Clear()
+		h.sendDrops.Add(uint64(dropped))
+	}
+	h.sendPayloadCache = nil
+	h.sendMx.Unlock()
+	if dropped > 0 && h.hasData != nil {
+		h.hasData()
+	}
+	return dropped
 }
 
 // effectivePeerFrameLimit returns the installed peer max_datagram_frame_size

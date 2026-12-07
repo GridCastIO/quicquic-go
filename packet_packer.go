@@ -621,7 +621,9 @@ func (p *packetPacker) datagramPayload(route *pathRoute, f *wire.DatagramFrame, 
 	if wireSize > maxSize {
 		return payload{}, errNothingToPack
 	}
-	p.datagramQueue.Pop()
+	if !p.datagramQueue.popExpected(f) {
+		return payload{}, errNothingToPack
+	}
 	*p.pingCount(route) = 0
 	pl := payload{frames: []ackhandler.Frame{{Frame: f}}, length: size}
 	if maxSize > protocol.MaxPacketBufferSize && f.DataLenPresent {
@@ -1096,9 +1098,11 @@ func (p *packetPacker) appendQueuedDatagrams(pl *payload, limit protocol.ByteCou
 		if f == nil || !f.DataLenPresent || f.Length(v) > limit-pl.length {
 			return
 		}
+		if !p.datagramQueue.popExpected(f) {
+			return
+		}
 		pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
 		pl.length += f.Length(v)
-		p.datagramQueue.Pop()
 	}
 }
 
