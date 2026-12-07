@@ -11,6 +11,15 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
+type displacedCIDID uint64
+
+type displacedConnID struct {
+	seq           uint64
+	connID        protocol.ConnectionID
+	resetToken    protocol.StatelessResetToken
+	hasResetToken bool
+}
+
 type newConnID struct {
 	SequenceNumber      uint64
 	ConnectionID        protocol.ConnectionID
@@ -23,7 +32,9 @@ type connIDManager struct {
 
 	highestProbingID uint64
 	pathMx           sync.Mutex
-	pathProbing      map[pathID]newConnID // initialized lazily
+	pathProbing      map[pathID]newConnID               // initialized lazily
+	nextDisplacedID  displacedCIDID                     // monotonic lease IDs for displaced active CIDs
+	displaced        map[displacedCIDID]displacedConnID // initialized lazily
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
@@ -81,6 +92,23 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	return nil
 }
 
+func (h *connIDManager) ownsSequenceNumberLocked(seq uint64) bool {
+	if seq == h.activeSequenceNumber {
+		return true
+	}
+	for _, entry := range h.pathProbing {
+		if entry.SequenceNumber == seq {
+			return true
+		}
+	}
+	for _, entry := range h.displaced {
+		if entry.seq == seq {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 	if h.activeConnectionID.Len() == 0 {
 		return &qerr.TransportError{
@@ -88,16 +116,8 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 			ErrorMessage: "received NEW_CONNECTION_ID frame but zero-length connection IDs are in use",
 		}
 	}
-	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
-	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
-	if f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
-		return nil
-	}
 
-	if f.RetirePriorTo != 0 && h.pathProbing != nil {
+	if f.RetirePriorTo != 0 {
 		for id, entry := range h.pathProbing {
 			if entry.SequenceNumber < f.RetirePriorTo {
 				h.queueControlFrame(&wire.RetireConnectionIDFrame{
@@ -107,7 +127,30 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 				delete(h.pathProbing, id)
 			}
 		}
+		for id, entry := range h.displaced {
+			if entry.seq < f.RetirePriorTo {
+				h.queueControlFrame(&wire.RetireConnectionIDFrame{
+					SequenceNumber: entry.seq,
+				})
+				if entry.hasResetToken {
+					h.removeStatelessResetToken(entry.resetToken)
+				}
+				delete(h.displaced, id)
+			}
+		}
 	}
+
+	owned := h.ownsSequenceNumberLocked(f.SequenceNumber)
+	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
+	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
+	// Skip this for sequence numbers already owned by active, probing, or displaced entries.
+	if !owned && (f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired) {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{
+			SequenceNumber: f.SequenceNumber,
+		})
+		return nil
+	}
+
 	// Retire elements in the queue.
 	// Doesn't retire the active connection ID.
 	if f.RetirePriorTo > h.highestRetired {
@@ -123,7 +166,10 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 		h.highestRetired = f.RetirePriorTo
 	}
 
-	if f.SequenceNumber == h.activeSequenceNumber {
+	if owned {
+		if h.activeSequenceNumber < f.RetirePriorTo && len(h.queue) > 0 {
+			h.updateConnectionID()
+		}
 		return nil
 	}
 
@@ -222,6 +268,12 @@ func (h *connIDManager) Close() {
 		h.removeStatelessResetToken(entry.StatelessResetToken)
 	}
 	clear(h.pathProbing)
+	for _, entry := range h.displaced {
+		if entry.hasResetToken {
+			h.removeStatelessResetToken(entry.resetToken)
+		}
+	}
+	clear(h.displaced)
 }
 
 // is called when the server performs a Retry
@@ -383,9 +435,82 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	front := h.queue[0]
 	h.queue = h.queue[1:]
 	h.pathProbing[id] = front
-	h.highestProbingID = front.SequenceNumber
+	h.highestProbingID = max(h.highestProbingID, front.SequenceNumber)
 	h.addStatelessResetToken(front.StatelessResetToken)
 	return front.ConnectionID, true
+}
+
+// PromoteConnIDForPath transfers candidate id's eligible destination CID (or a
+// spare replacement if its reservation was retired) into active ownership.
+// When retainDisplaced is true, the displaced active CID is retained under the
+// returned lease instead of retiring immediately so queued responses for the
+// prior tuple can still emit before retirement.
+func (h *connIDManager) PromoteConnIDForPath(id pathID, retainDisplaced bool) (displacedCIDID, bool) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		return 0, false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return 0, true
+	}
+
+	entry, ok := h.pathProbing[id]
+	fromQueue := false
+	if ok {
+		delete(h.pathProbing, id)
+	} else {
+		if len(h.queue) == 0 {
+			return 0, false
+		}
+		entry = h.queue[0]
+		h.queue = h.queue[1:]
+		h.highestProbingID = max(h.highestProbingID, entry.SequenceNumber)
+		fromQueue = true
+	}
+
+	var lease displacedCIDID
+	if retainDisplaced {
+		if h.displaced == nil {
+			h.displaced = make(map[displacedCIDID]displacedConnID)
+		}
+		h.nextDisplacedID++
+		lease = h.nextDisplacedID
+		displaced := displacedConnID{
+			seq:    h.activeSequenceNumber,
+			connID: h.activeConnectionID,
+		}
+		if h.activeStatelessResetToken != nil {
+			displaced.resetToken = *h.activeStatelessResetToken
+			displaced.hasResetToken = true
+		}
+		h.displaced[lease] = displaced
+	} else {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{
+			SequenceNumber: h.activeSequenceNumber,
+		})
+		h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
+		if h.activeStatelessResetToken != nil {
+			h.removeStatelessResetToken(*h.activeStatelessResetToken)
+		}
+	}
+
+	h.activeSequenceNumber = entry.SequenceNumber
+	h.activeConnectionID = entry.ConnectionID
+	h.activeConnectionIDUsed = false
+	token := entry.StatelessResetToken
+	h.activeStatelessResetToken = &token
+	h.packetsSinceLastChange = 0
+	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
+	if fromQueue {
+		h.addStatelessResetToken(token)
+	}
+	if h.onActiveConnIDChange != nil {
+		h.onActiveConnIDChange(h.activeConnectionID)
+	}
+	return lease, true
 }
 
 func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
@@ -401,6 +526,84 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	})
 	h.removeStatelessResetToken(entry.StatelessResetToken)
 	delete(h.pathProbing, pathID)
+}
+
+func (h *connIDManager) usesZeroLengthConnID() bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	return !h.closed && h.pathCIDs == nil && h.activeConnectionID.Len() == 0
+}
+
+// HasDisplacedConnID reports whether GetDisplacedConnID(id) would succeed
+// without consuming a spare CID or arming its stateless reset token.
+func (h *connIDManager) HasDisplacedConnID(id displacedCIDID) bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if id == 0 || h.pathCIDs != nil {
+		return false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return true
+	}
+	if _, ok := h.displaced[id]; ok {
+		return true
+	}
+	return len(h.queue) > 0
+}
+
+// GetDisplacedConnID returns the retained displaced CID for lease id, or
+// allocates an unused spare replacement if peer RetirePriorTo retired it.
+func (h *connIDManager) GetDisplacedConnID(id displacedCIDID) (protocol.ConnectionID, bool) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if id == 0 || h.pathCIDs != nil {
+		return protocol.ConnectionID{}, false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return protocol.ConnectionID{}, true
+	}
+	if entry, ok := h.displaced[id]; ok {
+		return entry.connID, true
+	}
+	if len(h.queue) == 0 {
+		return protocol.ConnectionID{}, false
+	}
+	front := h.queue[0]
+	h.queue = h.queue[1:]
+	if h.displaced == nil {
+		h.displaced = make(map[displacedCIDID]displacedConnID)
+	}
+	h.displaced[id] = displacedConnID{
+		seq:           front.SequenceNumber,
+		connID:        front.ConnectionID,
+		resetToken:    front.StatelessResetToken,
+		hasResetToken: true,
+	}
+	h.highestProbingID = max(h.highestProbingID, front.SequenceNumber)
+	h.addStatelessResetToken(front.StatelessResetToken)
+	return front.ConnectionID, true
+}
+
+func (h *connIDManager) RetireDisplacedConnID(id displacedCIDID) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	entry, ok := h.displaced[id]
+	if !ok {
+		return
+	}
+	h.queueControlFrame(&wire.RetireConnectionIDFrame{
+		SequenceNumber: entry.seq,
+	})
+	h.highestRetired = max(h.highestRetired, entry.seq)
+	if entry.hasResetToken {
+		h.removeStatelessResetToken(entry.resetToken)
+	}
+	delete(h.displaced, id)
 }
 
 func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessResetToken) bool {
@@ -425,6 +628,13 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 	if h.pathProbing != nil {
 		for _, entry := range h.pathProbing {
 			if entry.StatelessResetToken == token {
+				return true
+			}
+		}
+	}
+	if h.displaced != nil {
+		for _, entry := range h.displaced {
+			if entry.hasResetToken && entry.resetToken == token {
 				return true
 			}
 		}

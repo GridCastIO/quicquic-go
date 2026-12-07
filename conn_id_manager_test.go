@@ -704,3 +704,352 @@ func TestConnIDManagerPeek(t *testing.T) {
 	m.Close()
 	require.Panics(t, func() { _, _ = m.Peek() })
 }
+
+func TestConnIDManagerPromoteConnIDForPath(t *testing.T) {
+	cid0 := protocol.ParseConnectionID([]byte{0xa0, 0xa0, 0xa0, 0xa0})
+	cid1 := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+	cid2 := protocol.ParseConnectionID([]byte{0xc1, 0xc2, 0xc3, 0xc4})
+	cid3 := protocol.ParseConnectionID([]byte{0xd1, 0xd2, 0xd3, 0xd4})
+	tok1 := protocol.StatelessResetToken{1, 1, 1, 1}
+	tok2 := protocol.StatelessResetToken{2, 2, 2, 2}
+	tok3 := protocol.StatelessResetToken{3, 3, 3, 3}
+
+	t.Run("transfers reserved candidate CID to active and retires seq-0 without reset token", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens, observed []any
+		m := newConnIDManager(
+			cid0,
+			func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			func(cid protocol.ConnectionID) { observed = append(observed, cid) },
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        cid1,
+			StatelessResetToken: tok1,
+		}))
+
+		got, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, cid1, got)
+		require.Equal(t, []any{tok1}, addedTokens)
+		addedTokens = nil
+
+		lease, ok := m.PromoteConnIDForPath(1, false)
+		require.True(t, ok)
+		require.Zero(t, lease)
+		require.Equal(t, cid1, m.Get())
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, frameQueue)
+		require.Empty(t, addedTokens, "promoted reserved CID must not double-register its reset token")
+		require.Empty(t, removedTokens, "seq-0 without reset token must not remove a zero token")
+		require.Equal(t, []any{cid1}, observed)
+		require.True(t, m.IsActiveStatelessResetToken(tok1))
+
+		// Retiring path 1 after promotion must be a no-op because ownership transferred to active.
+		frameQueue = nil
+		m.RetireConnIDForPath(1)
+		require.Empty(t, frameQueue)
+		require.Empty(t, removedTokens)
+		require.True(t, m.IsActiveStatelessResetToken(tok1))
+
+		// Close removes tok1 exactly once.
+		m.Close()
+		require.Equal(t, []any{tok1}, removedTokens)
+	})
+
+	t.Run("replaces retired candidate CID from spare queue or defers on exhaustion", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			cid0,
+			func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        cid1,
+			StatelessResetToken: tok1,
+		}))
+		// Rotate active from seq 0 -> seq 1.
+		require.Equal(t, cid1, m.Get())
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      2,
+			ConnectionID:        cid2,
+			StatelessResetToken: tok2,
+		}))
+		got, ok := m.GetConnIDForPath(7)
+		require.True(t, ok)
+		require.Equal(t, cid2, got)
+		addedTokens = nil
+
+		// Retire seq 1 and seq 2 with only seq 3 arriving -> seq 3 replaces active, queue becomes empty.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      3,
+			RetirePriorTo:       3,
+			ConnectionID:        cid3,
+			StatelessResetToken: tok3,
+		}))
+		require.Equal(t, cid3, m.Get())
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+
+		// Exhausted: promotion must return false without mutating active CID or emitting retirements.
+		lease, ok := m.PromoteConnIDForPath(7, false)
+		require.False(t, ok)
+		require.Zero(t, lease)
+		require.Equal(t, cid3, m.Get())
+		require.Empty(t, frameQueue)
+		require.Empty(t, addedTokens)
+		require.Empty(t, removedTokens)
+
+		// Replenish queue with seq 4: promotion now succeeds using seq 4 and retires seq 3.
+		cid4 := protocol.ParseConnectionID([]byte{0xe1, 0xe2, 0xe3, 0xe4})
+		tok4 := protocol.StatelessResetToken{4, 4, 4, 4}
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      4,
+			ConnectionID:        cid4,
+			StatelessResetToken: tok4,
+		}))
+		lease, ok = m.PromoteConnIDForPath(7, false)
+		require.True(t, ok)
+		require.Zero(t, lease)
+		require.Equal(t, cid4, m.Get())
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 3}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{tok4}, addedTokens)
+		require.Equal(t, []protocol.StatelessResetToken{tok3}, removedTokens)
+		require.True(t, m.IsActiveStatelessResetToken(tok4))
+		require.False(t, m.IsActiveStatelessResetToken(tok3))
+	})
+
+	t.Run("zero-length and multipath guards", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		zero := newConnIDManager(
+			protocol.ConnectionID{},
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		lease, ok := zero.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		require.Zero(t, lease)
+		require.Empty(t, frameQueue)
+		require.Equal(t, protocol.ConnectionID{}, zero.Get())
+
+		mp := newConnIDManager(
+			cid0,
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(wire.Frame) {},
+			nil,
+		)
+		require.NoError(t, mp.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		mp.enablePathCIDs()
+		lease, ok = mp.PromoteConnIDForPath(1, false)
+		require.False(t, ok)
+		require.Zero(t, lease)
+	})
+}
+
+func TestConnIDManagerDisplacedLeaseAndDuplicates(t *testing.T) {
+	cid0 := protocol.ParseConnectionID([]byte{0xa0, 0xa0, 0xa0, 0xa0})
+	cid1 := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+	cid2 := protocol.ParseConnectionID([]byte{0xc1, 0xc2, 0xc3, 0xc4})
+	cid3 := protocol.ParseConnectionID([]byte{0xd1, 0xd2, 0xd3, 0xd4})
+	cid4 := protocol.ParseConnectionID([]byte{0xe1, 0xe2, 0xe3, 0xe4})
+	tok1 := protocol.StatelessResetToken{1, 1, 1, 1}
+	tok2 := protocol.StatelessResetToken{2, 2, 2, 2}
+	tok3 := protocol.StatelessResetToken{3, 3, 3, 3}
+	tok4 := protocol.StatelessResetToken{4, 4, 4, 4}
+
+	t.Run("retains displaced active CID until retired and manages reset tokens", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			cid0,
+			func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		require.Equal(t, cid1, m.Get())
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
+		got, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, cid2, got)
+		addedTokens = nil
+
+		lease, ok := m.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		require.NotZero(t, lease)
+		require.Equal(t, cid2, m.Get())
+		require.Empty(t, frameQueue, "displaced CID must not retire before pending old-tuple responses drain")
+		require.Empty(t, removedTokens)
+		require.True(t, m.IsActiveStatelessResetToken(tok1), "displaced CID reset token must stay active while leased")
+		require.True(t, m.IsActiveStatelessResetToken(tok2))
+
+		// Duplicate NEW_CONNECTION_ID for displaced seq 1 must NOT spuriously retire seq 1.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		require.Empty(t, frameQueue)
+
+		require.True(t, m.HasDisplacedConnID(lease))
+		displacedCID, ok := m.GetDisplacedConnID(lease)
+		require.True(t, ok)
+		require.Equal(t, cid1, displacedCID)
+
+		m.RetireDisplacedConnID(lease)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{tok1}, removedTokens)
+		require.False(t, m.IsActiveStatelessResetToken(tok1))
+		require.False(t, m.HasDisplacedConnID(lease))
+
+		// Retiring again is a no-op.
+		frameQueue, removedTokens = nil, nil
+		m.RetireDisplacedConnID(lease)
+		require.Empty(t, frameQueue)
+		require.Empty(t, removedTokens)
+	})
+
+	t.Run("RetirePriorTo retires displaced lease, replaces from spare when available, or reports unavailable when exhausted", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			cid0,
+			func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		require.Equal(t, cid1, m.Get())
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+
+		lease, ok := m.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+
+		// Retire seq 1 while keeping seq 2 active and adding seq 3 to spare queue.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      3,
+			RetirePriorTo:       2,
+			ConnectionID:        cid3,
+			StatelessResetToken: tok3,
+		}))
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{tok1}, removedTokens)
+		require.False(t, m.IsActiveStatelessResetToken(tok1))
+		require.Equal(t, cid2, m.Get())
+
+		// Read-only HasDisplacedConnID reports true without consuming seq 3.
+		frameQueue, addedTokens, removedTokens = nil, nil, nil
+		require.True(t, m.HasDisplacedConnID(lease))
+		require.Empty(t, addedTokens)
+		require.False(t, m.IsActiveStatelessResetToken(tok3))
+
+		// GetDisplacedConnID pops seq 3, then RetireDisplacedConnID retires seq 3 cleanly.
+		got, ok := m.GetDisplacedConnID(lease)
+		require.True(t, ok)
+		require.Equal(t, cid3, got)
+		require.Equal(t, []protocol.StatelessResetToken{tok3}, addedTokens)
+		require.True(t, m.IsActiveStatelessResetToken(tok3))
+
+		m.RetireDisplacedConnID(lease)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 3}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{tok3}, removedTokens)
+
+		// Now promote again with seq 4, retain seq 2, then retire BOTH seq 2 and seq 4 with only seq 5 arriving (queue empty).
+		cid5 := protocol.ParseConnectionID([]byte{0xf1, 0xf2, 0xf3, 0xf4})
+		tok5 := protocol.StatelessResetToken{5, 5, 5, 5}
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 4, ConnectionID: cid4, StatelessResetToken: tok4}))
+		_, ok = m.GetConnIDForPath(2)
+		require.True(t, ok)
+		lease2, ok := m.PromoteConnIDForPath(2, true)
+		require.True(t, ok)
+		frameQueue, removedTokens = nil, nil
+
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      5,
+			RetirePriorTo:       5,
+			ConnectionID:        cid5,
+			StatelessResetToken: tok5,
+		}))
+		require.Equal(t, cid5, m.Get())
+		require.False(t, m.HasDisplacedConnID(lease2), "exhausted displaced lease must report unavailable")
+		_, ok = m.GetDisplacedConnID(lease2)
+		require.False(t, ok)
+	})
+
+	t.Run("Close removes displaced reset tokens and skips seq-0 without token", func(t *testing.T) {
+		var removedTokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			cid0,
+			func(protocol.StatelessResetToken) {},
+			func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+			func(wire.Frame) {},
+			nil,
+		)
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		lease0, ok := m.PromoteConnIDForPath(1, true)
+		require.True(t, ok)
+		require.NotZero(t, lease0)
+
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
+		_, ok = m.GetConnIDForPath(2)
+		require.True(t, ok)
+		lease1, ok := m.PromoteConnIDForPath(2, true)
+		require.True(t, ok)
+		require.NotZero(t, lease1)
+
+		m.Close()
+		require.ElementsMatch(t, []protocol.StatelessResetToken{tok1, tok2}, removedTokens)
+	})
+
+	t.Run("duplicate NEW_CONNECTION_ID for lower-seq promoted active CID is not retired", func(t *testing.T) {
+		var frameQueue []wire.Frame
+		m := newConnIDManager(
+			cid0,
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		m.SetHandshakeComplete()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: cid1, StatelessResetToken: tok1}))
+		require.Equal(t, cid1, m.Get())
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: cid3, StatelessResetToken: tok3}))
+
+		// Candidate takes seq 2, then active rotates from seq 1 -> seq 3.
+		got, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, cid2, got)
+		m.updateConnectionID()
+		require.Equal(t, cid3, m.Get())
+
+		// Candidate (seq 2) promotes, retiring seq 3 (highestRetired = 3 while active = 2).
+		_, ok = m.PromoteConnIDForPath(1, false)
+		require.True(t, ok)
+		require.Equal(t, cid2, m.Get())
+		frameQueue = nil
+
+		// Duplicate NEW_CONNECTION_ID(seq=2) must NOT spuriously retire active seq 2.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: cid2, StatelessResetToken: tok2}))
+		require.Empty(t, frameQueue)
+		require.Equal(t, cid2, m.Get())
+	})
+}

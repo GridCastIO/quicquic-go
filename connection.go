@@ -1661,26 +1661,32 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	now := monotime.Now()
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
+	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
 	// We only switch paths in response to the highest-numbered non-probing packet,
 	// see section 9.3 of RFC 9000.
-	if shouldSwitchPath && pn == c.largestRcvdAppData {
-		c.pathManager.SwitchToPath(p.remoteAddr, p.info)
-		c.resetPathPacketSize(p.rcvTime, monotime.Now())
-		c.startMTUDiscovery(p.rcvTime)
-		c.pathGeneration++
-		c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
-		c.emission.rebindPath(p.remoteAddr, p.info)
-		if pathChallenge != nil {
-			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+	if shouldSwitchPath && pn == c.largestRcvdAppData && candidate != nil {
+		hasActiveResponses := c.emission.hasActivePendingPathResponses()
+		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
+			if displacedLease != 0 {
+				c.emission.bindActivePendingPathResponses(displacedLease)
+			}
+			c.pathManager.SwitchToPath(p.remoteAddr, p.info)
+			c.resetPathPacketSize(p.rcvTime, monotime.Now())
+			c.startMTUDiscovery(p.rcvTime)
+			c.pathGeneration++
+			c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
+			c.emission.rebindPath(p.remoteAddr, p.info)
+			if pathChallenge != nil {
+				c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+			}
+			return true, nil
 		}
-		return true, nil
 	}
-	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
 	if candidate != nil && candidate.validated && pathChallenge != nil {
 		// Once a candidate is validated (anti-amplification lifted), route its
 		// PATH_RESPONSE through the bounded pinned queue so promoting its tuple
 		// in the same batch cannot revoke it via probeEpoch or sender generation reset.
-		c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		c.emission.queueCandidatePathResponse(pathChallenge.Data, p.remoteAddr, p.info, candidate.id)
 		frames = slices.DeleteFunc(frames, func(f ackhandler.Frame) bool {
 			_, ok := f.Frame.(*wire.PathResponseFrame)
 			return ok
@@ -1719,6 +1725,73 @@ func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
 		}
 	}
 	return false
+}
+
+func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathResponseCIDStatus {
+	if c.connIDManager == nil {
+		return pathResponseCIDReady
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return pathResponseCIDOmit
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.HasConnIDForPath(resp.candidateID) {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDWithhold
+	case pathResponseActive:
+		if resp.displacedLease != 0 {
+			if c.connIDManager.HasDisplacedConnID(resp.displacedLease) {
+				return pathResponseCIDReady
+			}
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDOmit
+	default:
+		return pathResponseCIDOmit
+	}
+}
+
+func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol.ConnectionID, bool) {
+	if c.connIDManager == nil {
+		return protocol.ConnectionID{}, true
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return protocol.ConnectionID{}, false
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return protocol.ConnectionID{}, false
+		}
+		return c.connIDManager.GetConnIDForPath(resp.candidateID)
+	case pathResponseActive:
+		if resp.displacedLease != 0 {
+			return c.connIDManager.GetDisplacedConnID(resp.displacedLease)
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return protocol.ConnectionID{}, true
+		}
+		return protocol.ConnectionID{}, false
+	default:
+		return protocol.ConnectionID{}, false
+	}
+}
+
+func (c *Conn) releaseDisplacedPathResponseCID(lease displacedCIDID) {
+	if c.connIDManager == nil || lease == 0 {
+		return
+	}
+	c.connIDManager.RetireDisplacedConnID(lease)
 }
 
 func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagramPayloadChecksum qlog.DatagramPayloadChecksum) (wasProcessed bool, _ error) {
