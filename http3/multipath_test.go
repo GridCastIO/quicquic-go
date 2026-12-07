@@ -166,7 +166,16 @@ func TestMultipathHTTP3CallerSockets(t *testing.T) {
 
 		dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
 		require.NoError(t, dialer.ConfigureMultipathIOV1(time.Second))
-		t.Cleanup(func() { dialer.Close() })
+		t.Cleanup(func() {
+			if closeErr := dialer.Close(); closeErr != nil {
+				t.Errorf("close client transport: %v", closeErr)
+			}
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stopCancel()
+			if stopErr := dialer.WaitMultipathIOStoppedV1(stopCtx); stopErr != nil {
+				t.Errorf("wait for client multipath IO stop: %v", stopErr)
+			}
+		})
 		conn, err := dialer.Dial(ctx, addr, getTLSClientConfig(), multipathQUICConfig(t))
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.CloseWithError(0, "") })
@@ -187,12 +196,21 @@ func TestMultipathHTTP3CallerSockets(t *testing.T) {
 }
 
 func firstServerListenerAddr(s *Server) net.Addr {
-	s.mutex.RLock()
+	if !s.mutex.TryRLock() {
+		return nil
+	}
 	defer s.mutex.RUnlock()
 	if len(s.listeners) == 0 {
 		return nil
 	}
 	return (*s.listeners[0].ln).Addr()
+}
+
+func earlyServerExitError(err error) error {
+	if err == nil {
+		return errors.New("ListenAndServe returned nil before registering a listener")
+	}
+	return err
 }
 
 // waitForAddressServerListener waits until ListenAndServe registers its bound
@@ -202,13 +220,10 @@ func firstServerListenerAddr(s *Server) net.Addr {
 // s.listeners under s.mutex after quic.ListenAddrEarly binds the socket and
 // before serveListener begins accepting, and removeListener deletes it under
 // s.mutex before ListenAndServe returns.
-func waitForAddressServerListener(ctx context.Context, s *Server, served <-chan error) (net.Addr, bool, error) {
+func waitForAddressServerListener(ctx context.Context, s *Server, served <-chan error) (addr net.Addr, exited bool, err error) {
 	select {
 	case err := <-served:
-		if err == nil {
-			return nil, true, errors.New("ListenAndServe returned nil before registering a listener")
-		}
-		return nil, true, err
+		return nil, true, earlyServerExitError(err)
 	default:
 	}
 	if addr := firstServerListenerAddr(s); addr != nil {
@@ -220,12 +235,14 @@ func waitForAddressServerListener(ctx context.Context, s *Server, served <-chan 
 	for {
 		select {
 		case err := <-served:
-			if err == nil {
-				return nil, true, errors.New("ListenAndServe returned nil before registering a listener")
-			}
-			return nil, true, err
+			return nil, true, earlyServerExitError(err)
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			select {
+			case err := <-served:
+				return nil, true, earlyServerExitError(err)
+			default:
+				return nil, false, ctx.Err()
+			}
 		case <-ticker.C:
 			if addr := firstServerListenerAddr(s); addr != nil {
 				return addr, false, nil
@@ -268,6 +285,30 @@ func TestWaitForAddressServerListener(t *testing.T) {
 		})
 	})
 
+	t.Run("startup error wins over concurrent deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wantErr := errors.New("bind: address already in use")
+			for range 50 {
+				s := &Server{}
+				served := make(chan error, 1)
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					time.Sleep(5 * time.Millisecond)
+					served <- wantErr
+					cancel()
+				}()
+
+				addr, exited, err := waitForAddressServerListener(ctx, s, served)
+				<-done
+				require.Nil(t, addr)
+				require.True(t, exited)
+				require.ErrorIs(t, err, wantErr)
+			}
+		})
+	})
+
 	t.Run("listener registered returns bound address", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s := &Server{}
@@ -300,6 +341,32 @@ func TestWaitForAddressServerListener(t *testing.T) {
 			require.Nil(t, addr)
 			require.False(t, exited)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	})
+
+	t.Run("deadline not blocked by server mutex", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{}
+			served := make(chan error, 1)
+			s.mutex.Lock()
+			released := make(chan struct{})
+			go func() {
+				defer close(released)
+				time.Sleep(50 * time.Millisecond)
+				s.mutex.Unlock()
+			}()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			addr, exited, err := waitForAddressServerListener(ctx, s, served)
+			elapsed := time.Since(start)
+			<-released
+
+			require.Nil(t, addr)
+			require.False(t, exited)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, 20*time.Millisecond, elapsed)
 		})
 	})
 }
