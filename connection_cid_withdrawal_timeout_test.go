@@ -5,10 +5,12 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/handshake"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
@@ -754,6 +756,523 @@ func TestActiveCIDWithdrawalEarlierTimeoutOrCloseWins(t *testing.T) {
 				require.ErrorAs(t, <-acceptErrCh, &appErr)
 				require.Empty(t, f.raw.snapshot()[beforeWithdraw:], "explicit close while withdrawn must emit no CONNECTION_CLOSE")
 				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+			})
+		})
+	}
+}
+
+func TestKeepAlivePrecedencePreservedWithUsableActiveCID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			idleTimeout     = 100 * time.Millisecond
+			keepAlivePeriod = 50 * time.Millisecond
+			connIDLen       = 4
+		)
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+
+		conf := &Config{
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          idleTimeout,
+			KeepAlivePeriod:         keepAlivePeriod,
+		}
+		unpacker := NewMockUnpacker(ctrl)
+		tc := newServerTestConnection(
+			t,
+			ctrl,
+			conf,
+			false,
+			connectionOptUnpacker(unpacker),
+			connectionOptHandshakeConfirmed(),
+		)
+		tc.conn.rttStats.UpdateRTT(time.Millisecond, 0)
+		useSchedulingPacketPacker(t, ctrl, tc, nil)
+		raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+		sc := newSendConn(raw, peerA, localA, utils.DefaultLogger)
+		tc.conn.conn = sc
+		tc.conn.emission.queue = newSendQueue(sc, &tc.conn.handshakeSendFeedback)
+		tc.remoteAddr = peerA
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			MaxUDPPayloadSize: 1456,
+			MaxIdleTimeout:    idleTimeout,
+			MaxAckDelay:       25 * time.Millisecond,
+		}))
+		configureServerDestConnIDs(t, tc, cidA)
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+		errChan := make(chan error, 1)
+		defer func() {
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			<-errChan
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Receive an initial non-ack-eliciting PADDING packet at T0 so no packet is sent yet.
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0}, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+		synctest.Wait()
+
+		// Hold Conn.run inside UnpackShortHeader across both keepAlivePeriod (50ms) and
+		// idleTimeout (100ms), then drop the packet as undecryptable so lastPacketReceivedTime
+		// stays at T0 when the loop wakes late at T0 + 120ms.
+		beforeWake := len(raw.snapshot())
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+				time.Sleep(120 * time.Millisecond)
+				return 0, 0, 0, nil, handshake.ErrDecryptionFailed
+			},
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+
+		// Base behavior preserved: with a usable active CID, the due keep-alive PING fires,
+		select {
+		case err := <-errChan:
+			t.Fatalf("usable-CID connection closed on delayed keep-alive wake: %v", err)
+		default:
+		}
+		var sawPing bool
+		for _, w := range raw.snapshot()[beforeWake:] {
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, fr := range frames {
+				if _, ok := fr.(*wire.PingFrame); ok {
+					sawPing = true
+				}
+			}
+		}
+		require.True(t, sawPing, "expected keep-alive PING to emit on delayed wake with usable active CID")
+	})
+}
+
+func TestActiveCIDWithdrawalExpiryWinsOverLateRecovery(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller+"/batch-crossing-expiry-spare", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					idleTimeout = 2 * time.Second
+					rtt         = 100 * time.Millisecond
+					connIDLen   = 4
+				)
+				f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
+				f.validateCandidate(f.localB, f.cidB)
+
+				withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
+
+				// Keep ordinary idle in the future (T_w + 3.5s).
+				time.Sleep(1500 * time.Millisecond)
+				synctest.Wait()
+				f.deliverFrames(f.localA, &wire.PingFrame{})
+				f.assertStillOpen()
+
+				// Advance to T_w + 1.9s, then enqueue a 2-packet batch: packet 1 crosses the
+				// fixed deadline while unpacking; packet 2 carries a spare NEW_CONNECTION_ID.
+				time.Sleep(400 * time.Millisecond)
+				synctest.Wait()
+				f.assertStillOpen()
+
+				beforeBatch := len(f.raw.snapshot())
+				pn1 := f.nextPN
+				f.nextPN += 2
+				f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						time.Sleep(100 * time.Millisecond)
+						return pn1, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, &wire.PingFrame{}), nil
+					},
+				)
+				// Packet 2 (spare arrival) must never be unpacked or installed after packet 1 crosses expiry.
+				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
+				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+
+				runErr := f.waitClosed()
+				require.ErrorIs(t, runErr, &IdleTimeoutError{})
+				require.Equal(t, withdrawAt.Add(idleTimeout), monotime.Now())
+				require.Empty(t, f.raw.snapshot()[beforeBatch:], "late recovery in batch must not resume sending")
+				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+			})
+		})
+
+		t.Run(controller+"/pre-deadline-receipt-delayed-past-expiry-spare", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					idleTimeout = 2 * time.Second
+					rtt         = 100 * time.Millisecond
+					connIDLen   = 4
+				)
+				f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
+				f.validateCandidate(f.localB, f.cidB)
+
+				withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
+
+				// Keep ordinary idle in the future.
+				time.Sleep(1500 * time.Millisecond)
+				synctest.Wait()
+				f.deliverFrames(f.localA, &wire.PingFrame{})
+				f.assertStillOpen()
+
+				// Packet arrives BEFORE expiry (T_w + 1.9s), but unpacking finishes AT expiry (T_w + 2.0s).
+				time.Sleep(400 * time.Millisecond)
+				synctest.Wait()
+				beforeRecovery := len(f.raw.snapshot())
+				pn := f.nextPN
+				f.nextPN++
+				f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						time.Sleep(100 * time.Millisecond)
+						return pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+							SequenceNumber:      3,
+							RetirePriorTo:       0,
+							ConnectionID:        f.cidC,
+							StatelessResetToken: protocol.StatelessResetToken{0xcc, 3},
+						}), nil
+					},
+				)
+				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+
+				runErr := f.waitClosed()
+				require.ErrorIs(t, runErr, &IdleTimeoutError{})
+				require.Equal(t, withdrawAt.Add(idleTimeout), monotime.Now())
+				require.Empty(t, f.raw.snapshot()[beforeRecovery:], "delayed spare installation at expiry must not resume sending")
+				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+			})
+		})
+
+		t.Run(controller+"/pre-deadline-receipt-delayed-past-expiry-candidate-promotion", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					idleTimeout = 2 * time.Second
+					rtt         = 100 * time.Millisecond
+					connIDLen   = 4
+				)
+				f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
+				f.validateCandidate(f.localB, f.cidB)
+
+				withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
+
+				// Keep ordinary idle in the future.
+				time.Sleep(1500 * time.Millisecond)
+				synctest.Wait()
+				f.deliverFrames(f.localA, &wire.PingFrame{})
+				f.assertStillOpen()
+
+				// Non-probing candidate packet arrives BEFORE expiry (T_w + 1.9s),
+				// but unpacking finishes AT expiry (T_w + 2.0s): promotion must not install cidB.
+				time.Sleep(400 * time.Millisecond)
+				synctest.Wait()
+				beforeRecovery := len(f.raw.snapshot())
+				pn := f.nextPN
+				f.nextPN++
+				f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						time.Sleep(100 * time.Millisecond)
+						return pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, &wire.PingFrame{}), nil
+					},
+				)
+				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localB, 100)
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+
+				runErr := f.waitClosed()
+				require.ErrorIs(t, runErr, &IdleTimeoutError{})
+				require.Equal(t, withdrawAt.Add(idleTimeout), monotime.Now())
+				require.Equal(t, f.localA, f.tc.conn.activeLocalInfo(), "expired connection must not promote candidate")
+				require.Empty(t, f.raw.snapshot()[beforeRecovery:], "delayed candidate promotion at expiry must not resume sending")
+				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+			})
+		})
+
+		t.Run(controller+"/at-deadline-select-race", func(t *testing.T) {
+			for range 16 {
+				synctest.Test(t, func(t *testing.T) {
+					const (
+						idleTimeout = 2 * time.Second
+						rtt         = 100 * time.Millisecond
+						connIDLen   = 4
+					)
+					f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
+					f.validateCandidate(f.localB, f.cidB)
+
+					withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
+
+					time.Sleep(1500 * time.Millisecond)
+					synctest.Wait()
+					f.deliverFrames(f.localA, &wire.PingFrame{})
+					f.assertStillOpen()
+
+					// Trigger spare delivery at the exact withdrawal expiry instant concurrently with c.timer.C.
+					beforeRecovery := len(f.raw.snapshot())
+					go func() {
+						time.Sleep(500 * time.Millisecond)
+						enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
+					}()
+					time.Sleep(500 * time.Millisecond)
+					synctest.Wait()
+
+					runErr := f.waitClosed()
+					require.ErrorIs(t, runErr, &IdleTimeoutError{})
+					require.Equal(t, withdrawAt.Add(idleTimeout), monotime.Now())
+					require.Empty(t, f.raw.snapshot()[beforeRecovery:], "at-deadline spare packet must never resume sending")
+					assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+				})
+			}
+		})
+	}
+}
+
+func TestActiveCIDWithdrawalDeadlineMeasuredFromProcessingTime(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					idleTimeout = 2 * time.Second
+					queueDelay  = 500 * time.Millisecond
+					rtt         = 100 * time.Millisecond
+					connIDLen   = 4
+				)
+				f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
+				f.validateCandidate(f.localB, f.cidB)
+
+				// Packet is received at T0 (rcvTime = T0), but retirement is processed 500ms later.
+				beforeWithdraw := len(f.raw.snapshot())
+				receivedAt := monotime.Now()
+				pn := f.nextPN
+				f.nextPN++
+				f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						time.Sleep(queueDelay)
+						return pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+							SequenceNumber:      2,
+							RetirePriorTo:       2,
+							ConnectionID:        f.cidB,
+							StatelessResetToken: protocol.StatelessResetToken{0xbb, 2},
+						}), nil
+					},
+				)
+				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
+				time.Sleep(queueDelay)
+				synctest.Wait()
+				processedAt := monotime.Now()
+				require.Equal(t, receivedAt.Add(queueDelay), processedAt)
+				require.False(t, f.tc.conn.hasActiveDestConnID())
+
+				// Keep ordinary idle refreshed past receivedAt + idleTimeout (T0 + 2.0s):
+				// connection must remain open until processedAt + idleTimeout (T0 + 2.5s).
+				for range 3 {
+					time.Sleep(500 * time.Millisecond)
+					synctest.Wait()
+					f.assertStillOpen()
+					f.deliverFrames(f.localA, &wire.PingFrame{})
+					f.assertStillOpen()
+				}
+				require.Equal(t, receivedAt.Add(idleTimeout), monotime.Now(), "must still be open 2s after socket receipt")
+
+				// Still open 100ms before processedAt + idleTimeout.
+				time.Sleep(400 * time.Millisecond)
+				synctest.Wait()
+				f.assertStillOpen()
+
+				// Closes at exact processedAt + idleTimeout (T0 + 2.5s).
+				time.Sleep(100 * time.Millisecond)
+				synctest.Wait()
+
+				runErr := f.waitClosed()
+				require.ErrorIs(t, runErr, &IdleTimeoutError{})
+				require.Equal(t, processedAt.Add(idleTimeout), monotime.Now())
+				require.Empty(t, f.raw.snapshot()[beforeWithdraw:])
+				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
+			})
+		})
+	}
+}
+
+type blockableRawConn struct {
+	*recordingRawConn
+	blockCh chan struct{}
+	gated   atomic.Bool
+}
+
+func (c *blockableRawConn) WritePacket(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
+	if c.gated.Load() {
+		<-c.blockCh
+	}
+	return c.recordingRawConn.WritePacket(b, addr, oob, gsoSize, ecn)
+}
+
+func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const (
+					maxIdleTimeout = 2500 * time.Millisecond
+					rtt            = 400 * time.Millisecond
+					initialFloor   = 3 * (rtt + 4*(rtt/2) + 25*time.Millisecond) // 3675ms
+					connIDLen      = 4
+				)
+				ctrl := gomock.NewController(t)
+				peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+				localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+				localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+				cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+				cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+
+				conf := &Config{
+					DisablePathMTUDiscovery: true,
+					MaxIdleTimeout:          maxIdleTimeout,
+					EnableDatagrams:         true,
+				}
+				require.NoError(t, conf.SetCongestionControlV1(controller))
+				unpacker := NewMockUnpacker(ctrl)
+				tc := newServerTestConnection(
+					t,
+					ctrl,
+					conf,
+					false,
+					connectionOptUnpacker(unpacker),
+					connectionOptHandshakeConfirmed(),
+				)
+				tc.conn.rttStats.UpdateRTT(rtt, 0)
+				useSchedulingPacketPacker(t, ctrl, tc, nil)
+				raw := &blockableRawConn{
+					recordingRawConn: newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443}),
+					blockCh:          make(chan struct{}),
+				}
+				sc := newSendConn(raw, peerA, localA, utils.DefaultLogger)
+				tc.conn.conn = sc
+				tc.conn.emission.queue = newSendQueue(sc, &tc.conn.handshakeSendFeedback)
+				tc.remoteAddr = peerA
+				require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+					MaxUDPPayloadSize:    1456,
+					MaxIdleTimeout:       maxIdleTimeout,
+					MaxAckDelay:          25 * time.Millisecond,
+					MaxDatagramFrameSize: 1200,
+				}))
+				configureServerDestConnIDs(t, tc, cidA, cidB)
+				tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+				errChan := make(chan error, 1)
+				unblocked := false
+				closedDone := false
+				unblockWriter := func() {
+					if !unblocked {
+						unblocked = true
+						close(raw.blockCh)
+					}
+				}
+				defer func() {
+					unblockWriter()
+					if !closedDone {
+						tc.conn.destroy(nil)
+						synctest.Wait()
+						<-errChan
+					}
+				}()
+				go func() { errChan <- tc.conn.run() }()
+				synctest.Wait()
+
+				validateLegacyCandidate(t, tc, unpacker, raw.recordingRawConn, peerA, localB, connIDLen, cidB, 10, 11)
+
+				// Pre-send 12 active PINGs while writer is unblocked so later short-RTT ACKs
+				// drop 3*PTO below maxIdleTimeout (2.5s).
+				var pingPNs []protocol.PacketNumber
+				for range 12 {
+					before := len(raw.snapshot())
+					tc.conn.framer.QueueControlFrame(&wire.PingFrame{})
+					tc.conn.scheduleSending()
+					synctest.Wait()
+					writes := raw.snapshot()[before:]
+					require.NotEmpty(t, writes)
+					_, pn, _, _, err := wire.ParseShortHeader(writes[len(writes)-1].data, connIDLen)
+					require.NoError(t, err)
+					pingPNs = append(pingPNs, pn)
+				}
+
+				// Now hold writes and fill the send queue until sendQueueAvailable != nil
+				// (so the loop waits with c.blocked == blockModeHardBlocked and initial 3.675s timer).
+				raw.gated.Store(true)
+				for range sendQueueCapacity + 2 {
+					require.NoError(t, tc.conn.SendDatagram([]byte("fill-queue")))
+					synctest.Wait()
+				}
+				require.True(t, tc.conn.emission.queue.WouldBlock(), "send queue must be full before withdrawal batch")
+
+				// Advance 10ms, then deliver one batch containing the 12 ACKs (lowering 3*PTO < 2.5s)
+				// followed by peer withdrawal (arming a 2.5s deadline earlier than the previous 3.675s timer).
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+				var pn protocol.PacketNumber = 30
+				for _, pingPN := range pingPNs {
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.AckFrame{
+							AckRanges: []wire.AckRange{{Smallest: pingPN, Largest: pingPN}},
+						}), nil,
+					)
+					pn++
+				}
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+						SequenceNumber:      2,
+						RetirePriorTo:       2,
+						ConnectionID:        cidB,
+						StatelessResetToken: protocol.StatelessResetToken{0xbb, 2},
+					}), nil,
+				)
+				pn++
+				for range len(pingPNs) + 1 {
+					enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+				}
+				synctest.Wait()
+				withdrawAt := monotime.Now()
+				require.False(t, tc.conn.hasActiveDestConnID())
+				require.Less(t, tc.conn.observedRTT().PTO(true)*3, maxIdleTimeout)
+
+				// Keep receive activity going while the send queue stays full: the post-batch
+				// maybeResetTimer() must preserve blockModeHardBlocked (no busy-spin) and arm
+				// the earlier 2.5s withdrawal deadline instead of waiting until 3.675s.
+				for range 2 {
+					time.Sleep(1 * time.Second)
+					synctest.Wait()
+					require.Nil(t, tc.conn.closeErr.Load(), "connection must stay open before 2.5s withdrawal deadline")
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+					)
+					pn++
+					enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+					synctest.Wait()
+				}
+
+				time.Sleep(450 * time.Millisecond)
+				synctest.Wait()
+				require.Nil(t, tc.conn.closeErr.Load(), "connection must still be open 50ms before deadline")
+
+				// At exact withdrawAt + 2.5s (1.175s before the prior 3.675s floor),
+				// c.timer.C must fire and record ErrIdleTimeout while the writer is still blocked.
+				time.Sleep(50 * time.Millisecond)
+				synctest.Wait()
+				require.Equal(t, withdrawAt.Add(maxIdleTimeout), monotime.Now())
+				require.True(t, monotime.Now().Before(withdrawAt.Add(initialFloor)))
+				ce := tc.conn.closeErr.Load()
+				require.NotNil(t, ce, "rearmed withdrawal deadline must trigger close while send queue is still full")
+				require.ErrorIs(t, ce.err, &IdleTimeoutError{})
+
+				// Release the blocked writer so drain completes cleanly and returns ErrIdleTimeout.
+				unblockWriter()
+				synctest.Wait()
+				closedDone = true
+				require.ErrorIs(t, <-errChan, &IdleTimeoutError{})
 			})
 		})
 	}
