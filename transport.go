@@ -1104,7 +1104,7 @@ func (h *packetHandlerMap) addPath(id protocol.ConnectionID, pathID protocol.Pat
 }
 
 // runnerShutdownError marks a terminal transport shutdown reported by a runner
-// during ordinary CID issuance, distinguishing it from application-supplied
+// during CID issuance, distinguishing it from application-supplied
 // errors (such as a custom ConnectionIDGenerator returning ErrTransportClosed).
 type runnerShutdownError struct {
 	err error
@@ -1338,6 +1338,16 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	h.handlers[newConnID] = packetHandlerEntry{handler: handler}
 	h.logger.Debugf("Adding connection IDs %s and %s for a new connection.", clientDestConnID, newConnID)
 	return true
+}
+
+// rollbackRegistration undoes a partial multi-runner registration. Another
+// connection may have acquired this CID since this runner accepted it.
+func (h *packetHandlerMap) rollbackRegistration(id protocol.ConnectionID, owner packetHandler) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if h.handlers[id].handler == owner {
+		delete(h.handlers, id)
+	}
 }
 
 func (h *packetHandlerMap) Remove(id protocol.ConnectionID) {

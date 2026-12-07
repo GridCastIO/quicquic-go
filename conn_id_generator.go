@@ -21,7 +21,8 @@ type connRunnerCallbacks struct {
 	AddConnectionID        func(protocol.ConnectionID) error
 	ShutdownError          func() error
 	AttachConnectionIDs    func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
-	AddPathConnectionID    func(protocol.ConnectionID, protocol.PathID) bool
+	AddPathConnectionID    func(protocol.ConnectionID, protocol.PathID) error
+	RollbackConnectionID   func(protocol.ConnectionID)
 	RemoveConnectionID     func(protocol.ConnectionID)
 	ReplaceWithClosed      func([]protocol.ConnectionID, []byte, time.Duration)
 	ReplaceWithClosedTuple func([]protocol.ConnectionID, []byte, net.Addr, packetInfo, time.Duration)
@@ -32,13 +33,29 @@ type connRunnerCallbacks struct {
 // The memory address of the Transport is used as the key.
 type connRunners map[connRunner]connRunnerCallbacks
 
-func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
+// A nil path requests ordinary registration. Multipath also registers path zero.
+func (c connRunnerCallbacks) registerCID(id protocol.ConnectionID, path *protocol.PathID) error {
+	if path != nil {
+		if c.AddPathConnectionID != nil {
+			return c.AddPathConnectionID(id, *path)
+		}
+	} else if c.AddConnectionID != nil {
+		return c.AddConnectionID(id)
+	}
+	return errConnIDRegistrationFailed
+}
+
+func (cr connRunners) registerCID(id protocol.ConnectionID, path *protocol.PathID) error {
 	var added []connRunnerCallbacks
 	var visited []connRunnerCallbacks
 	var retryableErr error
 	rollback := func() {
 		for _, previous := range added {
-			previous.RemoveConnectionID(id)
+			if previous.RollbackConnectionID != nil {
+				previous.RollbackConnectionID(id)
+			} else {
+				previous.RemoveConnectionID(id)
+			}
 		}
 		added = nil
 	}
@@ -51,14 +68,7 @@ func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 			}
 			continue
 		}
-		if c.AddConnectionID == nil {
-			prior := added
-			rollback()
-			visited = append(prior, c)
-			retryableErr = errConnIDRegistrationFailed
-			continue
-		}
-		err := c.AddConnectionID(id)
+		err := c.registerCID(id, path)
 		if err == nil {
 			added = append(added, c)
 			continue
@@ -200,28 +210,39 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 	m.connIDsToRetire = slices.Insert(m.connIDsToRetire, idx, connIDToRetire{t: expiry, connID: connID, runners: runners})
 }
 
-func (m *connIDGenerator) issueNewConnID() error {
+func (m *connIDGenerator) generateRegisteredCID(path *protocol.PathID) (protocol.ConnectionID, error) {
 	for range maxConnIDRegistrationAttempts {
 		connID, err := m.generator.GenerateConnectionID()
 		if err != nil {
-			return err
+			return protocol.ConnectionID{}, err
 		}
-		if err := m.connRunners.AddConnectionID(connID); err != nil {
+		if err := m.connRunners.registerCID(connID, path); err != nil {
 			if err == errConnIDRegistrationFailed {
 				continue
 			}
-			return err
+			return protocol.ConnectionID{}, err
 		}
-		m.highestSeq++
-		m.activeSrcConnIDs[m.highestSeq] = connID
-		m.queueControlFrame(&wire.NewConnectionIDFrame{
-			SequenceNumber:      m.highestSeq,
-			ConnectionID:        connID,
-			StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
-		})
-		return nil
+		return connID, nil
 	}
-	return errConnIDRegistrationFailed
+	if path != nil {
+		return protocol.ConnectionID{}, fmt.Errorf("cannot register path %d connection ID", *path)
+	}
+	return protocol.ConnectionID{}, errConnIDRegistrationFailed
+}
+
+func (m *connIDGenerator) issueNewConnID() error {
+	connID, err := m.generateRegisteredCID(nil)
+	if err != nil {
+		return err
+	}
+	m.highestSeq++
+	m.activeSrcConnIDs[m.highestSeq] = connID
+	m.queueControlFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber:      m.highestSeq,
+		ConnectionID:        connID,
+		StatelessResetToken: m.statelessResetter.GetStatelessResetToken(connID),
+	})
+	return nil
 }
 
 func (m *connIDGenerator) SetHandshakeComplete(connIDExpiry monotime.Time) {

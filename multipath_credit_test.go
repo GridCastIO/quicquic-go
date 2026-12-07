@@ -459,8 +459,11 @@ func TestMultipathCreditDefaultDisabledAndFresh(t *testing.T) {
 	failed, partialRoute := newCreditTestOwners(t)
 	callbacks := failed.conn.connIDGenerator.connRunners[partialRoute]
 	register := callbacks.AddPathConnectionID
-	callbacks.AddPathConnectionID = func(cid protocol.ConnectionID, path protocol.PathID) bool {
-		return path == 0 && register(cid, path)
+	callbacks.AddPathConnectionID = func(cid protocol.ConnectionID, path protocol.PathID) error {
+		if path != 0 {
+			return errConnIDRegistrationFailed
+		}
+		return register(cid, path)
 	}
 	failed.conn.connIDGenerator.connRunners[partialRoute] = callbacks
 	params, err = failed.conn.enableMultipathCredit(2, 1, 4)
@@ -592,7 +595,27 @@ func TestMultipathPublicSchedulerActivation(t *testing.T) {
 	}
 }
 
+// Activation already populated the fixture with generated CIDs. Choose a free
+// candidate from the requested prefix so scripted outcomes are deterministic.
+func unusedCreditTestCID(route *packetHandlerMap, prefix byte) protocol.ConnectionID {
+	b := make([]byte, route.connIDLen)
+	b[0] = prefix
+	for {
+		cid := protocol.ParseConnectionID(b)
+		if _, used := route.handlers[cid]; !used {
+			return cid
+		}
+		b[len(b)-1]++
+	}
+}
+
 func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
+	t.Run("partial registration", func(t *testing.T) { testMultipathRegistrationRollback(t, false) })
+	t.Run("reassigned route", func(t *testing.T) { testMultipathRegistrationRollback(t, true) })
+}
+
+func testMultipathRegistrationRollback(t *testing.T, reassigned bool) {
+	t.Helper()
 	tc, routeA, _ := newCreditTestConnection(t, 2, 1)
 	_ = packedCreditFrames(t, tc) // drain initial activation frames
 
@@ -606,21 +629,25 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	}
 	seqBefore := set.next
 
-	firstNew := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6})
-	colliding := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6})
+	firstNew := unusedCreditTestCID(routeA, 0xa1)
+	colliding := unusedCreditTestCID(routeA, 0xb1)
 	incumbent := &mockPacketHandler{}
 
 	var firstAccepted, declining *packetHandlerMap
 	wrap := func(r *packetHandlerMap) connRunnerCallbacks {
 		cb := connectionRunnerCallbacks(r, tc.conn)
 		baseAddPath := cb.AddPathConnectionID
-		cb.AddPathConnectionID = func(cid protocol.ConnectionID, path protocol.PathID) bool {
-			if cid == colliding {
+		cb.AddPathConnectionID = func(cid protocol.ConnectionID, path protocol.PathID) error {
+			if cid == colliding && declining == nil {
 				if firstAccepted == nil {
 					firstAccepted = r
 				} else {
 					declining = r
 					require.True(t, r.AddPath(colliding, path, incumbent))
+					if reassigned {
+						firstAccepted.Remove(cid)
+						require.True(t, firstAccepted.AddPath(cid, 0, incumbent))
+					}
 				}
 			}
 			return baseAddPath(cid, path)
@@ -629,7 +656,7 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	}
 	tc.conn.connIDGenerator.connRunners[routeA] = wrap(routeA)
 	tc.conn.connIDGenerator.connRunners[routeB] = wrap(routeB)
-	tc.conn.connIDGenerator.generator = &scriptedConnIDGenerator{
+	generator := &scriptedConnIDGenerator{
 		connLen: tc.srcConnID.Len(),
 		next: func(call int) (protocol.ConnectionID, error) {
 			if call == 1 {
@@ -639,8 +666,10 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 		},
 	}
 
+	tc.conn.connIDGenerator.generator = generator
 	err := tc.conn.connIDGenerator.issuePathCIDs(1, uint64(len(set.active))+2)
 	require.ErrorContains(t, err, "cannot register path 1 connection ID")
+	require.Equal(t, 1+maxConnIDRegistrationAttempts, generator.calls)
 	require.NotNil(t, firstAccepted)
 	require.NotNil(t, declining)
 	require.NotSame(t, firstAccepted, declining)
@@ -657,9 +686,14 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	require.Equal(t, firstNew, set.active[seqBefore])
 	require.NotContains(t, set.active, seqBefore+1)
 
-	_, ok = firstAccepted.Get(colliding)
-	require.False(t, ok, "partial registration on first transport must be rolled back")
-	h, ok := declining.Get(colliding)
+	h, ok := firstAccepted.Get(colliding)
+	if reassigned {
+		require.True(t, ok, "rollback must preserve the replacement route")
+		require.Same(t, incumbent, h)
+	} else {
+		require.False(t, ok, "partial registration on first transport must be rolled back")
+	}
+	h, ok = declining.Get(colliding)
 	require.True(t, ok)
 	require.Same(t, incumbent, h, "incumbent route on declining transport must stay intact")
 
@@ -670,4 +704,61 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 			require.Same(t, tc.conn, h)
 		}
 	}
+}
+
+func TestMultipathPathCIDRetriesCollision(t *testing.T) {
+	tc, route, _ := newCreditTestConnection(t, 2, 1)
+	_ = packedCreditFrames(t, tc)
+	set := tc.conn.connIDGenerator.pathCIDs[1]
+	seq := set.next
+	fresh := unusedCreditTestCID(route, 1)
+	generator := &scriptedConnIDGenerator{
+		connLen: tc.srcConnID.Len(),
+		next: func(call int) (protocol.ConnectionID, error) {
+			if call == 1 {
+				return tc.srcConnID, nil // already registered on path zero
+			}
+			return fresh, nil
+		},
+	}
+	tc.conn.connIDGenerator.generator = generator
+	request := &wire.PathCIDsBlockedFrame{PathID: 1, NextSequenceNumber: seq}
+	require.NoError(t, creditIngress(t, tc, monotime.Now(), request))
+	require.Equal(t, 2, generator.calls)
+	require.Equal(t, packetHandlerEntry{handler: tc.conn}, route.handlers[tc.srcConnID])
+	require.Equal(t, packetHandlerEntry{handler: tc.conn, pathID: 1}, route.handlers[fresh])
+	frames := packedCreditFrames(t, tc)
+	require.Len(t, frames, 1)
+	frame := frames[0].(*wire.PathNewConnectionIDFrame)
+	require.Equal(t, fresh, frame.ConnectionID)
+	require.Equal(t, seq, frame.SequenceNumber)
+	require.EqualValues(t, 1, frame.PathID)
+	require.Equal(t, seq+1, set.next)
+	require.NoError(t, creditIngress(t, tc, monotime.Now(), request))
+	require.Empty(t, packedCreditFrames(t, tc))
+	require.Nil(t, tc.conn.closeErr.Load())
+}
+
+func TestMultipathActivationKeepsRunnerShutdownCause(t *testing.T) {
+	tc, route := newCreditTestOwners(t)
+	cause := &errTransportClosed{err: fmt.Errorf("transport stopped during activation")}
+	generator := &scriptedConnIDGenerator{
+		connLen: tc.srcConnID.Len(),
+		next: func(int) (protocol.ConnectionID, error) {
+			// Transport.close has recorded its cause, but has yet to destroy handlers.
+			route.mutex.Lock()
+			route.transportClosed, route.closeErr = true, cause
+			route.mutex.Unlock()
+			return tc.srcConnID, nil
+		},
+	}
+	tc.conn.connIDGenerator.generator = generator
+	_, err := tc.conn.enableMultipathCredit(2, 1, 4)
+	require.Error(t, err)
+	closeErr := tc.conn.closeErr.Load()
+	require.NotNil(t, closeErr)
+	require.Same(t, cause, closeErr.err)
+	require.True(t, closeErr.immediate)
+	require.Equal(t, 1, generator.calls)
+	require.True(t, tc.conn.pathCredit.closed)
 }
