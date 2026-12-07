@@ -1088,34 +1088,49 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 		require.False(t, ok)
 	})
 
-	t.Run("Retire checks remaining runners for shutdown after occupancy collision", func(t *testing.T) {
-		readErr := errors.New("third transport failed")
+	t.Run("Retire checks remaining runners for shutdown without publishing refused CID", func(t *testing.T) {
+		readErr := errors.New("fourth transport failed")
 		routeA := newTestPacketHandlerMap(4)
 		routeB := newTestPacketHandlerMap(4)
 		routeC := newTestPacketHandlerMap(4)
+		routeD := newTestPacketHandlerMap(4)
 		owner := &mockPacketHandler{}
 		incumbent := &mockPacketHandler{}
+		migrating := &mockPacketHandler{}
 		require.True(t, routeA.Add(initial, owner))
 
-		var colliding, accepted, closing *packetHandlerMap
-		var candidateStep int
+		var acceptedBefore, colliding, openAfter, closing *packetHandlerMap
+		var addStep, shutdownStep int
 		wrap := func(r *packetHandlerMap) connRunnerCallbacks {
 			return connRunnerCallbacks{
 				AddConnectionID: func(c protocol.ConnectionID) error {
 					if c == candidate {
-						candidateStep++
-						switch candidateStep {
+						addStep++
+						switch addStep {
 						case 1:
+							acceptedBefore = r
+						case 2:
 							colliding = r
 							require.True(t, r.Add(candidate, incumbent))
-						case 2:
-							accepted = r
-						case 3:
-							closing = r
-							(*Transport)(r).close(readErr)
+						default:
+							t.Fatalf("AddConnectionID must not mutate open runners after occupancy collision (step %d)", addStep)
 						}
 					}
 					return r.addPath(c, 0, owner)
+				},
+				ShutdownError: func() error {
+					shutdownStep++
+					switch shutdownStep {
+					case 1:
+						openAfter = r
+						// A concurrent legacy migration targeting an open runner visited after
+						// a collision must not see the refused candidate published there.
+						require.NoError(t, r.attachLegacyRoutes(nil, []protocol.ConnectionID{candidate}, 4, migrating))
+					case 2:
+						closing = r
+						(*Transport)(r).close(readErr)
+					}
+					return r.shutdownError(owner, true)
 				},
 				RemoveConnectionID: r.Remove,
 				ReplaceWithClosed:  r.ReplaceWithClosed,
@@ -1144,6 +1159,7 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 		require.NoError(t, g.SetMaxActiveConnIDs(2))
 		require.NoError(t, g.AddConnRunner(routeB, wrap(routeB)))
 		require.NoError(t, g.AddConnRunner(routeC, wrap(routeC)))
+		require.NoError(t, g.AddConnRunner(routeD, wrap(routeD)))
 		queued = queued[:0]
 		callsBeforeRetire := gen.calls
 
@@ -1151,22 +1167,25 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 		require.ErrorIs(t, err, ErrTransportClosed)
 		require.ErrorIs(t, err, net.ErrClosed)
 		require.ErrorIs(t, err, readErr)
+		require.NotNil(t, acceptedBefore)
 		require.NotNil(t, colliding)
-		require.NotNil(t, accepted)
+		require.NotNil(t, openAfter)
 		require.NotNil(t, closing)
-		require.NotSame(t, colliding, accepted)
-		require.NotSame(t, colliding, closing)
-		require.NotSame(t, accepted, closing)
+		require.Equal(t, 2, addStep, "only pre-collision runners may call AddConnectionID")
+		require.Equal(t, 2, shutdownStep, "remaining runners must use read-only shutdown scan")
 		require.Equal(t, 1, gen.calls-callsBeforeRetire, "shutdown on later runner must abort on first attempt")
 		require.Empty(t, queued)
 		require.EqualValues(t, 1, g.highestSeq)
 		require.NotContains(t, g.activeSrcConnIDs, uint64(2))
 
+		_, ok := acceptedBefore.Get(candidate)
+		require.False(t, ok, "partial registration before collision must be rolled back")
 		h, ok := colliding.Get(candidate)
 		require.True(t, ok, "incumbent route on colliding runner must stay intact")
 		require.Same(t, incumbent, h)
-		_, ok = accepted.Get(candidate)
-		require.False(t, ok, "partial registration on open runner must be rolled back")
+		h, ok = openAfter.Get(candidate)
+		require.True(t, ok, "concurrent migration route on open runner must remain intact")
+		require.Same(t, migrating, h)
 		_, ok = closing.Get(candidate)
 		require.False(t, ok)
 	})

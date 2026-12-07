@@ -18,6 +18,7 @@ var errConnIDRegistrationFailed = errors.New("cannot register connection ID")
 
 type connRunnerCallbacks struct {
 	AddConnectionID     func(protocol.ConnectionID) error
+	ShutdownError       func() error
 	AttachConnectionIDs func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
 	AddPathConnectionID func(protocol.ConnectionID, protocol.PathID) bool
 	RemoveConnectionID  func(protocol.ConnectionID)
@@ -36,9 +37,19 @@ func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 		for _, previous := range added {
 			previous.RemoveConnectionID(id)
 		}
+		added = nil
 	}
 	for _, c := range cr {
+		if retryableErr != nil {
+			if c.ShutdownError != nil {
+				if err := c.ShutdownError(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		if c.AddConnectionID == nil {
+			rollback()
 			retryableErr = errConnIDRegistrationFailed
 			continue
 		}
@@ -47,18 +58,14 @@ func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 			added = append(added, c)
 			continue
 		}
+		rollback()
 		if err == errConnIDRegistrationFailed {
 			retryableErr = err
 			continue
 		}
-		rollback()
 		return err
 	}
-	if retryableErr != nil {
-		rollback()
-		return retryableErr
-	}
-	return nil
+	return retryableErr
 }
 
 func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {

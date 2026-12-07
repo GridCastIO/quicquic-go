@@ -1106,6 +1106,21 @@ func (t *Transport) closedErrorLocked() error {
 	return ErrTransportClosed
 }
 
+func (h *packetHandlerMap) shutdownError(handler packetHandler, allowSpared bool) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.shutdownErrorLocked(handler, allowSpared)
+}
+
+func (h *packetHandlerMap) shutdownErrorLocked(handler packetHandler, allowSpared bool) error {
+	if t := (*Transport)(h); t.transportClosed {
+		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
+			return t.closedErrorLocked()
+		}
+	}
+	return nil
+}
+
 type legacyTargetRejectionError struct {
 	err error
 }
@@ -1150,10 +1165,8 @@ func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID,
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	if t := (*Transport)(h); t.transportClosed {
-		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
-			return t.closedErrorLocked()
-		}
+	if err := h.shutdownErrorLocked(handler, allowSpared); err != nil {
+		return err
 	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)

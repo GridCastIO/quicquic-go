@@ -83,6 +83,9 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
 			return handlerMap.addPath(id, 0, c)
 		}
+		callbacks.ShutdownError = func() error {
+			return handlerMap.shutdownError(c, true)
+		}
 		callbacks.AttachConnectionIDs = func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error {
 			return handlerMap.attachLegacyRoutes(alias, localIDs, localLen, c)
 		}
