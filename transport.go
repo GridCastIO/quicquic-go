@@ -434,7 +434,10 @@ func (t *Transport) doDial(
 	recreateChan := make(chan errCloseForRecreating, 1)
 	go func() {
 		err := conn.run()
-		if recreateErr, ok := errors.AsType[*errCloseForRecreating](err); ok {
+		// Borrowed invariant: Conn.run returns a direct *errCloseForRecreating only
+		// when Conn.handleCloseError confirmed this connection's own Version
+		// Negotiation recreation (synthetic connTestHooks may also return one).
+		if recreateErr, ok := err.(*errCloseForRecreating); ok && recreateErr != nil {
 			recreateChan <- *recreateErr
 			return
 		}
