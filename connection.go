@@ -789,6 +789,7 @@ runLoop:
 		}
 
 		// 2nd: receive packets.
+		prevBlocked := c.blocked
 		processed, err := c.handlePackets() // don't check receivedPackets.Len() in the run loop to avoid locking the mutex
 		if err != nil {
 			c.setCloseError(&closeError{err: err})
@@ -805,7 +806,7 @@ runLoop:
 		if !shouldProceedImmediately {
 			if processed {
 				if sendQueueAvailable != nil {
-					c.blocked = blockModeHardBlocked
+					c.blocked = prevBlocked
 				}
 				c.maybeResetTimer()
 			}
@@ -875,7 +876,7 @@ runLoop:
 			}
 		}
 
-		if keepAliveTime := c.nextKeepAliveTime(); c.hasActiveDestConnID() && !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
+		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
 			c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
 			c.framer.QueueControlFrame(&wire.PingFrame{})
@@ -1142,7 +1143,7 @@ func (c *Conn) checkActiveCIDUnavailableExpiry(now monotime.Time) bool {
 // Time when the next keep-alive packet should be sent.
 // It returns a zero time if no keep-alive should be sent.
 func (c *Conn) nextKeepAliveTime() monotime.Time {
-	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent {
+	if c.config.KeepAlivePeriod == 0 || c.keepAlivePingSent || !c.activeCIDUnavailableTime().IsZero() {
 		return 0
 	}
 	keepAliveInterval := max(c.keepAliveInterval, c.observedRTT().PTO(true)*3/2)
@@ -2390,6 +2391,9 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 	if err != nil {
 		return false, nil, err
 	}
+	if !c.activeCIDUnavailableDeadline.IsZero() && c.closeErr.Load() != nil {
+		return false, nil, nil
+	}
 	c.sentPacketHandler.ReceivedPacket(protocol.Encryption1RTT, rcvTime)
 	if err := c.receivedPacketHandler.ReceivedPacketOnPath(c.ingressPath, pn, ecn, rcvTime, isAckEliciting); err != nil {
 		return false, nil, err
@@ -2516,6 +2520,12 @@ func (c *Conn) handleFrames(
 				pathChallenge = pc
 			}
 			handleErr = err
+			if handleErr == nil && !c.activeCIDUnavailableDeadline.IsZero() && c.closeErr.Load() != nil {
+				skipHandling = true
+				if log == nil {
+					return false, false, nil, nil
+				}
+			}
 		}
 
 		if handleErr != nil {

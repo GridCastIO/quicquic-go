@@ -911,6 +911,18 @@ func TestActiveCIDWithdrawalExpiryWinsOverLateRecovery(t *testing.T) {
 				f := newWithdrawalTimeoutFixture(t, controller, idleTimeout, rtt)
 				f.validateCandidate(f.localB, f.cidB)
 
+				dgramCh := make(chan []byte, 1)
+				dgramErrCh := make(chan error, 1)
+				go func() {
+					b, err := f.tc.conn.ReceiveDatagram(context.Background())
+					if err != nil {
+						dgramErrCh <- err
+						return
+					}
+					dgramCh <- b
+				}()
+				synctest.Wait()
+
 				withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
 
 				// Keep ordinary idle in the future.
@@ -920,6 +932,7 @@ func TestActiveCIDWithdrawalExpiryWinsOverLateRecovery(t *testing.T) {
 				f.assertStillOpen()
 
 				// Packet arrives BEFORE expiry (T_w + 1.9s), but unpacking finishes AT expiry (T_w + 2.0s).
+				// A trailing DATAGRAM frame in the same packet must be discarded once expiry wins.
 				time.Sleep(400 * time.Millisecond)
 				synctest.Wait()
 				beforeRecovery := len(f.raw.snapshot())
@@ -928,12 +941,15 @@ func TestActiveCIDWithdrawalExpiryWinsOverLateRecovery(t *testing.T) {
 				f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
 					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
 						time.Sleep(100 * time.Millisecond)
-						return pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
-							SequenceNumber:      3,
-							RetirePriorTo:       0,
-							ConnectionID:        f.cidC,
-							StatelessResetToken: protocol.StatelessResetToken{0xcc, 3},
-						}), nil
+						return pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t,
+							&wire.NewConnectionIDFrame{
+								SequenceNumber:      3,
+								RetirePriorTo:       0,
+								ConnectionID:        f.cidC,
+								StatelessResetToken: protocol.StatelessResetToken{0xcc, 3},
+							},
+							&wire.DatagramFrame{DataLenPresent: true, Data: []byte("late-payload")},
+						), nil
 					},
 				)
 				enqueueServerShortPacket(f.tc.conn, f.peerA, f.localA, 100)
@@ -943,6 +959,12 @@ func TestActiveCIDWithdrawalExpiryWinsOverLateRecovery(t *testing.T) {
 				runErr := f.waitClosed()
 				require.ErrorIs(t, runErr, &IdleTimeoutError{})
 				require.Equal(t, withdrawAt.Add(idleTimeout), monotime.Now())
+				select {
+				case got := <-dgramCh:
+					t.Fatalf("trailing application DATAGRAM must be discarded after expiry, got %q", got)
+				case err := <-dgramErrCh:
+					require.ErrorIs(t, err, &IdleTimeoutError{})
+				}
 				require.Empty(t, f.raw.snapshot()[beforeRecovery:], "delayed spare installation at expiry must not resume sending")
 				assertNoSelfRetiringPacket(t, f.raw.snapshot(), connIDLen, f.cidBySeq)
 			})
@@ -1206,8 +1228,11 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 				}
 				require.True(t, tc.conn.emission.queue.WouldBlock(), "send queue must be full before withdrawal batch")
 
-				// Advance 10ms, then deliver one batch containing the 12 ACKs (lowering 3*PTO < 2.5s)
-				// followed by peer withdrawal (arming a 2.5s deadline earlier than the previous 3.675s timer).
+				// Advance 10ms, then enqueue maxPacketsToProcess+1 (33) packets in one burst:
+				// the first 32 packets (12 ACKs lowering 3*PTO < 2.5s + 20 PINGs) drain through
+				// select's notifyReceivedPacket case and loop back to top-of-loop maybeResetTimer;
+				// packet #33 (peer withdrawal) is then processed by the pre-select handlePackets()
+				// while sendQueueAvailable != nil, directly exercising the post-receive timer reset.
 				time.Sleep(10 * time.Millisecond)
 				synctest.Wait()
 				var pn protocol.PacketNumber = 30
@@ -1217,6 +1242,14 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 						makeShortHeaderPayload(t, &wire.AckFrame{
 							AckRanges: []wire.AckRange{{Smallest: pingPN, Largest: pingPN}},
 						}), nil,
+					)
+					pn++
+				}
+				padCount := maxPacketsToProcess - len(pingPNs)
+				for range padCount {
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
 					)
 					pn++
 				}
@@ -1230,7 +1263,7 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 					}), nil,
 				)
 				pn++
-				for range len(pingPNs) + 1 {
+				for range maxPacketsToProcess + 1 {
 					enqueueServerShortPacket(tc.conn, peerA, localA, 100)
 				}
 				synctest.Wait()
@@ -1276,4 +1309,43 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 			})
 		})
 	}
+}
+
+func TestKeepAlivePreservedWhenMultipathPathZeroReclaimed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tc := newServerTestConnection(
+			t,
+			ctrl,
+			&Config{
+				DisablePathMTUDiscovery: true,
+				MaxIdleTimeout:          2 * time.Second,
+				KeepAlivePeriod:         500 * time.Millisecond,
+			},
+			false,
+			connectionOptHandshakeConfirmed(),
+		)
+		tc.conn.rttStats.UpdateRTT(10*time.Millisecond, 0)
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			MaxUDPPayloadSize: 1456,
+			MaxIdleTimeout:    2 * time.Second,
+			MaxAckDelay:       25 * time.Millisecond,
+		}))
+		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+		configureServerDestConnIDs(t, tc, cidA)
+
+		// Simulate a multipath connection whose path-0 CID records have been reclaimed:
+		// hasActiveDestConnID() is false, yet keep-alive on surviving paths must stay active.
+		tc.conn.pathCredit = &pathCreditRegistry{}
+		tc.conn.connIDManager.enablePathCIDs()
+		delete(tc.conn.connIDManager.pathCIDs, 0)
+		require.False(t, tc.conn.hasActiveDestConnID(), "reclaimed path 0 reports no path-0 active CID")
+		require.True(t, tc.conn.activeCIDUnavailableTime().IsZero(), "multipath must not arm ordinary withdrawal deadline")
+
+		now := monotime.Now()
+		tc.conn.recordReceiveActivity(now)
+		ka := tc.conn.nextKeepAliveTime()
+		require.False(t, ka.IsZero(), "keep-alive must stay enabled on surviving multipath paths after path zero is reclaimed")
+		require.Equal(t, now.Add(500*time.Millisecond), ka)
+	})
 }
