@@ -16,21 +16,28 @@ import (
 	"github.com/GridCastIO/quicquic-go/qlog"
 )
 
+type pinnedPathResponse struct {
+	data [8]byte
+	addr net.Addr
+	info packetInfo
+}
+
 // packetEmission owns packet construction, registration, output handoff and
 // temporary storage. The closed handler retains an immutable close payload.
 type packetEmission struct {
-	pathCredit       *pathCreditRegistry
-	route            *pathRoute // the current opportunity's; nil is path zero
-	steered          bool       // the route was chosen to carry the next DATAGRAM
-	held             bool       // no path may carry ordinary work now
-	terminalReceipts []*pathAbandonReceipt
-	ackReportSource  *ackhandler.ReceivedPacketHandler
-	ackReportWake    chan<- struct{}
-	bbr              *bbrSendPolicy
-	reservation      *sendReservation // connection-owned until handoff
-	paceReservation  bool
-	pacingBytes      protocol.ByteCount
-	reservationTime  monotime.Time
+	pathCredit           *pathCreditRegistry
+	pendingPathResponses []pinnedPathResponse
+	route                *pathRoute // the current opportunity's; nil is path zero
+	steered              bool       // the route was chosen to carry the next DATAGRAM
+	held                 bool       // no path may carry ordinary work now
+	terminalReceipts     []*pathAbandonReceipt
+	ackReportSource      *ackhandler.ReceivedPacketHandler
+	ackReportWake        chan<- struct{}
+	bbr                  *bbrSendPolicy
+	reservation          *sendReservation // connection-owned until handoff
+	paceReservation      bool
+	pacingBytes          protocol.ByteCount
+	reservationTime      monotime.Time
 	// One capability snapshot per BBR opportunity, taken on first use.
 	inOpportunity, capsTaken bool
 	caps                     connCapabilities
@@ -103,6 +110,7 @@ type emissionPolicy interface {
 	noteCoalescedRegistration(protocol.EncryptionLevel, monotime.Time)
 	coalescedSendMetadata(bool) sendMetadata
 	sendPathGeneration() uint64
+	isActivePathTuple(net.Addr, packetInfo) bool
 }
 
 type emissionStop uint8
@@ -142,11 +150,120 @@ func (e *packetEmission) setToken(token []byte) { e.packer.SetToken(token) }
 func (e *packetEmission) run() error            { return e.queue.Run() }
 
 func (e *packetEmission) drain() {
+	clear(e.pendingPathResponses)
+	e.pendingPathResponses = e.pendingPathResponses[:0]
 	if e.local != nil {
 		e.local.drain()
 		return
 	}
 	e.queue.Close()
+}
+
+// queuePathResponse records an ordinary server active-path PATH_RESPONSE with
+// its receiving (peer, local) tuple so later rebinding cannot redirect it.
+func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info packetInfo) {
+	if len(e.pendingPathResponses) >= maxPathResponses {
+		return
+	}
+	e.pendingPathResponses = append(e.pendingPathResponses, pinnedPathResponse{
+		data: data,
+		addr: addr,
+		info: info,
+	})
+}
+
+func (e *packetEmission) findPendingPathResponse(active bool) int {
+	for i, resp := range e.pendingPathResponses {
+		if e.policy.isActivePathTuple(resp.addr, resp.info) == active {
+			return i
+		}
+	}
+	return -1
+}
+
+func (e *packetEmission) removePendingPathResponse(idx int) {
+	if idx < 0 || idx >= len(e.pendingPathResponses) {
+		return
+	}
+	copy(e.pendingPathResponses[idx:], e.pendingPathResponses[idx+1:])
+	e.pendingPathResponses[len(e.pendingPathResponses)-1] = pinnedPathResponse{}
+	e.pendingPathResponses = e.pendingPathResponses[:len(e.pendingPathResponses)-1]
+}
+
+// sendOldTuplePathResponse packs, probe-registers, and asynchronously hands off
+// one pending PATH_RESPONSE whose pinned tuple is no longer active. Because it
+// leaves on the old tuple, its bytes are not charged to the active path's
+// congestion window or BBR credit. Capacity is reserved before packing on both
+// legacy and native senders so backpressure never drops the response or wastes
+// a packet number.
+func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (sent, blocked bool, err error) {
+	if idx < 0 || idx >= len(e.pendingPathResponses) || !(*e.recovery).CanSendPathProbe() {
+		return false, false, nil
+	}
+	if e.local != nil {
+		e.local.finish()
+	}
+	if e.queue.WouldBlock() {
+		return false, true, nil
+	}
+	resp := e.pendingPathResponses[idx]
+	p, buf, err := e.packer.PackPathProbePacket(
+		e.packer.getDestConnID(),
+		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
+		e.version,
+	)
+	if err != nil {
+		return false, false, err
+	}
+	e.policy.logPathProbe(p, resp.addr, buf.Len(), 0)
+	if err := e.registerPacket(p, protocol.ECNNon, now); err != nil {
+		buf.Release()
+		return false, false, err
+	}
+	e.removePendingPathResponse(idx)
+	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
+		pathGeneration: e.policy.sendPathGeneration(),
+		target:         newSendTarget(resp.addr, resp.info),
+	})
+	return true, false, nil
+}
+
+// sendActivePathResponse packs, registers in active-path congestion accounting,
+// and asynchronously hands off one pending PATH_RESPONSE whose pinned tuple is
+// still active. Callers invoke this only when active-path send allowance and
+// pacing permit sending.
+func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emissionResult {
+	if e.local != nil {
+		e.local.finish()
+	}
+	if e.queue.WouldBlock() {
+		return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+	}
+	resp := e.pendingPathResponses[idx]
+	p, buf, err := e.packer.PackPathProbePacket(
+		e.packer.getDestConnID(),
+		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
+		e.version,
+	)
+	if err != nil {
+		return emissionResult{err: err}
+	}
+	// Active-path responses are charged to the active path's in-flight bytes and
+	// congestion window while still keeping their receiving tuple pinned.
+	p.IsPathProbePacket = false
+	e.policy.logShortHeaderPacket(p, protocol.ECNNon, buf.Len())
+	if err := e.registerPacket(p, protocol.ECNNon, now); err != nil {
+		buf.Release()
+		return emissionResult{err: err}
+	}
+	e.removePendingPathResponse(idx)
+	if e.bbr != nil && e.paceReservation {
+		e.pacingBytes = buf.Len()
+	}
+	e.handoff(buf, 0, protocol.ECNUnsupported, sendMetadata{
+		target: newSendTarget(resp.addr, resp.info),
+	}, nil)
+	return emissionResult{progress: true, retry: true}
 }
 
 func (e *packetEmission) capacity() <-chan struct{} {
@@ -191,6 +308,18 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		if !confirmed {
 			e.policy.applyHandshakeMTUFallback()
 		}
+		if idx := e.findPendingPathResponse(false); idx >= 0 {
+			sent, blocked, err := e.sendOldTuplePathResponse(idx, now)
+			if err != nil {
+				return emissionResult{err: err}
+			}
+			if blocked {
+				return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+			}
+			if sent {
+				return emissionResult{progress: true, retry: true}
+			}
+		}
 		if e.pathCredit != nil {
 			sent, err := e.pathProbeOpportunity(now)
 			if err != nil || sent {
@@ -218,6 +347,11 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		}
 		switch result.stop {
 		case emissionSendAny:
+			if idx := e.findPendingPathResponse(true); idx >= 0 {
+				result = e.sendActivePathResponse(idx, now)
+				result.progress = result.progress || progress
+				return result
+			}
 			result = e.sendAny(now, confirmed)
 			result.progress = result.progress || progress
 			return result

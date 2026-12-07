@@ -420,7 +420,13 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 	nativeGSO := s.nativeGSO
 	epoch := s.constructionEpoch()
 	routed := true
-	if route := s.route; route != nil {
+	if metadata.target != nil {
+		destination, routed = nativeDestination(metadata.target.addr)
+		base, writeState = metadata.target.oob, nil
+		nativeGSO = false
+		epoch = nil
+		record.identity.generation = 0
+	} else if route := s.route; route != nil {
 		destination, routed = nativeDestination(route.addr)
 		base, writeState = route.info.OOB(), &route.writeState
 	} else if conn, ok := s.connection.conn.(*nativeOrdinaryConn); ok {
@@ -446,7 +452,7 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 		s.settleLocal(record, errEndpointRequest)
 		return
 	}
-	if metadata.handshake || metadata.mtuProbe || len(metadata.terminalReceipts) != 0 {
+	if metadata.target != nil || metadata.handshake || metadata.mtuProbe || len(metadata.terminalReceipts) != 0 {
 		s.finish()
 	}
 }
@@ -884,7 +890,7 @@ func (s *nativeOrdinarySender) consumeResult(participant *endpointParticipant, t
 				if member.metadata.handshake && member.datagrams == 1 && member.bytes > protocol.MinInitialPacketSize {
 					s.connection.handshakeSendFeedback.publish(member.metadata.pathGeneration)
 				}
-			} else if err != nil && !localEndpointBackpressure(err) && !errors.Is(err, errEndpointRevoked) && !s.pathSendFailed(participant, identity, err) && !s.endpointOwnsResult(participant) {
+			} else if err != nil && identity.generation != 0 && !localEndpointBackpressure(err) && !errors.Is(err, errEndpointRevoked) && !s.pathSendFailed(participant, identity, err) && !s.endpointOwnsResult(participant) {
 				s.err = errors.Join(s.err, err)
 			}
 		}
@@ -930,7 +936,7 @@ func (s *nativeOrdinarySender) reject() {
 }
 
 func (s *nativeOrdinarySender) reset() {
-	s.cancelLocal(nil)
+	s.cancelGenerationLocal(s.generation)
 	s.endpoint.cancelGeneration(s.participant, s.generation)
 	for _, target := range s.targets {
 		target.endpoint.cancelGeneration(target, s.generation)
@@ -947,7 +953,7 @@ func (s *nativeOrdinarySender) rebind(address net.Addr, info packetInfo) bool {
 		return false
 	}
 	s.reset()
-	s.destination, s.oob = destination, info.OOB()
+	s.destination, s.oob, s.info = destination, info.OOB(), info
 	return true
 }
 
@@ -1129,6 +1135,8 @@ func (c *nativeOrdinaryConn) ChangeRemoteAddr(address net.Addr, info packetInfo)
 		c.sendConn.ChangeRemoteAddr(address, info)
 	}
 }
+
+func (c *nativeOrdinaryConn) localPacketInfo() packetInfo { return c.sender.routeInfo() }
 
 func (c *nativeOrdinaryConn) capabilities() connCapabilities {
 	capabilities := c.sendConn.capabilities()

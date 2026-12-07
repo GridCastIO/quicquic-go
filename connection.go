@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"slices"
@@ -1619,9 +1620,13 @@ func (c *Conn) handleShortHeaderPacket(
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
-	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
+	if c.isActivePathTuple(p.remoteAddr, p.info) {
 		if pathChallenge != nil {
-			c.queueControlFrame(&wire.PathResponseFrame{Data: pathChallenge.Data})
+			info := p.info
+			if !info.addr.IsValid() {
+				info = c.activeLocalInfo()
+			}
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, info)
 		}
 		return true, nil
 	}
@@ -1636,24 +1641,65 @@ func (c *Conn) handleShortHeaderPacket(
 		)
 	}
 	now := monotime.Now()
-	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, now, p.Size(), pathChallenge, isNonProbing)
+	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
+	// We only switch paths in response to the highest-numbered non-probing packet,
+	// see section 9.3 of RFC 9000.
+	if shouldSwitchPath && pn == c.largestRcvdAppData {
+		c.pathManager.SwitchToPath(p.remoteAddr, p.info)
+		c.resetPathPacketSize(p.rcvTime, monotime.Now())
+		c.startMTUDiscovery(p.rcvTime)
+		c.pathGeneration++
+		c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
+		c.emission.rebindPath(p.remoteAddr, p.info)
+		if pathChallenge != nil {
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		}
+		return true, nil
+	}
+	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
+	if candidate != nil && candidate.validated && pathChallenge != nil {
+		// Once a candidate is validated (anti-amplification lifted), route its
+		// PATH_RESPONSE through the bounded pinned queue so promoting its tuple
+		// in the same batch cannot revoke it via probeEpoch or sender generation reset.
+		c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		frames = slices.DeleteFunc(frames, func(f ackhandler.Frame) bool {
+			_, ok := f.Frame.(*wire.PathResponseFrame)
+			return ok
+		})
+	}
 	if len(frames) > 0 {
-		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
+		if err := c.emission.serverProbe(destConnID, frames, candidate, p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
 			return true, err
 		}
 	}
-	// We only switch paths in response to the highest-numbered non-probing packet,
-	// see section 9.3 of RFC 9000.
-	if !shouldSwitchPath || pn != c.largestRcvdAppData {
-		return true, nil
-	}
-	c.pathManager.SwitchToPath(p.remoteAddr)
-	c.resetPathPacketSize(p.rcvTime, monotime.Now())
-	c.startMTUDiscovery(p.rcvTime)
-	c.pathGeneration++
-	c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
-	c.emission.rebindPath(p.remoteAddr, p.info)
 	return true, nil
+}
+
+func (c *Conn) activeLocalInfo() packetInfo {
+	if infoConn, ok := c.conn.(interface{ localPacketInfo() packetInfo }); ok {
+		return infoConn.localPacketInfo()
+	}
+	return packetInfo{}
+}
+
+// isActivePathTuple reports whether (remoteAddr, info) matches the connection's
+// active path tuple, incorporating receiving local endpoint identity when available.
+func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
+	if !addrsEqual(remoteAddr, c.RemoteAddr()) {
+		return false
+	}
+	if !info.addr.IsValid() {
+		return true
+	}
+	if activeInfo := c.activeLocalInfo(); activeInfo.addr.IsValid() {
+		return packetInfoEqual(activeInfo, info)
+	}
+	if localUDP, ok := c.LocalAddr().(*net.UDPAddr); ok && localUDP != nil {
+		if localIP, ok := netip.AddrFromSlice(localUDP.IP); ok && !localIP.IsUnspecified() {
+			return localIP.Unmap() == info.addr.Unmap()
+		}
+	}
+	return false
 }
 
 func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagramPayloadChecksum qlog.DatagramPayloadChecksum) (wasProcessed bool, _ error) {

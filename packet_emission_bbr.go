@@ -173,6 +173,19 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 			}
 		}
 	}()
+	if idx := e.findPendingPathResponse(false); idx >= 0 {
+		sent, blocked, err := e.sendOldTuplePathResponse(idx, now)
+		if err != nil {
+			return emissionResult{err: err}
+		}
+		if blocked {
+			return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+		}
+		if sent {
+			turn = pathTurnSignaling
+			return emissionResult{progress: true, retry: true}
+		}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 	}
@@ -261,6 +274,12 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 		return result
 	}
 	e.confirmSupplyGap(now)
+	if idx := e.findPendingPathResponse(true); idx >= 0 {
+		if !e.reserveLocal(protocol.MinInitialPacketSize, true, false, now) {
+			return e.waitForReservation(now, confirmed, size, protocol.MinInitialPacketSize, true, false)
+		}
+		return e.sendActivePathResponse(idx, now)
+	}
 	request := plan.request
 	if confirmed && e.largeNativeBBRGSO(e.route, size) {
 		e.reservation = p.credit.reserveUpTo(request, p.creditLimit(), size)

@@ -119,7 +119,7 @@ func TestPathManagerIntentionalMigration(t *testing.T) {
 	require.True(t, shouldSwitch)
 
 	// now switch to the new path
-	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 1000})
+	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(5, 6, 7, 8), Port: 1000}, packetInfo{})
 
 	// switching to the path removes other paths
 	connID, frames, shouldSwitch = handlePathPacket(t, pm, &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, now, protocol.MinInitialPacketSize, nil, false)
@@ -262,7 +262,7 @@ func TestPathManagerLimits(t *testing.T) {
 
 	// switching to a new path frees is up all paths
 	var f1 []ackhandler.Frame
-	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000})
+	pm.SwitchToPath(&net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1000}, packetInfo{})
 	for i := range maxPaths {
 		connID, frames, _ := handlePathPacket(t, pm, &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 3000 + i}, now, protocol.MinInitialPacketSize, nil, true)
 		if i == 0 {
@@ -371,10 +371,10 @@ func TestAddrsEqual(t *testing.T) {
 // covered at the concrete emission and connection boundaries.
 func handlePathPacket(t *testing.T, pm *pathManager, addr net.Addr, now monotime.Time, size protocol.ByteCount, challenge *wire.PathChallengeFrame, nonProbing bool) (protocol.ConnectionID, []ackhandler.Frame, bool) {
 	t.Helper()
-	id, frames, switchPath := pm.HandlePacket(addr, now, size, challenge, nonProbing)
+	id, frames, switchPath := pm.HandlePacket(addr, packetInfo{}, now, size, challenge, nonProbing)
 	for _, f := range frames {
 		if probe, ok := f.Frame.(*wire.PathChallengeFrame); ok {
-			p := pm.getPath(addr)
+			p := pm.getPath(addr, packetInfo{})
 			require.True(t, p.reserveProbe(protocol.MinInitialPacketSize))
 			p.commitChallenge(probe.Data, protocol.MinInitialPacketSize, now)
 		}
