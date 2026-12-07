@@ -651,52 +651,6 @@ func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport
 	return err
 }
 
-// reservePathResponse reserves control-lane admission on the origin endpoint
-// before destructive packing, keeping probe-lane readiness armed on capacity
-// refusal instead of dropping the response.
-func (s *nativeOrdinarySender) reservePathResponse(address net.Addr) (localProbeReservation, bool, error) {
-	participant := s.origin
-	if _, ok := nativeDestination(address); participant == nil || !ok {
-		return localProbeReservation{}, false, errLocalPacketRoute
-	}
-	admission, err := participant.endpoint.reserveProbe(participant, int(protocol.MaxPacketBufferSize))
-	if errors.Is(err, errEndpointCapacity) {
-		return localProbeReservation{}, true, nil
-	}
-	if err != nil {
-		return localProbeReservation{}, false, err
-	}
-	return localProbeReservation(admission), false, nil
-}
-
-// commitPathResponse submits a pinned PATH_RESPONSE into a reserved control-lane
-// slot with generation 0 so a later path rebind does not revoke it via
-// cancelGeneration, while endpoint close, detach, sealing, faulting, and
-// deadlines still apply.
-func (s *nativeOrdinarySender) commitPathResponse(res localProbeReservation, buffer *packetBuffer, address net.Addr, info packetInfo) {
-	participant := s.origin
-	destination, ok := nativeDestination(address)
-	admission := endpointAdmission(res)
-	if participant == nil || !ok {
-		buffer.Release()
-		if participant != nil {
-			participant.endpoint.cancelProbe(admission)
-		}
-		return
-	}
-	participant.endpoint.commitProbe(admission, endpointRequest{
-		identity:    endpointIdentity{connection: participant.id, generation: 0, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
-		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}},
-	})
-}
-
-func (s *nativeOrdinarySender) cancelPathResponse(res localProbeReservation) {
-	if s.origin == nil {
-		return
-	}
-	s.origin.endpoint.cancelProbe(endpointAdmission(res))
-}
-
 // probesPending reports whether a probe under epoch can still reach the socket.
 // It reads the endpoint's records and never waits for a native return.
 func (s *nativeOrdinarySender) probesPending(target *Transport, epoch *responseEpoch) bool {

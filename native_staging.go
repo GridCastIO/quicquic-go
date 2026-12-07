@@ -181,8 +181,9 @@ func (s *nativeOrdinarySender) settleLocal(r *ordinaryLocalRecord, err error) {
 		credit.noteOutcome(protocol.PathID(r.identity.path), r.identity.tuple, 0, 0, r.datagrams)
 	}
 	// Local refusal is governed by the same route/fault policy as endpoint facts;
-	// an unadmitted revoked/expired request is not native path-failure evidence.
-	if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errEndpointRevoked) && !errors.Is(err, os.ErrDeadlineExceeded) {
+	// an unadmitted revoked/expired request or generation-0 pinned response is not
+	// native path-failure evidence.
+	if err != nil && r.identity.generation != 0 && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errEndpointRevoked) && !errors.Is(err, os.ErrDeadlineExceeded) {
 		s.err = errors.Join(s.err, err)
 	}
 	s.freeRecord(r)

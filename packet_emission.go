@@ -172,16 +172,20 @@ func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info pac
 	})
 }
 
-func (e *packetEmission) popPendingPathResponse() {
-	if len(e.pendingPathResponses) == 0 {
+func (e *packetEmission) findPendingPathResponse(active bool) int {
+	for i, resp := range e.pendingPathResponses {
+		if e.policy.isActivePathTuple(resp.addr, resp.info) == active {
+			return i
+		}
+	}
+	return -1
+}
+
+func (e *packetEmission) removePendingPathResponse(idx int) {
+	if idx < 0 || idx >= len(e.pendingPathResponses) {
 		return
 	}
-	if len(e.pendingPathResponses) == 1 {
-		e.pendingPathResponses[0] = pinnedPathResponse{}
-		e.pendingPathResponses = e.pendingPathResponses[:0]
-		return
-	}
-	copy(e.pendingPathResponses, e.pendingPathResponses[1:])
+	copy(e.pendingPathResponses[idx:], e.pendingPathResponses[idx+1:])
 	e.pendingPathResponses[len(e.pendingPathResponses)-1] = pinnedPathResponse{}
 	e.pendingPathResponses = e.pendingPathResponses[:len(e.pendingPathResponses)-1]
 }
@@ -189,52 +193,34 @@ func (e *packetEmission) popPendingPathResponse() {
 // sendOldTuplePathResponse packs, probe-registers, and asynchronously hands off
 // one pending PATH_RESPONSE whose pinned tuple is no longer active. Because it
 // leaves on the old tuple, its bytes are not charged to the active path's
-// congestion window. On native, control-lane admission is reserved before
-// packing so capacity refusal never drops the response or consumes a packet number.
-func (e *packetEmission) sendOldTuplePathResponse(now monotime.Time) (sent, blocked bool, err error) {
-	if len(e.pendingPathResponses) == 0 || !(*e.recovery).CanSendPathProbe() {
+// congestion window or BBR credit. Capacity is reserved before packing on both
+// legacy and native senders so backpressure never drops the response or wastes
+// a packet number.
+func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (sent, blocked bool, err error) {
+	if idx < 0 || idx >= len(e.pendingPathResponses) || !(*e.recovery).CanSendPathProbe() {
 		return false, false, nil
 	}
-	resp := e.pendingPathResponses[0]
-	var reservation localProbeReservation
 	if e.local != nil {
-		reservation, blocked, err = e.local.reservePathResponse(resp.addr)
-		if blocked {
-			return false, true, nil
-		}
-		if errors.Is(err, net.ErrClosed) {
-			return false, false, nil
-		}
-		if err != nil {
-			return false, false, err
-		}
-	} else if e.queue.WouldBlock() {
+		e.local.finish()
+	}
+	if e.queue.WouldBlock() {
 		return false, true, nil
 	}
+	resp := e.pendingPathResponses[idx]
 	p, buf, err := e.packer.PackPathProbePacket(
 		e.packer.getDestConnID(),
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
 		e.version,
 	)
 	if err != nil {
-		if e.local != nil {
-			e.local.cancelPathResponse(reservation)
-		}
 		return false, false, err
 	}
 	e.policy.logPathProbe(p, resp.addr, buf.Len(), 0)
 	if err := e.registerPacket(p, protocol.ECNNon, now); err != nil {
 		buf.Release()
-		if e.local != nil {
-			e.local.cancelPathResponse(reservation)
-		}
 		return false, false, err
 	}
-	e.popPendingPathResponse()
-	if e.local != nil {
-		e.local.commitPathResponse(reservation, buf, resp.addr, resp.info)
-		return true, false, nil
-	}
+	e.removePendingPathResponse(idx)
 	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
 		pathGeneration: e.policy.sendPathGeneration(),
 		target:         newSendTarget(resp.addr, resp.info),
@@ -246,14 +232,14 @@ func (e *packetEmission) sendOldTuplePathResponse(now monotime.Time) (sent, bloc
 // and asynchronously hands off one pending PATH_RESPONSE whose pinned tuple is
 // still active. Callers invoke this only when active-path send allowance and
 // pacing permit sending.
-func (e *packetEmission) sendActivePathResponse(now monotime.Time) emissionResult {
+func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emissionResult {
 	if e.local != nil {
 		e.local.finish()
 	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 	}
-	resp := e.pendingPathResponses[0]
+	resp := e.pendingPathResponses[idx]
 	p, buf, err := e.packer.PackPathProbePacket(
 		e.packer.getDestConnID(),
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
@@ -270,7 +256,7 @@ func (e *packetEmission) sendActivePathResponse(now monotime.Time) emissionResul
 		buf.Release()
 		return emissionResult{err: err}
 	}
-	e.popPendingPathResponse()
+	e.removePendingPathResponse(idx)
 	if e.bbr != nil && e.paceReservation {
 		e.pacingBytes = buf.Len()
 	}
@@ -322,15 +308,12 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		if !confirmed {
 			e.policy.applyHandshakeMTUFallback()
 		}
-		if len(e.pendingPathResponses) > 0 && !e.policy.isActivePathTuple(e.pendingPathResponses[0].addr, e.pendingPathResponses[0].info) {
-			sent, blocked, err := e.sendOldTuplePathResponse(now)
+		if idx := e.findPendingPathResponse(false); idx >= 0 {
+			sent, blocked, err := e.sendOldTuplePathResponse(idx, now)
 			if err != nil {
 				return emissionResult{err: err}
 			}
-			// On legacy, blocked means the shared sendQueue is full. On native,
-			// control-lane refusal leaves probe-lane readiness armed while letting
-			// replacement-path ACKs, PTOs, and ordinary traffic proceed.
-			if blocked && e.local == nil {
+			if blocked {
 				return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 			}
 			if sent {
@@ -364,8 +347,8 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		}
 		switch result.stop {
 		case emissionSendAny:
-			if len(e.pendingPathResponses) > 0 && e.policy.isActivePathTuple(e.pendingPathResponses[0].addr, e.pendingPathResponses[0].info) {
-				result = e.sendActivePathResponse(now)
+			if idx := e.findPendingPathResponse(true); idx >= 0 {
+				result = e.sendActivePathResponse(idx, now)
 				result.progress = result.progress || progress
 				return result
 			}

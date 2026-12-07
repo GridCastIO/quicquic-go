@@ -155,6 +155,10 @@ func makeShortHeaderPayload(t *testing.T, frames ...wire.Frame) []byte {
 func enqueueServerShortPacket(c *Conn, remote net.Addr, info packetInfo, size int) {
 	buf := getPacketBuffer()
 	buf.Data = buf.Data[:size]
+	clear(buf.Data)
+	// Initialize a valid 1-RTT short-header first byte (form=0, fixed=1) so
+	// recycled long-header buffers from earlier tests are never misclassified.
+	buf.Data[0] = 0x40
 	c.handlePacket(receivedPacket{
 		data:       buf.Data,
 		buffer:     buf,
@@ -842,16 +846,105 @@ func TestServerPathResponseOldTupleStaysOffReplacementWindowWhenProbeHistoryFull
 			}
 			require.False(t, tc.conn.sentPacketHandler.CanSendPathProbe())
 
-			// Queue an old-tuple response (peerA, localA) while active tuple is (peerB, localB).
-			tc.conn.emission.queuePathResponse([8]byte{0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}, peerA, localA)
+			// Queue an old-tuple response (peerA, localA) followed by an active-tuple
+			// response (peerB, localB) while active tuple is (peerB, localB).
+			oldChallenge := [8]byte{0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
+			activeChallenge := [8]byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}
+			tc.conn.emission.queuePathResponse(oldChallenge, peerA, localA)
+			tc.conn.emission.queuePathResponse(activeChallenge, peerB, localB)
 
-			beforePN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+			// Forward mixed-queue order: the blocked old-tuple head must stay pending
+			// without hiding the eligible active-tuple response behind it.
 			res := tc.conn.emission.send(now, true)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Len(t, tc.conn.emission.pendingPathResponses, 1, "old-tuple response must stay pending while active-tuple response emits")
+			require.Equal(t, oldChallenge, tc.conn.emission.pendingPathResponses[0].data)
+			require.Equal(t, 1, len(q.queue))
+			entry := <-q.queue
+			require.NotNil(t, entry.metadata.target)
+			require.Equal(t, peerB, entry.metadata.target.addr)
+			require.Equal(t, localB.OOB(), entry.metadata.target.oob)
+			entry.release()
+
+			// With only the blocked old-tuple response remaining, a second send must not
+			// consume a packet number or enter active-path congestion emission.
+			beforePN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+			res = tc.conn.emission.send(now, true)
 			require.NoError(t, res.err)
 			require.Len(t, tc.conn.emission.pendingPathResponses, 1, "old-tuple response must stay pending and never enter active-path congestion emission")
 			afterPN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
 			require.Equal(t, beforePN, afterPN)
 			require.Empty(t, q.queue)
+		})
+	}
+}
+
+func TestServerPathResponseMixedQueueReverseOrderEmitsOldBehindCongestionLimitedActive(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+			peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+			localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+			localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+			conf := &Config{DisablePathMTUDiscovery: true}
+			require.NoError(t, conf.SetCongestionControlV1(controller))
+
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				conf,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+				connectionOptRTT(100*time.Millisecond),
+			)
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+			sc := newSendConn(raw, peerB, localB, utils.DefaultLogger)
+			q := newSendQueue(sc, &tc.conn.handshakeSendFeedback).(*sendQueue)
+			tc.conn.conn = sc
+			tc.conn.emission.queue = q
+			tc.remoteAddr = peerB
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+
+			// Exhaust the active path's congestion window while keeping path-probe history open.
+			now := monotime.Now()
+			for range 64 {
+				if tc.conn.sentPacketHandler.SendMode(now) != ackhandler.SendAny {
+					break
+				}
+				if bbr, ok := tc.conn.sentPacketHandler.(boundedRecovery); ok {
+					bbr.PrepareBBRSend(now)
+					if _, allowance := bbr.SendAllowance(now); allowance < protocol.MinInitialPacketSize {
+						break
+					}
+				}
+				pn := tc.conn.sentPacketHandler.PopPacketNumber(protocol.Encryption1RTT)
+				tc.conn.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []ackhandler.Frame{{Frame: &wire.PingFrame{}, Handler: emptyHandler{}}}, protocol.Encryption1RTT, protocol.ECNNon, protocol.MinInitialPacketSize, false, false)
+			}
+			require.True(t, tc.conn.sentPacketHandler.CanSendPathProbe())
+
+			// Queue a congestion-limited active-tuple response at index 0 ahead of an
+			// eligible old-tuple response at index 1.
+			activeChallenge := [8]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+			oldChallenge := [8]byte{0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}
+			tc.conn.emission.queuePathResponse(activeChallenge, peerB, localB)
+			tc.conn.emission.queuePathResponse(oldChallenge, peerA, localA)
+
+			res := tc.conn.emission.send(now, true)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Len(t, tc.conn.emission.pendingPathResponses, 1, "active-tuple response must stay pending while old-tuple response behind it emits")
+			require.Equal(t, activeChallenge, tc.conn.emission.pendingPathResponses[0].data)
+			require.Equal(t, 1, len(q.queue))
+			entry := <-q.queue
+			require.NotNil(t, entry.metadata.target)
+			require.Equal(t, peerA, entry.metadata.target.addr)
+			require.Equal(t, localA.OOB(), entry.metadata.target.oob)
+			entry.release()
 		})
 	}
 }

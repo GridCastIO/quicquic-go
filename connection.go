@@ -1656,8 +1656,19 @@ func (c *Conn) handleShortHeaderPacket(
 		}
 		return true, nil
 	}
+	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
+	if candidate != nil && candidate.validated && pathChallenge != nil {
+		// Once a candidate is validated (anti-amplification lifted), route its
+		// PATH_RESPONSE through the bounded pinned queue so promoting its tuple
+		// in the same batch cannot revoke it via probeEpoch or sender generation reset.
+		c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		frames = slices.DeleteFunc(frames, func(f ackhandler.Frame) bool {
+			_, ok := f.Frame.(*wire.PathResponseFrame)
+			return ok
+		})
+	}
 	if len(frames) > 0 {
-		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr, p.info), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
+		if err := c.emission.serverProbe(destConnID, frames, candidate, p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
 			return true, err
 		}
 	}
