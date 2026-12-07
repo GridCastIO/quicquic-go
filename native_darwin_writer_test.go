@@ -231,7 +231,7 @@ func nativeDarwinWriterWaiting() bool {
 	nativeDarwinStacks.Lock()
 	defer nativeDarwinStacks.Unlock()
 	stacks := string(nativeDarwinStacks.buffer[:runtime.Stack(nativeDarwinStacks.buffer, true)])
-	for _, goroutine := range strings.Split(stacks, "\n\n") {
+	for goroutine := range strings.SplitSeq(stacks, "\n\n") {
 		if strings.Contains(goroutine, "internal/poll.(*pollDesc).waitWrite") && strings.Contains(goroutine, "quicquic-go.(*nativeEndpoint).write(") {
 			return true
 		}
