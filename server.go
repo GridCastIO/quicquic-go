@@ -1071,26 +1071,22 @@ func (s *baseServer) refuseNewConn(p receivedPacket, hdr *wire.Header) {
 }
 
 func (s *baseServer) handleNewConn(conn *wrappedConn) {
+	var ready <-chan struct{}
 	if s.acceptEarlyConns {
-		// wait until the early connection is ready, the handshake fails, or the server is closed
-		select {
-		case <-s.errorChan:
-			conn.closeWithTransportError(ConnectionRefused)
-			return
-		case <-conn.Context().Done():
-			return
-		case <-conn.earlyConnReady():
-		}
+		ready = conn.earlyConnReady()
 	} else {
-		// wait until the handshake completes, fails, or the server is closed
-		select {
-		case <-s.errorChan:
-			conn.closeWithTransportError(ConnectionRefused)
-			return
-		case <-conn.Context().Done():
-			return
-		case <-conn.HandshakeComplete():
-		}
+		ready = conn.HandshakeComplete()
+	}
+	select {
+	case <-s.errorChan:
+		conn.closeWithTransportError(ConnectionRefused)
+		return
+	case <-conn.Context().Done():
+		// Listener.Close joins this handshaking connection, including cleanup
+		// that can outlive publication of its timeout.
+		conn.waitForTimeoutCleanup()
+		return
+	case <-ready:
 	}
 
 	// A refused stage change keeps the reservation until this teardown ends.

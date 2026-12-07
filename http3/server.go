@@ -17,6 +17,7 @@ import (
 
 	quic "github.com/GridCastIO/quicquic-go"
 	"github.com/GridCastIO/quicquic-go/http3/qlog"
+	"github.com/GridCastIO/quicquic-go/internal/connstate"
 	"github.com/GridCastIO/quicquic-go/internal/streamack"
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
 )
@@ -756,6 +757,15 @@ func (d *connDrainTracker) waitDrained(ctx context.Context, onBlocked func(pendi
 // handleConn handles the HTTP/3 exchange on a QUIC connection.
 // It blocks until all HTTP handlers for all streams have returned.
 func (s *Server) handleConn(conn *quic.Conn) error {
+	// Stay counted through physical cleanup when QUIC publishes its deadline
+	// to stream waiters early. A canceled application context can still belong
+	// to a live connection, including after an unsuccessful control-stream setup.
+	defer func() {
+		if done := connstate.TimeoutCleanupDone(conn); done != nil {
+			<-done
+		}
+	}()
+
 	closeDrained := s.CloseDrainedConnectionsOnShutdown
 	var hconn *RawServerConn
 	var ctrlStr *quic.SendStream

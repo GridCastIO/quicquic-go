@@ -283,7 +283,7 @@ func (g *candidateGroup) selectWinner(ctx context.Context, winner *Conn) error {
 		g.mu.Unlock()
 		return errors.New("quic: winner is not a live candidate of this group")
 	}
-	if wa.finished.Load() {
+	if wa.finished.Load() || winner.compatibilityTimeoutDone() != nil {
 		g.mu.Unlock()
 		return errors.New("quic: winner has terminated")
 	}
