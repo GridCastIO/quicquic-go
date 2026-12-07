@@ -22,6 +22,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
+	"github.com/GridCastIO/quicquic-go/testutils/events"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -361,15 +362,26 @@ func TestNativeOrdinaryTerminalLifetime(t *testing.T) {
 			nativeOrdinaryTest(t, func(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				crypto := mocks.NewMockCryptoSetup(ctrl)
-				tc := newClientTestConnection(t, ctrl, &Config{DisablePathMTUDiscovery: true}, false, connectionOptCryptoSetup(crypto))
+				var qlogClosed bool
+				var localSealedBeforeQlogClose bool
+				var queue *nativeOrdinarySender
+				recorder := &startupCloseOrderRecorder{
+					onClose: func() {
+						qlogClosed = true
+						localSealedBeforeQlogClose = !queue.recovery.CanRegisterLocalPackets(1)
+					},
+				}
+				tc := newClientTestConnection(t, ctrl, &Config{DisablePathMTUDiscovery: true}, false, connectionOptCryptoSetup(crypto), connectionOptTracer(recorder))
 				c := tc.conn
 				endpoint := startNativeEndpoint(endpointTestNative{}, 100*time.Millisecond, nil)
 				require.NoError(t, c.useNativeOrdinary(endpoint, netip.MustParseAddrPort("1.2.3.4:4321"), packetInfo{}))
-				queue := c.emission.local.(*nativeOrdinarySender)
+				queue = c.emission.local.(*nativeOrdinarySender)
 				defer func() { queue.Close(); <-endpoint.stop() }()
 				startupError := errors.New("handshake startup failed")
 				if startup == "start handshake" {
 					crypto.EXPECT().StartHandshake(gomock.Any()).Return(startupError)
+					crypto.EXPECT().Close()
+					tc.connRunner.EXPECT().Remove(gomock.Any())
 				} else {
 					crypto.EXPECT().StartHandshake(gomock.Any())
 					crypto.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: &wire.TransportParameters{}})
@@ -386,6 +398,8 @@ func TestNativeOrdinaryTerminalLifetime(t *testing.T) {
 					require.Equal(t, qerr.TransportParameterError, transportError.ErrorCode)
 				}
 				require.ErrorIs(t, context.Cause(c.Context()), err)
+				require.True(t, qlogClosed, "startup failure must close qlog recorder")
+				require.True(t, localSealedBeforeQlogClose, "startup failure must close local emission before closing qlog")
 				synctest.Wait()
 				select {
 				case <-queue.participant.retired:
@@ -606,4 +620,16 @@ func TestNativeOrdinaryStreamResumes(t *testing.T) {
 			})
 		})
 	}
+}
+
+type startupCloseOrderRecorder struct {
+	events.Recorder
+	onClose func()
+}
+
+func (r *startupCloseOrderRecorder) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return r.Recorder.Close()
 }

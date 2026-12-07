@@ -702,13 +702,14 @@ func (c *Conn) run() (err error) {
 		defer c.pacingKick.close()
 	}
 
-	if err := c.cryptoStreamHandler.StartHandshake(c.ctx); err != nil {
-		return err
+	startupErr := c.cryptoStreamHandler.StartHandshake(c.ctx)
+	if startupErr == nil {
+		startupErr = c.handleHandshakeEvents(monotime.Now())
 	}
-	if err := c.handleHandshakeEvents(monotime.Now()); err != nil {
+	if startupErr != nil {
 		c.timer.Stop()
 		c.cryptoStreamHandler.Close()
-		closeErr := &closeError{err: err, immediate: true}
+		closeErr := &closeError{err: startupErr, immediate: true}
 		c.handleCloseError(closeErr)
 		if c.emission.local != nil {
 			c.emission.local.Close()
