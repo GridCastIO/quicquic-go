@@ -19,6 +19,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	quic "github.com/GridCastIO/quicquic-go"
+	"github.com/GridCastIO/quicquic-go/internal/connstate"
 )
 
 // Settings are HTTP/3 settings that apply to the underlying connection.
@@ -113,8 +114,9 @@ type Transport struct {
 	clients map[string]*roundTripperWithCount
 	// Retired connections cannot be reused, but remain owned until their last
 	// exchange finishes or the transport is closed. Protected by mutex.
-	retired map[*roundTripperWithCount]struct{}
-	closed  bool
+	retired       map[*roundTripperWithCount]struct{}
+	timeoutDrains sync.WaitGroup // registered under mutex before an unused client leaves the pool
+	closed        bool
 
 	// Without a custom Dial, one transport per address family is created on first use.
 	// transportMutex is separate from mutex: Close holds mutex while it waits for
@@ -502,7 +504,7 @@ func (t *Transport) removeClient(hostname string, expected *roundTripperWithCoun
 	}
 	delete(t.clients, hostname)
 	if expected.useCount.Load() == 0 {
-		expected.Close()
+		t.closeUnusedClient(expected)
 		return
 	}
 	if t.retired == nil {
@@ -518,9 +520,20 @@ func (t *Transport) releaseClient(cl *roundTripperWithCount) {
 		return
 	}
 	if _, ok := t.retired[cl]; ok {
-		cl.Close()
+		t.closeUnusedClient(cl)
 		delete(t.retired, cl)
 	}
+}
+
+// closeUnusedClient runs under the pool mutex, after dialing completed.
+// A winning QUIC deadline already owns teardown. Transfer its join to Close
+// so request cleanup and retries can proceed while the writer finishes.
+func (t *Transport) closeUnusedClient(cl *roundTripperWithCount) {
+	if done := connstate.TimeoutCleanupDone(cl.conn); done != nil {
+		t.timeoutDrains.Go(func() { <-done })
+		return
+	}
+	cl.Close()
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
@@ -584,6 +597,7 @@ func (t *Transport) Close() error {
 		}
 	}
 	t.retired = nil
+	t.timeoutDrains.Wait()
 	t.transportMutex.Lock()
 	defer t.transportMutex.Unlock()
 	for _, tr := range []**quic.Transport{&t.transport4, &t.transport6} {

@@ -1228,6 +1228,18 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 				}
 				require.True(t, tc.conn.emission.queue.WouldBlock(), "send queue must be full before withdrawal batch")
 
+				acceptErr := make(chan error, 1)
+				go func() {
+					_, err := tc.conn.AcceptStream(context.Background())
+					acceptErr <- err
+				}()
+				datagramErr := make(chan error, 1)
+				go func() {
+					_, err := tc.conn.ReceiveDatagram(context.Background())
+					datagramErr <- err
+				}()
+				synctest.Wait()
+
 				// Advance 10ms, then enqueue maxPacketsToProcess+1 (33) packets in one burst:
 				// the first 32 packets (12 ACKs lowering 3*PTO < 2.5s + 20 PINGs) drain through
 				// select's notifyReceivedPacket case and loop back to top-of-loop maybeResetTimer;
@@ -1300,6 +1312,12 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 				ce := tc.conn.closeErr.Load()
 				require.NotNil(t, ce, "rearmed withdrawal deadline must trigger close while send queue is still full")
 				require.ErrorIs(t, ce.err, &IdleTimeoutError{})
+
+				require.ErrorIs(t, context.Cause(tc.conn.Context()), &IdleTimeoutError{})
+				require.Len(t, acceptErr, 1)
+				require.ErrorIs(t, <-acceptErr, &IdleTimeoutError{})
+				require.Len(t, datagramErr, 1)
+				require.ErrorIs(t, <-datagramErr, &IdleTimeoutError{})
 
 				// Release the blocked writer so drain completes cleanly and returns ErrIdleTimeout.
 				unblockWriter()
