@@ -1247,6 +1247,117 @@ func TestConnectionIdleTimeoutDuringHandshake(t *testing.T) {
 	})
 }
 
+func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		established bool
+		want        error
+	}{
+		{"idle", true, &IdleTimeoutError{}},
+		{"handshake", false, &HandshakeTimeoutError{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = time.Second
+				ctrl := gomock.NewController(t)
+				tc := newServerTestConnection(t, ctrl, &Config{
+					EnableDatagrams: true, HandshakeIdleTimeout: 4 * timeout,
+					DisablePathMTUDiscovery: true,
+				}, false, connectionOptRTT(time.Millisecond))
+				c := tc.conn
+				c.installReceivePhase(true)
+				if test.established {
+					connectionOptHandshakeConfirmed()(c)
+					require.NoError(t, c.handleTransportParameters(&wire.TransportParameters{
+						MaxIdleTimeout: timeout, MaxBidiStreamNum: 1,
+					}))
+				} else {
+					// Absolute handshake expiry in one second, ahead of handshake idle expiry.
+					c.creationTime = monotime.Now().Add(-7 * timeout)
+				}
+				useLifecyclePacketPacker(t, ctrl, tc)
+
+				var released int
+				reservation, ok := newSetupReservation(time.Now().Add(time.Hour), func() bool { return true }, func() {}, func(bool) { released++ }, true)
+				require.True(t, ok && reservation.bind(c))
+				var removed []protocol.ConnectionID
+				tc.connRunner.EXPECT().Remove(gomock.Any()).Do(func(id protocol.ConnectionID) { removed = append(removed, id) }).AnyTimes()
+
+				writeStarted := make(chan struct{})
+				holdWrite := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(holdWrite) })
+				defer unblock()
+				payload := []byte("in-flight data")
+				tc.sendConn.EXPECT().Write(payload, uint16(0), protocol.ECNNon).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+					close(writeStarted)
+					<-holdWrite
+					assert.Equal(t, payload, b)
+					return nil
+				})
+				buffer := getPacketWithContents(payload)
+				c.emission.queue.Send(buffer, 0, protocol.ECNNon, sendMetadata{})
+				runErr := make(chan error, 1)
+				go func() { runErr <- c.run() }()
+				<-writeStarted
+
+				var waits []<-chan error
+				park := func(call func() error) {
+					result := make(chan error, 1)
+					go func() { result <- call() }()
+					waits = append(waits, result)
+				}
+				park(func() error { _, err := c.AcceptStream(context.Background()); return err })
+				park(func() error { _, err := c.ReceiveDatagram(context.Background()); return err })
+				if test.established {
+					stream, err := c.OpenStream()
+					require.NoError(t, err)
+					park(func() error { _, err := stream.Read(make([]byte, 1)); return err })
+					// The peer has given the stream zero send credit.
+					park(func() error { _, err := stream.Write(make([]byte, 2*protocol.MaxPacketBufferSize)); return err })
+				}
+				synctest.Wait()
+				for _, result := range waits {
+					require.Empty(t, result)
+				}
+
+				time.Sleep(timeout)
+				synctest.Wait()
+				require.ErrorIs(t, context.Cause(c.Context()), test.want)
+				select {
+				case <-c.PathMTUSettledV1():
+				default:
+					t.Fatal("connection ended with path MTU discovery still pending")
+				}
+				phaseErr := make(chan error, 1)
+				go func() { _, err := c.OpenReceivePhaseV1(context.Background()); phaseErr <- err }()
+				synctest.Wait()
+				require.Len(t, phaseErr, 1)
+				require.ErrorIs(t, <-phaseErr, test.want)
+				for _, result := range waits {
+					require.Len(t, result, 1)
+					require.ErrorIs(t, <-result, test.want)
+				}
+
+				// A later destroy joins physical teardown even though the public context is done.
+				destroyed := make(chan struct{}, 1)
+				go func() { c.destroy(errors.New("later shutdown")); destroyed <- struct{}{} }()
+				synctest.Wait()
+				require.Empty(t, destroyed)
+				require.Empty(t, runErr)
+				require.Empty(t, removed)
+				require.Zero(t, released)
+				require.Positive(t, buffer.refCount)
+
+				unblock()
+				require.ErrorIs(t, <-runErr, test.want)
+				<-destroyed
+				require.Contains(t, removed, tc.srcConnID)
+				require.Equal(t, 1, released)
+			})
+		})
+	}
+}
+
 func TestConnectionHandshakeIdleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)

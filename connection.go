@@ -94,6 +94,9 @@ type connRunner interface {
 type closeError struct {
 	err       error
 	immediate bool
+	// Set only by a connection deadline on the compatibility send queue.
+	// Context can announce that timeout before the writer and cleanup finish.
+	timeoutCleanupDone chan struct{}
 }
 
 type errCloseForRecreating struct {
@@ -668,9 +671,14 @@ func (c *Conn) run() (err error) {
 			c.rttObservation.freeze()
 		}
 	}()
-	defer func() { c.ctxCancel(err) }()
-	defer func() { c.receivePhase.stop(err) }()
-	defer c.pathMTUSettled.settle()
+	var timeoutCleanupDone chan struct{}
+	defer func() {
+		if timeoutCleanupDone != nil {
+			close(timeoutCleanupDone)
+		} else {
+			c.publishClose(err)
+		}
+	}()
 	defer c.authority.release()
 	// Setup capacity returns only after the connection's workers have ended. A
 	// connection closed for recreation hands its reservation to the dial.
@@ -882,13 +890,13 @@ runLoop:
 			c.framer.QueueControlFrame(&wire.PingFrame{})
 			c.keepAlivePingSent = true
 		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
-			c.destroyImpl(qerr.ErrHandshakeTimeout)
+			c.expireDeadline(qerr.ErrHandshakeTimeout)
 			break runLoop
 		} else {
 			idleTimeoutStartTime := c.idleTimeoutStartTime()
 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
-				c.destroyImpl(qerr.ErrIdleTimeout)
+				c.expireDeadline(qerr.ErrIdleTimeout)
 				break runLoop
 			}
 			if c.checkActiveCIDUnavailableExpiry(now) {
@@ -970,6 +978,11 @@ runLoop:
 		c.pathManager.Close()
 	}
 	c.cryptoStreamHandler.Close()
+	timeoutCleanupDone = closeErr.timeoutCleanupDone
+	if timeoutCleanupDone != nil {
+		c.closeApplicationWaiters(closeErr.err)
+		c.publishClose(closeErr.err)
+	}
 	c.emission.drain() // close the send queue before sending the CONNECTION_CLOSE
 	c.handleCloseError(closeErr)
 	c.closePacketAdmission()
@@ -992,6 +1005,7 @@ func (c *Conn) earlyConnReady() <-chan struct{} {
 }
 
 // Context returns a context that is cancelled when the connection is closed.
+// On connection timeout, cancellation can precede completion of an in-flight socket write.
 // The cancellation cause is set to the error that caused the connection to close.
 func (c *Conn) Context() context.Context {
 	return c.ctx
@@ -1127,16 +1141,16 @@ func (c *Conn) checkActiveCIDUnavailableExpiry(now monotime.Time) bool {
 		return false
 	}
 	if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
-		c.destroyImpl(qerr.ErrHandshakeTimeout)
+		c.expireDeadline(qerr.ErrHandshakeTimeout)
 		return true
 	}
 	idleTimeoutStartTime := c.idleTimeoutStartTime()
 	if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 		(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
-		c.destroyImpl(qerr.ErrIdleTimeout)
+		c.expireDeadline(qerr.ErrIdleTimeout)
 		return true
 	}
-	c.destroyImpl(qerr.ErrIdleTimeout)
+	c.expireDeadline(qerr.ErrIdleTimeout)
 	return true
 }
 
@@ -3044,11 +3058,28 @@ func (c *Conn) transportFailed(cause error) bool {
 // destroy closes the connection without sending the error on the wire
 func (c *Conn) destroy(e error) {
 	c.destroyImpl(e)
-	<-c.ctx.Done()
+	c.waitForClose()
 }
 
 func (c *Conn) destroyImpl(e error) {
 	c.setCloseError(&closeError{err: e, immediate: true})
+}
+
+// expireDeadline records the connection owner's timeout. A socket error can
+// itself report a timeout and must retain ordinary I/O failure ordering.
+func (c *Conn) expireDeadline(err error) {
+	e := &closeError{err: err, immediate: true}
+	if c.emission.local == nil {
+		e.timeoutCleanupDone = make(chan struct{})
+	}
+	c.setCloseError(e)
+}
+
+func (c *Conn) waitForClose() {
+	<-c.ctx.Done()
+	if e := c.closeErr.Load(); e != nil && e.timeoutCleanupDone != nil {
+		<-e.timeoutCleanupDone
+	}
 }
 
 // CloseWithError closes the connection with an error.
@@ -3058,7 +3089,7 @@ func (c *Conn) CloseWithError(code ApplicationErrorCode, desc string) error {
 		ErrorCode:    code,
 		ErrorMessage: desc,
 	})
-	<-c.ctx.Done()
+	c.waitForClose()
 	return nil
 }
 
@@ -3082,7 +3113,21 @@ func (c *Conn) abortUnstarted(err error) {
 
 func (c *Conn) closeWithTransportError(code TransportErrorCode) {
 	c.closeLocal(&qerr.TransportError{ErrorCode: code})
-	<-c.ctx.Done()
+	c.waitForClose()
+}
+
+// These public signals are terminal by the time Context reports the close.
+func (c *Conn) publishClose(err error) {
+	c.pathMTUSettled.settle()
+	c.receivePhase.stop(err)
+	c.ctxCancel(err)
+}
+
+func (c *Conn) closeApplicationWaiters(err error) {
+	c.streamsMap.CloseWithError(err)
+	if q := c.datagramQueue; q != nil {
+		q.CloseWithError(err)
+	}
 }
 
 func (c *Conn) handleCloseError(closeErr *closeError) {
@@ -3210,9 +3255,10 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 		}
 	}
 
-	c.streamsMap.CloseWithError(e)
+	if closeErr.timeoutCleanupDone == nil {
+		c.closeApplicationWaiters(e)
+	}
 	if q := c.datagramQueue; q != nil {
-		q.CloseWithError(e)
 		defer q.clearSendPayloadCache()
 	}
 	if c.pathCredit != nil {
