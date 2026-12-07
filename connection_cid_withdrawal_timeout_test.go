@@ -683,7 +683,7 @@ func TestActiveCIDWithdrawalEarlierTimeoutOrCloseWins(t *testing.T) {
 				beforeWithdraw := len(f.raw.snapshot())
 				withdrawAt := f.withdrawActive(2, f.cidB, 0xbb)
 
-				// At withdrawAt + 10ms, ACK all pre-sent PINGs so RTT drops and 3*PTO < maxIdleTimeout (1s).
+				// At withdrawAt + 10ms, ACK all pre-sent PINGs so RTT drops and 3*PTO < maxIdleTimeout (2.5s).
 				time.Sleep(10 * time.Millisecond)
 				synctest.Wait()
 				ackAt := monotime.Now()
@@ -694,7 +694,7 @@ func TestActiveCIDWithdrawalEarlierTimeoutOrCloseWins(t *testing.T) {
 				}
 				require.Less(t, f.tc.conn.observedRTT().PTO(true)*3, maxIdleTimeout, "ACKs must lower 3*PTO below MaxIdleTimeout")
 
-				// Stop all further traffic: ordinary idle timeout (ackAt + 1s = withdrawAt + 1.01s)
+				// Stop all further traffic: ordinary idle timeout (ackAt + 2.5s = withdrawAt + 2.51s)
 				// must fire well before the fixed withdrawal deadline (withdrawAt + 3.675s).
 				time.Sleep(maxIdleTimeout - 50*time.Millisecond)
 				synctest.Wait()
