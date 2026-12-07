@@ -5692,4 +5692,303 @@ func TestAddPathProbeRejectsInvalidTargetsAheadOfEmissionGates(t *testing.T) {
 			require.False(t, mismatchedAttached)
 		})
 	})
+
+	t.Run("closed target ahead of pending path switch under full origin send queue", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+			)
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				ActiveConnectionIDLimit:         4,
+			}))
+			tc.conn.applyTransportParameters()
+			tc.conn.sentFirstPacket = true
+			spareCID := protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40})
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        spareCID,
+				StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+			}))
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+			var holdOriginWrite atomic.Bool
+			releaseQueue := make(chan struct{})
+			released := false
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func([]byte, uint16, protocol.ECN) error {
+				if holdOriginWrite.CompareAndSwap(true, false) {
+					<-releaseQueue
+				}
+				return nil
+			}).AnyTimes()
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			defer func() {
+				if !released {
+					close(releaseQueue)
+				}
+				_ = tc.conn.CloseWithError(0, "done")
+				synctest.Wait()
+				<-runErr
+			}()
+			synctest.Wait()
+
+			// Validate a live target first so it is eligible for Switch().
+			var validWrites atomic.Int32
+			validAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54323}
+			validPackets := make(chan []byte, 4)
+			validTarget := &Transport{
+				conn: &recordingProbeRawConn{
+					writes:    &validWrites,
+					localAddr: validAddr,
+					onWrite: func(pkt []byte) {
+						select {
+						case validPackets <- pkt:
+						default:
+						}
+					},
+				},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			validTarget.initOnce.Do(func() {})
+			validPath, err := tc.conn.AddPath(validTarget)
+			require.NoError(t, err)
+
+			liveCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			validErr := make(chan error, 1)
+			go func() { validErr <- validPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			var probePkt []byte
+			select {
+			case probePkt = <-validPackets:
+			default:
+				t.Fatal("valid target did not emit PATH_CHALLENGE")
+			}
+			challenge, err := decodeSchedulingProbe(probePkt, spareCID)
+			require.NoError(t, err)
+			respPayload, err := (&wire.PathResponseFrame{Data: challenge.Data}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, respPayload, nil,
+			)
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+			require.NoError(t, <-validErr)
+
+			// Now hold the origin send queue full with the writer blocked.
+			holdOriginWrite.Store(true)
+			q := tc.conn.emission.queue.(*sendQueue)
+			for range sendQueueCapacity {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0xff)
+				q.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{})
+			}
+			synctest.Wait()
+			refill := getPacketBuffer()
+			refill.Data = append(refill.Data, 0xff)
+			q.Send(refill, 0, protocol.ECNUnsupported, sendMetadata{})
+			tc.conn.scheduleSending()
+			synctest.Wait()
+			require.True(t, q.WouldBlock(), "origin send queue must be held full")
+
+			// Request Switch() (which does not wake run() on its own), then probe an
+			// already-closed target so the probe wakeup reaches run() while Switch() is pending.
+			var closedWrites atomic.Int32
+			closedTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &closedWrites},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			closedTarget.initOnce.Do(func() {})
+			closedPath, err := tc.conn.AddPath(closedTarget)
+			require.NoError(t, err)
+			require.NoError(t, closedTarget.Close())
+
+			require.NoError(t, validPath.Switch())
+			closedErr := make(chan error, 1)
+			go func() { closedErr <- closedPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			select {
+			case err := <-closedErr:
+				require.ErrorIs(t, err, net.ErrClosed)
+				require.NoError(t, liveCtx.Err(), "caller context must still be live")
+			default:
+				t.Fatal("closed target did not fail promptly ahead of pending path switch")
+			}
+			require.Zero(t, closedWrites.Load())
+			closedTarget.mutex.Lock()
+			require.Empty(t, closedTarget.handlers)
+			closedTarget.mutex.Unlock()
+
+			// Release the blocked origin write: the pending switch completes and connection stays usable.
+			close(releaseQueue)
+			released = true
+			synctest.Wait()
+			require.Equal(t, validAddr, tc.conn.LocalAddr())
+			require.NoError(t, tc.conn.Context().Err())
+		})
+	})
+}
+
+func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tc := newClientTestConnection(
+			t,
+			ctrl,
+			nil,
+			false,
+			connectionOptHandshakeConfirmed(),
+		)
+		useSchedulingPacketPacker(t, ctrl, tc, nil)
+		tc.conn.droppedInitialKeys = true
+		tc.conn.peerParams = &wire.TransportParameters{ActiveConnectionIDLimit: 4}
+		tc.conn.sentFirstPacket = true
+		tc.conn.connIDManager.SetHandshakeComplete()
+
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		var controlFrames []wire.Frame
+		tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
+			addedTokens = append(addedTokens, tok)
+		}
+		tc.conn.connIDManager.removeStatelessResetToken = func(tok protocol.StatelessResetToken) {
+			removedTokens = append(removedTokens, tok)
+		}
+		tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
+			controlFrames = append(controlFrames, f)
+		}
+
+		// Sequence 0 is active and handshake is complete; supply exactly one spare CID.
+		spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
+		spareToken := protocol.StatelessResetToken{0xaa, 0xbb, 0xcc, 0xdd}
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        spareCID,
+			StatelessResetToken: spareToken,
+		}))
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+		var closingWrites, compatWrites atomic.Int32
+		closingTarget := &Transport{
+			conn:      &recordingProbeRawConn{writes: &closingWrites},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		closingTarget.initOnce.Do(func() {})
+
+		compatPackets := make(chan []byte, 4)
+		compatTarget := &Transport{
+			conn: &recordingProbeRawConn{
+				writes: &compatWrites,
+				onWrite: func(pkt []byte) {
+					select {
+					case compatPackets <- pkt:
+					default:
+					}
+				},
+			},
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		compatTarget.initOnce.Do(func() {})
+
+		closingPath, err := tc.conn.AddPath(closingTarget)
+		require.NoError(t, err)
+		origValidate := closingPath.validatePath
+		origEnable := closingPath.enablePath
+		var validatedClosing bool
+		closingPath.validatePath = func() error {
+			err := origValidate()
+			if err == nil {
+				validatedClosing = true
+			}
+			return err
+		}
+		closingPath.enablePath = func() error {
+			require.True(t, validatedClosing, "closing target must pass prevalidation before enrollment")
+			require.NoError(t, closingTarget.Close())
+			return origEnable()
+		}
+
+		compatPath, err := tc.conn.AddPath(compatTarget)
+		require.NoError(t, err)
+
+		liveCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		closingErr := make(chan error, 1)
+		compatErr := make(chan error, 1)
+		go func() { closingErr <- closingPath.Probe(liveCtx) }()
+		synctest.Wait()
+		go func() { compatErr <- compatPath.Probe(liveCtx) }()
+		synctest.Wait()
+
+		// A single triggerSending attempt through the real packer must reject the
+		// late-closing target and immediately hand the sole spare to compatTarget
+		// without falling through to ordinary packing and rotating seq 0 -> seq 1.
+		result := tc.conn.triggerSending(monotime.Now())
+		require.NoError(t, result.err)
+		synctest.Wait()
+
+		select {
+		case err := <-closingErr:
+			require.ErrorIs(t, err, net.ErrClosed)
+			require.NoError(t, liveCtx.Err())
+		default:
+			t.Fatal("late-closing target Probe did not return net.ErrClosed")
+		}
+		require.Zero(t, closingWrites.Load())
+		closingTarget.mutex.Lock()
+		require.Empty(t, closingTarget.handlers)
+		closingTarget.mutex.Unlock()
+		require.Empty(t, controlFrames, "sole spare CID must not be retired or rotated onto origin")
+		require.Zero(t, tc.conn.connIDManager.activeSequenceNumber, "origin must stay on sequence 0")
+		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens, "reset token must be armed once for the compatible target only")
+		require.Empty(t, removedTokens)
+
+		var probePkt []byte
+		select {
+		case probePkt = <-compatPackets:
+		default:
+			t.Fatal("compatible target did not emit PATH_CHALLENGE in the same send attempt")
+		}
+		_, err = decodeSchedulingProbe(probePkt, spareCID)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, compatWrites.Load())
+
+		// Abandoning compatPath after sending its probe still retires the CID and disarms its token.
+		require.NoError(t, compatPath.Close())
+		synctest.Wait()
+		require.ErrorIs(t, <-compatErr, ErrPathClosed)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, controlFrames)
+		require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
+	})
 }

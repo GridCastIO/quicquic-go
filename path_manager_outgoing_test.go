@@ -766,6 +766,10 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 	require.NoError(t, closingTarget.init(false))
 	t.Cleanup(func() { closingTarget.Close() })
 
+	closingTarget2 := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	require.NoError(t, closingTarget2.init(false))
+	t.Cleanup(func() { closingTarget2.Close() })
+
 	compatTarget := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
 	require.NoError(t, compatTarget.init(false))
 	t.Cleanup(func() { compatTarget.Close() })
@@ -802,12 +806,11 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 			&protocol.DefaultConnectionIDGenerator{ConnLen: 4},
 		)
 
-		var scheduled atomic.Int32
 		pm := newPathManagerOutgoing(
 			cidMgr.HasConnIDForPath,
 			cidMgr.GetConnIDForPath,
 			cidMgr.RetireConnIDForPath,
-			func() { scheduled.Add(1) },
+			func() {},
 			nil,
 		)
 
@@ -839,15 +842,11 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		liveCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		closingErrCh := make(chan error, 1)
-		compatErrCh := make(chan error, 1)
 		go func() { closingErrCh <- closingPath.Probe(liveCtx) }()
 		synctest.Wait()
-		go func() { compatErrCh <- compatPath.Probe(liveCtx) }()
-		synctest.Wait()
 
-		scheduledBefore := scheduled.Load()
 		_, _, _, ok := pm.NextPathToProbe()
-		require.False(t, ok, "failed enrollment must not emit a probe packet")
+		require.False(t, ok, "failed enrollment with no other candidate must not emit a probe packet")
 		synctest.Wait()
 
 		select {
@@ -856,7 +855,6 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		default:
 			t.Fatal("closing target Probe did not return net.ErrClosed")
 		}
-		require.Greater(t, scheduled.Load(), scheduledBefore, "queued compatible target must be scheduled")
 		require.Empty(t, frameQueue, "unused spare CID must not be retired")
 		require.Empty(t, addedTokens, "unused spare CID reset token must not be armed on failed enrollment")
 		require.Empty(t, removedTokens)
@@ -865,13 +863,41 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		_, closingHasRoute := (*packetHandlerMap)(closingTarget).Get(localCID)
 		require.False(t, closingHasRoute)
 
-		// Queued compatible target immediately forms a PATH_CHALLENGE with the preserved sole spare CID.
+		// A compatible target queued after a late-closing target immediately forms a
+		// PATH_CHALLENGE in the same NextPathToProbe call with the preserved sole spare CID.
+		var validatedClosing2 bool
+		closingPath2 := pm.NewPath(closingTarget2, time.Second, func() error {
+			require.True(t, validatedClosing2)
+			require.NoError(t, closingTarget2.Close())
+			runner := (*packetHandlerMap)(closingTarget2)
+			return gen.AddConnRunner(runner, connectionRunnerCallbacks(runner, fakeConn))
+		})
+		closingPath2.validatePath = func() error {
+			err := gen.validateLegacyRunner((*packetHandlerMap)(closingTarget2))
+			if err == nil {
+				validatedClosing2 = true
+			}
+			return err
+		}
+		closingErrCh2 := make(chan error, 1)
+		compatErrCh := make(chan error, 1)
+		go func() { closingErrCh2 <- closingPath2.Probe(liveCtx) }()
+		synctest.Wait()
+		go func() { compatErrCh <- compatPath.Probe(liveCtx) }()
+		synctest.Wait()
+
 		gotCID, frame, tr, ok := pm.NextPathToProbe()
-		require.True(t, ok, "compatible target must immediately probe without a replacement NEW_CONNECTION_ID")
+		require.True(t, ok, "compatible target must immediately probe in the same turn without a replacement NEW_CONNECTION_ID")
+		synctest.Wait()
+		require.ErrorIs(t, <-closingErrCh2, net.ErrClosed)
+		_, closing2HasRoute := (*packetHandlerMap)(closingTarget2).Get(localCID)
+		require.False(t, closing2HasRoute)
 		require.Equal(t, spareCID, gotCID)
 		require.Same(t, compatTarget, tr)
 		require.IsType(t, &wire.PathChallengeFrame{}, frame.Frame)
+		require.Empty(t, frameQueue, "sole spare CID must not be retired")
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
+		require.Empty(t, removedTokens)
 		require.True(t, cidMgr.IsActiveStatelessResetToken(spareToken))
 		gotHandler, compatHasRoute := (*packetHandlerMap)(compatTarget).Get(localCID)
 		require.True(t, compatHasRoute)

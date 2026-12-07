@@ -876,11 +876,11 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
+				pm.ValidatePendingPaths()
 				tr, ok := pm.ShouldSwitchPath()
 				if ok {
 					c.switchToNewPath(tr, now)
 				}
-				pm.ValidatePendingPaths()
 			}
 		}
 
