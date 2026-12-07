@@ -17,6 +17,7 @@ import (
 )
 
 func newLiveMockStreamFrameGetter(ctrl *gomock.Controller) *MockStreamFrameGetter {
+	ctrl.T.Helper()
 	stream := NewMockStreamFrameGetter(ctrl)
 	stream.EXPECT().isClosedForShutdown().Return(false).AnyTimes()
 	return stream
