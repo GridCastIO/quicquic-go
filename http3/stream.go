@@ -515,11 +515,16 @@ func (s *RequestStream) sendRequestTrailer(req *http.Request) error {
 // It must be called after sending the request using [RequestStream.SendRequestHeader].
 // It is invalid to call it more than once.
 // It doesn't set [http.Response.Request] or [http.Response.TLS].
-func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
+func (s *RequestStream) ReadResponse() (*http.Response, error) {
+	rsp, _, err := s.readResponse()
+	return rsp, err
+}
+
+func (s *RequestStream) readResponse() (_ *http.Response, remoteStreamErr bool, retErr error) {
 	work := s.str.conn.startQlogWork(s.str.qlogger, s.str.qlogParent)
 	defer work.done()
 	if !s.sentRequest {
-		return nil, errors.New("http3: invalid use of RequestStream.ReadResponse before SendRequestHeader")
+		return nil, false, errors.New("http3: invalid use of RequestStream.ReadResponse before SendRequestHeader")
 	}
 	if r, ok := s.str.datagramStream.(deferredEOFReader); ok {
 		r.beginFramedRead()
@@ -532,16 +537,17 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 				s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 			}
 			s.str.finishReceive(err)
-			return nil, err
+			return nil, false, err
 		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			s.str.closeFrameError()
 			s.str.finishReceive(io.ErrUnexpectedEOF)
-			return nil, fmt.Errorf("http3: parsing frame failed: %w", err)
+			return nil, false, fmt.Errorf("http3: parsing frame failed: %w", err)
 		}
+		strErr, isStreamErr := errors.AsType[*quic.StreamError](err)
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
-		return nil, fmt.Errorf("http3: parsing frame failed: %w", maybeReplaceError(err))
+		return nil, isStreamErr && strErr.Remote, fmt.Errorf("http3: parsing frame failed: %w", maybeReplaceError(err))
 	}
 	hf, ok := frame.(*headersFrame)
 	if !ok {
@@ -549,13 +555,13 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 			s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "expected first frame to be a HEADERS frame")
 		}
 		s.str.finishReceive(&quic.ApplicationError{ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)})
-		return nil, errors.New("http3: expected first frame to be a HEADERS frame")
+		return nil, false, errors.New("http3: expected first frame to be a HEADERS frame")
 	}
 	if hf.Length > uint64(s.maxHeaderBytes) {
 		maybeQlogInvalidHeadersFrame(work.recorder, s.str.StreamID(), hf.Length)
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
-		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
+		return nil, false, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
 	}
 	// Grow the buffer as data arrives so a HEADERS prefix alone can't reserve the full frame length.
 	var headerBlock bytes.Buffer
@@ -563,10 +569,11 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 		if err == io.EOF && headerBlock.Len() > 0 {
 			err = io.ErrUnexpectedEOF
 		}
+		strErr, isStreamErr := errors.AsType[*quic.StreamError](err)
 		maybeQlogInvalidHeadersFrame(work.recorder, s.str.StreamID(), hf.Length)
 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
-		return nil, fmt.Errorf("http3: failed to read response headers: %w", maybeReplaceError(err))
+		return nil, isStreamErr && strErr.Remote, fmt.Errorf("http3: failed to read response headers: %w", maybeReplaceError(err))
 	}
 	decodeFn := s.decoder.Decode(headerBlock.Bytes())
 	var hfs []qpack.HeaderField
@@ -587,7 +594,7 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 		}
 		s.str.CancelRead(quic.StreamErrorCode(errCode))
 		s.str.CancelWrite(quic.StreamErrorCode(errCode))
-		return nil, fmt.Errorf("http3: invalid response: %w", err)
+		return nil, false, fmt.Errorf("http3: invalid response: %w", err)
 	}
 
 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200
@@ -621,7 +628,7 @@ func (s *RequestStream) ReadResponse() (_ *http.Response, retErr error) {
 		s.responseBody = respBody
 	}
 	res.Body = s.responseBody
-	return res, nil
+	return res, false, nil
 }
 
 type tracingReader struct {

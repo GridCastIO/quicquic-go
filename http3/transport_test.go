@@ -746,7 +746,7 @@ func TestTransportClose(t *testing.T) {
 
 // These transport fixtures return synchronous, bodyless responses. Real upload
 // and response lifetimes are exercised through QUIC in exchange_test.go.
-func (m *MockClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (*http.Response, error) {
+func (m *MockClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (*http.Response, bool, error) {
 	defer lifetime.uploadFinished()
 	rsp, err := m.RoundTrip(req)
 	if rsp == nil || rsp.Body == nil || err != nil {
@@ -754,5 +754,5 @@ func (m *MockClientConn) roundTrip(req *http.Request, lifetime *requestLifetime)
 	} else {
 		rsp.Body = &exchangeBody{ReadCloser: rsp.Body, lifetime: lifetime}
 	}
-	return rsp, err
+	return rsp, false, err
 }

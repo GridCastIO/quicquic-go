@@ -273,7 +273,7 @@ func (c *ClientConn) onStreamsEmpty() {
 // RoundTrip executes a request and returns a response
 func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	lifetime := newRequestLifetime(req.Body)
-	rsp, err := c.roundTrip(req, lifetime)
+	rsp, _, err := c.roundTrip(req, lifetime)
 	if err != nil {
 		lifetime.closeInput()
 	}
@@ -284,7 +284,14 @@ func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	return rsp, err
 }
 
-func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rsp *http.Response, err error) {
+func (c *ClientConn) isUsable() bool {
+	return c.conn.Context().Err() == nil && c.goAwayCtx.Err() == nil
+}
+
+// roundTrip executes one request attempt on c. When err != nil, connUsable
+// reports whether the failure was isolated to a remote request-stream reset
+// while the connection remains open and outside GOAWAY shutdown.
+func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rsp *http.Response, connUsable bool, err error) {
 	requestStarted := false
 	defer func() {
 		if err != nil {
@@ -319,7 +326,7 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		select {
 		case <-c.conn.HandshakeComplete():
 		case <-req.Context().Done():
-			return nil, req.Context().Err()
+			return nil, false, req.Context().Err()
 		}
 	}
 
@@ -331,12 +338,12 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		select {
 		case <-c.rawConn.ReceivedSettings():
 		case <-req.Context().Done():
-			return nil, req.Context().Err()
+			return nil, false, req.Context().Err()
 		case <-connCtx.Done():
-			return nil, maybeReplaceError(context.Cause(connCtx))
+			return nil, false, maybeReplaceError(context.Cause(connCtx))
 		}
 		if !c.rawConn.Settings().EnableExtendedConnect {
-			return nil, errors.New("http3: server didn't enable Extended CONNECT")
+			return nil, false, errors.New("http3: server didn't enable Extended CONNECT")
 		}
 	}
 
@@ -348,17 +355,18 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		c.maxResponseHeaderBytes,
 	)
 	if err != nil {
-		return nil, &errConnUnusable{e: err}
+		return nil, false, &errConnUnusable{e: err}
 	}
 
 	lifetime.observe(req.Context(), c.conn.Context(), str)
 	requestStarted = true
-	rsp, err = c.doRequest(req, str, lifetime)
+	var remoteStreamErr bool
+	rsp, remoteStreamErr, err = c.doRequest(req, str, lifetime)
 	if err != nil {
-		return nil, err
+		return nil, remoteStreamErr && c.isUsable(), err
 	}
 	rsp.Body = &exchangeBody{ReadCloser: rsp.Body, lifetime: lifetime}
-	return rsp, nil
+	return rsp, false, nil
 }
 
 // ReceivedSettings returns a channel that is closed once the server's HTTP/3 settings were received.
@@ -423,7 +431,7 @@ func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, con
 	return err
 }
 
-func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *requestLifetime) (*http.Response, error) {
+func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *requestLifetime) (*http.Response, bool, error) {
 	uploadStarted := false
 	defer func() {
 		if !uploadStarted {
@@ -480,10 +488,11 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *
 	var num1xx int // number of informational 1xx headers received
 	var res *http.Response
 	for {
+		var remoteStreamErr bool
 		var err error
-		res, err = str.ReadResponse()
+		res, remoteStreamErr, err = str.readResponse()
 		if err != nil {
-			return nil, err
+			return nil, remoteStreamErr, err
 		}
 		resCode := res.StatusCode
 		is1xx := 100 <= resCode && resCode <= 199
@@ -493,7 +502,7 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *
 			if num1xx > max1xxResponses {
 				str.CancelRead(quic.StreamErrorCode(ErrCodeExcessiveLoad))
 				str.CancelWrite(quic.StreamErrorCode(ErrCodeExcessiveLoad))
-				return nil, errors.New("http3: too many 1xx informational responses")
+				return nil, false, errors.New("http3: too many 1xx informational responses")
 			}
 			traceGot1xxResponse(trace, resCode, textproto.MIMEHeader(res.Header))
 			if resCode == http.StatusContinue {
@@ -506,7 +515,7 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *
 	connState := c.conn.ConnectionState().TLS
 	res.TLS = &connState
 	res.Request = req
-	return res, nil
+	return res, false, nil
 }
 
 // RawClientConn is a low-level HTTP/3 client connection.
