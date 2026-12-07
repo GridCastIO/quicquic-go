@@ -187,12 +187,12 @@ func (h *cryptoSetup) Set1RTTAcked(receipt protocol.ApplicationKeyReceipt, now m
 func (h *cryptoSetup) StartHandshake(ctx context.Context) error {
 	err := h.conn.Start(context.WithValue(ctx, QUICVersionContextKey, h.version))
 	if err != nil {
-		return wrapError(err)
+		return wrapTLSError(err)
 	}
 	for {
 		ev := h.conn.NextEvent()
 		if err := h.handleEvent(ev); err != nil {
-			return wrapError(err)
+			return err
 		}
 		if ev.Kind == tls.QUICNoEvent {
 			break
@@ -218,15 +218,8 @@ func (h *cryptoSetup) Close() error {
 // HandleMessage handles a TLS handshake message.
 // It is called by the crypto streams when a new message is available.
 func (h *cryptoSetup) HandleMessage(data []byte, encLevel protocol.EncryptionLevel) error {
-	if err := h.handleMessage(data, encLevel); err != nil {
-		return wrapError(err)
-	}
-	return nil
-}
-
-func (h *cryptoSetup) handleMessage(data []byte, encLevel protocol.EncryptionLevel) error {
 	if err := h.conn.HandleData(encLevel.ToTLSEncryptionLevel(), data); err != nil {
-		return err
+		return wrapTLSError(err)
 	}
 	for {
 		ev := h.conn.NextEvent()
@@ -271,7 +264,7 @@ func (h *cryptoSetup) handleEvent(ev tls.QUICEvent) (err error) {
 			ev.SessionState.Extra,
 			addSessionStateExtraPrefix(h.marshalDataForSessionState(ev.SessionState.EarlyData)),
 		)
-		return h.conn.StoreSession(ev.SessionState)
+		return wrapTLSError(h.conn.StoreSession(ev.SessionState))
 	case tls.QUICResumeSession:
 		var allowEarlyData bool
 		switch h.perspective {
@@ -293,7 +286,7 @@ func (h *cryptoSetup) handleEvent(ev tls.QUICEvent) (err error) {
 		}
 		return nil
 	case tls.QUICErrorEvent:
-		return ev.Err
+		return wrapTLSError(ev.Err)
 	default:
 		// Unknown events should be ignored.
 		// crypto/tls will ensure that this is safe to do.
@@ -381,7 +374,7 @@ func (h *cryptoSetup) GetSessionTicket() ([]byte, error) {
 		EarlyData: h.allow0RTT,
 		Extra:     [][]byte{addSessionStateExtraPrefix(h.getDataForSessionTicket())},
 	}); err != nil {
-		return nil, wrapError(err)
+		return nil, wrapTLSError(err)
 	}
 	// If session tickets are disabled, NextEvent will immediately return QUICNoEvent,
 	// and we will return a nil ticket.
@@ -679,7 +672,10 @@ func (h *cryptoSetup) ConnectionState() ConnectionState {
 	}
 }
 
-func wrapError(err error) error {
+func wrapTLSError(err error) error {
+	if err == nil {
+		return nil
+	}
 	if alertErr, ok := errors.AsType[tls.AlertError](err); ok {
 		return qerr.NewLocalCryptoError(uint8(alertErr), err)
 	}

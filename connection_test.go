@@ -5366,6 +5366,45 @@ func (r *closingEventRecorder) Close() error {
 	return r.Recorder.Close()
 }
 
+func TestInvalidPeerTransportParametersCloseCode(t *testing.T) {
+	// original_destination_connection_id (0x0) is a server-only parameter.
+	previous := wire.AdditionalTransportParametersClient
+	wire.AdditionalTransportParametersClient = map[uint64][]byte{0x0: {}}
+	defer func() { wire.AdditionalTransportParametersClient = previous }()
+
+	recorder := newClosingEventRecorder()
+	serverTLS := testdata.GetTLSConfig()
+	serverTLS.NextProtos = []string{"test"}
+	ln, err := ListenAddr("127.0.0.1:0", serverTLS, &Config{
+		Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+			return &events.Trace{Recorder: recorder}
+		},
+	})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(5*time.Second))
+	defer cancel()
+	_, err = DialAddr(ctx, ln.Addr().String(), &tls.Config{
+		ServerName: "localhost",
+		RootCAs:    testdata.GetRootCA(),
+		NextProtos: []string{"test"},
+	}, nil)
+	require.ErrorIs(t, err, &qerr.TransportError{Remote: true, ErrorCode: qerr.TransportParameterError})
+
+	select {
+	case <-recorder.closed:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server qlog to close")
+	}
+	closed := recorder.Events(qlog.ConnectionClosed{})
+	require.Len(t, closed, 1)
+	event := closed[0].(qlog.ConnectionClosed)
+	require.Equal(t, qlog.InitiatorLocal, event.Initiator)
+	require.NotNil(t, event.ConnectionError)
+	require.Equal(t, qerr.TransportParameterError, *event.ConnectionError)
+}
+
 func TestCryptoClosePreservedWhenCallbackWrapsRemoteApplicationError(t *testing.T) {
 	serverRecorder := newClosingEventRecorder()
 	serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
