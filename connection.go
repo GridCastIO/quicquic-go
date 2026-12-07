@@ -2763,6 +2763,9 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 }
 
 func (c *Conn) setCloseError(e *closeError) {
+	if !e.immediate && errors.Is(e.err, ErrTransportClosed) {
+		e = &closeError{err: e.err, immediate: true}
+	}
 	c.closeErr.CompareAndSwap(nil, e)
 	select {
 	case c.closeChan <- struct{}{}:

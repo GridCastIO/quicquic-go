@@ -57,7 +57,12 @@ type issuedPathCIDs struct {
 
 func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 	callbacks := connRunnerCallbacks{
-		AddConnectionID:    func(id protocol.ConnectionID) bool { return runner.Add(id, c) },
+		AddConnectionID: func(id protocol.ConnectionID) error {
+			if !runner.Add(id, c) {
+				return errConnIDRegistrationFailed
+			}
+			return nil
+		},
 		RemoveConnectionID: runner.Remove,
 		ReplaceWithClosed:  runner.ReplaceWithClosed,
 	}
@@ -65,11 +70,19 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 		AddPath(protocol.ConnectionID, protocol.PathID, packetHandler) bool
 		ReplaceWithClosedPaths([]protocol.ConnectionID, *closedPaths, bool, time.Duration)
 	}); ok {
-		callbacks.AddConnectionID = func(id protocol.ConnectionID) bool { return paths.AddPath(id, 0, c) }
+		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
+			if !paths.AddPath(id, 0, c) {
+				return errConnIDRegistrationFailed
+			}
+			return nil
+		}
 		callbacks.AddPathConnectionID = func(id protocol.ConnectionID, path protocol.PathID) bool { return paths.AddPath(id, path, c) }
 		callbacks.ReplaceWithClosedPaths = paths.ReplaceWithClosedPaths
 	}
 	if handlerMap, ok := runner.(*packetHandlerMap); ok {
+		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
+			return handlerMap.addPath(id, 0, c)
+		}
 		callbacks.AttachConnectionIDs = func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error {
 			return handlerMap.attachLegacyRoutes(alias, localIDs, localLen, c)
 		}

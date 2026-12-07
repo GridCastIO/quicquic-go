@@ -1083,16 +1083,27 @@ var _ connRunner = &packetHandlerMap{}
 // Add registers an ordinary path-zero CID, including the server's original
 // destination-CID alias, whose long-header length can differ from connIDLen.
 func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) bool /* was added */ {
-	return h.add(id, 0, handler, false)
+	return h.add(id, 0, handler, false) == nil
 }
 
 // AddPath registers a locally issued CID under the transport's fixed decoder.
 // The caller owns issuance and its resource budget; ingress never calls this.
 func (h *packetHandlerMap) AddPath(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
+	return h.addPath(id, pathID, handler) == nil
+}
+
+func (h *packetHandlerMap) addPath(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) error {
 	if id.Len() != h.connIDLen || id.Len() == 0 && pathID != 0 {
-		return false
+		return errConnIDRegistrationFailed
 	}
 	return h.add(id, pathID, handler, true)
+}
+
+func (t *Transport) closedErrorLocked() error {
+	if t.closeErr != nil {
+		return t.closeErr
+	}
+	return ErrTransportClosed
 }
 
 type legacyTargetRejectionError struct {
@@ -1135,22 +1146,22 @@ func (h *packetHandlerMap) canRenewAfterReadFailureLocked(handler packetHandler)
 	return false
 }
 
-func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler, allowSpared bool) bool {
+func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler, allowSpared bool) error {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
 	if t := (*Transport)(h); t.transportClosed {
 		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
-			return false
+			return t.closedErrorLocked()
 		}
 	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)
-		return false
+		return errConnIDRegistrationFailed
 	}
 	h.handlers[id] = packetHandlerEntry{handler: handler, pathID: pathID}
 	h.logger.Debugf("Adding connection ID %s.", id)
-	return true
+	return nil
 }
 
 func (h *packetHandlerMap) validateLegacyTargetLocked(localIDs []protocol.ConnectionID, localLen int) error {
