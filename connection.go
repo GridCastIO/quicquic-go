@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
+	"github.com/GridCastIO/quicquic-go/internal/connstate"
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -3073,6 +3074,12 @@ func (c *Conn) expireDeadline(err error) {
 		e.timeoutCleanupDone = make(chan struct{})
 	}
 	c.setCloseError(e)
+}
+
+func init() {
+	connstate.TimeoutCleanupDone = func(conn connstate.Connection) <-chan struct{} {
+		return conn.(*Conn).compatibilityTimeoutDone()
+	}
 }
 
 // compatibilityTimeoutDone identifies a winning connection-owned deadline and
