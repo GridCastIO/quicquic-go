@@ -281,25 +281,75 @@ func TestEmissionPathReplacement(t *testing.T) {
 	})
 }
 
+type equalOOBMatcher struct{ want []byte }
+
+func (m equalOOBMatcher) Matches(x any) bool {
+	got, ok := x.([]byte)
+	return ok && bytes.Equal(m.want, got)
+}
+
+func (m equalOOBMatcher) String() string {
+	return "OOB bytes equal to expected"
+}
+
 func TestEmissionPathRebinding(t *testing.T) {
-	tc := newEmissionTestConnection(t, false)
-	c := tc.conn
-	raw := NewMockRawConn(gomock.NewController(t))
-	oldAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1111}
-	newAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2222}
-	raw.EXPECT().LocalAddr().Return(oldAddr)
-	conn := newSendConn(raw, oldAddr, packetInfo{}, c.logger)
-	q := newSendQueue(conn, &c.handshakeSendFeedback).(*sendQueue)
-	c.emission.queue = q
-	c.conn = conn
-	buf := getPacketWithContents([]byte("queued before rebinding"))
-	q.Send(buf, 0, protocol.ECNNon, sendMetadata{})
-	c.emission.rebindPath(newAddr, packetInfo{})
-	require.Same(t, q, c.emission.queue)
-	raw.EXPECT().WritePacket(buf.Data, newAddr, gomock.Any(), uint16(0), protocol.ECNNon).Return(len(buf.Data), nil)
-	close(q.closeCalled)
-	require.NoError(t, q.Run())
-	require.Zero(t, buf.refCount)
+	t.Run("same generation follows rebound address and local info", func(t *testing.T) {
+		tc := newEmissionTestConnection(t, false)
+		c := tc.conn
+		raw := NewMockRawConn(gomock.NewController(t))
+		oldAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1111}
+		newAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2222}
+		newInfo := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		raw.EXPECT().LocalAddr().Return(oldAddr)
+		conn := newSendConn(raw, oldAddr, packetInfo{}, c.logger)
+		q := newSendQueue(conn, &c.handshakeSendFeedback).(*sendQueue)
+		c.emission.queue = q
+		c.conn = conn
+
+		// Publish generation 3 on the old tuple first so rebindPath performs a
+		// true same-generation rebind (3 -> 3) rather than advancing from 0.
+		const gen = uint64(3)
+		c.pathGeneration = gen
+		conn.rebindRoute(oldAddr, packetInfo{}, gen)
+		require.Equal(t, gen, conn.routeSnapshot().generation)
+
+		buf := getPacketWithContents([]byte("queued before same-gen rebinding"))
+		q.Send(buf, 0, protocol.ECNNon, sendMetadata{pathGeneration: gen})
+		c.emission.rebindPath(newAddr, newInfo)
+		require.Same(t, q, c.emission.queue)
+		require.Equal(t, gen, conn.routeSnapshot().generation, "same-generation rebind must preserve published generation")
+		raw.EXPECT().WritePacket(buf.Data, newAddr, equalOOBMatcher{want: newInfo.OOB()}, uint16(0), protocol.ECNNon).Return(len(buf.Data), nil)
+		close(q.closeCalled)
+		require.NoError(t, q.Run())
+		require.Zero(t, buf.refCount)
+	})
+
+	t.Run("advanced generation discards prior-generation untargeted bytes", func(t *testing.T) {
+		tc := newEmissionTestConnection(t, false)
+		c := tc.conn
+		raw := NewMockRawConn(gomock.NewController(t))
+		oldAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1111}
+		newAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2222}
+		newInfo := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		raw.EXPECT().LocalAddr().Return(oldAddr)
+		conn := newSendConn(raw, oldAddr, packetInfo{}, c.logger)
+		q := newSendQueue(conn, &c.handshakeSendFeedback).(*sendQueue)
+		c.emission.queue = q
+		c.conn = conn
+
+		stale := getPacketWithContents([]byte("queued before promotion"))
+		q.Send(stale, 0, protocol.ECNNon, sendMetadata{pathGeneration: c.pathGeneration})
+		c.pathGeneration++
+		c.emission.rebindPath(newAddr, newInfo)
+		fresh := getPacketWithContents([]byte("queued after promotion"))
+		q.Send(fresh, 0, protocol.ECNNon, sendMetadata{pathGeneration: c.pathGeneration})
+		require.Same(t, q, c.emission.queue)
+		raw.EXPECT().WritePacket(fresh.Data, newAddr, equalOOBMatcher{want: newInfo.OOB()}, uint16(0), protocol.ECNNon).Return(len(fresh.Data), nil)
+		close(q.closeCalled)
+		require.NoError(t, q.Run())
+		require.Zero(t, stale.refCount)
+		require.Zero(t, fresh.refCount)
+	})
 }
 
 // Public state must consult the replacement's live capability, not a value

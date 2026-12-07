@@ -21,9 +21,10 @@ type sendConn interface {
 }
 
 type remoteAddrInfo struct {
-	addr net.Addr
-	info packetInfo
-	oob  []byte
+	addr       net.Addr
+	info       packetInfo
+	oob        []byte
+	generation uint64
 }
 
 func packetInfoOOBWithCapacity(info packetInfo) []byte {
@@ -98,8 +99,11 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 // write with errSubmissionDenied. On a non-nil error it also reports the byte
 // length of the datagram or GSO segment whose submission failed.
 func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error) {
-	ai := c.remoteAddrInfo.Load()
-	return c.writeAuthorizedTarget(p, ai.addr, ai.oob, gsoSize, ecn, permit, carrier)
+	return c.writeAuthorizedSnapshot(p, c.routeSnapshot(), gsoSize, ecn, permit, carrier)
+}
+
+func (c *sconn) writeAuthorizedSnapshot(p []byte, route *remoteAddrInfo, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error) {
+	return c.writeAuthorizedTarget(p, route.addr, route.oob, gsoSize, ecn, permit, carrier)
 }
 
 func (c *sconn) writeAuthorizedTo(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
@@ -214,11 +218,27 @@ func (c *sconn) capabilities() connCapabilities {
 	return capabilities
 }
 
+func (c *sconn) routeSnapshot() *remoteAddrInfo { return c.remoteAddrInfo.Load() }
+
+// ChangeRemoteAddr updates the destination tuple while preserving the current
+// path generation. Only the connection goroutine mutates remoteAddrInfo.
 func (c *sconn) ChangeRemoteAddr(addr net.Addr, info packetInfo) {
+	var generation uint64
+	if prev := c.remoteAddrInfo.Load(); prev != nil {
+		generation = prev.generation
+	}
+	c.rebindRoute(addr, info, generation)
+}
+
+// rebindRoute atomically publishes the destination tuple and path generation
+// as one immutable snapshot so legacy sendQueue workers bind staleness checks
+// and socket submissions to the same route.
+func (c *sconn) rebindRoute(addr net.Addr, info packetInfo, generation uint64) {
 	c.remoteAddrInfo.Store(&remoteAddrInfo{
-		addr: addr,
-		info: info,
-		oob:  packetInfoOOBWithCapacity(info),
+		addr:       addr,
+		info:       info,
+		oob:        packetInfoOOBWithCapacity(info),
+		generation: generation,
 	})
 }
 
@@ -228,23 +248,30 @@ func (c *sconn) RemoteAddr() net.Addr { return c.remoteAddrInfo.Load().addr }
 func (c *sconn) LocalAddr() net.Addr  { return c.localAddr }
 
 func (c *sconn) batchSendAvailable() bool {
+	return c.batchSendAvailableForRoute(c.routeSnapshot())
+}
+
+func (c *sconn) batchSendAvailableForRoute(route *remoteAddrInfo) bool {
 	if c.external != nil {
-		addr, ok := c.remoteAddrInfo.Load().addr.(*net.UDPAddr)
+		addr, ok := route.addr.(*net.UDPAddr)
 		return c.external.sendBatch != nil && ok && addr != nil
 	}
-	return c.nativeBatchSendAvailable()
+	return c.nativeBatchSendAvailableForRoute(route)
 }
 
 func (c *sconn) sendBatch(bufs [][]byte, ecn protocol.ECN) (int, error) {
+	return c.sendBatchForRoute(bufs, ecn, c.routeSnapshot())
+}
+
+func (c *sconn) sendBatchForRoute(bufs [][]byte, ecn protocol.ECN, route *remoteAddrInfo) (int, error) {
 	if c.external == nil {
-		return c.sendNativeBatch(bufs, ecn)
+		return c.sendNativeBatch(bufs, ecn, route)
 	}
-	ai := c.remoteAddrInfo.Load()
-	addr, ok := ai.addr.(*net.UDPAddr)
+	addr, ok := route.addr.(*net.UDPAddr)
 	if !ok || addr == nil || c.external.sendBatch == nil {
 		return 0, nil
 	}
-	oob := appendExternalECN(ai.oob, addr, ecn)
+	oob := appendExternalECN(route.oob, addr, ecn)
 	if err := c.checkPacketSend(addr, oob); err != nil {
 		return 0, err
 	}
