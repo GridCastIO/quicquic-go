@@ -1693,6 +1693,7 @@ func (c *Conn) handleShortHeaderPacket(
 			c.pathGeneration++
 			c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
 			c.emission.rebindPath(p.remoteAddr, p.info)
+			c.emission.reconcileActivePendingPathResponses()
 			if pathChallenge != nil {
 				c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
 			}

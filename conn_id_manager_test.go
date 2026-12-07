@@ -57,17 +57,25 @@ func TestConnIDManagerAddConnIDs(t *testing.T) {
 		ConnectionID:        protocol.ParseConnectionID([]byte{1, 2, 3, 4}), // mismatching connection ID
 		StatelessResetToken: protocol.StatelessResetToken{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe},
 	}))
-	require.EqualError(t, m.Add(&wire.NewConnectionIDFrame{
+	errCID := m.Add(&wire.NewConnectionIDFrame{
 		SequenceNumber:      3,
 		ConnectionID:        protocol.ParseConnectionID([]byte{2, 3, 4, 5}), // mismatching connection ID
 		StatelessResetToken: protocol.StatelessResetToken{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe},
-	}), "received conflicting connection IDs for sequence number 3")
+	})
+	var terr *qerr.TransportError
+	require.ErrorAs(t, errCID, &terr)
+	require.Equal(t, qerr.ProtocolViolation, terr.ErrorCode)
+	require.Equal(t, "received conflicting connection IDs for sequence number 3", terr.ErrorMessage)
 	// receiving mismatching stateless reset tokens is not fine either
-	require.EqualError(t, m.Add(&wire.NewConnectionIDFrame{
+	errTok := m.Add(&wire.NewConnectionIDFrame{
 		SequenceNumber:      3,
 		ConnectionID:        protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
 		StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0},
-	}), "received conflicting stateless reset tokens for sequence number 3")
+	})
+	terr = nil
+	require.ErrorAs(t, errTok, &terr)
+	require.Equal(t, qerr.ProtocolViolation, terr.ErrorCode)
+	require.Equal(t, "received conflicting stateless reset tokens for sequence number 3", terr.ErrorMessage)
 }
 
 func TestConnIDManagerLimit(t *testing.T) {

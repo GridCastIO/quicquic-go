@@ -292,6 +292,34 @@ func (e *packetEmission) bindActivePendingPathResponses(lease displacedCIDID) {
 	}
 }
 
+// reconcileActivePendingPathResponses promotes any displaced response whose
+// explicit (non-empty) pinned tuple matches the newly active tuple back to
+// active ownership and releases its displaced lease when unreferenced.
+// Displaced responses with empty local metadata remain displaced so promotion
+// onto an explicit local address cannot misclassify them as active.
+func (e *packetEmission) reconcileActivePendingPathResponses() {
+	var released []displacedCIDID
+	for i := range e.pendingPathResponses {
+		resp := &e.pendingPathResponses[i]
+		if resp.kind != pathResponseDisplaced || !resp.info.addr.IsValid() {
+			continue
+		}
+		if !e.policy.isActivePathTuple(resp.addr, resp.info) {
+			continue
+		}
+		if resp.displacedLease != 0 {
+			released = append(released, resp.displacedLease)
+			resp.displacedLease = 0
+		}
+		resp.kind = pathResponseActive
+	}
+	for _, lease := range released {
+		if !e.hasDisplacedLease(lease) {
+			e.policy.releaseDisplacedPathResponseCID(lease)
+		}
+	}
+}
+
 func (e *packetEmission) hasDisplacedLease(lease displacedCIDID) bool {
 	for _, resp := range e.pendingPathResponses {
 		if resp.displacedLease == lease {
