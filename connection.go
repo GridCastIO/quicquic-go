@@ -3075,10 +3075,26 @@ func (c *Conn) expireDeadline(err error) {
 	c.setCloseError(e)
 }
 
+// compatibilityTimeoutDone identifies a winning connection-owned deadline and
+// closes after its writer drains and teardown finishes. A detached setup
+// reservation or an unpublished test connection may have no Conn.
+func (c *Conn) compatibilityTimeoutDone() <-chan struct{} {
+	if c != nil {
+		if e := c.closeErr.Load(); e != nil {
+			return e.timeoutCleanupDone
+		}
+	}
+	return nil
+}
+
 func (c *Conn) waitForClose() {
 	<-c.ctx.Done()
-	if e := c.closeErr.Load(); e != nil && e.timeoutCleanupDone != nil {
-		<-e.timeoutCleanupDone
+	c.waitForTimeoutCleanup()
+}
+
+func (c *Conn) waitForTimeoutCleanup() {
+	if done := c.compatibilityTimeoutDone(); done != nil {
+		<-done
 	}
 }
 

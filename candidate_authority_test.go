@@ -819,6 +819,47 @@ func TestCandidateOrdinaryProfileClose(t *testing.T) {
 	require.True(t, isReset(probe(unknownID), unknownID), "an unknown connection ID must get a stateless reset")
 }
 
+func TestCandidateSelectionAfterConnectionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		api := newCandidateGroup(t, &Transport{})
+		bind := func(c *Conn) {
+			socket := NewMockPacketConn(ctrl)
+			socket.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443})
+			tr := &Transport{Conn: socket}
+			require.NoError(t, tr.ConfigureNetworkAdmissionV1(socket, admitAllNetwork, admitAllNetwork, false))
+			require.NoError(t, api.join(tr))
+			require.NoError(t, c.bindCandidate(tr.candidates))
+		}
+		healthy := newServerTestConnection(t, ctrl, nil, false).conn
+		bind(healthy)
+		defer healthy.authority.release()
+
+		tc := newServerTestConnection(t, ctrl, nil, false, connectionOptHandshakeConfirmed(), connectionOptRTT(time.Millisecond))
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxIdleTimeout: time.Second}))
+		bind(tc.conn)
+		useLifecyclePacketPacker(t, ctrl, tc)
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		_, stopped, release := startConnWithBlockedWrite(t, tc)
+		defer release()
+		<-tc.conn.Context().Done()
+		require.ErrorIs(t, context.Cause(tc.conn.Context()), &IdleTimeoutError{})
+
+		// Give selection its own live context. A failed transition must leave
+		// the other candidate eligible and its ordinary work authorized.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		require.Error(t, api.selectWinner(ctx, tc.conn))
+		require.NoError(t, ctx.Err())
+		require.True(t, healthy.authority.permitsWork())
+		require.Empty(t, stopped)
+
+		release()
+		require.ErrorIs(t, <-stopped, &IdleTimeoutError{})
+		require.NoError(t, api.selectWinner(context.Background(), healthy))
+	})
+}
+
 func TestCandidateGroupContract(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

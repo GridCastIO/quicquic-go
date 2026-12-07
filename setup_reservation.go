@@ -392,7 +392,7 @@ func errSetupDeadlineExceeded() error {
 // activeLocked reports whether the reservation still admits a stage change or
 // transfer. A reached deadline expires it even if its timer has not yet run.
 func (r *setupReservation) activeLocked() bool {
-	if r.settled || r.expired || r.ended {
+	if r.settled || r.expired || r.ended || r.conn.compatibilityTimeoutDone() != nil {
 		return false
 	}
 	if !time.Now().Before(r.deadline) {

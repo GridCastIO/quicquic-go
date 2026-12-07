@@ -1247,14 +1247,39 @@ func TestConnectionIdleTimeoutDuringHandshake(t *testing.T) {
 	})
 }
 
+// startConnWithBlockedWrite parks the compatibility worker inside its first
+// write. The caller releases it after inspecting application and teardown state.
+func startConnWithBlockedWrite(t *testing.T, tc *testConnection) (*packetBuffer, <-chan error, func()) {
+	t.Helper()
+	writeStarted := make(chan struct{})
+	holdWrite := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(holdWrite) })
+
+	payload := []byte("in-flight data")
+	tc.sendConn.EXPECT().Write(payload, uint16(0), protocol.ECNNon).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+		close(writeStarted)
+		<-holdWrite
+		assert.Equal(t, payload, b)
+		return nil
+	})
+	buffer := getPacketWithContents(payload)
+	tc.conn.emission.queue.Send(buffer, 0, protocol.ECNNon, sendMetadata{})
+	runErr := make(chan error, 1)
+	go func() { runErr <- tc.conn.run() }()
+	<-writeStarted
+	return buffer, runErr, unblock
+}
+
 func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		established bool
+		claimed     bool
 		want        error
 	}{
-		{"idle", true, &IdleTimeoutError{}},
-		{"handshake", false, &HandshakeTimeoutError{}},
+		{"idle-claimed", true, true, &IdleTimeoutError{}},
+		{"idle-queued", true, false, &IdleTimeoutError{}},
+		{"handshake", false, false, &HandshakeTimeoutError{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1277,28 +1302,40 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 				}
 				useLifecyclePacketPacker(t, ctrl, tc)
 
-				var released int
-				reservation, ok := newSetupReservation(time.Now().Add(time.Hour), func() bool { return true }, func() {}, func(bool) { released++ }, true)
+				var releases []bool
+				claims := 0
+				reservation, ok := newSetupReservation(time.Now().Add(time.Hour), func() bool { return true }, func() { claims++ }, func(transferred bool) { releases = append(releases, transferred) }, true)
 				require.True(t, ok && reservation.bind(c))
+				if test.established {
+					require.True(t, c.completeSetup())
+					if test.claimed {
+						c.claimSetup()
+						require.Equal(t, 1, claims)
+					}
+				}
 				removed := make(map[protocol.ConnectionID]int)
 				tc.connRunner.EXPECT().Remove(gomock.Any()).Do(func(id protocol.ConnectionID) { removed[id]++ }).AnyTimes()
 
-				writeStarted := make(chan struct{})
-				holdWrite := make(chan struct{})
-				unblock := sync.OnceFunc(func() { close(holdWrite) })
+				// Sample terminal state at the publication boundary itself. A later
+				// synctest.Wait would also let an incorrectly late notification finish.
+				cancel := c.ctxCancel
+				c.ctxCancel = func(cause error) {
+					incoming := c.streamsMap.incomingBidiStreams
+					incoming.mutex.RLock()
+					streamErr := incoming.closeErr
+					incoming.mutex.RUnlock()
+					assert.ErrorIs(t, streamErr, test.want)
+					select {
+					case <-c.datagramQueue.closed:
+						assert.ErrorIs(t, c.datagramQueue.closeErr, test.want)
+					default:
+						t.Error("datagram receive still open at context cancellation")
+					}
+					cancel(cause)
+				}
+
+				buffer, runErr, unblock := startConnWithBlockedWrite(t, tc)
 				defer unblock()
-				payload := []byte("in-flight data")
-				tc.sendConn.EXPECT().Write(payload, uint16(0), protocol.ECNNon).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
-					close(writeStarted)
-					<-holdWrite
-					assert.Equal(t, payload, b)
-					return nil
-				})
-				buffer := getPacketWithContents(payload)
-				c.emission.queue.Send(buffer, 0, protocol.ECNNon, sendMetadata{})
-				runErr := make(chan error, 1)
-				go func() { runErr <- c.run() }()
-				<-writeStarted
 
 				var waits []<-chan error
 				park := func(call func() error) {
@@ -1338,6 +1375,13 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 					require.ErrorIs(t, <-result, test.want)
 				}
 
+				if test.established {
+					c.claimSetup()
+					if !test.claimed {
+						require.Zero(t, claims, "a timed-out queued connection cannot claim capacity")
+					}
+					require.ErrorIs(t, c.TransferSetupReservationV1(), errSetupReservationEnded)
+				}
 				// A later destroy joins physical teardown even though the public context is done.
 				destroyed := make(chan struct{}, 1)
 				go func() { c.destroy(errors.New("later shutdown")); destroyed <- struct{}{} }()
@@ -1345,14 +1389,70 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 				require.Empty(t, destroyed)
 				require.Empty(t, runErr)
 				require.Empty(t, removed)
-				require.Zero(t, released)
+				require.Empty(t, releases)
 				require.Positive(t, buffer.refCount)
 
 				unblock()
 				require.ErrorIs(t, <-runErr, test.want)
 				<-destroyed
 				require.Equal(t, 1, removed[tc.srcConnID])
-				require.Equal(t, 1, released)
+				require.Equal(t, []bool{false}, releases)
+			})
+		})
+	}
+}
+
+func TestListenerCloseJoinsTimedOutHandshake(t *testing.T) {
+	for _, mode := range []string{"Listen", "ListenEarly"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, socket, closeNetwork := newSimnetLink(t, time.Millisecond)
+				defer closeNetwork()
+				tr := &Transport{Conn: socket}
+				defer tr.Close()
+				var server *baseServer
+				var closeListener func() error
+				if mode == "ListenEarly" {
+					ln, err := tr.ListenEarly(testdata.GetTLSConfig(), nil)
+					require.NoError(t, err)
+					server, closeListener = ln.baseServer, ln.Close
+				} else {
+					ln, err := tr.Listen(testdata.GetTLSConfig(), nil)
+					require.NoError(t, err)
+					server, closeListener = ln.baseServer, ln.Close
+				}
+
+				// Attach a pending handshake to the same wait group used on admission.
+				ctrl := gomock.NewController(t)
+				tc := newServerTestConnection(t, ctrl, &Config{HandshakeIdleTimeout: 4 * time.Second}, false)
+				tc.conn.creationTime = monotime.Now().Add(-7 * time.Second)
+				useLifecyclePacketPacker(t, ctrl, tc)
+				require.True(t, server.tr.Add(tc.srcConnID, tc.conn))
+				tc.connRunner.EXPECT().Remove(gomock.Any()).Do(server.tr.Remove).AnyTimes()
+				var releases int
+				r, ok := newSetupReservation(time.Now().Add(time.Hour), func() bool { return true }, func() {}, func(bool) { releases++ }, true)
+				require.True(t, ok && r.bind(tc.conn))
+				server.handshakingCount.Go(func() { server.handleNewConn(&wrappedConn{Conn: tc.conn}) })
+				_, stopped, release := startConnWithBlockedWrite(t, tc)
+				defer release()
+
+				<-tc.conn.Context().Done()
+				require.ErrorIs(t, context.Cause(tc.conn.Context()), &HandshakeTimeoutError{})
+				synctest.Wait()
+				closed := make(chan error, 1)
+				go func() { closed <- closeListener() }()
+				synctest.Wait()
+				require.Empty(t, closed, "listener shutdown must join the pending handshake")
+				_, found := server.tr.Get(tc.srcConnID)
+				require.True(t, found)
+				require.Zero(t, releases)
+
+				release()
+				require.NoError(t, <-closed)
+				_, found = server.tr.Get(tc.srcConnID)
+				require.False(t, found)
+				require.Equal(t, 1, releases)
+				require.ErrorIs(t, <-stopped, &HandshakeTimeoutError{})
 			})
 		})
 	}
