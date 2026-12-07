@@ -75,9 +75,21 @@ func TestTransportRemoteStreamResetReusesConnection(t *testing.T) {
 			defer cancel()
 
 			var attempts atomic.Int32
+			gotFirstRespByte := make(chan struct{}, 1)
+			req1Ctx := ctx
+			if midHeaders {
+				req1Ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+					GotFirstResponseByte: func() {
+						select {
+						case gotFirstRespByte <- struct{}{}:
+						default:
+						}
+					},
+				})
+			}
 			req1Err := make(chan error, 1)
 			go func() {
-				_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/reset", nil).WithContext(ctx))
+				_, err := tr.RoundTrip(httptest.NewRequest(http.MethodGet, url+"/reset", nil).WithContext(req1Ctx))
 				req1Err <- err
 			}()
 
@@ -92,10 +104,12 @@ func TestTransportRemoteStreamResetReusesConnection(t *testing.T) {
 			decodeHeader(t, str1)
 			attempts.Add(1)
 			if midHeaders {
-				// Send HEADERS frame prefix with incomplete header block, then reset stream.
-				partial := (&headersFrame{Length: 32}).Append(nil)
+				// Send HEADERS frame prefix plus one payload byte in one write and wait for
+				// the client to read past the frame header into io.CopyN before resetting.
+				partial := append((&headersFrame{Length: 32}).Append(nil), 0x00)
 				_, err = str1.Write(partial)
 				require.NoError(t, err)
+				receiveExchange(t, gotFirstRespByte)
 			}
 			str1.CancelWrite(quic.StreamErrorCode(ErrCodeInternalError))
 			str1.CancelRead(quic.StreamErrorCode(ErrCodeInternalError))
@@ -103,6 +117,11 @@ func TestTransportRemoteStreamResetReusesConnection(t *testing.T) {
 			err = receiveExchange(t, req1Err)
 			wantErr := &Error{ErrorCode: ErrCodeInternalError, Remote: true}
 			require.ErrorIs(t, err, wantErr)
+			if midHeaders {
+				require.ErrorContains(t, err, "http3: failed to read response headers")
+			} else {
+				require.ErrorContains(t, err, "http3: parsing frame failed")
+			}
 			var gotErr *Error
 			require.ErrorAs(t, err, &gotErr)
 			require.Equal(t, wantErr, gotErr)
