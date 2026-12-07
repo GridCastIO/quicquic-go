@@ -213,9 +213,10 @@ const sendQueueCapacity = 32
 const maxSendBatch = sendQueueCapacity
 
 // authorizedWriter is a sendConn that can make several socket submissions for
-// one write, and authorizes each of them.
+// one write, and authorizes each of them. On a non-nil error it returns the
+// byte length of the datagram or GSO segment whose submission failed.
 type authorizedWriter interface {
-	writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error
+	writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error)
 }
 
 // targetedAuthorizedWriter is a sendConn that authorizes a socket submission to
@@ -332,7 +333,10 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 	if !h.authority.permitsWork() {
 		return nil
 	}
-	var err error
+	var (
+		size protocol.ByteCount
+		err  error
+	)
 	if target := e.metadata.target; target != nil {
 		if h.targeted != nil {
 			err = h.targeted.writeAuthorizedTo(e.buf.Data, target.addr, target.oob, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
@@ -344,9 +348,13 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		}
 		return nil
 	} else if h.authorized != nil {
-		err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
+		size, err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
+		size = e.buf.Len()
+		if e.gsoSize != 0 {
+			size = protocol.ByteCount(e.gsoSize)
+		}
 		if err != nil {
 			// The error-only writer supplies no count. A denial is the
 			// only result here that establishes no submission.
@@ -368,10 +376,6 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		}
 		if !isSendMsgSizeErr(err) {
 			return err
-		}
-		size := e.buf.Len()
-		if e.gsoSize != 0 {
-			size = protocol.ByteCount(e.gsoSize)
 		}
 		if h.refusals != nil && !e.metadata.mtuProbe && size > protocol.MaxPacketBufferSize {
 			h.refusals.publish(e.metadata.pathGeneration, size)

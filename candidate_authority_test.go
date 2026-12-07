@@ -204,12 +204,19 @@ type deniedWriteConn struct {
 	authority *connAuthority
 }
 
-func (c *deniedWriteConn) writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, _ *packetBuffer) error {
+func (c *deniedWriteConn) writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, _ *packetBuffer) (protocol.ByteCount, error) {
 	c.authority.state.Store(authorityClosing)
 	if !permit.allows() {
-		return errSubmissionDenied
+		return 0, errSubmissionDenied
 	}
-	return c.Write(b, gsoSize, ecn)
+	err := c.Write(b, gsoSize, ecn)
+	if err == nil {
+		return 0, nil
+	}
+	if gsoSize != 0 {
+		return protocol.ByteCount(gsoSize), err
+	}
+	return protocol.ByteCount(len(b)), err
 }
 
 // BBR reservations are recycled, so each queued entry a fenced candidate
