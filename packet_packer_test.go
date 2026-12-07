@@ -2059,7 +2059,7 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		prepared := ackhandler.PreparePacket()
 		defer prepared.Discard()
 		var header nativeHeaderFacts
-		err := tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, false, monotime.Now(), protocol.Version1, &prepared, &header)
+		err := tp.packer.appendPreparedPacketProtected(nil, ackhandler.AckCarriage{}, buf, 1200, false, monotime.Now(), protocol.Version1, &prepared, &header, nil)
 		require.ErrorIs(t, err, errNothingToPack)
 		assertUntouched(t, m, frames, tokens)
 	})
@@ -2079,7 +2079,7 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		prepared := ackhandler.PreparePacket()
 		defer prepared.Discard()
 		var header nativeHeaderFacts
-		err := tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, true, monotime.Now(), protocol.Version1, &prepared, &header)
+		err := tp.packer.appendPreparedPacketProtected(nil, ackhandler.AckCarriage{}, buf, 1200, true, monotime.Now(), protocol.Version1, &prepared, &header, nil)
 		require.ErrorIs(t, err, errNothingToPack)
 		require.NotNil(t, tp.datagramQueue.Peek(), "non-fitting datagram must stay queued")
 		assertUntouched(t, m, frames, tokens)
