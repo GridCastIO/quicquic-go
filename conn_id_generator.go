@@ -17,7 +17,8 @@ const maxConnIDRegistrationAttempts = 16
 var errConnIDRegistrationFailed = errors.New("cannot register connection ID")
 
 type connRunnerCallbacks struct {
-	AddConnectionID     func(protocol.ConnectionID) bool
+	AddConnectionID     func(protocol.ConnectionID) error
+	ShutdownError       func() error
 	AttachConnectionIDs func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
 	AddPathConnectionID func(protocol.ConnectionID, protocol.PathID) bool
 	RemoveConnectionID  func(protocol.ConnectionID)
@@ -29,18 +30,42 @@ type connRunnerCallbacks struct {
 // The memory address of the Transport is used as the key.
 type connRunners map[connRunner]connRunnerCallbacks
 
-func (cr connRunners) AddConnectionID(id protocol.ConnectionID) bool {
+func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 	var added []connRunnerCallbacks
-	for _, c := range cr {
-		if c.AddConnectionID == nil || !c.AddConnectionID(id) {
-			for _, previous := range added {
-				previous.RemoveConnectionID(id)
-			}
-			return false
+	var retryableErr error
+	rollback := func() {
+		for _, previous := range added {
+			previous.RemoveConnectionID(id)
 		}
-		added = append(added, c)
+		added = nil
 	}
-	return true
+	for _, c := range cr {
+		if retryableErr != nil {
+			if c.ShutdownError != nil {
+				if err := c.ShutdownError(); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if c.AddConnectionID == nil {
+			rollback()
+			retryableErr = errConnIDRegistrationFailed
+			continue
+		}
+		err := c.AddConnectionID(id)
+		if err == nil {
+			added = append(added, c)
+			continue
+		}
+		rollback()
+		if err == errConnIDRegistrationFailed {
+			retryableErr = err
+			continue
+		}
+		return err
+	}
+	return retryableErr
 }
 
 func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {
@@ -165,8 +190,11 @@ func (m *connIDGenerator) issueNewConnID() error {
 		if err != nil {
 			return err
 		}
-		if !m.connRunners.AddConnectionID(connID) {
-			continue
+		if err := m.connRunners.AddConnectionID(connID); err != nil {
+			if err == errConnIDRegistrationFailed {
+				continue
+			}
+			return err
 		}
 		m.highestSeq++
 		m.activeSrcConnIDs[m.highestSeq] = connID
@@ -352,7 +380,7 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	}
 	added := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
 	add := func(id protocol.ConnectionID) bool {
-		if !r.AddConnectionID(id) {
+		if err := r.AddConnectionID(id); err != nil {
 			for _, previous := range added {
 				r.RemoveConnectionID(previous)
 			}

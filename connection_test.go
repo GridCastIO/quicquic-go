@@ -4922,6 +4922,434 @@ func TestConnIDIssuanceFailureRetireReplenishment(t *testing.T) {
 	})
 }
 
+func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
+	readErr := errors.New("socket read broken")
+
+	for _, tcCase := range []struct {
+		name      string
+		closeErr  error
+		wantCause error
+	}{
+		{name: "explicit close", closeErr: nil},
+		{name: "read failure", closeErr: readErr, wantCause: readErr},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				unpacker := NewMockUnpacker(ctrl)
+				tc := newServerTestConnection(
+					t,
+					ctrl,
+					nil,
+					false,
+					connectionOptUnpacker(unpacker),
+					connectionOptHandshakeConfirmed(),
+				)
+
+				tr := &Transport{
+					connIDLen:   tc.srcConnID.Len(),
+					handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+					resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+					logger:      utils.DefaultLogger,
+				}
+				route := (*packetHandlerMap)(tr)
+				require.True(t, route.Add(tc.srcConnID, tc.conn))
+
+				running := make(chan struct{})
+				close(running)
+				srv := &baseServer{
+					errorChan:     make(chan struct{}),
+					running:       running,
+					stopAccepting: make(chan struct{}),
+				}
+				srv.handshakingCount.Add(1)
+				tr.server = srv
+
+				firstIssued := protocol.ParseConnectionID([]byte{4, 4, 4, 4, 4, 4})
+				replacement := protocol.ParseConnectionID([]byte{5, 5, 5, 5, 5, 5})
+				gen := &scriptedConnIDGenerator{
+					connLen: tc.srcConnID.Len(),
+					next: func(call int) (protocol.ConnectionID, error) {
+						if call == 1 {
+							return firstIssued, nil
+						}
+						return replacement, nil
+					},
+				}
+
+				var advertised []*wire.NewConnectionIDFrame
+				tc.conn.connIDGenerator = newConnIDGenerator(
+					route,
+					tc.srcConnID,
+					nil,
+					newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+					connectionRunnerCallbacks(route, tc.conn),
+					func(f wire.Frame) {
+						if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+							advertised = append(advertised, ncid)
+						}
+						tc.conn.queueControlFrame(f)
+					},
+					gen,
+				)
+				require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
+				require.Len(t, advertised, 1)
+				require.Equal(t, firstIssued, advertised[0].ConnectionID)
+				advertised = advertised[:0]
+				callsBeforeRetire := gen.calls
+
+				var writes int
+				tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func([]byte, uint16, protocol.ECN) error {
+						writes++
+						return nil
+					},
+				).AnyTimes()
+
+				payload, err := (&wire.RetireConnectionIDFrame{SequenceNumber: 1}).Append(nil, protocol.Version1)
+				require.NoError(t, err)
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
+				)
+
+				runErrChan := make(chan error, 1)
+				go func() { runErrChan <- tc.conn.run() }()
+				synctest.Wait()
+
+				// Start transport shutdown and hold listener shutdown open before endHandlers runs.
+				closeDone := make(chan struct{})
+				releaseListener := sync.OnceFunc(func() { srv.handshakingCount.Done() })
+				defer func() {
+					releaseListener()
+					<-closeDone
+				}()
+				go func() {
+					defer close(closeDone)
+					tr.close(tcCase.closeErr)
+				}()
+				synctest.Wait()
+
+				select {
+				case <-closeDone:
+					t.Fatal("transport close must stay blocked while listener shutdown is held open")
+				default:
+				}
+
+				// Trigger ordinary CID replenishment while transportClosed is set and endHandlers has not run.
+				tc.conn.handlePacket(receivedPacket{
+					data:       make([]byte, 100),
+					buffer:     getPacketBuffer(),
+					remoteAddr: tc.remoteAddr,
+					rcvTime:    monotime.Now(),
+				})
+				synctest.Wait()
+
+				runErr := <-runErrChan
+				cause := context.Cause(tc.conn.Context())
+
+				var transportErr *qerr.TransportError
+				require.False(t, errors.As(cause, &transportErr), "transport shutdown must not be masked as %T (%v)", transportErr, cause)
+				require.ErrorIs(t, runErr, ErrTransportClosed)
+				require.ErrorIs(t, cause, ErrTransportClosed)
+				require.ErrorIs(t, cause, net.ErrClosed)
+				if tcCase.wantCause != nil {
+					require.ErrorIs(t, cause, tcCase.wantCause)
+				}
+				require.Equal(t, 1, gen.calls-callsBeforeRetire, "shutdown refusal must abort immediately without retrying")
+				require.Zero(t, writes, "immediate transport shutdown teardown must not write CONNECTION_CLOSE")
+				require.Empty(t, advertised, "failed replenishment must not advertise replacement CIDs")
+				require.EqualValues(t, 1, tc.conn.connIDGenerator.highestSeq, "failed replacement must not advance sequence")
+				require.NotContains(t, tc.conn.connIDGenerator.activeSrcConnIDs, uint64(2))
+
+				for _, cid := range []protocol.ConnectionID{tc.srcConnID, firstIssued, replacement} {
+					_, ok := route.Get(cid)
+					require.False(t, ok, "route %s must not remain registered after immediate teardown", cid)
+				}
+
+				releaseListener()
+				synctest.Wait()
+				<-closeDone
+			})
+		})
+	}
+
+	t.Run("open transport collision control", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+			)
+
+			tr := &Transport{
+				connIDLen:   tc.srcConnID.Len(),
+				handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+				resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+				logger:      utils.DefaultLogger,
+			}
+			defer tr.retireClosedStates(false)
+			route := (*packetHandlerMap)(tr)
+			incumbent := &mockPacketHandler{}
+			firstIssued := protocol.ParseConnectionID([]byte{4, 4, 4, 4, 4, 4})
+			colliding := protocol.ParseConnectionID([]byte{5, 5, 5, 5, 5, 5})
+			require.True(t, route.Add(tc.srcConnID, tc.conn))
+			require.True(t, route.Add(colliding, incumbent))
+
+			gen := &scriptedConnIDGenerator{
+				connLen: tc.srcConnID.Len(),
+				next: func(call int) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return firstIssued, nil
+					}
+					return colliding, nil
+				},
+			}
+			var advertised []*wire.NewConnectionIDFrame
+			tc.conn.connIDGenerator = newConnIDGenerator(
+				route,
+				tc.srcConnID,
+				nil,
+				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+				connectionRunnerCallbacks(route, tc.conn),
+				func(f wire.Frame) {
+					if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+						advertised = append(advertised, ncid)
+					}
+					tc.conn.queueControlFrame(f)
+				},
+				gen,
+			)
+			require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
+			advertised = advertised[:0]
+			callsBeforeRetire := gen.calls
+
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+
+			payload, err := (&wire.RetireConnectionIDFrame{SequenceNumber: 1}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
+			)
+
+			runErrChan := make(chan error, 1)
+			go func() { runErrChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			runErr := <-runErrChan
+			cause := context.Cause(tc.conn.Context())
+
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, runErr, &transportErr)
+			require.False(t, transportErr.Remote)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+			require.ErrorContains(t, transportErr, errConnIDRegistrationFailed.Error())
+			var causeTransportErr *qerr.TransportError
+			require.ErrorAs(t, cause, &causeTransportErr)
+			require.False(t, causeTransportErr.Remote)
+			require.Equal(t, qerr.InternalError, causeTransportErr.ErrorCode)
+			require.ErrorContains(t, causeTransportErr, errConnIDRegistrationFailed.Error())
+			require.False(t, errors.Is(cause, ErrTransportClosed))
+			require.Equal(t, maxConnIDRegistrationAttempts, gen.calls-callsBeforeRetire)
+			require.Empty(t, advertised)
+			require.EqualValues(t, 1, tc.conn.connIDGenerator.highestSeq)
+			require.NotContains(t, tc.conn.connIDGenerator.activeSrcConnIDs, uint64(2))
+
+			h, ok := route.Get(colliding)
+			require.True(t, ok)
+			require.Same(t, incumbent, h, "incumbent route must remain intact")
+		})
+	})
+
+	t.Run("read failure wrapping remote application error removes open-runner routes immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			var eventRecorder events.Recorder
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+				connectionOptTracer(&eventRecorder),
+			)
+
+			tr := &Transport{
+				connIDLen:   tc.srcConnID.Len(),
+				handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+				resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+				logger:      utils.DefaultLogger,
+			}
+			route := (*packetHandlerMap)(tr)
+			require.True(t, route.Add(tc.srcConnID, tc.conn))
+
+			openTr := &Transport{
+				connIDLen:   tc.srcConnID.Len(),
+				handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+				resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+				logger:      utils.DefaultLogger,
+			}
+			openRoute := (*packetHandlerMap)(openTr)
+			defer openTr.retireClosedStates(false)
+
+			running := make(chan struct{})
+			close(running)
+			srv := &baseServer{
+				errorChan:     make(chan struct{}),
+				running:       running,
+				stopAccepting: make(chan struct{}),
+			}
+			srv.handshakingCount.Add(1)
+			tr.server = srv
+
+			firstIssued := protocol.ParseConnectionID([]byte{4, 4, 4, 4, 4, 4})
+			replacement := protocol.ParseConnectionID([]byte{5, 5, 5, 5, 5, 5})
+			gen := &scriptedConnIDGenerator{
+				connLen: tc.srcConnID.Len(),
+				next: func(call int) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return firstIssued, nil
+					}
+					return replacement, nil
+				},
+			}
+
+			var advertised []*wire.NewConnectionIDFrame
+			tc.conn.connIDGenerator = newConnIDGenerator(
+				route,
+				tc.srcConnID,
+				nil,
+				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+				connectionRunnerCallbacks(route, tc.conn),
+				func(f wire.Frame) {
+					if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+						advertised = append(advertised, ncid)
+					}
+					tc.conn.queueControlFrame(f)
+				},
+				gen,
+			)
+			require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
+			require.NoError(t, tc.conn.connIDGenerator.AddConnRunner(openRoute, connectionRunnerCallbacks(openRoute, tc.conn)))
+			advertised = advertised[:0]
+			callsBeforeRetire := gen.calls
+
+			var writes int
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func([]byte, uint16, protocol.ECN) error {
+					writes++
+					return nil
+				},
+			).AnyTimes()
+
+			payload, err := (&wire.RetireConnectionIDFrame{SequenceNumber: 1}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
+			)
+
+			runErrChan := make(chan error, 1)
+			go func() { runErrChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			remoteAppErr := &qerr.ApplicationError{
+				Remote:       true,
+				ErrorCode:    0x42,
+				ErrorMessage: "nested peer application error",
+			}
+			closeDone := make(chan struct{})
+			releaseListener := sync.OnceFunc(func() { srv.handshakingCount.Done() })
+			defer func() {
+				releaseListener()
+				<-closeDone
+			}()
+			go func() {
+				defer close(closeDone)
+				tr.close(remoteAppErr)
+			}()
+			synctest.Wait()
+
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			runErr := <-runErrChan
+			cause := context.Cause(tc.conn.Context())
+
+			require.ErrorIs(t, runErr, ErrTransportClosed)
+			require.ErrorIs(t, cause, ErrTransportClosed)
+			require.ErrorIs(t, cause, net.ErrClosed)
+			require.ErrorIs(t, cause, remoteAppErr)
+			require.Equal(t, 1, gen.calls-callsBeforeRetire)
+			require.Zero(t, writes, "immediate transport shutdown teardown must not write CONNECTION_CLOSE")
+			require.Empty(t, advertised)
+			require.EqualValues(t, 1, tc.conn.connIDGenerator.highestSeq)
+			require.NotContains(t, tc.conn.connIDGenerator.activeSrcConnIDs, uint64(2))
+
+			for _, r := range []*packetHandlerMap{route, openRoute} {
+				for _, cid := range []protocol.ConnectionID{tc.srcConnID, firstIssued, replacement} {
+					_, ok := r.Get(cid)
+					require.False(t, ok, "route %s must be removed immediately without draining", cid)
+				}
+			}
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				eventRecorder.Events(qlog.ConnectionClosed{}),
+			)
+
+			releaseListener()
+			synctest.Wait()
+			<-closeDone
+		})
+	})
+}
+
+func TestCryptoClosePreservedWhenCallbackWrapsErrTransportClosed(t *testing.T) {
+	serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer serverTr.Close()
+	ln, err := serverTr.Listen(&tls.Config{
+		NextProtos: []string{"test"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, fmt.Errorf("certificate lookup failed: %w", ErrTransportClosed)
+		},
+	}, nil)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer clientTr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+	defer cancel()
+	_, err = clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"test"},
+	}, nil)
+	require.NoError(t, ctx.Err(), "client must receive remote TLS alert before dial deadline")
+	var transportErr *qerr.TransportError
+	require.ErrorAs(t, err, &transportErr)
+	require.True(t, transportErr.Remote)
+	require.Equal(t, qerr.TransportErrorCode(0x100+80), transportErr.ErrorCode)
+}
+
 func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)

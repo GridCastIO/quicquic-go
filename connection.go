@@ -2763,6 +2763,15 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 }
 
 func (c *Conn) setCloseError(e *closeError) {
+	// Promote direct transport-shutdown errors to immediate teardown so
+	// handleCloseError removes routes without sending CONNECTION_CLOSE; do not
+	// match unrelated errors (such as TLS callback crypto errors) that wrap
+	// ErrTransportClosed in their chain.
+	if !e.immediate {
+		if _, ok := e.err.(*errTransportClosed); ok {
+			e = &closeError{err: e.err, immediate: true}
+		}
+	}
 	c.closeErr.CompareAndSwap(nil, e)
 	select {
 	case c.closeChan <- struct{}{}:
@@ -2873,34 +2882,38 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	var reason string
 	var transportErrorCode *qlog.TransportErrorCode
 	var applicationErrorCode *qlog.ApplicationErrorCode
-	switch {
-	case errors.Is(e, qerr.ErrIdleTimeout),
-		errors.Is(e, qerr.ErrHandshakeTimeout):
-		trigger = qlog.ConnectionCloseTriggerIdleTimeout
-	case errors.As(e, &statelessResetErr):
-		trigger = qlog.ConnectionCloseTriggerStatelessReset
-	case errors.As(e, &versionNegotiationErr):
-		trigger = qlog.ConnectionCloseTriggerVersionMismatch
-	case errors.As(e, &recreateErr):
-	case errors.As(e, &applicationErr):
-		isRemoteClose = applicationErr.Remote
-		reason = applicationErr.ErrorMessage
-		applicationErrorCode = &applicationErr.ErrorCode
-	case errors.As(e, &transportErr):
-		isRemoteClose = transportErr.Remote
-		reason = transportErr.ErrorMessage
-		transportErrorCode = &transportErr.ErrorCode
-	case closeErr.immediate:
-		e = closeErr.err
-	default:
-		te := &qerr.TransportError{
-			ErrorCode:    qerr.InternalError,
-			ErrorMessage: e.Error(),
+	// Originating transport shutdown stays immediate and locally attributed even
+	// if its wrapped PacketConn read cause contains a QUIC error.
+	if _, ok := e.(*errTransportClosed); !ok {
+		switch {
+		case errors.Is(e, qerr.ErrIdleTimeout),
+			errors.Is(e, qerr.ErrHandshakeTimeout):
+			trigger = qlog.ConnectionCloseTriggerIdleTimeout
+		case errors.As(e, &statelessResetErr):
+			trigger = qlog.ConnectionCloseTriggerStatelessReset
+		case errors.As(e, &versionNegotiationErr):
+			trigger = qlog.ConnectionCloseTriggerVersionMismatch
+		case errors.As(e, &recreateErr):
+		case errors.As(e, &applicationErr):
+			isRemoteClose = applicationErr.Remote
+			reason = applicationErr.ErrorMessage
+			applicationErrorCode = &applicationErr.ErrorCode
+		case errors.As(e, &transportErr):
+			isRemoteClose = transportErr.Remote
+			reason = transportErr.ErrorMessage
+			transportErrorCode = &transportErr.ErrorCode
+		case closeErr.immediate:
+			e = closeErr.err
+		default:
+			te := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: e.Error(),
+			}
+			e = te
+			reason = te.ErrorMessage
+			code := te.ErrorCode
+			transportErrorCode = &code
 		}
-		e = te
-		reason = te.ErrorMessage
-		code := te.ErrorCode
-		transportErrorCode = &code
 	}
 
 	c.streamsMap.CloseWithError(e)

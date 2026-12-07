@@ -2,6 +2,7 @@ package quic
 
 import (
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"testing"
@@ -44,7 +45,7 @@ func testConnIDGeneratorIssueAndRetire(t *testing.T, hasInitialClientDestConnID 
 		initialClientDestConnID,
 		sr,
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { added = append(added, c); return true },
+			AddConnectionID:    func(c protocol.ConnectionID) error { added = append(added, c); return nil },
 			RemoveConnectionID: func(c protocol.ConnectionID) { removed = append(removed, c) },
 			ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
 		},
@@ -117,7 +118,7 @@ func TestConnIDGeneratorRetiring(t *testing.T) {
 		&initialConnID,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { added = append(added, c); return true },
+			AddConnectionID:    func(c protocol.ConnectionID) error { added = append(added, c); return nil },
 			RemoveConnectionID: func(c protocol.ConnectionID) { removed = append(removed, c) },
 			ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
 		},
@@ -180,7 +181,7 @@ func testConnIDGeneratorRemoveAll(t *testing.T, hasInitialClientDestConnID bool)
 		initialClientDestConnID,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { added = append(added, c); return true },
+			AddConnectionID:    func(c protocol.ConnectionID) error { added = append(added, c); return nil },
 			RemoveConnectionID: func(c protocol.ConnectionID) { removed = append(removed, c) },
 			ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
 		},
@@ -230,7 +231,7 @@ func testConnIDGeneratorReplaceWithClosed(t *testing.T, hasInitialClientDestConn
 		initialClientDestConnID,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { added = append(added, c); return true },
+			AddConnectionID:    func(c protocol.ConnectionID) error { added = append(added, c); return nil },
 			RemoveConnectionID: func(c protocol.ConnectionID) { t.Fatal("didn't expect conn ID removals") },
 			ReplaceWithClosed: func(connIDs []protocol.ConnectionID, b []byte, _ time.Duration) {
 				replaced = connIDs
@@ -273,21 +274,21 @@ func TestConnIDGeneratorAddConnRunner(t *testing.T) {
 
 	var tracker1, tracker2, tracker3 connIDTracker
 	runner1 := connRunnerCallbacks{
-		AddConnectionID:    func(c protocol.ConnectionID) bool { tracker1.added = append(tracker1.added, c); return true },
+		AddConnectionID:    func(c protocol.ConnectionID) error { tracker1.added = append(tracker1.added, c); return nil },
 		RemoveConnectionID: func(c protocol.ConnectionID) { tracker1.removed = append(tracker1.removed, c) },
 		ReplaceWithClosed: func(connIDs []protocol.ConnectionID, _ []byte, _ time.Duration) {
 			tracker1.replaced = append(tracker1.replaced, connIDs...)
 		},
 	}
 	runner2 := connRunnerCallbacks{
-		AddConnectionID:    func(c protocol.ConnectionID) bool { tracker2.added = append(tracker2.added, c); return true },
+		AddConnectionID:    func(c protocol.ConnectionID) error { tracker2.added = append(tracker2.added, c); return nil },
 		RemoveConnectionID: func(c protocol.ConnectionID) { tracker2.removed = append(tracker2.removed, c) },
 		ReplaceWithClosed: func(connIDs []protocol.ConnectionID, _ []byte, _ time.Duration) {
 			tracker2.replaced = append(tracker2.replaced, connIDs...)
 		},
 	}
 	runner3 := connRunnerCallbacks{
-		AddConnectionID:    func(c protocol.ConnectionID) bool { tracker3.added = append(tracker3.added, c); return true },
+		AddConnectionID:    func(c protocol.ConnectionID) error { tracker3.added = append(tracker3.added, c); return nil },
 		RemoveConnectionID: func(c protocol.ConnectionID) { tracker3.removed = append(tracker3.removed, c) },
 		ReplaceWithClosed: func(connIDs []protocol.ConnectionID, _ []byte, _ time.Duration) {
 			tracker3.replaced = append(tracker3.replaced, connIDs...)
@@ -402,7 +403,7 @@ func TestConnIDGeneratorRetriesDeclinedCandidate(t *testing.T) {
 		nil,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { return route.Add(c, owner) },
+			AddConnectionID:    func(c protocol.ConnectionID) error { return route.add(c, 0, owner, false) },
 			RemoveConnectionID: route.Remove,
 			ReplaceWithClosed:  route.ReplaceWithClosed,
 		},
@@ -441,7 +442,7 @@ func TestConnIDGeneratorRollsBackPartialRegistrationAcrossTransports(t *testing.
 	var firstAccepted, declining *packetHandlerMap
 	wrap := func(r *packetHandlerMap) connRunnerCallbacks {
 		return connRunnerCallbacks{
-			AddConnectionID: func(c protocol.ConnectionID) bool {
+			AddConnectionID: func(c protocol.ConnectionID) error {
 				if c == colliding {
 					if firstAccepted == nil {
 						firstAccepted = r
@@ -450,7 +451,7 @@ func TestConnIDGeneratorRollsBackPartialRegistrationAcrossTransports(t *testing.
 						require.True(t, r.Add(colliding, incumbent))
 					}
 				}
-				return r.Add(c, owner)
+				return r.add(c, 0, owner, false)
 			},
 			RemoveConnectionID: r.Remove,
 			ReplaceWithClosed:  r.ReplaceWithClosed,
@@ -518,7 +519,7 @@ func TestConnIDGeneratorExhaustsPersistentRefusal(t *testing.T) {
 		nil,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { return route.Add(c, owner) },
+			AddConnectionID:    func(c protocol.ConnectionID) error { return route.add(c, 0, owner, false) },
 			RemoveConnectionID: route.Remove,
 			ReplaceWithClosed:  route.ReplaceWithClosed,
 		},
@@ -551,7 +552,10 @@ func TestConnIDGeneratorPropagatesGeneratorError(t *testing.T) {
 		nil,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(protocol.ConnectionID) bool { t.Fatal("should not register on generator error"); return false },
+			AddConnectionID: func(protocol.ConnectionID) error {
+				t.Fatal("should not register on generator error")
+				return errConnIDRegistrationFailed
+			},
 			RemoveConnectionID: func(protocol.ConnectionID) {},
 			ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
 		},
@@ -582,7 +586,7 @@ func TestConnIDGeneratorAddConnRunnerRollbackPreservesIncumbent(t *testing.T) {
 		nil,
 		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
 		connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { return routeA.Add(c, owner) },
+			AddConnectionID:    func(c protocol.ConnectionID) error { return routeA.add(c, 0, owner, false) },
 			RemoveConnectionID: routeA.Remove,
 			ReplaceWithClosed:  routeA.ReplaceWithClosed,
 		},
@@ -595,7 +599,7 @@ func TestConnIDGeneratorAddConnRunnerRollbackPreservesIncumbent(t *testing.T) {
 	require.NoError(t, g.SetMaxActiveConnIDs(2))
 
 	err := g.AddConnRunner(routeB, connRunnerCallbacks{
-		AddConnectionID:    func(c protocol.ConnectionID) bool { return routeB.Add(c, owner) },
+		AddConnectionID:    func(c protocol.ConnectionID) error { return routeB.add(c, 0, owner, false) },
 		RemoveConnectionID: routeB.Remove,
 		ReplaceWithClosed:  routeB.ReplaceWithClosed,
 	})
@@ -636,7 +640,7 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 
 		callbacksFor := func(r *packetHandlerMap) connRunnerCallbacks {
 			return connRunnerCallbacks{
-				AddConnectionID:    func(c protocol.ConnectionID) bool { return r.Add(c, owner) },
+				AddConnectionID:    func(c protocol.ConnectionID) error { return r.add(c, 0, owner, false) },
 				RemoveConnectionID: r.Remove,
 				ReplaceWithClosed:  r.ReplaceWithClosed,
 			}
@@ -818,7 +822,7 @@ func TestConnIDGeneratorAddConnRunnerPerCIDValidatesConcreteMap(t *testing.T) {
 
 	perCIDCallbacks := func(r *packetHandlerMap) connRunnerCallbacks {
 		return connRunnerCallbacks{
-			AddConnectionID:    func(c protocol.ConnectionID) bool { return r.Add(c, owner) },
+			AddConnectionID:    func(c protocol.ConnectionID) error { return r.add(c, 0, owner, false) },
 			RemoveConnectionID: r.Remove,
 			ReplaceWithClosed:  r.ReplaceWithClosed,
 		}
@@ -886,12 +890,12 @@ func TestConnIDGeneratorAddConnRunnerPerCIDValidatesConcreteMap(t *testing.T) {
 	racingOwner := &mockPacketHandler{destruction: destroyed}
 	var addCalls int
 	err = g.AddConnRunner(racingMap, connRunnerCallbacks{
-		AddConnectionID: func(c protocol.ConnectionID) bool {
+		AddConnectionID: func(c protocol.ConnectionID) error {
 			addCalls++
 			if addCalls == 2 {
 				(*Transport)(racingMap).close(errors.New("read failed"))
 			}
-			return racingMap.Add(c, racingOwner)
+			return racingMap.add(c, 0, racingOwner, false)
 		},
 		RemoveConnectionID: racingMap.Remove,
 		ReplaceWithClosed:  racingMap.ReplaceWithClosed,
@@ -903,4 +907,286 @@ func TestConnIDGeneratorAddConnRunnerPerCIDValidatesConcreteMap(t *testing.T) {
 		_, ok := racingMap.Get(cid)
 		require.False(t, ok, "route must not survive mid-enrollment read failure")
 	}
+}
+
+func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 1, 1, 1})
+	firstIssued := protocol.ParseConnectionID([]byte{2, 2, 2, 2})
+	candidate := protocol.ParseConnectionID([]byte{3, 3, 3, 3})
+
+	t.Run("SetMaxActiveConnIDs propagates recorded shutdown cause on first attempt", func(t *testing.T) {
+		readErr := errors.New("socket read broken")
+		route := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		require.True(t, route.Add(initial, owner))
+		(*Transport)(route).close(readErr)
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next:    func(int) (protocol.ConnectionID, error) { return candidate, nil },
+		}
+		var queued []wire.Frame
+		g := newConnIDGenerator(
+			route,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connRunnerCallbacks{
+				AddConnectionID:    func(c protocol.ConnectionID) error { return route.addPath(c, 0, owner) },
+				RemoveConnectionID: route.Remove,
+				ReplaceWithClosed:  route.ReplaceWithClosed,
+			},
+			func(f wire.Frame) { queued = append(queued, f) },
+			gen,
+		)
+
+		err := g.SetMaxActiveConnIDs(2)
+		require.ErrorIs(t, err, ErrTransportClosed)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.ErrorIs(t, err, readErr)
+		require.Equal(t, 1, gen.calls)
+		require.Empty(t, queued)
+		require.Zero(t, g.highestSeq)
+		require.Equal(t, map[uint64]protocol.ConnectionID{0: initial}, g.activeSrcConnIDs)
+		_, ok := route.Get(candidate)
+		require.False(t, ok)
+	})
+
+	t.Run("Retire rolls back partial registration across runners on shutdown refusal", func(t *testing.T) {
+		readErr := errors.New("second transport failed")
+		routeA := newTestPacketHandlerMap(4)
+		routeB := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		require.True(t, routeA.Add(initial, owner))
+
+		var firstAccepted, closing *packetHandlerMap
+		wrap := func(r *packetHandlerMap) connRunnerCallbacks {
+			return connRunnerCallbacks{
+				AddConnectionID: func(c protocol.ConnectionID) error {
+					if c == candidate {
+						if firstAccepted == nil {
+							firstAccepted = r
+						} else {
+							closing = r
+							(*Transport)(r).close(readErr)
+						}
+					}
+					return r.addPath(c, 0, owner)
+				},
+				RemoveConnectionID: r.Remove,
+				ReplaceWithClosed:  r.ReplaceWithClosed,
+			}
+		}
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next: func(call int) (protocol.ConnectionID, error) {
+				if call == 1 {
+					return firstIssued, nil
+				}
+				return candidate, nil
+			},
+		}
+		var queued []wire.Frame
+		g := newConnIDGenerator(
+			routeA,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			wrap(routeA),
+			func(f wire.Frame) { queued = append(queued, f) },
+			gen,
+		)
+		require.NoError(t, g.SetMaxActiveConnIDs(2))
+		require.NoError(t, g.AddConnRunner(routeB, wrap(routeB)))
+		queued = queued[:0]
+		callsBeforeRetire := gen.calls
+
+		err := g.Retire(1, initial, monotime.Now().Add(time.Second))
+		require.ErrorIs(t, err, ErrTransportClosed)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.ErrorIs(t, err, readErr)
+		require.NotNil(t, firstAccepted)
+		require.NotNil(t, closing)
+		require.NotSame(t, firstAccepted, closing)
+		require.Equal(t, 1, gen.calls-callsBeforeRetire, "shutdown refusal must abort on first attempt without retrying")
+		require.Empty(t, queued)
+		require.EqualValues(t, 1, g.highestSeq)
+		require.NotContains(t, g.activeSrcConnIDs, uint64(2))
+
+		for _, r := range []*packetHandlerMap{firstAccepted, closing} {
+			_, ok := r.Get(candidate)
+			require.False(t, ok, "partial registration on open runner must be rolled back on shutdown refusal")
+		}
+	})
+
+	t.Run("synthetic transportClosed without closeErr falls back to ErrTransportClosed", func(t *testing.T) {
+		route := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		require.True(t, route.Add(initial, owner))
+		(*Transport)(route).transportClosed = true
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next:    func(int) (protocol.ConnectionID, error) { return candidate, nil },
+		}
+		g := newConnIDGenerator(
+			route,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connRunnerCallbacks{
+				AddConnectionID:    func(c protocol.ConnectionID) error { return route.addPath(c, 0, owner) },
+				RemoveConnectionID: route.Remove,
+				ReplaceWithClosed:  route.ReplaceWithClosed,
+			},
+			func(wire.Frame) {},
+			gen,
+		)
+
+		err := g.SetMaxActiveConnIDs(2)
+		require.ErrorIs(t, err, ErrTransportClosed)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.Equal(t, 1, gen.calls)
+	})
+
+	t.Run("read cause wrapping errConnIDRegistrationFailed aborts on first attempt", func(t *testing.T) {
+		wrappedErr := fmt.Errorf("packet adapter failed: %w", errConnIDRegistrationFailed)
+		route := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		require.True(t, route.Add(initial, owner))
+		(*Transport)(route).close(wrappedErr)
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next:    func(int) (protocol.ConnectionID, error) { return candidate, nil },
+		}
+		var queued []wire.Frame
+		g := newConnIDGenerator(
+			route,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connRunnerCallbacks{
+				AddConnectionID:    func(c protocol.ConnectionID) error { return route.addPath(c, 0, owner) },
+				RemoveConnectionID: route.Remove,
+				ReplaceWithClosed:  route.ReplaceWithClosed,
+			},
+			func(f wire.Frame) { queued = append(queued, f) },
+			gen,
+		)
+
+		err := g.SetMaxActiveConnIDs(2)
+		require.ErrorIs(t, err, ErrTransportClosed)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.ErrorIs(t, err, wrappedErr)
+		require.Equal(t, 1, gen.calls)
+		require.Empty(t, queued)
+		require.Zero(t, g.highestSeq)
+		require.Equal(t, map[uint64]protocol.ConnectionID{0: initial}, g.activeSrcConnIDs)
+		_, ok := route.Get(candidate)
+		require.False(t, ok)
+	})
+
+	t.Run("Retire checks remaining runners for shutdown without publishing refused CID", func(t *testing.T) {
+		readErr := errors.New("fourth transport failed")
+		routeA := newTestPacketHandlerMap(4)
+		routeB := newTestPacketHandlerMap(4)
+		routeC := newTestPacketHandlerMap(4)
+		routeD := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		incumbent := &mockPacketHandler{}
+		migrating := &mockPacketHandler{}
+		require.True(t, routeA.Add(initial, owner))
+
+		var acceptedBefore, colliding, openAfter, closing *packetHandlerMap
+		var addStep, shutdownStep int
+		wrap := func(r *packetHandlerMap) connRunnerCallbacks {
+			return connRunnerCallbacks{
+				AddConnectionID: func(c protocol.ConnectionID) error {
+					if c == candidate {
+						addStep++
+						switch addStep {
+						case 1:
+							acceptedBefore = r
+						case 2:
+							colliding = r
+							require.True(t, r.Add(candidate, incumbent))
+						default:
+							t.Fatalf("AddConnectionID must not mutate open runners after occupancy collision (step %d)", addStep)
+						}
+					}
+					return r.addPath(c, 0, owner)
+				},
+				ShutdownError: func() error {
+					shutdownStep++
+					switch shutdownStep {
+					case 1:
+						openAfter = r
+						// A concurrent legacy migration targeting an open runner visited after
+						// a collision must not see the refused candidate published there.
+						require.NoError(t, r.attachLegacyRoutes(nil, []protocol.ConnectionID{candidate}, 4, migrating))
+					case 2:
+						closing = r
+						(*Transport)(r).close(readErr)
+					}
+					return r.shutdownError(owner, true)
+				},
+				RemoveConnectionID: r.Remove,
+				ReplaceWithClosed:  r.ReplaceWithClosed,
+			}
+		}
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next: func(call int) (protocol.ConnectionID, error) {
+				if call == 1 {
+					return firstIssued, nil
+				}
+				return candidate, nil
+			},
+		}
+		var queued []wire.Frame
+		g := newConnIDGenerator(
+			routeA,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			wrap(routeA),
+			func(f wire.Frame) { queued = append(queued, f) },
+			gen,
+		)
+		require.NoError(t, g.SetMaxActiveConnIDs(2))
+		require.NoError(t, g.AddConnRunner(routeB, wrap(routeB)))
+		require.NoError(t, g.AddConnRunner(routeC, wrap(routeC)))
+		require.NoError(t, g.AddConnRunner(routeD, wrap(routeD)))
+		queued = queued[:0]
+		callsBeforeRetire := gen.calls
+
+		err := g.Retire(1, initial, monotime.Now().Add(time.Second))
+		require.ErrorIs(t, err, ErrTransportClosed)
+		require.ErrorIs(t, err, net.ErrClosed)
+		require.ErrorIs(t, err, readErr)
+		require.NotNil(t, acceptedBefore)
+		require.NotNil(t, colliding)
+		require.NotNil(t, openAfter)
+		require.NotNil(t, closing)
+		require.Equal(t, 2, addStep, "only pre-collision runners may call AddConnectionID")
+		require.Equal(t, 2, shutdownStep, "remaining runners must use read-only shutdown scan")
+		require.Equal(t, 1, gen.calls-callsBeforeRetire, "shutdown on later runner must abort on first attempt")
+		require.Empty(t, queued)
+		require.EqualValues(t, 1, g.highestSeq)
+		require.NotContains(t, g.activeSrcConnIDs, uint64(2))
+
+		_, ok := acceptedBefore.Get(candidate)
+		require.False(t, ok, "partial registration before collision must be rolled back")
+		h, ok := colliding.Get(candidate)
+		require.True(t, ok, "incumbent route on colliding runner must stay intact")
+		require.Same(t, incumbent, h)
+		h, ok = openAfter.Get(candidate)
+		require.True(t, ok, "concurrent migration route on open runner must remain intact")
+		require.Same(t, migrating, h)
+		_, ok = closing.Get(candidate)
+		require.False(t, ok)
+	})
 }
