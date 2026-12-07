@@ -121,6 +121,12 @@ func (f *pathFailures) seal() {
 	f.sealed = true
 }
 
+func (f *pathFailures) isSealed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sealed
+}
+
 // closeContexts lists the paths a close can use, in path ID order. A terminal or
 // validating path has none of the required authority.
 func (p *pathCreditRegistry) closeContexts(buf []*pathMember) []*pathMember {

@@ -181,8 +181,9 @@ func (s *nativeOrdinarySender) settleLocal(r *ordinaryLocalRecord, err error) {
 		credit.noteOutcome(protocol.PathID(r.identity.path), r.identity.tuple, 0, 0, r.datagrams)
 	}
 	// Local refusal is governed by the same route/fault policy as endpoint facts;
-	// an unadmitted revoked/expired request is not native path-failure evidence.
-	if err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errEndpointRevoked) && !errors.Is(err, os.ErrDeadlineExceeded) {
+	// an unadmitted revoked/expired request or generation-0 pinned response is not
+	// native path-failure evidence.
+	if err != nil && r.identity.generation != 0 && !errors.Is(err, net.ErrClosed) && !errors.Is(err, errEndpointRevoked) && !errors.Is(err, os.ErrDeadlineExceeded) {
 		s.err = errors.Join(s.err, err)
 	}
 	s.freeRecord(r)
@@ -193,6 +194,17 @@ func (s *nativeOrdinarySender) cancelLocal(p *endpointParticipant) {
 	for i := range s.records {
 		r := &s.records[i]
 		if p == nil || r.participant == p {
+			s.settleLocal(r, errEndpointRevoked)
+		}
+	}
+}
+
+// cancelGenerationLocal settles only staged records belonging to generation,
+// preserving generation-0 pinned PATH_RESPONSE records across a path rebind.
+func (s *nativeOrdinarySender) cancelGenerationLocal(generation uint64) {
+	for i := range s.records {
+		r := &s.records[i]
+		if r.identity.generation == generation {
 			s.settleLocal(r, errEndpointRevoked)
 		}
 	}

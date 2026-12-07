@@ -11,6 +11,15 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
+type displacedCIDID uint64
+
+type displacedConnID struct {
+	seq           uint64
+	connID        protocol.ConnectionID
+	resetToken    protocol.StatelessResetToken
+	hasResetToken bool
+}
+
 type newConnID struct {
 	SequenceNumber      uint64
 	ConnectionID        protocol.ConnectionID
@@ -21,13 +30,15 @@ type connIDManager struct {
 	pathCIDs map[protocol.PathID]*receivedPathCIDs
 	queue    []newConnID
 
-	highestProbingID uint64
-	pathMx           sync.Mutex
-	pathProbing      map[pathID]newConnID // initialized lazily
+	pathMx          sync.Mutex
+	pathProbing     map[pathID]newConnID               // initialized lazily
+	nextDisplacedID displacedCIDID                     // monotonic lease IDs for displaced active CIDs
+	displaced       map[displacedCIDID]displacedConnID // initialized lazily
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	highestRetired            uint64
+	peerRetirePriorTo         uint64 // highest RetirePriorTo threshold received from peer
+	horizon                   uint64 // exclusive cutoff below which unheld sequences are declined
 	activeConnectionID        protocol.ConnectionID
 	activeConnectionIDUsed    bool // ordinary current identity use, transferred during private activation
 	activeStatelessResetToken *protocol.StatelessResetToken
@@ -75,10 +86,84 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	if err := h.add(f); err != nil {
 		return err
 	}
-	if len(h.queue) >= protocol.MaxActiveConnectionIDs {
+	if !h.activeEligibleLocked() && len(h.queue) > 0 {
+		h.updateConnectionIDLocked()
+	}
+	live := len(h.queue) + len(h.pathProbing) + len(h.displaced)
+	if h.activeEligibleLocked() && h.activeConnectionID.Len() > 0 {
+		live++
+	}
+	if live > protocol.MaxActiveConnectionIDs {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
 	return nil
+}
+
+func (h *connIDManager) activeEligibleLocked() bool {
+	if h.closed || h.pathCIDs != nil {
+		return false
+	}
+	return h.activeConnectionID.Len() == 0 || h.activeSequenceNumber >= h.peerRetirePriorTo
+}
+
+func checkConnIDConflict(
+	seq uint64,
+	haveCID protocol.ConnectionID,
+	haveToken *protocol.StatelessResetToken,
+	gotCID protocol.ConnectionID,
+	gotToken protocol.StatelessResetToken,
+) error {
+	if haveCID != gotCID {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: fmt.Sprintf("received conflicting connection IDs for sequence number %d", seq),
+		}
+	}
+	if haveToken != nil && *haveToken != gotToken {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: fmt.Sprintf("received conflicting stateless reset tokens for sequence number %d", seq),
+		}
+	}
+	return nil
+}
+
+// matchLiveHolderLocked checks whether seq is currently held by any live owner
+// (eligible active CID, pathProbing, displaced, or spare queue) and enforces
+// CID and stateless-reset-token consistency for duplicates.
+func (h *connIDManager) matchLiveHolderLocked(f *wire.NewConnectionIDFrame) (held bool, err error) {
+	if h.activeEligibleLocked() && f.SequenceNumber == h.activeSequenceNumber {
+		return true, checkConnIDConflict(
+			f.SequenceNumber,
+			h.activeConnectionID,
+			h.activeStatelessResetToken,
+			f.ConnectionID,
+			f.StatelessResetToken,
+		)
+	}
+	for _, entry := range h.pathProbing {
+		if entry.SequenceNumber == f.SequenceNumber {
+			tok := entry.StatelessResetToken
+			return true, checkConnIDConflict(f.SequenceNumber, entry.ConnectionID, &tok, f.ConnectionID, f.StatelessResetToken)
+		}
+	}
+	for _, entry := range h.displaced {
+		if entry.seq == f.SequenceNumber {
+			var tok *protocol.StatelessResetToken
+			if entry.hasResetToken {
+				t := entry.resetToken
+				tok = &t
+			}
+			return true, checkConnIDConflict(f.SequenceNumber, entry.connID, tok, f.ConnectionID, f.StatelessResetToken)
+		}
+	}
+	for _, entry := range h.queue {
+		if entry.SequenceNumber == f.SequenceNumber {
+			tok := entry.StatelessResetToken
+			return true, checkConnIDConflict(f.SequenceNumber, entry.ConnectionID, &tok, f.ConnectionID, f.StatelessResetToken)
+		}
+	}
+	return false, nil
 }
 
 func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
@@ -88,18 +173,16 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 			ErrorMessage: "received NEW_CONNECTION_ID frame but zero-length connection IDs are in use",
 		}
 	}
-	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
-	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
-	if f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
-		return nil
-	}
 
-	if f.RetirePriorTo != 0 && h.pathProbing != nil {
+	// 1. Apply any increased peer RetirePriorTo threshold uniformly across all
+	// live holders before duplicate or reordered-frame classification.
+	if f.RetirePriorTo > h.peerRetirePriorTo {
+		oldThreshold := h.peerRetirePriorTo
+		h.peerRetirePriorTo = f.RetirePriorTo
+		h.horizon = max(h.horizon, f.RetirePriorTo)
+
 		for id, entry := range h.pathProbing {
-			if entry.SequenceNumber < f.RetirePriorTo {
+			if entry.SequenceNumber < h.peerRetirePriorTo {
 				h.queueControlFrame(&wire.RetireConnectionIDFrame{
 					SequenceNumber: entry.SequenceNumber,
 				})
@@ -107,36 +190,57 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 				delete(h.pathProbing, id)
 			}
 		}
-	}
-	// Retire elements in the queue.
-	// Doesn't retire the active connection ID.
-	if f.RetirePriorTo > h.highestRetired {
+		for id, entry := range h.displaced {
+			if entry.seq < h.peerRetirePriorTo {
+				h.queueControlFrame(&wire.RetireConnectionIDFrame{
+					SequenceNumber: entry.seq,
+				})
+				if entry.hasResetToken {
+					h.removeStatelessResetToken(entry.resetToken)
+				}
+				delete(h.displaced, id)
+			}
+		}
 		var newQueue []newConnID
 		for _, entry := range h.queue {
-			if entry.SequenceNumber >= f.RetirePriorTo {
+			if entry.SequenceNumber >= h.peerRetirePriorTo {
 				newQueue = append(newQueue, entry)
 			} else {
 				h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: entry.SequenceNumber})
 			}
 		}
 		h.queue = newQueue
-		h.highestRetired = f.RetirePriorTo
+		if h.activeSequenceNumber >= oldThreshold && h.activeSequenceNumber < h.peerRetirePriorTo {
+			h.queueControlFrame(&wire.RetireConnectionIDFrame{
+				SequenceNumber: h.activeSequenceNumber,
+			})
+			h.horizon = max(h.horizon, h.activeSequenceNumber+1)
+			if h.activeStatelessResetToken != nil {
+				h.removeStatelessResetToken(*h.activeStatelessResetToken)
+				h.activeStatelessResetToken = nil
+			}
+		}
 	}
 
-	if f.SequenceNumber == h.activeSequenceNumber {
-		return nil
-	}
-
-	if err := h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken); err != nil {
+	// 2. Check the incoming sequence against all four live holders (including
+	// queued spares) before declining unheld sequences below horizon.
+	// Note: reserving or promoting a candidate does not advance horizon to that
+	// candidate's sequence, so a delayed never-seen sequence below a candidate
+	// reservation (>= horizon) is deliberately admitted as a spare.
+	held, err := h.matchLiveHolderLocked(f)
+	if err != nil {
 		return err
 	}
-
-	// Retire the active connection ID, if necessary.
-	if h.activeSequenceNumber < f.RetirePriorTo {
-		// The queue is guaranteed to have at least one element at this point.
-		h.updateConnectionID()
+	if held {
+		return nil
 	}
-	return nil
+	if f.SequenceNumber < h.horizon {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{
+			SequenceNumber: f.SequenceNumber,
+		})
+		return nil
+	}
+	return h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken)
 }
 
 func (h *connIDManager) addConnectionID(seq uint64, connID protocol.ConnectionID, resetToken protocol.StatelessResetToken) error {
@@ -176,24 +280,36 @@ func (h *connIDManager) addConnectionID(seq uint64, connID protocol.ConnectionID
 }
 
 func (h *connIDManager) updateConnectionID() {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	h.updateConnectionIDLocked()
+}
+
+// updateConnectionIDLocked rotates or restores the active destination CID.
+// Callers must hold h.pathMx.
+func (h *connIDManager) updateConnectionIDLocked() {
 	h.assertNotClosed()
-	h.queueControlFrame(&wire.RetireConnectionIDFrame{
-		SequenceNumber: h.activeSequenceNumber,
-	})
-	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
-	if h.activeStatelessResetToken != nil {
-		h.removeStatelessResetToken(*h.activeStatelessResetToken)
+	if h.activeEligibleLocked() {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{
+			SequenceNumber: h.activeSequenceNumber,
+		})
+		h.horizon = max(h.horizon, h.activeSequenceNumber+1)
+		if h.activeStatelessResetToken != nil {
+			h.removeStatelessResetToken(*h.activeStatelessResetToken)
+		}
 	}
 
 	front := h.queue[0]
 	h.queue = h.queue[1:]
 	h.activeSequenceNumber = front.SequenceNumber
+	h.horizon = max(h.horizon, front.SequenceNumber)
 	h.activeConnectionID = front.ConnectionID
 	h.activeConnectionIDUsed = false
-	h.activeStatelessResetToken = &front.StatelessResetToken
+	token := front.StatelessResetToken
+	h.activeStatelessResetToken = &token
 	h.packetsSinceLastChange = 0
 	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
-	h.addStatelessResetToken(*h.activeStatelessResetToken)
+	h.addStatelessResetToken(token)
 	if h.onActiveConnIDChange != nil {
 		h.onActiveConnIDChange(h.activeConnectionID)
 	}
@@ -222,6 +338,12 @@ func (h *connIDManager) Close() {
 		h.removeStatelessResetToken(entry.StatelessResetToken)
 	}
 	clear(h.pathProbing)
+	for _, entry := range h.displaced {
+		if entry.hasResetToken {
+			h.removeStatelessResetToken(entry.resetToken)
+		}
+	}
+	clear(h.displaced)
 }
 
 // is called when the server performs a Retry
@@ -268,6 +390,9 @@ func (h *connIDManager) SentPacket() {
 }
 
 func (h *connIDManager) shouldUpdateConnID() bool {
+	if !h.activeEligibleLocked() {
+		return len(h.queue) > 0
+	}
 	if !h.handshakeComplete {
 		return false
 	}
@@ -283,8 +408,9 @@ func (h *connIDManager) shouldUpdateConnID() bool {
 }
 
 // currentDestConnID returns the currently active path-0 destination CID without
-// rotating it. It returns false when closed or when path 0 has no active record,
-// so callers never mistake a reclaimed path-0 CID for a valid 0-length CID.
+// rotating it. It returns false when closed, when path 0 has no active record,
+// or when the peer has withdrawn the nonzero active destination CID via
+// RetirePriorTo and no replacement is available yet.
 func (h *connIDManager) currentDestConnID() (protocol.ConnectionID, bool) {
 	if h.closed {
 		return protocol.ConnectionID{}, false
@@ -300,7 +426,30 @@ func (h *connIDManager) currentDestConnID() (protocol.ConnectionID, bool) {
 		}
 		return entry.ConnectionID, true
 	}
+	if !h.activeEligibleLocked() {
+		return protocol.ConnectionID{}, false
+	}
 	return h.activeConnectionID, true
+}
+
+func (h *connIDManager) hasActiveDestConnID() bool {
+	_, ok := h.currentDestConnID()
+	return ok
+}
+
+// Peek returns the destination connection ID that Get would return for the next
+// packet and whether Get would rotate the active connection ID, without mutating
+// manager state.
+func (h *connIDManager) Peek() (protocol.ConnectionID, bool) {
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		set := h.pathCIDs[0]
+		return set.records[set.active].ConnectionID, false
+	}
+	if h.shouldUpdateConnID() {
+		return h.queue[0].ConnectionID, true
+	}
+	return h.activeConnectionID, false
 }
 
 func (h *connIDManager) Get() protocol.ConnectionID {
@@ -310,13 +459,36 @@ func (h *connIDManager) Get() protocol.ConnectionID {
 		return set.records[set.active].ConnectionID
 	}
 	if h.shouldUpdateConnID() {
-		h.updateConnectionID()
+		h.pathMx.Lock()
+		if h.shouldUpdateConnID() {
+			h.updateConnectionIDLocked()
+		}
+		h.pathMx.Unlock()
 	}
 	return h.activeConnectionID
 }
 
 func (h *connIDManager) SetHandshakeComplete() {
 	h.handshakeComplete = true
+}
+
+// HasConnIDForPath reports whether GetConnIDForPath(id) would succeed without
+// consuming a spare connection ID or arming its stateless reset token.
+func (h *connIDManager) HasConnIDForPath(id pathID) bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		return false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return true
+	}
+	if _, ok := h.pathProbing[id]; ok {
+		return true
+	}
+	return len(h.queue) > 0
 }
 
 // GetConnIDForPath retrieves a connection ID for a new path (i.e. not the active one).
@@ -349,9 +521,84 @@ func (h *connIDManager) GetConnIDForPath(id pathID) (protocol.ConnectionID, bool
 	front := h.queue[0]
 	h.queue = h.queue[1:]
 	h.pathProbing[id] = front
-	h.highestProbingID = front.SequenceNumber
 	h.addStatelessResetToken(front.StatelessResetToken)
 	return front.ConnectionID, true
+}
+
+// PromoteConnIDForPath transfers candidate id's eligible destination CID (or a
+// spare replacement if its reservation was retired) into active ownership.
+// When retainDisplaced is true and the displaced active CID is still eligible,
+// it is retained under the returned lease instead of retiring immediately so
+// queued responses for the prior tuple can still emit before retirement.
+// When the active CID was already withdrawn by peer RetirePriorTo, promotion
+// installs the candidate's eligible CID and returns no displaced lease.
+func (h *connIDManager) PromoteConnIDForPath(id pathID, retainDisplaced bool) (displacedCIDID, bool) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		return 0, false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return 0, true
+	}
+
+	entry, ok := h.pathProbing[id]
+	fromQueue := false
+	if ok {
+		delete(h.pathProbing, id)
+	} else {
+		if len(h.queue) == 0 {
+			return 0, false
+		}
+		entry = h.queue[0]
+		h.queue = h.queue[1:]
+		fromQueue = true
+	}
+
+	var lease displacedCIDID
+	if h.activeEligibleLocked() {
+		if retainDisplaced {
+			if h.displaced == nil {
+				h.displaced = make(map[displacedCIDID]displacedConnID)
+			}
+			h.nextDisplacedID++
+			lease = h.nextDisplacedID
+			displaced := displacedConnID{
+				seq:    h.activeSequenceNumber,
+				connID: h.activeConnectionID,
+			}
+			if h.activeStatelessResetToken != nil {
+				displaced.resetToken = *h.activeStatelessResetToken
+				displaced.hasResetToken = true
+			}
+			h.displaced[lease] = displaced
+		} else {
+			h.queueControlFrame(&wire.RetireConnectionIDFrame{
+				SequenceNumber: h.activeSequenceNumber,
+			})
+			h.horizon = max(h.horizon, h.activeSequenceNumber+1)
+			if h.activeStatelessResetToken != nil {
+				h.removeStatelessResetToken(*h.activeStatelessResetToken)
+			}
+		}
+	}
+
+	h.activeSequenceNumber = entry.SequenceNumber
+	h.activeConnectionID = entry.ConnectionID
+	h.activeConnectionIDUsed = false
+	token := entry.StatelessResetToken
+	h.activeStatelessResetToken = &token
+	h.packetsSinceLastChange = 0
+	h.packetsPerConnectionID = protocol.PacketsPerConnectionID/2 + uint32(h.rand.Int31n(protocol.PacketsPerConnectionID))
+	if fromQueue {
+		h.addStatelessResetToken(token)
+	}
+	if h.onActiveConnIDChange != nil {
+		h.onActiveConnIDChange(h.activeConnectionID)
+	}
+	return lease, true
 }
 
 func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
@@ -365,8 +612,86 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: entry.SequenceNumber,
 	})
+	h.horizon = max(h.horizon, entry.SequenceNumber+1)
 	h.removeStatelessResetToken(entry.StatelessResetToken)
 	delete(h.pathProbing, pathID)
+}
+
+func (h *connIDManager) usesZeroLengthConnID() bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	return !h.closed && h.pathCIDs == nil && h.activeConnectionID.Len() == 0
+}
+
+// HasDisplacedConnID reports whether GetDisplacedConnID(id) would succeed
+// without consuming a spare CID or arming its stateless reset token.
+func (h *connIDManager) HasDisplacedConnID(id displacedCIDID) bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if id == 0 || h.pathCIDs != nil {
+		return false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return true
+	}
+	if _, ok := h.displaced[id]; ok {
+		return true
+	}
+	return len(h.queue) > 0
+}
+
+// GetDisplacedConnID returns the retained displaced CID for lease id, or
+// allocates an unused spare replacement if peer RetirePriorTo retired it.
+func (h *connIDManager) GetDisplacedConnID(id displacedCIDID) (protocol.ConnectionID, bool) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if id == 0 || h.pathCIDs != nil {
+		return protocol.ConnectionID{}, false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return protocol.ConnectionID{}, true
+	}
+	if entry, ok := h.displaced[id]; ok {
+		return entry.connID, true
+	}
+	if len(h.queue) == 0 {
+		return protocol.ConnectionID{}, false
+	}
+	front := h.queue[0]
+	h.queue = h.queue[1:]
+	if h.displaced == nil {
+		h.displaced = make(map[displacedCIDID]displacedConnID)
+	}
+	h.displaced[id] = displacedConnID{
+		seq:           front.SequenceNumber,
+		connID:        front.ConnectionID,
+		resetToken:    front.StatelessResetToken,
+		hasResetToken: true,
+	}
+	h.addStatelessResetToken(front.StatelessResetToken)
+	return front.ConnectionID, true
+}
+
+func (h *connIDManager) RetireDisplacedConnID(id displacedCIDID) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	entry, ok := h.displaced[id]
+	if !ok {
+		return
+	}
+	h.queueControlFrame(&wire.RetireConnectionIDFrame{
+		SequenceNumber: entry.seq,
+	})
+	h.horizon = max(h.horizon, entry.seq+1)
+	if entry.hasResetToken {
+		h.removeStatelessResetToken(entry.resetToken)
+	}
+	delete(h.displaced, id)
 }
 
 func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessResetToken) bool {
@@ -391,6 +716,13 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 	if h.pathProbing != nil {
 		for _, entry := range h.pathProbing {
 			if entry.StatelessResetToken == token {
+				return true
+			}
+		}
+	}
+	if h.displaced != nil {
+		for _, entry := range h.displaced {
+			if entry.hasResetToken && entry.resetToken == token {
 				return true
 			}
 		}

@@ -57,7 +57,12 @@ type issuedPathCIDs struct {
 
 func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 	callbacks := connRunnerCallbacks{
-		AddConnectionID:    func(id protocol.ConnectionID) { runner.Add(id, c) },
+		AddConnectionID: func(id protocol.ConnectionID) error {
+			if !runner.Add(id, c) {
+				return errConnIDRegistrationFailed
+			}
+			return nil
+		},
 		RemoveConnectionID: runner.Remove,
 		ReplaceWithClosed:  runner.ReplaceWithClosed,
 	}
@@ -65,8 +70,26 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 		AddPath(protocol.ConnectionID, protocol.PathID, packetHandler) bool
 		ReplaceWithClosedPaths([]protocol.ConnectionID, *closedPaths, bool, time.Duration)
 	}); ok {
+		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
+			if !paths.AddPath(id, 0, c) {
+				return errConnIDRegistrationFailed
+			}
+			return nil
+		}
 		callbacks.AddPathConnectionID = func(id protocol.ConnectionID, path protocol.PathID) bool { return paths.AddPath(id, path, c) }
 		callbacks.ReplaceWithClosedPaths = paths.ReplaceWithClosedPaths
+	}
+	if handlerMap, ok := runner.(*packetHandlerMap); ok {
+		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
+			return handlerMap.addPath(id, 0, c)
+		}
+		callbacks.ReplaceWithClosedTuple = handlerMap.ReplaceWithClosedTuple
+		callbacks.ShutdownError = func() error {
+			return handlerMap.shutdownError(c)
+		}
+		callbacks.AttachConnectionIDs = func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error {
+			return handlerMap.attachLegacyRoutes(alias, localIDs, localLen, c)
+		}
 	}
 	return callbacks
 }
@@ -75,7 +98,7 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 // only behind the constructors' gate. A connection on the native endpoint route gains
 // consumed-path admission; any other, which only a fixture builds, keeps unused-ID credit.
 func (c *Conn) enableMultipathCredit(capacity int, peerMax protocol.PathID, peerCIDLimit uint64) (_ *wire.TransportParameters, err error) {
-	if c.pathCredit != nil || (!c.handshakeConfirmed && !c.config.multipath.enabled) || c.version != protocol.Version1 || capacity < 1 || capacity > 2 || peerCIDLimit < 2 || c.connIDManager.closed || c.connIDManager.activeConnectionID.Len() == 0 || c.srcConnIDLen == 0 || c.connIDGenerator.generator.ConnectionIDLen() != c.srcConnIDLen || c.pathManager != nil || c.pathManagerOutgoing.Load() != nil || len(c.connIDManager.pathProbing) != 0 || uint64(len(c.connIDGenerator.activeSrcConnIDs)) > min(peerCIDLimit, 2) || len(c.connIDGenerator.activeSrcConnIDs)+len(c.connIDGenerator.connIDsToRetire) > maxPathCIDRecords {
+	if c.pathCredit != nil || (!c.handshakeConfirmed && !c.config.multipath.enabled) || c.version != protocol.Version1 || capacity < 1 || capacity > 2 || peerCIDLimit < 2 || c.connIDManager.closed || c.connIDManager.activeConnectionID.Len() == 0 || !c.connIDManager.hasActiveDestConnID() || c.srcConnIDLen == 0 || c.connIDGenerator.generator.ConnectionIDLen() != c.srcConnIDLen || c.pathManager != nil || c.pathManagerOutgoing.Load() != nil || len(c.connIDManager.pathProbing) != 0 || len(c.connIDManager.displaced) != 0 || uint64(len(c.connIDGenerator.activeSrcConnIDs)) > min(peerCIDLimit, 2) || len(c.connIDGenerator.activeSrcConnIDs)+len(c.connIDGenerator.connIDsToRetire) > maxPathCIDRecords {
 		return nil, fmt.Errorf("invalid multipath credit activation")
 	}
 	p := &pathCreditRegistry{conn: c, scheduler: c.config.multipath.scheduler, capacity: capacity, localMax: protocol.PathID(capacity - 1), peerMax: peerMax, nextID: 1, peerCIDLimit: peerCIDLimit, paths: map[protocol.PathID]bool{0: true}, terminals: make(map[protocol.PathID]*pathTerminal)}

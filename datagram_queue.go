@@ -257,6 +257,34 @@ func (h *datagramQueue) Pop() {
 	h.signalSendCapacityLocked()
 }
 
+// popFitting returns the first queued DATAGRAM frame that fits within maxLen.
+// When allowDiscard is true, oversized frames already queued ahead of it are
+// discarded under a single lock acquisition so concurrent senders cannot
+// extend one packing attempt unboundedly.
+func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool, v protocol.Version) (*wire.DatagramFrame, bool) {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+
+	var discarded bool
+	for !h.sendQueue.Empty() {
+		f := h.sendQueue.PeekFront()
+		if f.Length(v) <= maxLen {
+			h.sendQueue.PopFront()
+			h.signalSendCapacityLocked()
+			return f, discarded
+		}
+		if !allowDiscard {
+			return nil, false
+		}
+		h.sendQueue.PopFront()
+		discarded = true
+	}
+	if discarded {
+		h.signalSendCapacityLocked()
+	}
+	return nil, discarded
+}
+
 // dropUnfit discards the next frame, which no eligible path can carry. It is
 // single-shot and awaits no future path growth.
 func (h *datagramQueue) dropUnfit() {

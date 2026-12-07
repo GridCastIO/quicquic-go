@@ -28,6 +28,7 @@ type streamsMap struct {
 
 	sender            streamSender
 	queueControlFrame func(wire.Frame)
+	queueMaxStreams   func(protocol.StreamType, protocol.StreamNum)
 	newFlowController func(protocol.StreamID) *streamFlowController
 
 	mutex               sync.Mutex
@@ -49,6 +50,7 @@ func newStreamsMap(
 	ctx context.Context,
 	sender streamSender,
 	queueControlFrame func(wire.Frame),
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum),
 	newFlowController func(protocol.StreamID) *streamFlowController,
 	maxIncomingBidiStreams uint64,
 	maxIncomingUniStreams uint64,
@@ -58,6 +60,7 @@ func newStreamsMap(
 		ctx:                    ctx,
 		perspective:            perspective,
 		queueControlFrame:      queueControlFrame,
+		queueMaxStreams:        queueMaxStreams,
 		newFlowController:      newFlowController,
 		maxIncomingBidiStreams: maxIncomingBidiStreams,
 		maxIncomingUniStreams:  maxIncomingUniStreams,
@@ -78,7 +81,7 @@ func (m *streamsMap) initMaps() {
 		protocol.StreamTypeBidi,
 		m.newBidiStream,
 		m.maxIncomingBidiStreams,
-		m.queueControlFrame,
+		m.queueMaxStreams,
 		m.perspective,
 	)
 	m.outgoingUniStreams = newOutgoingStreamsMap(
@@ -97,7 +100,7 @@ func (m *streamsMap) initMaps() {
 			return str
 		},
 		m.maxIncomingUniStreams,
-		m.queueControlFrame,
+		m.queueMaxStreams,
 		m.perspective,
 	)
 }

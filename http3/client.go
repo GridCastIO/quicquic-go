@@ -340,10 +340,13 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 		req.Method = http.MethodHead
 	default:
 		// wait for the handshake to complete
+		connCtx := c.conn.Context()
 		select {
 		case <-c.conn.HandshakeComplete():
 		case <-req.Context().Done():
 			return nil, roundTripMeta{}, req.Context().Err()
+		case <-connCtx.Done():
+			return nil, roundTripMeta{}, &errConnUnusable{e: maybeReplaceError(context.Cause(connCtx))}
 		}
 	}
 

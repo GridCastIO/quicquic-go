@@ -478,7 +478,7 @@ func TestMultipathCreditDefaultDisabledAndFresh(t *testing.T) {
 	initialToken := protocol.StatelessResetToken{10}
 	h.SentPacket() // confirmed handshake already used this CID
 	h.SetStatelessResetToken(initialToken)
-	h.activeSequenceNumber, h.highestRetired = 10, 10
+	h.activeSequenceNumber, h.peerRetirePriorTo, h.horizon = 10, 10, 10
 	h.handshakeComplete, h.packetsPerConnectionID = true, protocol.PacketsPerConnectionID
 	for seq := uint64(11); seq <= 13; seq++ {
 		f := receivedCreditCID(0, seq, 0)
@@ -494,6 +494,20 @@ func TestMultipathCreditDefaultDisabledAndFresh(t *testing.T) {
 	require.NotContains(t, h.pathCIDs[0].records, uint64(9))
 	require.NotContains(t, rotatedRoute.resetTokens, stale.StatelessResetToken)
 	require.Contains(t, packedCreditFrames(t, rotated), &wire.PathRetireConnectionIDFrame{SequenceNumber: 9})
+
+	// Activation rejects an ordinary connIDManager whose active CID is withdrawn or
+	// that still holds a live displaced lease.
+	withdrawn, _ := newCreditTestOwners(t)
+	withdrawn.conn.connIDManager.peerRetirePriorTo = 1
+	_, err = withdrawn.conn.enableMultipathCredit(2, 1, 4)
+	require.Error(t, err)
+	withdrawn.conn.connIDManager.Close()
+
+	displaced, _ := newCreditTestOwners(t)
+	displaced.conn.connIDManager.displaced = map[displacedCIDID]displacedConnID{1: {seq: 0}}
+	_, err = displaced.conn.enableMultipathCredit(2, 1, 4)
+	require.Error(t, err)
+	displaced.conn.connIDManager.Close()
 
 	for _, selectBeforeActivation := range []bool{false, true} {
 		unused, unusedRoute := newCreditTestOwners(t)
@@ -575,5 +589,85 @@ func TestMultipathPublicSchedulerActivation(t *testing.T) {
 			require.NoError(t, tc.conn.config.ConfigureMultipathV1(true, 2, "primary-backup"))
 			require.Equal(t, scheduler, tc.conn.pathCredit.scheduler, "activation captures the copied choice once")
 		})
+	}
+}
+
+func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
+	tc, routeA, _ := newCreditTestConnection(t, 2, 1)
+	_ = packedCreditFrames(t, tc) // drain initial activation frames
+
+	routeB := newTestPacketHandlerMap(tc.srcConnID.Len())
+	require.NoError(t, tc.conn.connIDGenerator.addPathRunner(routeB, connectionRunnerCallbacks(routeB, tc.conn), nil, tc.conn))
+
+	set := tc.conn.connIDGenerator.pathCIDs[1]
+	earlierCIDs := make([]protocol.ConnectionID, 0, len(set.active))
+	for _, cid := range set.active {
+		earlierCIDs = append(earlierCIDs, cid)
+	}
+	seqBefore := set.next
+
+	firstNew := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6})
+	colliding := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6})
+	incumbent := &mockPacketHandler{}
+
+	var firstAccepted, declining *packetHandlerMap
+	wrap := func(r *packetHandlerMap) connRunnerCallbacks {
+		cb := connectionRunnerCallbacks(r, tc.conn)
+		baseAddPath := cb.AddPathConnectionID
+		cb.AddPathConnectionID = func(cid protocol.ConnectionID, path protocol.PathID) bool {
+			if cid == colliding {
+				if firstAccepted == nil {
+					firstAccepted = r
+				} else {
+					declining = r
+					require.True(t, r.AddPath(colliding, path, incumbent))
+				}
+			}
+			return baseAddPath(cid, path)
+		}
+		return cb
+	}
+	tc.conn.connIDGenerator.connRunners[routeA] = wrap(routeA)
+	tc.conn.connIDGenerator.connRunners[routeB] = wrap(routeB)
+	tc.conn.connIDGenerator.generator = &scriptedConnIDGenerator{
+		connLen: tc.srcConnID.Len(),
+		next: func(call int) (protocol.ConnectionID, error) {
+			if call == 1 {
+				return firstNew, nil
+			}
+			return colliding, nil
+		},
+	}
+
+	err := tc.conn.connIDGenerator.issuePathCIDs(1, uint64(len(set.active))+2)
+	require.ErrorContains(t, err, "cannot register path 1 connection ID")
+	require.NotNil(t, firstAccepted)
+	require.NotNil(t, declining)
+	require.NotSame(t, firstAccepted, declining)
+
+	frames := packedCreditFrames(t, tc)
+	require.Len(t, frames, 1, "only the fully registered CID may be advertised")
+	pncid, ok := frames[0].(*wire.PathNewConnectionIDFrame)
+	require.True(t, ok)
+	require.Equal(t, protocol.PathID(1), pncid.PathID)
+	require.Equal(t, seqBefore, pncid.SequenceNumber)
+	require.Equal(t, firstNew, pncid.ConnectionID)
+
+	require.Equal(t, seqBefore+1, set.next, "refused candidate must not advance sequence")
+	require.Equal(t, firstNew, set.active[seqBefore])
+	require.NotContains(t, set.active, seqBefore+1)
+
+	_, ok = firstAccepted.Get(colliding)
+	require.False(t, ok, "partial registration on first transport must be rolled back")
+	h, ok := declining.Get(colliding)
+	require.True(t, ok)
+	require.Same(t, incumbent, h, "incumbent route on declining transport must stay intact")
+
+	for _, r := range []*packetHandlerMap{routeA, routeB} {
+		for _, cid := range append(earlierCIDs, firstNew) {
+			h, ok = r.Get(cid)
+			require.True(t, ok, "earlier successful CID %s must remain routable", cid)
+			require.Same(t, tc.conn, h)
+		}
 	}
 }

@@ -136,11 +136,13 @@ func nativeProbeChallenge(t *testing.T, frames []ackhandler.Frame) [8]byte {
 func nativeProbeClient(t *testing.T, target *Transport) (*pathManagerOutgoing, *Path, protocol.ConnectionID, ackhandler.Frame) {
 	t.Helper()
 	manager := newPathManagerOutgoing(
+		func(pathID) bool { return true },
 		func(pathID) (protocol.ConnectionID, bool) { return nativeProbeConnID, true },
 		func(pathID) {},
 		func() {},
+		nil,
 	)
-	path := manager.NewPath(target, 200*time.Millisecond, func() {})
+	path := manager.NewPath(target, 200*time.Millisecond, func() error { return nil })
 	require.NoError(t, manager.beginProbe(path))
 	connID, frame, selected, ok := manager.NextPathToProbe()
 	require.True(t, ok)
@@ -174,8 +176,8 @@ func TestNativeProbeResponseBeforeCompletion(t *testing.T) {
 				observed := observeConstructionBuffer(t)
 				manager := nativeProbeServerManager()
 				now := monotime.Now()
-				connID, frames, _ := manager.HandlePacket(nativeProbeAddress, now, 1200, nil, false)
-				candidate := manager.getPath(nativeProbeAddress)
+				connID, frames, _ := manager.HandlePacket(nativeProbeAddress, packetInfo{}, now, 1, 1200, nil, false)
+				candidate := manager.getPath(nativeProbeAddress, packetInfo{})
 				require.NoError(t, c.emission.serverProbe(connID, frames, candidate, nativeProbeAddress, packetInfo{}, 0, now), "the connection loop does not wait for the native write")
 				synctest.Wait()
 				require.Len(t, socket.writes, 1)
@@ -236,8 +238,8 @@ func TestNativeProbeRefusalAfterCommit(t *testing.T) {
 			observed := observeConstructionBuffer(t)
 			manager := nativeProbeServerManager()
 			now := monotime.Now()
-			connID, frames, _ := manager.HandlePacket(nativeProbeAddress, now, 1200, nil, false)
-			candidate := manager.getPath(nativeProbeAddress)
+			connID, frames, _ := manager.HandlePacket(nativeProbeAddress, packetInfo{}, now, 1, 1200, nil, false)
+			candidate := manager.getPath(nativeProbeAddress, packetInfo{})
 			before, _ := c.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
 			require.NoError(t, c.emission.serverProbe(connID, frames, candidate, nativeProbeAddress, packetInfo{}, 0, now), "refusal is local backpressure, not a connection error")
 			after, _ := c.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
@@ -547,8 +549,8 @@ func TestNativeProbeRevocation(t *testing.T) {
 		t.Helper()
 		manager := nativeProbeServerManager()
 		now := monotime.Now()
-		connID, frames, _ := manager.HandlePacket(nativeProbeAddress, now, 1200, nil, false)
-		candidate := manager.getPath(nativeProbeAddress)
+		connID, frames, _ := manager.HandlePacket(nativeProbeAddress, packetInfo{}, now, 1, 1200, nil, false)
+		candidate := manager.getPath(nativeProbeAddress, packetInfo{})
 		require.NoError(t, c.emission.serverProbe(connID, frames, candidate, nativeProbeAddress, packetInfo{}, 0, now))
 		return manager, candidate
 	}
@@ -575,7 +577,7 @@ func TestNativeProbeRevocation(t *testing.T) {
 		nativeOrdinaryTest(t, func(t *testing.T) {
 			tc, _, socket := queuedProbe(t)
 			manager, _ := serverProbe(t, tc.conn)
-			manager.SwitchToPath(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 7000})
+			manager.SwitchToPath(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 7000}, packetInfo{})
 			noProbeWritten(t, socket)
 		})
 	})

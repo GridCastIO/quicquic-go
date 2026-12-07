@@ -106,7 +106,14 @@ func (c *client) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, c.dialErr
 	}
 	if req.Method != MethodGet0RTT {
-		<-c.conn.HandshakeComplete()
+		connCtx := c.conn.Context()
+		select {
+		case <-c.conn.HandshakeComplete():
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-connCtx.Done():
+			return nil, context.Cause(connCtx)
+		}
 	}
 	return c.doRequest(req)
 }

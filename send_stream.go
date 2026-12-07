@@ -394,7 +394,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	}
 
 	if len(s.dataForWriting) == 0 && s.nextFrame == nil {
-		if s.finishedWriting && !s.finSent {
+		if s.finishedWriting && s.resetErr == nil && !s.finSent {
 			s.finSent = true
 			return &wire.StreamFrame{
 				StreamID:       s.streamID,
@@ -458,7 +458,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	if f.DataLen() > 0 {
 		blocked = s.maybeGetStreamDataBlockedFrame()
 	}
-	f.Fin = s.finishedWriting && s.dataForWriting == nil && s.nextFrame == nil && !s.finSent
+	f.Fin = s.finishedWriting && s.resetErr == nil && s.dataForWriting == nil && s.nextFrame == nil && !s.finSent
 	if f.Fin {
 		s.finSent = true
 	}

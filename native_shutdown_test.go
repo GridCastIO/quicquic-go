@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1132,4 +1134,169 @@ func TestNativeRouteLoopback(t *testing.T) {
 	again := &Transport{Conn: clientSocket}
 	require.NoError(t, again.configureNativeIO(time.Second))
 	require.NoError(t, again.Close())
+}
+
+// Preserves base native ordinary-client ordering when CloseWithError publishes
+// closeErr during ValidatePendingPaths alongside an eligible pending Switch().
+func TestNativePathSwitchPreservesCloseDuringValidation(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		unpacker := NewMockUnpacker(ctrl)
+		tc := newClientTestConnection(
+			t,
+			ctrl,
+			nil,
+			false,
+			connectionOptUnpacker(unpacker),
+			connectionOptHandshakeConfirmed(),
+		)
+		useSchedulingPacketPacker(t, ctrl, tc, nil)
+		tc.conn.droppedInitialKeys = true
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			InitialSourceConnectionID:       tc.destConnID,
+			OriginalDestinationConnectionID: tc.destConnID,
+			ActiveConnectionIDLimit:         4,
+		}))
+		tc.conn.applyTransportParameters()
+		spareCID := protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40})
+		require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        spareCID,
+			StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+		}))
+		tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+		var mu sync.Mutex
+		var oldWrites, newWrites [][]byte
+		newPackets := make(chan []byte, 4)
+		oldEndpoint := startNativeEndpoint(endpointTestNative{send: func(data []byte) (int, error) {
+			mu.Lock()
+			oldWrites = append(oldWrites, bytes.Clone(data))
+			mu.Unlock()
+			return len(data), nil
+		}}, time.Second, nil)
+		defer func() { <-oldEndpoint.stop() }()
+		newEndpoint := startNativeEndpoint(endpointTestNative{send: func(data []byte) (int, error) {
+			cp := bytes.Clone(data)
+			mu.Lock()
+			newWrites = append(newWrites, cp)
+			mu.Unlock()
+			select {
+			case newPackets <- cp:
+			default:
+			}
+			return len(data), nil
+		}}, time.Second, nil)
+		defer func() { <-newEndpoint.stop() }()
+
+		require.NoError(t, tc.conn.useNativeOrdinary(oldEndpoint, netip.MustParseAddrPort("127.0.0.1:4321"), packetInfo{}))
+		tc.conn.sentFirstPacket = true
+		require.NotNil(t, tc.conn.emission.local)
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- tc.conn.run() }()
+		synctest.Wait()
+
+		var validRawWrites atomic.Int32
+		validAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54331}
+		validTarget := &Transport{
+			conn:      &recordingProbeRawConn{writes: &validRawWrites, localAddr: validAddr},
+			responses: newEndpointResponses(newEndpoint),
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		validTarget.initOnce.Do(func() {})
+		validPath, err := tc.conn.AddPath(validTarget)
+		require.NoError(t, err)
+
+		liveCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		validErr := make(chan error, 1)
+		go func() { validErr <- validPath.Probe(liveCtx) }()
+		synctest.Wait()
+
+		probePkt := <-newPackets
+		challenge, err := decodeSchedulingProbe(probePkt, spareCID)
+		require.NoError(t, err)
+		respPayload, err := (&wire.PathResponseFrame{Data: challenge.Data}).Append(nil, protocol.Version1)
+		require.NoError(t, err)
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, respPayload, nil,
+		)
+		tc.conn.handlePacket(receivedPacket{
+			data:       make([]byte, 100),
+			buffer:     getPacketBuffer(),
+			remoteAddr: tc.remoteAddr,
+			rcvTime:    monotime.Now(),
+		})
+		synctest.Wait()
+		require.NoError(t, <-validErr)
+
+		// Arm a pending switch, then publish CloseWithError synchronously inside
+		// ValidatePendingPaths on the next wakeup.
+		var dummyWrites atomic.Int32
+		syncTarget := &Transport{
+			conn:      &recordingProbeRawConn{writes: &dummyWrites},
+			responses: newEndpointResponses(oldEndpoint),
+			connIDLen: tc.srcConnID.Len(),
+			handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+			logger:    utils.DefaultLogger,
+		}
+		syncTarget.initOnce.Do(func() {})
+		syncPath, err := tc.conn.AddPath(syncTarget)
+		require.NoError(t, err)
+		closeDone := make(chan error, 1)
+		var closeOnce sync.Once
+		syncPath.validatePath = func() error {
+			closeOnce.Do(func() {
+				go func() { closeDone <- tc.conn.CloseWithError(42, "native close during validation") }()
+				<-tc.conn.closeChan
+			})
+			return net.ErrClosed
+		}
+
+		require.NoError(t, validPath.Switch())
+		syncErr := make(chan error, 1)
+		go func() { syncErr <- syncPath.Probe(liveCtx) }()
+		synctest.Wait()
+
+		require.NoError(t, <-closeDone)
+		<-runErr
+		require.ErrorIs(t, <-syncErr, net.ErrClosed)
+
+		require.Equal(t, validAddr, tc.conn.LocalAddr(), "native cutover must run ahead of close check as on base")
+		mu.Lock()
+		gotOld := append([][]byte(nil), oldWrites...)
+		gotNew := append([][]byte(nil), newWrites...)
+		mu.Unlock()
+		var sawNewClose, sawOldClose bool
+		for _, pkt := range gotNew {
+			frames, err := decodeSchedulingFrames(pkt, tc.destConnID.Len())
+			if err != nil {
+				continue
+			}
+			for _, f := range frames {
+				if cc, ok := f.(*wire.ConnectionCloseFrame); ok && cc.IsApplicationError && cc.ErrorCode == 42 {
+					sawNewClose = true
+				}
+			}
+		}
+		for _, pkt := range gotOld {
+			frames, err := decodeSchedulingFrames(pkt, tc.destConnID.Len())
+			if err != nil {
+				continue
+			}
+			for _, f := range frames {
+				if cc, ok := f.(*wire.ConnectionCloseFrame); ok && cc.IsApplicationError && cc.ErrorCode == 42 {
+					sawOldClose = true
+				}
+			}
+		}
+		require.True(t, sawNewClose, "target native endpoint must receive CONNECTION_CLOSE")
+		require.False(t, sawOldClose, "origin native endpoint must not receive CONNECTION_CLOSE after native cutover")
+	})
 }

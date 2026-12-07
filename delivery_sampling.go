@@ -13,6 +13,11 @@ type deliveryLifecycle interface {
 	CloseDelivery()
 }
 
+type pathProbeLifecycle interface {
+	PathProbeExpiry() monotime.Time
+	ExpirePathProbes(monotime.Time)
+}
+
 func (e *packetEmission) deliveryPendingBytes() protocol.ByteCount {
 	if e.bbr == nil {
 		return -1 // legacy queues expose no byte-credit authority
@@ -173,7 +178,7 @@ func (f *framer) deliveryLimitation() congestion.SendLimitation {
 	defer f.controlFrameMutex.Unlock()
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
-	if f.deliveryStreams == nil || len(f.controlFrames) > 0 || len(f.streamsWithControlFrames) > 0 || len(f.pathResponses) > 0 || len(f.retransmissionStreams) > 0 {
+	if f.deliveryStreams == nil || len(f.controlFrames) > 0 || len(f.streamsWithControlFrames) > 0 || len(f.pathResponses) > 0 || len(f.retransmissionStreams) > 0 || f.maxStreamsUniQueued || f.maxStreamsBidiQueued {
 		return congestion.SendUnknown
 	}
 	reason := congestion.SendApplicationLimited

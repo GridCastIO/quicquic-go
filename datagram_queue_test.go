@@ -1116,3 +1116,43 @@ func TestDatagramQueuePeerLimitDecreaseWakeup(t *testing.T) {
 		})
 	})
 }
+
+func TestDatagramQueuePopFittingBoundedUnderConcurrentRefills(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queue := newDatagramQueue(func() {}, utils.DefaultLogger)
+		// Fill the queue with oversized frames.
+		for range maxDatagramSendQueueLen {
+			require.NoError(t, queue.Add(&wire.DatagramFrame{
+				DataLenPresent: true,
+				Data:           bytes.Repeat([]byte{'x'}, 200),
+			}))
+		}
+
+		// Park concurrent producers trying to refill oversized frames as soon as capacity frees.
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					if err := queue.AddContext(ctx, &wire.DatagramFrame{
+						DataLenPresent: true,
+						Data:           bytes.Repeat([]byte{'y'}, 200),
+					}); err != nil {
+						return
+					}
+				}
+			})
+		}
+		synctest.Wait()
+
+		// popFitting holds sendMx for a single bounded drain of the existing backlog and
+		// returns promptly even with concurrent oversized producers parked on AddContext.
+		f, discarded := queue.popFitting(100, true, protocol.Version1)
+		require.Nil(t, f)
+		require.True(t, discarded)
+
+		cancel()
+		queue.CloseWithError(assert.AnError)
+		wg.Wait()
+	})
+}
