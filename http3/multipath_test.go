@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
@@ -141,34 +142,164 @@ func TestMultipathHTTP3CallerSockets(t *testing.T) {
 		require.ErrorIs(t, err, quic.ErrMultipathNotConfiguredV1)
 	})
 	t.Run("an address server owns its endpoint", func(t *testing.T) {
-		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		require.NoError(t, err)
-		addr := socket.LocalAddr().String()
-		require.NoError(t, socket.Close())
-		s := &Server{Addr: addr, TLSConfig: getTLSConfig(), QUICConfig: multipathQUICConfig(t), Handler: http.NewServeMux()}
+		s := &Server{Addr: "127.0.0.1:0", TLSConfig: getTLSConfig(), QUICConfig: multipathQUICConfig(t), Handler: http.NewServeMux()}
 		served := make(chan error, 1)
 		go func() { served <- s.ListenAndServe() }()
-		var conn *quic.Conn
+		serverExited := false
+		t.Cleanup(func() {
+			if serverExited {
+				return
+			}
+			_ = s.Close()
+			select {
+			case <-served:
+			case <-time.After(5 * time.Second):
+				t.Error("ListenAndServe did not exit after Close")
+			}
+		})
+
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
-		require.Eventually(t, func() bool {
-			var err error
-			dialCtx, dialCancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			defer dialCancel()
-			conf := multipathQUICConfig(t)
-			dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
-			require.NoError(t, dialer.ConfigureMultipathIOV1(time.Second))
-			t.Cleanup(func() { dialer.Close() })
-			udpAddr, resolveErr := net.ResolveUDPAddr("udp", addr)
-			require.NoError(t, resolveErr)
-			conn, err = dialer.Dial(dialCtx, udpAddr, getTLSClientConfig(), conf)
-			return err == nil
-		}, 5*time.Second, 10*time.Millisecond)
+		addr, exited, err := waitForAddressServerListener(ctx, s, served)
+		serverExited = exited
+		require.NoError(t, err)
+
+		dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+		require.NoError(t, dialer.ConfigureMultipathIOV1(time.Second))
+		t.Cleanup(func() { dialer.Close() })
+		conn, err := dialer.Dial(ctx, addr, getTLSClientConfig(), multipathQUICConfig(t))
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.CloseWithError(0, "") })
+
 		negotiated, err := conn.MultipathNegotiatedV1()
 		require.NoError(t, err)
 		require.True(t, negotiated, "the helper granted its own socket before advertising")
 		require.NoError(t, s.Close())
-		err = <-served
-		require.True(t, errors.Is(err, http.ErrServerClosed), "got %v", err)
+		select {
+		case err = <-served:
+			serverExited = true
+		case <-time.After(5 * time.Second):
+			serverExited = true
+			t.Fatal("ListenAndServe did not exit after Close")
+		}
+		require.ErrorIs(t, err, http.ErrServerClosed)
+	})
+}
+
+func firstServerListenerAddr(s *Server) net.Addr {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	if len(s.listeners) == 0 {
+		return nil
+	}
+	return (*s.listeners[0].ln).Addr()
+}
+
+// waitForAddressServerListener waits until ListenAndServe registers its bound
+// listener on s or exits via served.
+//
+// Borrowed invariant: setupListenerForConn appends the bound QUICListener to
+// s.listeners under s.mutex after quic.ListenAddrEarly binds the socket and
+// before serveListener begins accepting, and removeListener deletes it under
+// s.mutex before ListenAndServe returns.
+func waitForAddressServerListener(ctx context.Context, s *Server, served <-chan error) (net.Addr, bool, error) {
+	select {
+	case err := <-served:
+		if err == nil {
+			return nil, true, errors.New("ListenAndServe returned nil before registering a listener")
+		}
+		return nil, true, err
+	default:
+	}
+	if addr := firstServerListenerAddr(s); addr != nil {
+		return addr, false, nil
+	}
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-served:
+			if err == nil {
+				return nil, true, errors.New("ListenAndServe returned nil before registering a listener")
+			}
+			return nil, true, err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-ticker.C:
+			if addr := firstServerListenerAddr(s); addr != nil {
+				return addr, false, nil
+			}
+		}
+	}
+}
+
+type addrOnlyQUICListener struct {
+	addr net.Addr
+}
+
+func (l addrOnlyQUICListener) Accept(context.Context) (*quic.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (l addrOnlyQUICListener) Close() error { return nil }
+
+func (l addrOnlyQUICListener) Addr() net.Addr { return l.addr }
+
+func TestWaitForAddressServerListener(t *testing.T) {
+	t.Run("startup error fails immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{}
+			served := make(chan error, 1)
+			wantErr := errors.New("bind: address already in use")
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				served <- wantErr
+			}()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			start := time.Now()
+			addr, exited, err := waitForAddressServerListener(ctx, s, served)
+			require.Nil(t, addr)
+			require.True(t, exited)
+			require.ErrorIs(t, err, wantErr)
+			require.Less(t, time.Since(start), time.Second)
+		})
+	})
+
+	t.Run("listener registered returns bound address", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{}
+			served := make(chan error, 1)
+			wantAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4242}
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				var ln QUICListener = addrOnlyQUICListener{addr: wantAddr}
+				s.mutex.Lock()
+				_ = s.addListener(&ln, true)
+				s.mutex.Unlock()
+			}()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			addr, exited, err := waitForAddressServerListener(ctx, s, served)
+			require.NoError(t, err)
+			require.False(t, exited)
+			require.Equal(t, wantAddr, addr)
+		})
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := &Server{}
+			served := make(chan error, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			addr, exited, err := waitForAddressServerListener(ctx, s, served)
+			require.Nil(t, addr)
+			require.False(t, exited)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
 	})
 }
