@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -758,8 +759,7 @@ func TestServerPathResponseActiveCongestionAccounting(t *testing.T) {
 			// so send allowance reopens deterministically.
 			now = now.Add(20 * time.Millisecond)
 			var ackRanges []wire.AckRange
-			for i := len(fillerPNs) - 1; i >= 0; i-- {
-				pn := fillerPNs[i]
+			for _, pn := range slices.Backward(fillerPNs) {
 				if len(ackRanges) > 0 && pn == ackRanges[len(ackRanges)-1].Smallest-1 {
 					ackRanges[len(ackRanges)-1].Smallest = pn
 				} else {
