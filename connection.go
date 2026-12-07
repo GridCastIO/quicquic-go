@@ -880,6 +880,7 @@ runLoop:
 				if ok {
 					c.switchToNewPath(tr, now)
 				}
+				pm.ValidatePendingPaths()
 			}
 		}
 
@@ -3618,6 +3619,7 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 
 	// Initialize the path manager
 	new := newPathManagerOutgoing(
+		c.connIDManager.HasConnIDForPath,
 		c.connIDManager.GetConnIDForPath,
 		c.connIDManager.RetireConnIDForPath,
 		c.scheduleSending,

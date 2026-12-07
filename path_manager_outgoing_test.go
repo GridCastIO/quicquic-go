@@ -3,6 +3,7 @@ package quic
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 			protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}),
 		}
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return len(connIDs) > 0 },
 			func(id pathID) (protocol.ConnectionID, bool) {
 				connID := connIDs[0]
 				connIDs = connIDs[1:]
@@ -115,6 +117,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 func TestPathManagerOutgoingRepeatedSuccessfulProbes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -171,6 +174,7 @@ func TestPathManagerOutgoingReprobeDiscardsOldRetransmissions(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pm := newPathManagerOutgoing(
+					func(pathID) bool { return true },
 					func(pathID) (protocol.ConnectionID, bool) {
 						return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 					},
@@ -234,6 +238,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 		var retiredConnIDs []protocol.ConnectionID
 		scheduledSending := make(chan struct{}, 20)
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(id pathID) (protocol.ConnectionID, bool) { return connIDs[id], true },
 			func(id pathID) { retiredConnIDs = append(retiredConnIDs, connIDs[id]) },
 			func() { scheduledSending <- struct{}{} },
@@ -346,6 +351,7 @@ func TestPathManagerOutgoingRetransmissions(t *testing.T) {
 func TestPathManagerOutgoingCloseBeforeProbe(t *testing.T) {
 	var connIDRequests, scheduledSends int
 	pm := newPathManagerOutgoing(
+		func(pathID) bool { return true },
 		func(pathID) (protocol.ConnectionID, bool) {
 			connIDRequests++
 			return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
@@ -373,6 +379,7 @@ func TestPathManagerOutgoingConcurrentClose(t *testing.T) {
 		allowRetire := make(chan struct{})
 		var retireCount int
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -430,6 +437,7 @@ func TestPathManagerOutgoingCloseWinsRetryAdmission(t *testing.T) {
 		allowRetire := make(chan struct{})
 		var scheduledSends atomic.Int32
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -468,6 +476,7 @@ func TestPathManagerOutgoingCloseDiscardsAdmittedRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var scheduledSends atomic.Int32
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -499,6 +508,7 @@ func TestPathManagerOutgoingCloseDiscardsAdmittedRetry(t *testing.T) {
 func TestPathManagerOutgoingCloseWakesOverlappingProbes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -532,6 +542,7 @@ func TestPathManagerOutgoingCloseWakesOverlappingProbes(t *testing.T) {
 func TestPathManagerOutgoingCanceledProbeCanBeRetried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return true },
 			func(pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 			},
@@ -568,6 +579,7 @@ func TestPathManagerOutgoingAbandonPath(t *testing.T) {
 		}
 		var retiredPaths []pathID
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return len(connIDs) > 0 },
 			func(id pathID) (protocol.ConnectionID, bool) {
 				connID := connIDs[0]
 				connIDs = connIDs[1:]
@@ -634,6 +646,7 @@ func TestPathManagerOutgoingAbandonValidatedPath(t *testing.T) {
 		}
 		var retiredPaths []pathID
 		pm := newPathManagerOutgoing(
+			func(pathID) bool { return len(connIDs) > 0 },
 			func(id pathID) (protocol.ConnectionID, bool) {
 				if len(connIDs) == 0 {
 					return protocol.ConnectionID{}, false
@@ -675,6 +688,7 @@ func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					connCtx, cancelConn := context.WithCancelCause(context.Background())
 					pm := newPathManagerOutgoing(
+						func(pathID) bool { return true },
 						func(pathID) (protocol.ConnectionID, bool) {
 							return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 						},
@@ -727,6 +741,7 @@ func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
 			connCtx, cancelConn := context.WithCancelCause(context.Background())
 			defer cancelConn(nil)
 			pm := newPathManagerOutgoing(
+				func(pathID) bool { return true },
 				func(pathID) (protocol.ConnectionID, bool) {
 					return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), true
 				},
@@ -743,5 +758,183 @@ func TestPathManagerOutgoingAttachErrorWinsOverConnectionClose(t *testing.T) {
 			synctest.Wait()
 			require.ErrorIs(t, <-errCh, context.Canceled)
 		})
+	})
+}
+
+func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
+	closingTarget := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	require.NoError(t, closingTarget.init(false))
+	t.Cleanup(func() { closingTarget.Close() })
+
+	compatTarget := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDLength: 4}
+	require.NoError(t, compatTarget.init(false))
+	t.Cleanup(func() { compatTarget.Close() })
+
+	synctest.Test(t, func(t *testing.T) {
+		var frameQueue []wire.Frame
+		var addedTokens, removedTokens []protocol.StatelessResetToken
+		cidMgr := newConnIDManager(
+			protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}),
+			func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
+			func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
+		spareToken := protocol.StatelessResetToken{0xaa, 0xbb, 0xcc, 0xdd}
+		require.NoError(t, cidMgr.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        spareCID,
+			StatelessResetToken: spareToken,
+		}))
+
+		origin := newTestPacketHandlerMap(4)
+		fakeConn := &Conn{}
+		localCID := protocol.ParseConnectionID([]byte{0x11, 0x22, 0x33, 0x44})
+		require.True(t, origin.AddPath(localCID, 0, fakeConn))
+		gen := newConnIDGenerator(
+			origin,
+			localCID,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			connectionRunnerCallbacks(origin, fakeConn),
+			func(wire.Frame) {},
+			&protocol.DefaultConnectionIDGenerator{ConnLen: 4},
+		)
+
+		var scheduled atomic.Int32
+		pm := newPathManagerOutgoing(
+			cidMgr.HasConnIDForPath,
+			cidMgr.GetConnIDForPath,
+			cidMgr.RetireConnIDForPath,
+			func() { scheduled.Add(1) },
+			nil,
+		)
+
+		var validatedClosing bool
+		closingPath := pm.NewPath(closingTarget, time.Second, func() error {
+			require.True(t, validatedClosing, "target must have passed prevalidation before enrollment")
+			// Simulate target shutdown winning the race after validatePath() and
+			// before locked attachLegacyRoutes() acquires target.mutex.
+			require.NoError(t, closingTarget.Close())
+			runner := (*packetHandlerMap)(closingTarget)
+			return gen.AddConnRunner(runner, connectionRunnerCallbacks(runner, fakeConn))
+		})
+		closingPath.validatePath = func() error {
+			err := gen.validateLegacyRunner((*packetHandlerMap)(closingTarget))
+			if err == nil {
+				validatedClosing = true
+			}
+			return err
+		}
+
+		compatPath := pm.NewPath(compatTarget, time.Second, func() error {
+			runner := (*packetHandlerMap)(compatTarget)
+			return gen.AddConnRunner(runner, connectionRunnerCallbacks(runner, fakeConn))
+		})
+		compatPath.validatePath = func() error {
+			return gen.validateLegacyRunner((*packetHandlerMap)(compatTarget))
+		}
+
+		liveCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		closingErrCh := make(chan error, 1)
+		compatErrCh := make(chan error, 1)
+		go func() { closingErrCh <- closingPath.Probe(liveCtx) }()
+		synctest.Wait()
+		go func() { compatErrCh <- compatPath.Probe(liveCtx) }()
+		synctest.Wait()
+
+		scheduledBefore := scheduled.Load()
+		_, _, _, ok := pm.NextPathToProbe()
+		require.False(t, ok, "failed enrollment must not emit a probe packet")
+		synctest.Wait()
+
+		select {
+		case err := <-closingErrCh:
+			require.ErrorIs(t, err, net.ErrClosed)
+		default:
+			t.Fatal("closing target Probe did not return net.ErrClosed")
+		}
+		require.Greater(t, scheduled.Load(), scheduledBefore, "queued compatible target must be scheduled")
+		require.Empty(t, frameQueue, "unused spare CID must not be retired")
+		require.Empty(t, addedTokens, "unused spare CID reset token must not be armed on failed enrollment")
+		require.Empty(t, removedTokens)
+		require.False(t, cidMgr.IsActiveStatelessResetToken(spareToken))
+		require.True(t, cidMgr.HasConnIDForPath(compatPath.id))
+		_, closingHasRoute := (*packetHandlerMap)(closingTarget).Get(localCID)
+		require.False(t, closingHasRoute)
+
+		// Queued compatible target immediately forms a PATH_CHALLENGE with the preserved sole spare CID.
+		gotCID, frame, tr, ok := pm.NextPathToProbe()
+		require.True(t, ok, "compatible target must immediately probe without a replacement NEW_CONNECTION_ID")
+		require.Equal(t, spareCID, gotCID)
+		require.Same(t, compatTarget, tr)
+		require.IsType(t, &wire.PathChallengeFrame{}, frame.Frame)
+		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
+		require.True(t, cidMgr.IsActiveStatelessResetToken(spareToken))
+		gotHandler, compatHasRoute := (*packetHandlerMap)(compatTarget).Get(localCID)
+		require.True(t, compatHasRoute)
+		require.Same(t, fakeConn, gotHandler)
+
+		// Abandoning a path that already sent a probe with its CID still retires that CID.
+		require.NoError(t, compatPath.Close())
+		synctest.Wait()
+		require.ErrorIs(t, <-compatErrCh, ErrPathClosed)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
+		require.False(t, cidMgr.IsActiveStatelessResetToken(spareToken))
+
+		gen.RemoveAll()
+	})
+}
+
+func TestPathManagerOutgoingSkipsEnablePathWithoutSpareCID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var frameQueue []wire.Frame
+		cidMgr := newConnIDManager(
+			protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			nil,
+		)
+		pm := newPathManagerOutgoing(
+			cidMgr.HasConnIDForPath,
+			cidMgr.GetConnIDForPath,
+			cidMgr.RetireConnIDForPath,
+			func() {},
+			nil,
+		)
+
+		var enableCalls int
+		p := pm.NewPath(&Transport{}, time.Second, func() error {
+			enableCalls++
+			return nil
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- p.Probe(ctx) }()
+		synctest.Wait()
+
+		_, _, _, ok := pm.NextPathToProbe()
+		require.False(t, ok)
+		require.Zero(t, enableCalls, "candidate must not enroll routes when no spare peer CID is available")
+		require.Empty(t, frameQueue)
+
+		spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
+		require.NoError(t, cidMgr.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        spareCID,
+			StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+		}))
+		gotCID, frame, _, ok := pm.NextPathToProbe()
+		require.True(t, ok)
+		require.Equal(t, spareCID, gotCID)
+		require.Equal(t, 1, enableCalls)
+		pm.HandlePathResponseFrame(&wire.PathResponseFrame{Data: frame.Frame.(*wire.PathChallengeFrame).Data})
+		synctest.Wait()
+		require.NoError(t, <-errCh)
 	})
 }

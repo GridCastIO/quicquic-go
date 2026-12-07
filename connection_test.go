@@ -3903,7 +3903,7 @@ func TestConnectionAddPathConcurrentPathSwitch(t *testing.T) {
 	oldQueue := NewMockSender(ctrl)
 	oldQueue.EXPECT().Close()
 	c.emission.queue = oldQueue
-	c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}, nil))
+	c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, nil, func() {}, nil))
 	target := &Transport{Conn: newUDPConnLocalhost(t)}
 	defer target.Close()
 
@@ -5329,10 +5329,367 @@ func TestAddPathProbeRejectsInvalidTargetsWithoutPeerCIDSpares(t *testing.T) {
 
 type recordingProbeRawConn struct {
 	rawConn
-	writes *atomic.Int32
+	writes    *atomic.Int32
+	localAddr net.Addr
+	onWrite   func([]byte)
 }
 
 func (c *recordingProbeRawConn) WritePacket(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
 	c.writes.Add(1)
+	if c.onWrite != nil {
+		c.onWrite(append([]byte(nil), b...))
+	}
 	return len(b), nil
+}
+
+func (c *recordingProbeRawConn) SetReadDeadline(time.Time) error { return nil }
+
+func (c *recordingProbeRawConn) capabilities() connCapabilities { return connCapabilities{} }
+
+func (c *recordingProbeRawConn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+
+func TestAddPathProbeRejectsInvalidTargetsAheadOfEmissionGates(t *testing.T) {
+	t.Run("closed target under full origin send queue", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+			)
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				ActiveConnectionIDLimit:         4,
+			}))
+			tc.conn.applyTransportParameters()
+			tc.conn.sentFirstPacket = true
+			spareCID := protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40})
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        spareCID,
+				StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+			}))
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+			// Hold the real origin send queue full by blocking its first socket write.
+			q := tc.conn.emission.queue.(*sendQueue)
+			for range sendQueueCapacity {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0xff)
+				q.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{})
+			}
+			releaseQueue := make(chan struct{})
+			released := false
+			var originWrites atomic.Int32
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func([]byte, uint16, protocol.ECN) error {
+				if originWrites.Add(1) == 1 {
+					<-releaseQueue
+				}
+				return nil
+			}).AnyTimes()
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			defer func() {
+				if !released {
+					close(releaseQueue)
+				}
+				_ = tc.conn.CloseWithError(0, "done")
+				synctest.Wait()
+				<-runErr
+			}()
+			synctest.Wait()
+			// The send worker popped one entry and is now blocked in Write; fill
+			// the vacated queue slot so WouldBlock stays true.
+			refill := getPacketBuffer()
+			refill.Data = append(refill.Data, 0xff)
+			q.Send(refill, 0, protocol.ECNUnsupported, sendMetadata{})
+			tc.conn.scheduleSending()
+			synctest.Wait()
+			require.True(t, q.WouldBlock(), "origin send queue must be held full")
+
+			var closedWrites, compatWrites atomic.Int32
+			closedTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &closedWrites},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			closedTarget.initOnce.Do(func() {})
+
+			compatAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
+			compatPackets := make(chan []byte, 4)
+			compatTarget := &Transport{
+				conn: &recordingProbeRawConn{
+					writes:    &compatWrites,
+					localAddr: compatAddr,
+					onWrite: func(pkt []byte) {
+						select {
+						case compatPackets <- pkt:
+						default:
+						}
+					},
+				},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			compatTarget.initOnce.Do(func() {})
+
+			closedPath, err := tc.conn.AddPath(closedTarget)
+			require.NoError(t, err)
+			require.NoError(t, closedTarget.Close())
+
+			compatPath, err := tc.conn.AddPath(compatTarget)
+			require.NoError(t, err)
+
+			liveCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			closedErr := make(chan error, 1)
+			compatErr := make(chan error, 1)
+			go func() { closedErr <- closedPath.Probe(liveCtx) }()
+			go func() { compatErr <- compatPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			select {
+			case err := <-closedErr:
+				require.ErrorIs(t, err, net.ErrClosed)
+				require.NoError(t, liveCtx.Err(), "caller context must still be live")
+			default:
+				t.Fatal("closed target did not fail promptly while origin send queue was full")
+			}
+			require.True(t, q.WouldBlock(), "origin send queue must still be full when closed target fails")
+			require.Zero(t, closedWrites.Load())
+			closedTarget.mutex.Lock()
+			require.Empty(t, closedTarget.handlers)
+			closedTarget.mutex.Unlock()
+			require.Zero(t, compatWrites.Load(), "compatible candidate must not probe while origin queue is full")
+			compatTarget.mutex.Lock()
+			require.Empty(t, compatTarget.handlers)
+			compatTarget.mutex.Unlock()
+			require.NoError(t, tc.conn.Context().Err(), "original connection must remain usable")
+
+			// Release backpressure: compatible target probes and switches cleanly.
+			close(releaseQueue)
+			released = true
+			synctest.Wait()
+
+			var probePkt []byte
+			select {
+			case probePkt = <-compatPackets:
+			default:
+				t.Fatal("compatible target did not emit PATH_CHALLENGE after queue drained")
+			}
+			challenge, err := decodeSchedulingProbe(probePkt, spareCID)
+			require.NoError(t, err)
+
+			respPayload, err := (&wire.PathResponseFrame{Data: challenge.Data}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, respPayload, nil,
+			)
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			require.NoError(t, <-compatErr)
+			require.NoError(t, compatPath.Switch())
+			tc.conn.scheduleSending()
+			synctest.Wait()
+			require.Equal(t, compatAddr, tc.conn.LocalAddr())
+			_, closedAttached := tc.conn.connIDGenerator.connRunners[(*packetHandlerMap)(closedTarget)]
+			require.False(t, closedAttached)
+		})
+	})
+
+	t.Run("mismatched target while handshake confirmation is pending", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}).AnyTimes()
+			cs.EXPECT().Close().Return(nil)
+			cs.EXPECT().DiscardInitialKeys().AnyTimes()
+			cs.EXPECT().SetHandshakeConfirmed().Times(1)
+
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptCryptoSetup(cs),
+				connectionOptUnpacker(unpacker),
+			)
+			tc.conn.handshakeComplete = true
+			tc.conn.handshakeConfirmed = false
+			tc.conn.droppedInitialKeys = true
+			tc.conn.connIDManager.SetHandshakeComplete()
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.sentPacketHandler.DropPackets(protocol.EncryptionInitial, monotime.Now())
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				ActiveConnectionIDLimit:         4,
+			}))
+			tc.conn.applyTransportParameters()
+			tc.conn.sentFirstPacket = true
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			spareCID := protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40})
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}),
+				StatelessResetToken: protocol.StatelessResetToken{9, 8, 7, 6},
+			}))
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      2,
+				ConnectionID:        spareCID,
+				StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+			}))
+			// Rotate active CID from seq 0 to seq 1 so seq 2 remains the sole spare.
+			require.Equal(t, protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}), tc.conn.connIDManager.Get())
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			defer func() {
+				_ = tc.conn.CloseWithError(0, "done")
+				synctest.Wait()
+				<-runErr
+			}()
+			synctest.Wait()
+			require.False(t, tc.conn.emission.queue.(*sendQueue).WouldBlock(), "origin send capacity must be available")
+
+			var mismatchedWrites, compatWrites atomic.Int32
+			mismatchedTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &mismatchedWrites},
+				connIDLen: tc.srcConnID.Len() + 2,
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			mismatchedTarget.initOnce.Do(func() {})
+			incumbentCID := protocol.ParseConnectionID(make([]byte, mismatchedTarget.connIDLen))
+			incumbent := &mockPacketHandler{}
+			require.True(t, (*packetHandlerMap)(mismatchedTarget).AddPath(incumbentCID, 0, incumbent))
+
+			compatAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54322}
+			compatPackets := make(chan []byte, 4)
+			compatTarget := &Transport{
+				conn: &recordingProbeRawConn{
+					writes:    &compatWrites,
+					localAddr: compatAddr,
+					onWrite: func(pkt []byte) {
+						select {
+						case compatPackets <- pkt:
+						default:
+						}
+					},
+				},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			compatTarget.initOnce.Do(func() {})
+
+			mismatchedPath, err := tc.conn.AddPath(mismatchedTarget)
+			require.NoError(t, err)
+			compatPath, err := tc.conn.AddPath(compatTarget)
+			require.NoError(t, err)
+
+			liveCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mismatchedErr := make(chan error, 1)
+			compatErr := make(chan error, 1)
+			go func() { mismatchedErr <- mismatchedPath.Probe(liveCtx) }()
+			go func() { compatErr <- compatPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			select {
+			case err := <-mismatchedErr:
+				require.Error(t, err)
+				require.True(t, isLegacyTargetRejection(err))
+				require.NoError(t, liveCtx.Err(), "caller context must still be live")
+			default:
+				t.Fatal("mismatched target did not fail promptly while handshake confirmation was pending")
+			}
+			require.Zero(t, mismatchedWrites.Load())
+			mismatchedTarget.mutex.Lock()
+			require.Len(t, mismatchedTarget.handlers, 1, "mismatched target must acquire zero new routes")
+			mismatchedTarget.mutex.Unlock()
+			gotIncumbent, ok := (*packetHandlerMap)(mismatchedTarget).Get(incumbentCID)
+			require.True(t, ok)
+			require.Same(t, incumbent, gotIncumbent)
+			require.Zero(t, compatWrites.Load(), "compatible candidate must not probe before handshake confirmation")
+			compatTarget.mutex.Lock()
+			require.Empty(t, compatTarget.handlers)
+			compatTarget.mutex.Unlock()
+			require.NoError(t, tc.conn.Context().Err(), "original connection must remain usable")
+
+			// Deliver HANDSHAKE_DONE to confirm handshake: compatible target probes and switches cleanly.
+			donePayload, err := (&wire.HandshakeDoneFrame{}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, donePayload, nil,
+			)
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			var probePkt []byte
+			select {
+			case probePkt = <-compatPackets:
+			default:
+				t.Fatal("compatible target did not emit PATH_CHALLENGE after handshake confirmation")
+			}
+			challenge, err := decodeSchedulingProbe(probePkt, spareCID)
+			require.NoError(t, err)
+
+			respPayload, err := (&wire.PathResponseFrame{Data: challenge.Data}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(2), protocol.PacketNumberLen2, protocol.KeyPhaseZero, respPayload, nil,
+			)
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			require.NoError(t, <-compatErr)
+			require.NoError(t, compatPath.Switch())
+			tc.conn.scheduleSending()
+			synctest.Wait()
+			require.Equal(t, compatAddr, tc.conn.LocalAddr())
+			_, mismatchedAttached := tc.conn.connIDGenerator.connRunners[(*packetHandlerMap)(mismatchedTarget)]
+			require.False(t, mismatchedAttached)
+		})
+	})
 }

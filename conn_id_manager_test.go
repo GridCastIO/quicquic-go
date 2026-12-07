@@ -514,3 +514,73 @@ func TestConnIDManagerCurrentDestConnIDAndCallback(t *testing.T) {
 	_, ok = m.currentDestConnID()
 	require.False(t, ok, "closed manager must return false")
 }
+
+func TestConnIDManagerHasConnIDForPath(t *testing.T) {
+	var frameQueue []wire.Frame
+	var addedTokens, removedTokens []protocol.StatelessResetToken
+	m := newConnIDManager(
+		protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+		func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
+		func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
+		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		nil,
+	)
+
+	// Empty spare queue reports unavailable.
+	require.False(t, m.HasConnIDForPath(1))
+
+	// Adding one spare makes HasConnIDForPath true without consuming the spare,
+	// arming its reset token, queueing retirements, or advancing highestProbingID.
+	spareCID := protocol.ParseConnectionID([]byte{4, 3, 2, 1})
+	spareToken := protocol.StatelessResetToken{4, 3, 2, 1}
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        spareCID,
+		StatelessResetToken: spareToken,
+	}))
+	require.True(t, m.HasConnIDForPath(1))
+	require.True(t, m.HasConnIDForPath(2))
+	require.Empty(t, addedTokens, "availability check must not arm stateless reset token")
+	require.Empty(t, removedTokens)
+	require.Empty(t, frameQueue)
+	require.False(t, m.IsActiveStatelessResetToken(spareToken))
+	require.Zero(t, m.highestProbingID)
+
+	// Committing the sole spare to path 1 keeps HasConnIDForPath true for path 1
+	// and makes it false for another path.
+	gotCID, ok := m.GetConnIDForPath(1)
+	require.True(t, ok)
+	require.Equal(t, spareCID, gotCID)
+	require.True(t, m.HasConnIDForPath(1))
+	require.False(t, m.HasConnIDForPath(2))
+
+	// Zero-length destination CIDs are always available for probing.
+	zero := newConnIDManager(
+		protocol.ConnectionID{},
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		func(wire.Frame) {},
+		nil,
+	)
+	require.True(t, zero.HasConnIDForPath(1))
+
+	// Private multipath disables legacy path probing availability.
+	mp := newConnIDManager(
+		protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		func(wire.Frame) {},
+		nil,
+	)
+	require.NoError(t, mp.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        spareCID,
+		StatelessResetToken: spareToken,
+	}))
+	mp.enablePathCIDs()
+	require.False(t, mp.HasConnIDForPath(1))
+
+	// Closed manager panics, matching GetConnIDForPath.
+	m.Close()
+	require.Panics(t, func() { m.HasConnIDForPath(1) })
+}
