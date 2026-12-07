@@ -711,6 +711,7 @@ func (c *Conn) run() (err error) {
 		c.cryptoStreamHandler.Close()
 		closeErr := &closeError{err: startupErr, immediate: true}
 		c.handleCloseError(closeErr)
+		c.closePacketAdmission()
 		if c.emission.local != nil {
 			c.emission.local.Close()
 		}

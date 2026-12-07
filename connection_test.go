@@ -8928,4 +8928,91 @@ func TestStartHandshakeFailureImmediateTeardown(t *testing.T) {
 			require.Empty(t, recorder.Events(qlog.PacketSent{}))
 		})
 	})
+
+	t.Run("seals packet admission before closing qlog so late dispatch on saturated queue does not log during Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			var late receivedPacket
+			var recorder *admissionOrderRecorder
+			var conn *Conn
+			recorder = &admissionOrderRecorder{
+				onClose: func() {
+					// Simulate a transport reader that captured the handler before CID
+					// removal and dispatches a packet while qlog.Close is running.
+					conn.handlePacket(late)
+				},
+			}
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptCryptoSetup(cs),
+				connectionOptTracer(recorder),
+			)
+			conn = tc.conn
+
+			for range protocol.MaxConnUnprocessedPackets {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0)
+				tc.conn.handlePacket(receivedPacket{
+					data:       buf.Data,
+					buffer:     buf,
+					remoteAddr: tc.remoteAddr,
+					rcvTime:    monotime.Now(),
+				})
+			}
+
+			lateBuf := getPacketBuffer()
+			lateBuf.Data = append(lateBuf.Data, 0)
+			late = receivedPacket{
+				data:       lateBuf.Data,
+				buffer:     lateBuf,
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			}
+
+			wantErr := errors.New("start handshake failed")
+			gomock.InOrder(
+				cs.EXPECT().StartHandshake(gomock.Any()).Return(wantErr),
+				cs.EXPECT().Close(),
+			)
+			tc.connRunner.EXPECT().Remove(tc.srcConnID)
+
+			err := tc.conn.run()
+			require.ErrorIs(t, err, wantErr)
+			require.True(t, recorder.closed, "qlog recorder must be closed")
+			require.Zero(t, recorder.eventsDuringOrAfterClose, "late dispatch must not record qlog events during or after Close")
+			require.Empty(t, recorder.Events(qlog.PacketDropped{}), "late dispatch must not emit PacketDropped after startup teardown")
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			require.Zero(t, late.buffer.refCount, "late packet must be released when admission is sealed")
+		})
+	})
+}
+
+type admissionOrderRecorder struct {
+	events.Recorder
+	onClose                  func()
+	closed                   bool
+	eventsDuringOrAfterClose int
+}
+
+func (r *admissionOrderRecorder) RecordEvent(ev qlogwriter.Event) {
+	if r.closed {
+		r.eventsDuringOrAfterClose++
+		return
+	}
+	r.Recorder.RecordEvent(ev)
+}
+
+func (r *admissionOrderRecorder) Close() error {
+	r.closed = true
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return r.Recorder.Close()
 }
