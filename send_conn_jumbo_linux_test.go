@@ -270,48 +270,47 @@ func TestSendQueueGSOScalarFallbackSizeFeedback(t *testing.T) {
 
 func TestSendQueueGSOScalarFallbackAckAndFeedback(t *testing.T) {
 	t.Run("jumbo scalar tail publishes feedback before waking refused ACK owner", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			raw := NewMockRawConn(gomock.NewController(t))
-			raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
-			peer := &net.UDPAddr{}
-			buf := getPacketBufferForCeiling(8972)
-			buf.Data = buf.Data[:2000+1700]
-			h, wake := bindQueuedAck(t, buf, len(buf.Data))
-			now := monotime.Now()
-			proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}
+		raw := NewMockRawConn(gomock.NewController(t))
+		raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+		peer := &net.UDPAddr{}
+		buf := getPacketBufferForCeiling(8972)
+		buf.Data = buf.Data[:2000+1700]
+		h, wake := bindQueuedAck(t, buf, len(buf.Data))
+		now := monotime.Now()
+		proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}
 
-			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
-			checkpointHit := false
-			q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
-			q.refusals = &ackRefusalFeedbackCheckpoint{
-				packetSizeFeedback: feedback,
-				beforePublish: func() {
-					checkpointHit = true
-					require.Empty(t, feedback.wakeup)
-					require.Empty(t, wake, "MTU feedback must be published before waking the ACK owner")
-					require.False(t, h.AcknowledgeAckSubmission(proof, now))
-					require.Nil(t, h.JumboAckRefusalAwaitingMTU())
-				},
-			}
-			gomock.InOrder(
-				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(2000), protocol.ECNNon).Return(0, errGSO),
-				raw.EXPECT().WritePacket(buf.Data[:2000], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(2000, nil),
-				raw.EXPECT().WritePacket(buf.Data[2000:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
-			)
-			q.Send(buf, 2000, protocol.ECNNon, sendMetadata{pathGeneration: 9})
-			startAndFinishQueue(t, q, nil)
+		feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+		checkpointHit := false
+		q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+		q.refusals = &ackRefusalFeedbackCheckpoint{
+			packetSizeFeedback: feedback,
+			beforePublish: func() {
+				checkpointHit = true
+				require.Empty(t, feedback.wakeup)
+				require.Empty(t, wake, "MTU feedback must be published before waking the ACK owner")
+				require.False(t, h.AcknowledgeAckSubmission(proof, now))
+				require.Nil(t, h.JumboAckRefusalAwaitingMTU())
+			},
+		}
+		gomock.InOrder(
+			raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(2000), protocol.ECNNon).Return(0, errGSO),
+			raw.EXPECT().WritePacket(buf.Data[:2000], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(2000, nil),
+			raw.EXPECT().WritePacket(buf.Data[2000:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+		)
+		q.Send(buf, 2000, protocol.ECNNon, sendMetadata{pathGeneration: 9})
+		close(q.closeCalled)
+		require.NoError(t, q.Run())
 
-			require.True(t, checkpointHit)
-			require.Len(t, wake, 1)
-			generation, size, pending := feedback.take()
-			require.True(t, pending)
-			require.EqualValues(t, 9, generation)
-			require.EqualValues(t, 1700, size)
-			receipt := h.JumboAckRefusalAwaitingMTU()
-			require.NotNil(t, receipt)
-			receipt.ReleaseJumboSizeRefusal()
-			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
-		})
+		require.True(t, checkpointHit)
+		require.Len(t, wake, 1)
+		generation, size, pending := feedback.take()
+		require.True(t, pending)
+		require.EqualValues(t, 9, generation)
+		require.EqualValues(t, 1700, size)
+		receipt := h.JumboAckRefusalAwaitingMTU()
+		require.NotNil(t, receipt)
+		receipt.ReleaseJumboSizeRefusal()
+		require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
 	})
 
 	t.Run("small scalar tail keeps paced ACK refusal and publishes no jumbo feedback", func(t *testing.T) {
