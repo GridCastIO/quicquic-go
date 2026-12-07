@@ -82,7 +82,7 @@ type datagramQueue struct {
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
 	sent      chan struct{} // signals blocked Add callers that send capacity is available
-	sendDrops atomic.Uint64 // queued frames no eligible path could carry
+	sendDrops atomic.Uint64 // queued frames dropped due to path fit, peer-limit pruning, or owner-requested discard
 	// Idle backing storage for copies made at admission, bounded by the send
 	// queue limit. sendMx protects both taking and returning these buffers.
 	sendPayloadCache []*[maxReusableDatagramPayloadSize]byte
@@ -263,6 +263,20 @@ func (h *datagramQueue) pop() bool {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 	if h.sendQueue.Empty() {
+		return false
+	}
+	_ = h.sendQueue.PopFront()
+	h.signalSendCapacityLocked()
+	return true
+}
+
+// popExpected atomically transfers ownership of expected from the front of
+// sendQueue. It returns false if expected is no longer at the queue head
+// (for example, after SealAndDiscardUnsentDatagramsV1 cleared the queue).
+func (h *datagramQueue) popExpected(expected *wire.DatagramFrame) bool {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
+	if h.sendQueue.Empty() || h.sendQueue.PeekFront() != expected {
 		return false
 	}
 	_ = h.sendQueue.PopFront()

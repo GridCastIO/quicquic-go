@@ -383,4 +383,61 @@ func TestSealAndDiscardUnsentDatagramsV1(t *testing.T) {
 			t.Fatalf("empty receive after seal: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", payload, err)
 		}
 	})
+
+	t.Run("wakes parked empty receiver and drains later inbound payload under first cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := newOwnedDatagramTestConn()
+			type rxResult struct {
+				payload []byte
+				err     error
+			}
+			rxDone := make(chan rxResult, 1)
+			go func() {
+				p, err := c.ReceiveDatagram(context.Background())
+				rxDone <- rxResult{payload: p, err: err}
+			}()
+			synctest.Wait()
+
+			c.SealAndDiscardUnsentDatagramsV1(nil)
+			synctest.Wait()
+
+			got := <-rxDone
+			if got.payload != nil || !errors.Is(got.err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("parked empty receive: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", got.payload, got.err)
+			}
+
+			c.datagramQueue.HandleDatagramFrame(&wire.DatagramFrame{Data: []byte("late-inbound")})
+			payload, err := c.ReceiveDatagram(context.Background())
+			if err != nil || string(payload) != "late-inbound" {
+				t.Fatalf("late inbound receive: got %q/%v, want late-inbound/nil", payload, err)
+			}
+			payload, err = c.ReceiveDatagram(context.Background())
+			if payload != nil || !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+				t.Fatalf("subsequent empty receive: got %q/%v, want nil/ErrDatagramAdmissionSealedV1", payload, err)
+			}
+		})
+	})
+
+	t.Run("post-seal pre-admission precedence preserves canceled context and oversized error", func(t *testing.T) {
+		c := newOwnedDatagramTestConn()
+		c.SealAndDiscardUnsentDatagramsV1(nil)
+
+		// Valid payload reaches queue check and observes first seal cause.
+		if err := c.SendDatagram([]byte("valid")); !errors.Is(err, ErrDatagramAdmissionSealedV1) {
+			t.Fatalf("valid post-seal send: got %v, want ErrDatagramAdmissionSealedV1", err)
+		}
+
+		// Oversized payload fails size validation before queue admission check.
+		var tooLarge *DatagramTooLargeError
+		if err := c.SendDatagram(make([]byte, 2000)); !errors.As(err, &tooLarge) {
+			t.Fatalf("oversized post-seal send: got %v, want *DatagramTooLargeError", err)
+		}
+
+		// Already-canceled context fails before payload validation and queue check.
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := c.SendDatagramContext(ctx, []byte("canceled")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled post-seal send: got %v, want context.Canceled", err)
+		}
+	})
 }

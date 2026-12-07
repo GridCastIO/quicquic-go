@@ -926,10 +926,255 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			require.Equal(t, StreamFINConnectionClosedV1, got.state)
 			require.ErrorIs(t, got.err, connErr)
 
-			// Post-shutdown call with unacked FIN also reports connection closed.
+			// Post-shutdown call with unacked FIN also preserves connErr (C-006).
 			state, err := str.WaitFINAckedV1(context.Background())
 			require.Equal(t, StreamFINConnectionClosedV1, state)
-			require.Error(t, err)
+			require.ErrorIs(t, err, connErr)
+
+			// Write-after-Close still reports closed stream rather than shutdownErr.
+			_, werr := str.Write([]byte("more"))
+			require.ErrorContains(t, werr, "write on closed stream")
+		})
+	})
+
+	t.Run("RESET_STREAM_AT completes on reset and reliable prefix before suffix ACK or loss", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str := newTestAckBidiStream(protocol.MaxByteCount, true)
+			_, err := str.Write([]byte("prefix"))
+			require.NoError(t, err)
+			fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fPrefix.Frame)
+			require.Equal(t, []byte("prefix"), fPrefix.Frame.Data)
+
+			str.SetReliableBoundary()
+			_, err = str.Write([]byte("suffix"))
+			require.NoError(t, err)
+			fSuffix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fSuffix.Frame)
+			require.Equal(t, []byte("suffix"), fSuffix.Frame.Data)
+
+			type res struct {
+				state StreamFINAckStateV1
+				err   error
+			}
+			done := make(chan res, 1)
+			go func() {
+				st, werr := str.WaitFINAckedV1(context.Background())
+				done <- res{state: st, err: werr}
+			}()
+			synctest.Wait()
+
+			str.CancelWrite(55)
+			rf, ok, _ := str.getControlFrame(monotime.Now())
+			require.True(t, ok)
+			rf.Handler.OnAcked(rf.Frame)
+			synctest.Wait()
+			select {
+			case got := <-done:
+				t.Fatalf("unblocked before reliable prefix was acknowledged: %+v", got)
+			default:
+			}
+
+			// Ack the reliable prefix while fSuffix is still in flight (neither ACKed nor lost).
+			fPrefix.Handler.OnAcked(fPrefix.Frame)
+			got := <-done
+			require.Equal(t, StreamFINResetAckedV1, got.state)
+			var se *StreamError
+			require.ErrorAs(t, got.err, &se)
+			require.False(t, se.Remote)
+			require.Equal(t, StreamErrorCode(55), se.ErrorCode)
+
+			// Late suffix loss retires cleanly without panicking.
+			fSuffix.Handler.OnLost(fSuffix.Frame)
+		})
+	})
+
+	t.Run("RESET_STREAM_AT boundary-crossing frame must be acknowledged before reset completion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str := newTestAckBidiStream(protocol.MaxByteCount, true)
+			require.NoError(t, str.TryWriteAll([]byte("prefix")))
+			str.SetReliableBoundary()
+			require.NoError(t, str.TryWriteAll([]byte("suffix")))
+
+			// Pop a single frame spanning [0, 12) across reliableOffset=6.
+			fSpan, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fSpan.Frame)
+			require.Equal(t, protocol.ByteCount(0), fSpan.Frame.Offset)
+			require.Equal(t, []byte("prefixsuffix"), fSpan.Frame.Data)
+
+			type res struct {
+				state StreamFINAckStateV1
+				err   error
+			}
+			done := make(chan res, 1)
+			go func() {
+				st, werr := str.WaitFINAckedV1(context.Background())
+				done <- res{state: st, err: werr}
+			}()
+			synctest.Wait()
+
+			str.CancelWrite(66)
+			rf, ok, _ := str.getControlFrame(monotime.Now())
+			require.True(t, ok)
+			rf.Handler.OnAcked(rf.Frame)
+			synctest.Wait()
+			select {
+			case got := <-done:
+				t.Fatalf("unblocked before boundary-crossing frame was acknowledged: %+v", got)
+			default:
+			}
+
+			// Lose the spanning frame; OnLost truncates it to [0, 6) and queues retransmission.
+			fSpan.Handler.OnLost(fSpan.Frame)
+			synctest.Wait()
+			select {
+			case got := <-done:
+				t.Fatalf("unblocked while truncated reliable prefix awaited retransmission: %+v", got)
+			default:
+			}
+
+			fRetrans, _ := str.sendStr.popRetransmissionFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fRetrans.Frame)
+			require.Equal(t, []byte("prefix"), fRetrans.Frame.Data)
+			fRetrans.Handler.OnAcked(fRetrans.Frame)
+
+			got := <-done
+			require.Equal(t, StreamFINResetAckedV1, got.state)
+			var se *StreamError
+			require.ErrorAs(t, got.err, &se)
+			require.Equal(t, StreamErrorCode(66), se.ErrorCode)
+		})
+	})
+
+	t.Run("acknowledged reset preserved across shutdown while queued and in-flight resets report shutdown", func(t *testing.T) {
+		connErr := errors.New("parent shutdown")
+
+		// 1. Acknowledged reset survives shutdown (receive half remains open).
+		acked := newTestAckBidiStream(protocol.MaxByteCount, false)
+		acked.CancelWrite(41)
+		rf, ok, _ := acked.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		rf.Handler.OnAcked(rf.Frame)
+		acked.closeForShutdown(connErr)
+		st, err := acked.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINResetAckedV1, st)
+		var se *StreamError
+		require.ErrorAs(t, err, &se)
+		require.Equal(t, StreamErrorCode(41), se.ErrorCode)
+
+		// 2. Queued (unsent) reset reports connection closed at shutdown.
+		queued := newTestAckBidiStream(protocol.MaxByteCount, false)
+		queued.CancelWrite(42)
+		queued.closeForShutdown(connErr)
+		st, err = queued.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINConnectionClosedV1, st)
+		require.ErrorIs(t, err, connErr)
+
+		// 3. In-flight (unacknowledged) reset reports connection closed at shutdown.
+		inFlight := newTestAckBidiStream(protocol.MaxByteCount, false)
+		inFlight.CancelWrite(43)
+		rfInFlight, ok, _ := inFlight.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.NotNil(t, rfInFlight.Frame)
+		inFlight.closeForShutdown(connErr)
+		st, err = inFlight.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINConnectionClosedV1, st)
+		require.ErrorIs(t, err, connErr)
+	})
+
+	t.Run("clean FIN survives late STOP_SENDING before first wait and CancelWrite after shutdown", func(t *testing.T) {
+		type countingControlSender struct {
+			noopAckStreamSender
+			controlCalls int
+		}
+		sender := &countingControlSender{}
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, false)
+
+		_, err := str.Write([]byte("final"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		require.True(t, f.Frame.Fin)
+		f.Handler.OnAcked(f.Frame)
+
+		// C-001: Late STOP_SENDING arriving before WaitFINAckedV1 is ever called must not reset.
+		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 91})
+		require.Zero(t, sender.controlCalls)
+		_, ok, _ := str.sendStr.getControlFrame(monotime.Now())
+		require.False(t, ok)
+
+		st, err := str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINAckedV1, st)
+		require.NoError(t, err)
+
+		// C-011: Shutdown followed by CancelWrite and STOP_SENDING keeps reset queue empty and FIN confirmed.
+		str.closeForShutdown(errors.New("shutdown after clean FIN"))
+		str.CancelWrite(92)
+		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 93})
+		require.Zero(t, sender.controlCalls)
+		require.Nil(t, str.sendStr.queuedResetStreamFrame)
+		st, err = str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINAckedV1, st)
+		require.NoError(t, err)
+	})
+
+	t.Run("0-RTT rejection preserves Err0RTTRejected at both wait timings and allows replacement stream", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m := newStreamsMap(
+				context.Background(),
+				noopAckStreamSender{},
+				func(wire.Frame) {},
+				func(protocol.StreamType, protocol.StreamNum) {},
+				func(id protocol.StreamID) *streamFlowController {
+					return newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
+				},
+				10,
+				10,
+				protocol.PerspectiveClient,
+			)
+			m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 10})
+
+			strReg, err := m.OpenStream()
+			require.NoError(t, err)
+			_, err = strReg.Write([]byte("early-registered"))
+			require.NoError(t, err)
+			require.NoError(t, strReg.Close())
+
+			strLate, err := m.OpenStream()
+			require.NoError(t, err)
+			_, err = strLate.Write([]byte("early-late"))
+			require.NoError(t, err)
+			require.NoError(t, strLate.Close())
+
+			type res struct {
+				state StreamFINAckStateV1
+				err   error
+			}
+			regDone := make(chan res, 1)
+			go func() {
+				st, werr := strReg.WaitFINAckedV1(context.Background())
+				regDone <- res{state: st, err: werr}
+			}()
+			synctest.Wait()
+
+			m.ResetFor0RTT()
+
+			gotReg := <-regDone
+			require.Equal(t, StreamFINConnectionClosedV1, gotReg.state)
+			require.ErrorIs(t, gotReg.err, Err0RTTRejected)
+
+			stLate, errLate := strLate.WaitFINAckedV1(context.Background())
+			require.Equal(t, StreamFINConnectionClosedV1, stLate)
+			require.ErrorIs(t, errLate, Err0RTTRejected)
+
+			// Replacement stream can be opened on the reset stream map (mirroring NextConnection).
+			m.UseResetMaps()
+			m.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 10})
+			replacement, err := m.OpenStream()
+			require.NoError(t, err)
+			require.NotNil(t, replacement)
 		})
 	})
 
