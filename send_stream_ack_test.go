@@ -9,6 +9,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/streamack"
@@ -48,6 +49,17 @@ func (s *countingAckStreamSender) onHasStreamControlFrame(protocol.StreamID, str
 	s.controlCalls++
 }
 
+type deletingAckStreamSender struct {
+	noopAckStreamSender
+	onCompleted func(protocol.StreamID)
+}
+
+func (s *deletingAckStreamSender) onStreamCompleted(id protocol.StreamID) {
+	if s.onCompleted != nil {
+		s.onCompleted(id)
+	}
+}
+
 func newTestAckSendStream(window protocol.ByteCount, resetStreamAt bool) *SendStream {
 	fc := newTestStreamFlowControllerWithSendWindow(4, window)
 	return newSendStream(context.Background(), 4, noopAckStreamSender{}, fc, resetStreamAt)
@@ -59,8 +71,12 @@ func newTestAckBidiStream(window protocol.ByteCount, resetStreamAt bool) *Stream
 }
 
 func TestSendStreamLayoutSize(t *testing.T) {
-	// Baseline before adding closedForShutdown (in existing bool padding) + ackState pointer was 232 B on 64-bit.
-	if unsafe.Sizeof(uintptr(0)) == 8 {
+	// Baseline before adding closedForShutdown + ackFlags (in existing padding) + ackState pointer
+	// was 152 B on 32-bit and 232 B (240 B with ackState) on 64-bit.
+	switch unsafe.Sizeof(uintptr(0)) {
+	case 4:
+		require.Equal(t, uintptr(152), unsafe.Sizeof(SendStream{}))
+	case 8:
 		require.Equal(t, uintptr(240), unsafe.Sizeof(SendStream{}))
 	}
 }
@@ -1040,21 +1056,241 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		})
 	})
 
-	t.Run("SetReliableBoundary does not allocate ackState when RESET_STREAM_AT is unsupported", func(t *testing.T) {
-		str := newTestAckBidiStream(protocol.MaxByteCount, false)
-		_, err := str.Write([]byte("data"))
-		require.NoError(t, err)
-		str.SetReliableBoundary()
-		str.sendStr.mutex.Lock()
-		require.Nil(t, str.sendStr.ackState)
-		str.sendStr.mutex.Unlock()
+	t.Run("SetReliableBoundary allocates no ackState on negotiated or unsupported streams and stays nil after terminal states", func(t *testing.T) {
+		for _, supported := range []bool{false, true} {
+			str := newTestAckBidiStream(protocol.MaxByteCount, supported)
+			_, err := str.Write([]byte("prefix"))
+			require.NoError(t, err)
+			str.SetReliableBoundary()
+			f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, f.Frame)
+			f.Handler.OnAcked(f.Frame)
+			str.sendStr.mutex.Lock()
+			require.Nil(t, str.sendStr.ackState)
+			str.sendStr.mutex.Unlock()
 
-		// Enabling RESET_STREAM_AT later preserves the boundary established earlier.
-		str.enableResetStreamAt()
-		str.sendStr.mutex.Lock()
-		require.NotNil(t, str.sendStr.ackState)
-		require.True(t, str.sendStr.ackState.reliableTracked)
-		str.sendStr.mutex.Unlock()
+			// Clean FIN with receive half still open retains no ackState, and later SetReliableBoundary is a no-op.
+			require.NoError(t, str.Close())
+			fFin, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fFin.Frame)
+			fFin.Handler.OnAcked(fFin.Frame)
+			str.SetReliableBoundary()
+			str.sendStr.mutex.Lock()
+			require.Nil(t, str.sendStr.ackState)
+			str.sendStr.mutex.Unlock()
+
+			// Shutdown followed by SetReliableBoundary also leaves ackState nil.
+			str.closeForShutdown(errors.New("done"))
+			str.SetReliableBoundary()
+			str.sendStr.mutex.Lock()
+			require.Nil(t, str.sendStr.ackState)
+			str.sendStr.mutex.Unlock()
+		}
+	})
+
+	t.Run("accepted 0-RTT plain reset stays confirmable across late enableResetStreamAt", func(t *testing.T) {
+		for _, mode := range []string{"queued", "in_flight_lost_retransmitted"} {
+			t.Run(mode, func(t *testing.T) {
+				str := newTestAckBidiStream(protocol.MaxByteCount, false)
+				_, err := str.Write([]byte("early"))
+				require.NoError(t, err)
+				str.SetReliableBoundary()
+				str.CancelWrite(51)
+
+				var rf ackhandler.Frame
+				var ok bool
+				if mode == "queued" {
+					str.enableResetStreamAt()
+					rf, ok, _ = str.getControlFrame(monotime.Now())
+					require.True(t, ok)
+				} else {
+					rf, ok, _ = str.getControlFrame(monotime.Now())
+					require.True(t, ok)
+					str.enableResetStreamAt()
+					// Lose and retransmit the plain RESET_STREAM after enableResetStreamAt.
+					rf.Handler.OnLost(rf.Frame)
+					rf, ok, _ = str.getControlFrame(monotime.Now())
+					require.True(t, ok)
+				}
+				rf.Handler.OnAcked(rf.Frame)
+
+				st, werr := str.WaitFINAckedV1(context.Background())
+				require.Equal(t, StreamFINResetAckedV1, st)
+				var se *StreamError
+				require.ErrorAs(t, werr, &se)
+				require.False(t, se.Remote)
+				require.Equal(t, StreamErrorCode(51), se.ErrorCode)
+			})
+		}
+	})
+
+	t.Run("accepted 0-RTT reliable reset confirms before pre-negotiation suffix finishes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// Start with RESET_STREAM_AT disabled (0-RTT), send distinct prefix and suffix frames.
+			str := newTestAckBidiStream(protocol.MaxByteCount, false)
+			_, err := str.Write([]byte("prefix"))
+			require.NoError(t, err)
+			fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fPrefix.Frame)
+
+			str.SetReliableBoundary()
+			_, err = str.Write([]byte("suffix"))
+			require.NoError(t, err)
+			fSuffix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fSuffix.Frame)
+
+			// 1-RTT transport parameters enable RESET_STREAM_AT after both frames are in flight.
+			str.enableResetStreamAt()
+
+			type res struct {
+				state StreamFINAckStateV1
+				err   error
+			}
+			done := make(chan res, 1)
+			go func() {
+				st, werr := str.WaitFINAckedV1(context.Background())
+				done <- res{state: st, err: werr}
+			}()
+			synctest.Wait()
+
+			str.CancelWrite(84)
+			rf, ok, _ := str.getControlFrame(monotime.Now())
+			require.True(t, ok)
+			rf.Handler.OnAcked(rf.Frame)
+			fPrefix.Handler.OnAcked(fPrefix.Frame)
+
+			got := <-done
+			require.Equal(t, StreamFINResetAckedV1, got.state)
+			var se *StreamError
+			require.ErrorAs(t, got.err, &se)
+			require.Equal(t, StreamErrorCode(84), se.ErrorCode)
+			str.sendStr.mutex.Lock()
+			require.Nil(t, str.sendStr.ackState)
+			str.sendStr.mutex.Unlock()
+
+			fSuffix.Handler.OnLost(fSuffix.Frame)
+		})
+	})
+
+	t.Run("WaitFINAckedV1 releases incoming bidirectional stream credit on remote STOP_SENDING", func(t *testing.T) {
+		for _, timing := range []string{"immediate", "registered"} {
+			t.Run(timing, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var maxStreamsFrames []*wire.MaxStreamsFrame
+					var m *streamsMap
+					sender := &deletingAckStreamSender{
+						onCompleted: func(id protocol.StreamID) {
+							require.NoError(t, m.DeleteStream(id))
+						},
+					}
+					m = newStreamsMap(
+						context.Background(),
+						sender,
+						func(wire.Frame) {},
+						func(typ protocol.StreamType, num protocol.StreamNum) {
+							maxStreamsFrames = append(maxStreamsFrames, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+						},
+						func(id protocol.StreamID) *streamFlowController {
+							return newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
+						},
+						1,
+						1,
+						protocol.PerspectiveServer,
+					)
+
+					// Client opens bidirectional stream 0 and closes its send half.
+					require.NoError(t, m.HandleStreamFrame(&wire.StreamFrame{StreamID: 0, Fin: true}, monotime.Now()))
+					str, err := m.AcceptStream(context.Background())
+					require.NoError(t, err)
+					_, err = str.Read(make([]byte, 1))
+					require.ErrorIs(t, err, io.EOF)
+
+					type res struct {
+						state StreamFINAckStateV1
+						err   error
+					}
+					if timing == "registered" {
+						done := make(chan res, 1)
+						go func() {
+							st, werr := str.WaitFINAckedV1(context.Background())
+							done <- res{state: st, err: werr}
+						}()
+						synctest.Wait()
+
+						str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 0, ErrorCode: 31})
+						rf, ok, _ := str.getControlFrame(monotime.Now())
+						require.True(t, ok)
+						rf.Handler.OnAcked(rf.Frame)
+
+						got := <-done
+						require.Equal(t, StreamFINResetAckedV1, got.state)
+						var se *StreamError
+						require.ErrorAs(t, got.err, &se)
+						require.True(t, se.Remote)
+						require.Equal(t, StreamErrorCode(31), se.ErrorCode)
+					} else {
+						str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 0, ErrorCode: 31})
+						rf, ok, _ := str.getControlFrame(monotime.Now())
+						require.True(t, ok)
+						rf.Handler.OnAcked(rf.Frame)
+						require.Empty(t, maxStreamsFrames)
+
+						st, werr := str.WaitFINAckedV1(context.Background())
+						require.Equal(t, StreamFINResetAckedV1, st)
+						var se *StreamError
+						require.ErrorAs(t, werr, &se)
+						require.True(t, se.Remote)
+						require.Equal(t, StreamErrorCode(31), se.ErrorCode)
+					}
+
+					require.Len(t, maxStreamsFrames, 1)
+					require.Equal(t, protocol.StreamTypeBidi, maxStreamsFrames[0].Type)
+					require.Equal(t, protocol.StreamNum(2), maxStreamsFrames[0].MaxStreamNum)
+				})
+			})
+		}
+	})
+
+	t.Run("legacy CancelWrite after clean FIN without drain tracking still emits RESET_STREAM while preserving FIN result", func(t *testing.T) {
+		sender := &countingAckStreamSender{}
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, false)
+
+		_, err := str.Write([]byte("final"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		f.Handler.OnAcked(f.Frame)
+
+		// Without terminalAckTracked, explicit CancelWrite preserves HTTP/3 reset signaling.
+		str.CancelWrite(90)
+		require.Equal(t, 1, sender.controlCalls)
+		rf, ok, _ := str.sendStr.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		rf.Handler.OnAcked(rf.Frame)
+
+		// First WaitFINAckedV1 still reports the earlier confirmed clean FIN.
+		st, werr := str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINAckedV1, st)
+		require.NoError(t, werr)
+	})
+
+	t.Run("post-shutdown FIN OnAcked does not flip late waiter from connection closed to fin_acked", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		_, err := str.Write([]byte("in-flight"))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+
+		connErr := errors.New("shutdown before ack")
+		str.closeForShutdown(connErr)
+		f.Handler.OnAcked(f.Frame)
+
+		st, werr := str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINConnectionClosedV1, st)
+		require.ErrorIs(t, werr, connErr)
 	})
 
 	t.Run("RESET_STREAM_AT boundary-crossing frame must be acknowledged before reset completion", func(t *testing.T) {
@@ -1163,15 +1399,16 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		require.True(t, f.Frame.Fin)
 		f.Handler.OnAcked(f.Frame)
 
-		// C-001: Late STOP_SENDING arriving before WaitFINAckedV1 is ever called must not reset.
+		// First WaitFINAckedV1 sets terminalAckTracked; subsequent STOP_SENDING,
+		// shutdown, and CancelWrite must keep reset queue empty and FIN confirmed.
+		st, err := str.WaitFINAckedV1(context.Background())
+		require.Equal(t, StreamFINAckedV1, st)
+		require.NoError(t, err)
+
 		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 91})
 		require.Zero(t, sender.controlCalls)
 		_, ok, _ := str.sendStr.getControlFrame(monotime.Now())
 		require.False(t, ok)
-
-		st, err := str.WaitFINAckedV1(context.Background())
-		require.Equal(t, StreamFINAckedV1, st)
-		require.NoError(t, err)
 
 		// C-011: Shutdown followed by CancelWrite and STOP_SENDING keeps reset queue empty and FIN confirmed.
 		str.closeForShutdown(errors.New("shutdown after clean FIN"))
