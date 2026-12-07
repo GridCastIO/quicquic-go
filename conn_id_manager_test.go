@@ -1321,12 +1321,16 @@ func TestConnIDManagerRetirementHorizonAndLimits(t *testing.T) {
 
 	t.Run("C-007: concurrent RetireConnIDForPath and Get rotation is race-free", func(t *testing.T) {
 		var controlMx sync.Mutex
+		var retired []uint64
 		m := newConnIDManager(
 			mkCID(0),
 			func(protocol.StatelessResetToken) {},
 			func(protocol.StatelessResetToken) {},
-			func(wire.Frame) {
+			func(f wire.Frame) {
 				controlMx.Lock()
+				if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+					retired = append(retired, r.SequenceNumber)
+				}
 				controlMx.Unlock()
 			},
 			nil,
@@ -1347,6 +1351,10 @@ func TestConnIDManagerRetirementHorizonAndLimits(t *testing.T) {
 		close(start)
 		_ = m.Get() // rotates seq 0 -> seq 2 concurrently with RetireConnIDForPath(1)
 		<-done
+		controlMx.Lock()
+		got := append([]uint64(nil), retired...)
+		controlMx.Unlock()
+		require.ElementsMatch(t, []uint64{0, 1}, got)
 	})
 
 	t.Run("delayed never-seen sequence below candidate reservation is admitted as spare", func(t *testing.T) {

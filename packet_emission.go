@@ -216,6 +216,8 @@ func (e *packetEmission) reclaimPendingPathResponseForActive() bool {
 			continue
 		}
 		switch e.policy.checkOldTuplePathResponseCID(resp) {
+		case pathResponseCIDReady:
+			continue
 		case pathResponseCIDOmit:
 			e.removePendingPathResponse(i)
 			return true
