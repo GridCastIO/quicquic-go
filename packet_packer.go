@@ -24,12 +24,13 @@ type sealer interface {
 }
 
 type payload struct {
-	streamFrames   []ackhandler.StreamFrame
-	frames         []ackhandler.Frame
-	ack            *wire.AckFrame
-	length         protocol.ByteCount
-	newCryptoStart int // [newCryptoStart:newCryptoEnd] in frames are newly sent 1-RTT CRYPTO frames
-	newCryptoEnd   int
+	streamFrames      []ackhandler.StreamFrame
+	frames            []ackhandler.Frame
+	ack               *wire.AckFrame
+	length            protocol.ByteCount
+	newCryptoStart    int // [newCryptoStart:newCryptoEnd] in frames are newly sent 1-RTT CRYPTO frames
+	newCryptoEnd      int
+	discardedDatagram bool // an oversized DATAGRAM was discarded using the peeked CID header size
 }
 
 type longHeaderPacket struct {
@@ -503,6 +504,9 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	}
 
 	if initialPayload.length == 0 && handshakePayload.length == 0 && zeroRTTPayload.length == 0 && oneRTTPayload.length == 0 {
+		if oneRTTPayload.discardedDatagram {
+			_ = p.destConnID.Get()
+		}
 		return nil, nil
 	}
 
@@ -708,6 +712,12 @@ func (p *packetPacker) appendPacket(
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	pl := p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, true, now, v, nil)
 	if pl.length == 0 {
+		if pl.discardedDatagram {
+			// A real origin DATAGRAM was discarded using the peeked CID's header
+			// length. Commit any pending rotation so onActiveConnIDChange updates
+			// the published admission limit instead of dropping repeated sends.
+			_ = p.commitShortHeaderConnID(route, connID)
+		}
 		return shortHeaderPacket{}, errNothingToPack
 	}
 	connID = p.commitShortHeaderConnID(route, connID)
@@ -750,6 +760,9 @@ func (p *packetPacker) appendPreparedPacketProtected(route *pathRoute, acks ackh
 	} else {
 		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, true, now, v, prepared.StreamStorage())
 		if pl.length == 0 {
+			if pl.discardedDatagram {
+				_ = p.commitShortHeaderConnID(route, connID)
+			}
 			return errNothingToPack
 		}
 	}
@@ -900,7 +913,7 @@ func (p *packetPacker) maybeGetAppDataPacket(
 	count := p.pingCount(route)
 	if !ackhandler.HasAckElicitingFrames(pl.frames) && len(pl.streamFrames) == 0 {
 		if pl.ack == nil && len(pl.frames) == 0 {
-			return payload{}
+			return payload{discardedDatagram: pl.discardedDatagram}
 		}
 		// the packet only contains an ACK
 		if shouldPingAck(*count, p.selectedAckNeedsPing) {
@@ -977,20 +990,29 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 	if p.datagramQueue != nil {
-		if f := p.datagramQueue.Peek(); f != nil {
+		for {
+			f := p.datagramQueue.Peek()
+			if f == nil {
+				break
+			}
 			size := f.Length(v)
 			if size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
 				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
 				pl.length += size
 				p.datagramQueue.Pop()
-			} else if allowDatagramDiscard && !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0 {
+				break
+			}
+			if allowDatagramDiscard && !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0 {
 				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK.
 				// Discard this frame. There's no point in retrying this in the next packet,
 				// as it's unlikely that the available packet size will increase.
 				p.datagramQueue.Pop()
+				pl.discardedDatagram = true
+				continue
 			}
 			// If the DATAGRAM frame was too large and the packet contained an ACK,
 			// or discard is disabled for coalesced/0-RTT packing, we'll try to send it out later.
+			break
 		}
 	}
 
@@ -1169,6 +1191,9 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 	}
 	if pl.length == 0 {
 		if !addPingIfEmpty {
+			if pl.discardedDatagram {
+				_ = p.commitShortHeaderConnID(route, connID)
+			}
 			return nil, nil
 		}
 		ping := &wire.PingFrame{}

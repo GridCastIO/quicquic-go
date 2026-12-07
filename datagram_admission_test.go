@@ -1847,3 +1847,105 @@ func TestDatagramAdmission0RTTPeerLimitIncreaseDeferral(t *testing.T) {
 		}
 	})
 }
+
+func TestDatagramAdmissionRotationDiscardAndFollowerProgress(t *testing.T) {
+	longCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xee}, 20))
+	longToken := protocol.StatelessResetToken{0xee, 0x01}
+
+	t.Run("oversized_discard_on_longer_rotation_updates_admission_limit", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 4)
+		c.handshakeConfirmed = true
+		c.sentPacketHandler.ReceivedBytes(1<<20, monotime.Now())
+		sealer := newAEAD16ShortSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        longCID,
+			StatelessResetToken: longToken,
+		}))
+		c.connIDManager.SetHandshakeComplete()
+
+		// Before rotation commits, active 4B CID admits 1163B (preserving Get_rotation_growth_and_shrink).
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'a'}, 1163)))
+
+		// Packing sizes for the eligible 20B CID, discards the non-fitting 1163B frame,
+		// and commits rotation so the published admission limit immediately drops to 1156B.
+		res := c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.Nil(t, c.datagramQueue.Peek())
+		require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
+		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+
+		// Subsequent 1163B submissions immediately receive DatagramTooLargeError(1156)
+		// instead of being silently admitted and dropped again.
+		for range 3 {
+			var tooLarge *DatagramTooLargeError
+			require.ErrorAs(t, c.SendDatagram(bytes.Repeat([]byte{'a'}, 1163)), &tooLarge)
+			require.EqualValues(t, 1156, tooLarge.MaxDatagramPayloadSize)
+		}
+
+		// A 1156B submission succeeds and emits on sequence 1 (20B CID).
+		payload := bytes.Repeat([]byte{'b'}, 1156)
+		require.NoError(t, c.SendDatagram(payload))
+		res = c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.True(t, res.progress)
+		require.Nil(t, c.datagramQueue.Peek())
+
+		var sawPayload bool
+		for len(q.queue) > 0 {
+			entry := <-q.queue
+			raw := append([]byte(nil), entry.buf.Data...)
+			entry.release()
+			require.Equal(t, longCID, protocol.ParseConnectionID(raw[1:1+longCID.Len()]))
+			if bytes.Contains(raw, payload) {
+				sawPayload = true
+			}
+		}
+		require.True(t, sawPayload, "1156B datagram must be emitted on the rotated 20B CID")
+	})
+
+	t.Run("non_gso_discards_oversized_head_and_emits_fitting_follower_on_single_wakeup", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		c, tp, q := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 4)
+		c.handshakeConfirmed = true
+		c.sentPacketHandler.ReceivedBytes(1<<20, monotime.Now())
+		sealer := newAEAD16ShortSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil).AnyTimes()
+
+		// Queue an oversized 1163B frame followed by a fitting follower before the 20B CID is eligible.
+		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'o'}, 1163)))
+		follower := bytes.Repeat([]byte{'f'}, 500)
+		require.NoError(t, c.SendDatagram(follower))
+
+		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        longCID,
+			StatelessResetToken: longToken,
+		}))
+		c.connIDManager.SetHandshakeComplete()
+
+		// One non-GSO send opportunity with no other traffic must discard the 1163B head
+		// and emit the fitting follower on seq 1 without waiting for another wakeup.
+		res := c.triggerSending(monotime.Now())
+		require.NoError(t, res.err)
+		require.True(t, res.progress)
+		require.Nil(t, c.datagramQueue.Peek(), "fitting follower must not be stranded in datagramQueue")
+		require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
+		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+
+		var sawFollower bool
+		for len(q.queue) > 0 {
+			entry := <-q.queue
+			raw := append([]byte(nil), entry.buf.Data...)
+			entry.release()
+			require.Equal(t, longCID, protocol.ParseConnectionID(raw[1:1+longCID.Len()]))
+			if bytes.Contains(raw, follower) {
+				sawFollower = true
+			}
+		}
+		require.True(t, sawFollower, "fitting follower must be emitted on the same wakeup")
+	})
+}
