@@ -255,6 +255,10 @@ type Conn struct {
 	receivedRetry       bool
 	versionNegotiated   bool
 	receivedFirstPacket bool
+	// recreateErr records the *errCloseForRecreating created by this connection's
+	// handleVersionNegotiationPacket (Conn.run only) so foreign values cannot
+	// trigger recreation, setup detach, or qlog preservation.
+	recreateErr *errCloseForRecreating
 
 	blocked blockMode
 
@@ -667,7 +671,7 @@ func (c *Conn) run() (err error) {
 	// Setup capacity returns only after the connection's workers have ended. A
 	// connection closed for recreation hands its reservation to the dial.
 	defer func() {
-		if _, ok := errors.AsType[*errCloseForRecreating](err); ok {
+		if c.isRecreateError(err) {
 			c.setup.detach()
 			return
 		}
@@ -951,10 +955,8 @@ runLoop:
 		// The defer covers only the exits before the run loop.
 		c.emission.local.Close()
 	}
-	if c.qlogger != nil {
-		if _, ok := errors.AsType[*errCloseForRecreating](closeErr.err); !ok {
-			c.qlogger.Close()
-		}
+	if c.qlogger != nil && !c.isRecreateError(closeErr.err) {
+		c.qlogger.Close()
 	}
 	c.logger.Infof("Connection %s closed.", c.logID)
 	c.timer.Stop()
@@ -2172,12 +2174,14 @@ func (c *Conn) handleVersionNegotiationPacket(p receivedPacket) error {
 
 	c.logger.Infof("Switching to QUIC version %s.", newVersion)
 	nextPN, _ := c.sentPacketHandler.PeekPacketNumber(protocol.EncryptionInitial)
-	return &errCloseForRecreating{
+	recreateErr := &errCloseForRecreating{
 		nextPacketNumber: nextPN,
 		nextVersion:      newVersion,
 		// Only lowerUnsetInitialPacketSize takes the size below its configured start.
 		initialPacketSizeLowered: c.effectiveInitialPacketSize < c.config.initialPacketSize(),
 	}
+	c.recreateErr = recreateErr
+	return recreateErr
 }
 
 func (c *Conn) handleUnpackedLongHeaderPacket(
@@ -2893,6 +2897,11 @@ func isRunnerShutdownError(err error) bool {
 	return ok
 }
 
+func (c *Conn) isRecreateError(err error) bool {
+	recreateErr, ok := err.(*errCloseForRecreating)
+	return ok && recreateErr != nil && recreateErr == c.recreateErr
+}
+
 func (c *Conn) setCloseError(e *closeError) {
 	// Promote runner-reported transport shutdown to immediate teardown so
 	// handleCloseError removes routes without sending CONNECTION_CLOSE; do not
@@ -3042,6 +3051,27 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 		isRemoteClose = direct.Remote
 		reason = direct.ErrorMessage
 		applicationErrorCode = &direct.ErrorCode
+	case *errCloseForRecreating:
+		if !closeErr.immediate && c.isRecreateError(direct) {
+			recreateErr = direct
+		} else if !closeErr.immediate {
+			// A foreign *errCloseForRecreating (e.g. relayed from another
+			// connection into a custom ConnectionIDGenerator) is not a Version
+			// Negotiation recreation for this connection; close locally with
+			// INTERNAL_ERROR like any other ordinary error.
+			te := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: e.Error(),
+			}
+			e = te
+			reason = te.ErrorMessage
+			code := te.ErrorCode
+			transportErrorCode = &code
+		} else {
+			// An immediate teardown carrying a foreign *errCloseForRecreating
+			// must not surface a direct *errCloseForRecreating to Transport.doDial.
+			e = fmt.Errorf("%w", direct)
+		}
 	default:
 		switch {
 		case errors.Is(e, qerr.ErrIdleTimeout),
@@ -3051,7 +3081,6 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 			trigger = qlog.ConnectionCloseTriggerStatelessReset
 		case errors.As(e, &versionNegotiationErr):
 			trigger = qlog.ConnectionCloseTriggerVersionMismatch
-		case errors.As(e, &recreateErr):
 		case errors.As(e, &applicationErr):
 			isRemoteClose = applicationErr.Remote
 			reason = applicationErr.ErrorMessage

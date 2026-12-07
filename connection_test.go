@@ -24,6 +24,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
+	"github.com/GridCastIO/quicquic-go/internal/testdata"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/GridCastIO/quicquic-go/qlog"
@@ -5428,6 +5429,535 @@ func TestCryptoClosePreservedWhenCallbackWrapsRemoteApplicationError(t *testing.
 		}
 	}
 	require.True(t, sentCryptoClose, "server must send transport CONNECTION_CLOSE with TLS alert 0x150")
+}
+
+func TestCryptoClosePreservedWhenCallbackWrapsRecreateError(t *testing.T) {
+	t.Run("client VerifyConnection", func(t *testing.T) {
+		serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer serverTr.Close()
+		serverTLS := testdata.GetTLSConfig()
+		serverTLS.NextProtos = []string{"hq-interop"}
+		ln, err := serverTr.Listen(serverTLS, nil)
+		require.NoError(t, err)
+		defer ln.Close()
+
+		var verifyCalls atomic.Int32
+		firstRecorder := newClosingEventRecorder()
+		var traceCount atomic.Int32
+		connsConstructed := countClientConstructors(t)
+
+		budget := newSetupBudget(1, 0, time.Minute)
+		clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer clientTr.Close()
+		require.NoError(t, configureDialSetupAdmission(t, clientTr, (&correlatedDials{budget: budget}).acquire))
+
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+		_, dialErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"hq-interop"},
+			VerifyConnection: func(tls.ConnectionState) error {
+				if verifyCalls.Add(1) == 1 {
+					return fmt.Errorf("relayed: %w", &errCloseForRecreating{
+						nextPacketNumber: 7,
+						nextVersion:      protocol.Version2,
+					})
+				}
+				return fmt.Errorf("unexpected redial #%d", verifyCalls.Load())
+			},
+		}, &Config{
+			Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+				if traceCount.Add(1) == 1 {
+					return &events.Trace{Recorder: firstRecorder}
+				}
+				return &events.Trace{Recorder: newClosingEventRecorder()}
+			},
+		})
+		require.NoError(t, ctx.Err(), "dial must fail with TLS error before deadline")
+		require.Equal(t, int32(1), connsConstructed.Load(), "must not redial on wrapped errCloseForRecreating")
+		require.Equal(t, int32(1), verifyCalls.Load(), "VerifyConnection must be invoked only once")
+
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, dialErr, &transportErr)
+		require.False(t, transportErr.Remote)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
+
+		select {
+		case <-firstRecorder.closed:
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for client connection qlog recorder to close")
+		}
+
+		wantCode := transportErr.ErrorCode
+		require.Equal(t,
+			[]qlogwriter.Event{qlog.ConnectionClosed{
+				Initiator:       qlog.InitiatorLocal,
+				ConnectionError: &wantCode,
+			}},
+			firstRecorder.Events(qlog.ConnectionClosed{}),
+		)
+
+		var sentCryptoClose bool
+		for _, ev := range firstRecorder.Events(qlog.PacketSent{}) {
+			ps := ev.(qlog.PacketSent)
+			for _, f := range ps.Frames {
+				if ccf, ok := f.Frame.(*qlog.ConnectionCloseFrame); ok {
+					require.False(t, ccf.IsApplicationError)
+					require.Equal(t, uint64(transportErr.ErrorCode), ccf.ErrorCode)
+					sentCryptoClose = true
+				}
+			}
+		}
+		require.True(t, sentCryptoClose, "client must send transport CONNECTION_CLOSE for TLS alert")
+
+		select {
+		case transferred := <-budget.settled:
+			require.False(t, transferred)
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for dial setup reservation teardown")
+		}
+		st := budget.state(t)
+		require.Zero(t, st.held, "dial setup reservation must be torn down, not detached")
+		require.Equal(t, []bool{false}, st.settlements)
+	})
+
+	t.Run("client single-use transport closes on wrapped recreate error", func(t *testing.T) {
+		serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer serverTr.Close()
+		serverTLS := testdata.GetTLSConfig()
+		serverTLS.NextProtos = []string{"hq-interop"}
+		ln, err := serverTr.Listen(serverTLS, nil)
+		require.NoError(t, err)
+		defer ln.Close()
+
+		var verifyCalls atomic.Int32
+		connsConstructed := countClientConstructors(t)
+		clientTr := &Transport{Conn: newUDPConnLocalhost(t), isSingleUse: true}
+		defer clientTr.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+		_, dialErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"hq-interop"},
+			VerifyConnection: func(tls.ConnectionState) error {
+				if verifyCalls.Add(1) == 1 {
+					return fmt.Errorf("relayed: %w", &errCloseForRecreating{
+						nextPacketNumber: 7,
+						nextVersion:      protocol.Version2,
+					})
+				}
+				return fmt.Errorf("unexpected redial #%d", verifyCalls.Load())
+			},
+		}, nil)
+		require.NoError(t, ctx.Err())
+		require.Equal(t, int32(1), connsConstructed.Load())
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, dialErr, &transportErr)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
+
+		_, secondErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"hq-interop"},
+		}, nil)
+		require.ErrorIs(t, secondErr, ErrTransportClosed, "single-use transport must close after non-recreation failure")
+	})
+
+	t.Run("server GetCertificate", func(t *testing.T) {
+		serverRecorder := newClosingEventRecorder()
+		budget := newSetupBudget(1, 0, time.Minute)
+		serverTr := newSetupTransport(t, budget)
+		defer serverTr.Close()
+		ln, err := serverTr.Listen(&tls.Config{
+			NextProtos: []string{"test"},
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return nil, fmt.Errorf("certificate lookup failed: %w", &errCloseForRecreating{
+					nextPacketNumber: 7,
+					nextVersion:      protocol.Version2,
+				})
+			},
+		}, &Config{
+			Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+				return &events.Trace{Recorder: serverRecorder}
+			},
+		})
+		require.NoError(t, err)
+		defer ln.Close()
+
+		clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer clientTr.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+		_, err = clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"test"},
+		}, nil)
+		require.NoError(t, ctx.Err(), "client must receive remote TLS alert before dial deadline")
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, err, &transportErr)
+		require.True(t, transportErr.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x150), transportErr.ErrorCode)
+
+		select {
+		case <-serverRecorder.closed:
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for server connection qlog recorder to close")
+		}
+
+		wantCode := qlog.TransportErrorCode(0x150)
+		require.Equal(t,
+			[]qlogwriter.Event{qlog.ConnectionClosed{
+				Initiator:       qlog.InitiatorLocal,
+				ConnectionError: &wantCode,
+			}},
+			serverRecorder.Events(qlog.ConnectionClosed{}),
+		)
+
+		select {
+		case transferred := <-budget.settled:
+			require.False(t, transferred)
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for server setup reservation teardown")
+		}
+		st := budget.state(t)
+		require.Zero(t, st.held, "server setup reservation must be torn down, not detached/leaked")
+		require.Equal(t, []bool{false}, st.settlements)
+	})
+}
+
+type atomicScriptedConnIDGenerator struct {
+	connLen int
+	calls   atomic.Int32
+	next    func(call int32) (protocol.ConnectionID, error)
+}
+
+func (g *atomicScriptedConnIDGenerator) ConnectionIDLen() int { return g.connLen }
+
+func (g *atomicScriptedConnIDGenerator) GenerateConnectionID() (protocol.ConnectionID, error) {
+	return g.next(g.calls.Add(1))
+}
+
+type writeErrPacketConn struct {
+	net.PacketConn
+	err error
+}
+
+func (c *writeErrPacketConn) WriteTo([]byte, net.Addr) (int, error) {
+	return 0, c.err
+}
+
+func TestForeignRecreateErrorClosesWithoutRecreation(t *testing.T) {
+	newForeign := func() *errCloseForRecreating {
+		return &errCloseForRecreating{
+			nextPacketNumber: 7,
+			nextVersion:      protocol.Version2,
+		}
+	}
+
+	for _, tcCase := range []struct {
+		name string
+		err  func() error
+	}{
+		{
+			name: "foreign bare errCloseForRecreating",
+			err:  func() error { return newForeign() },
+		},
+		{
+			name: "wrapped errCloseForRecreating",
+			err:  func() error { return fmt.Errorf("custom generator failed: %w", newForeign()) },
+		},
+	} {
+		t.Run("client ConnectionIDGenerator/"+tcCase.name, func(t *testing.T) {
+			serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+			defer serverTr.Close()
+			serverTLS := testdata.GetTLSConfig()
+			serverTLS.NextProtos = []string{"hq-interop"}
+			ln, err := serverTr.Listen(serverTLS, nil)
+			require.NoError(t, err)
+			defer ln.Close()
+
+			firstRecorder := newClosingEventRecorder()
+			var traceCount atomic.Int32
+			connsConstructed := countClientConstructors(t)
+
+			budget := newSetupBudget(1, 0, time.Minute)
+			clientTr := &Transport{
+				Conn: newUDPConnLocalhost(t),
+				ConnectionIDGenerator: &atomicScriptedConnIDGenerator{
+					connLen: 4,
+					next: func(call int32) (protocol.ConnectionID, error) {
+						if call == 1 {
+							return protocol.ParseConnectionID([]byte{1, 2, 3, 4}), nil
+						}
+						if call == 2 {
+							return protocol.ConnectionID{}, tcCase.err()
+						}
+						return protocol.ConnectionID{}, fmt.Errorf("unexpected CID generation #%d", call)
+					},
+				},
+			}
+			defer clientTr.Close()
+			require.NoError(t, configureDialSetupAdmission(t, clientTr, (&correlatedDials{budget: budget}).acquire))
+
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+			defer cancel()
+			_, dialErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         []string{"hq-interop"},
+			}, &Config{
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					if traceCount.Add(1) == 1 {
+						return &events.Trace{Recorder: firstRecorder}
+					}
+					return &events.Trace{Recorder: newClosingEventRecorder()}
+				},
+			})
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), connsConstructed.Load(), "must not redial on foreign recreate error")
+
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, dialErr, &transportErr)
+			require.False(t, transportErr.Remote)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+
+			select {
+			case <-firstRecorder.closed:
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for client qlog recorder to close")
+			}
+
+			wantCode := qerr.InternalError
+			closedEvents := firstRecorder.Events(qlog.ConnectionClosed{})
+			require.Len(t, closedEvents, 1)
+			cc := closedEvents[0].(qlog.ConnectionClosed)
+			require.Equal(t, qlog.InitiatorLocal, cc.Initiator)
+			require.NotNil(t, cc.ConnectionError)
+			require.Equal(t, wantCode, *cc.ConnectionError)
+
+			var sentInternalClose bool
+			for _, ev := range firstRecorder.Events(qlog.PacketSent{}) {
+				ps := ev.(qlog.PacketSent)
+				for _, f := range ps.Frames {
+					if ccf, ok := f.Frame.(*qlog.ConnectionCloseFrame); ok {
+						require.False(t, ccf.IsApplicationError)
+						require.Equal(t, uint64(qerr.InternalError), ccf.ErrorCode)
+						sentInternalClose = true
+					}
+				}
+			}
+			require.True(t, sentInternalClose, "client must send transport CONNECTION_CLOSE with INTERNAL_ERROR")
+
+			select {
+			case transferred := <-budget.settled:
+				require.False(t, transferred)
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for dial setup reservation teardown")
+			}
+			st := budget.state(t)
+			require.Zero(t, st.held)
+			require.Equal(t, []bool{false}, st.settlements)
+		})
+
+		t.Run("server ConnectionIDGenerator/"+tcCase.name, func(t *testing.T) {
+			serverRecorder := newClosingEventRecorder()
+			budget := newSetupBudget(1, 0, time.Minute)
+			serverTr := newSetupTransport(t, budget)
+			serverTr.ConnectionIDGenerator = &atomicScriptedConnIDGenerator{
+				connLen: 4,
+				next: func(call int32) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return protocol.ParseConnectionID([]byte{9, 8, 7, 6}), nil
+					}
+					return protocol.ConnectionID{}, tcCase.err()
+				},
+			}
+			defer serverTr.Close()
+			serverTLS := testdata.GetTLSConfig()
+			serverTLS.NextProtos = []string{"hq-interop"}
+			ln, err := serverTr.Listen(serverTLS, &Config{
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: serverRecorder}
+				},
+			})
+			require.NoError(t, err)
+			defer ln.Close()
+
+			clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+			defer clientTr.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+			defer cancel()
+			_, dialErr := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         []string{"hq-interop"},
+			}, nil)
+			require.NoError(t, ctx.Err())
+
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, dialErr, &transportErr)
+			require.True(t, transportErr.Remote)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+
+			select {
+			case <-serverRecorder.closed:
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for server qlog recorder to close")
+			}
+
+			wantCode := qerr.InternalError
+			closedEvents := serverRecorder.Events(qlog.ConnectionClosed{})
+			require.Len(t, closedEvents, 1)
+			cc := closedEvents[0].(qlog.ConnectionClosed)
+			require.Equal(t, qlog.InitiatorLocal, cc.Initiator)
+			require.NotNil(t, cc.ConnectionError)
+			require.Equal(t, wantCode, *cc.ConnectionError)
+
+			select {
+			case transferred := <-budget.settled:
+				require.False(t, transferred)
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for server setup reservation teardown")
+			}
+			st := budget.state(t)
+			require.Zero(t, st.held, "server setup reservation must be torn down, not leaked")
+			require.Equal(t, []bool{false}, st.settlements)
+		})
+
+		t.Run("client immediate destroy/"+tcCase.name, func(t *testing.T) {
+			serverAddr := newUDPConnLocalhost(t).LocalAddr()
+			firstRecorder := newClosingEventRecorder()
+			var traceCount atomic.Int32
+			connsConstructed := countClientConstructors(t)
+
+			budget := newSetupBudget(1, 0, time.Minute)
+			clientTr := &Transport{
+				Conn: &writeErrPacketConn{
+					PacketConn: newUDPConnLocalhost(t),
+					err:        tcCase.err(),
+				},
+			}
+			defer clientTr.Close()
+			require.NoError(t, configureDialSetupAdmission(t, clientTr, (&correlatedDials{budget: budget}).acquire))
+
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+			defer cancel()
+			_, dialErr := clientTr.Dial(ctx, serverAddr, &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         []string{"hq-interop"},
+			}, &Config{
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					if traceCount.Add(1) == 1 {
+						return &events.Trace{Recorder: firstRecorder}
+					}
+					return &events.Trace{Recorder: newClosingEventRecorder()}
+				},
+			})
+			require.NoError(t, ctx.Err())
+			require.Equal(t, int32(1), connsConstructed.Load(), "immediate destroy with foreign recreate error must not redial")
+			require.Error(t, dialErr)
+			_, isDirectRecreate := dialErr.(*errCloseForRecreating)
+			require.False(t, isDirectRecreate, "immediate destroy must not surface a direct *errCloseForRecreating")
+
+			select {
+			case <-firstRecorder.closed:
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for client qlog recorder to close")
+			}
+
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				firstRecorder.Events(qlog.ConnectionClosed{}),
+			)
+			for _, ev := range firstRecorder.Events(qlog.PacketSent{}) {
+				ps := ev.(qlog.PacketSent)
+				for _, f := range ps.Frames {
+					_, isClose := f.Frame.(*qlog.ConnectionCloseFrame)
+					require.False(t, isClose, "immediate destroy must not emit CONNECTION_CLOSE")
+				}
+			}
+
+			select {
+			case transferred := <-budget.settled:
+				require.False(t, transferred)
+			case <-time.After(scaleDuration(5 * time.Second)):
+				t.Fatal("timed out waiting for dial setup reservation teardown")
+			}
+			st := budget.state(t)
+			require.Zero(t, st.held)
+			require.Equal(t, []bool{false}, st.settlements)
+		})
+	}
+}
+
+func TestVersionNegotiationRecreationPreservesQlogAndSetupHandoff(t *testing.T) {
+	serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer serverTr.Close()
+	serverTLS := testdata.GetTLSConfig()
+	serverTLS.NextProtos = []string{"hq-interop"}
+	ln, err := serverTr.Listen(serverTLS, &Config{Versions: []Version{Version1}})
+	require.NoError(t, err)
+	defer ln.Close()
+
+	firstRecorder := newClosingEventRecorder()
+	secondRecorder := newClosingEventRecorder()
+	var traceCount atomic.Int32
+	connsConstructed := countClientConstructors(t)
+
+	budget := newSetupBudget(1, 1, time.Minute)
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer clientTr.Close()
+	require.NoError(t, configureDialSetupAdmission(t, clientTr, (&correlatedDials{budget: budget}).acquire))
+
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+	defer cancel()
+	conn, err := clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"hq-interop"},
+	}, &Config{
+		Versions: []Version{Version2, Version1},
+		Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+			if traceCount.Add(1) == 1 {
+				return &events.Trace{Recorder: firstRecorder}
+			}
+			return &events.Trace{Recorder: secondRecorder}
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, Version1, conn.ConnectionState().Version)
+	require.Equal(t, int32(2), connsConstructed.Load(), "genuine Version Negotiation must recreate the dial connection")
+
+	require.Empty(t, firstRecorder.Events(qlog.ConnectionClosed{}), "genuine Version Negotiation must not record ConnectionClosed")
+	for _, ev := range firstRecorder.Events(qlog.PacketSent{}) {
+		ps := ev.(qlog.PacketSent)
+		for _, f := range ps.Frames {
+			_, isClose := f.Frame.(*qlog.ConnectionCloseFrame)
+			require.False(t, isClose, "genuine Version Negotiation must not emit CONNECTION_CLOSE")
+		}
+	}
+	select {
+	case <-firstRecorder.closed:
+		t.Fatal("genuine Version Negotiation must keep qlog recorder open across recreation")
+	default:
+	}
+
+	st := budget.state(t)
+	require.Equal(t, [3]int{1, 1, 1}, [3]int{st.acquired, st.held, st.claimed}, "recreation must reuse the detached setup reservation")
+	require.Empty(t, st.settlements)
+
+	require.NoError(t, conn.CloseWithError(0, "done"))
+	select {
+	case <-secondRecorder.closed:
+	case <-time.After(scaleDuration(5 * time.Second)):
+		t.Fatal("timed out waiting for recreated connection qlog recorder to close")
+	}
+	select {
+	case transferred := <-budget.settled:
+		require.False(t, transferred)
+	case <-time.After(scaleDuration(5 * time.Second)):
+		t.Fatal("timed out waiting for recreated dial setup reservation teardown")
+	}
+	require.Zero(t, budget.state(t).held)
 }
 
 func TestHandleCloseErrorApplicationClosePaths(t *testing.T) {
