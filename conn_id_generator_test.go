@@ -1189,4 +1189,183 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 		_, ok = closing.Get(candidate)
 		require.False(t, ok)
 	})
+
+	for _, tcCase := range []struct {
+		name            string
+		shutdownAttempt int
+	}{
+		{name: "previously visited runner shuts down before collision on attempt 1", shutdownAttempt: 1},
+		{name: "previously visited runner shuts down before collision on attempt 16", shutdownAttempt: maxConnIDRegistrationAttempts},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			readErr := errors.New("earlier runner failed concurrently")
+			routeA := newTestPacketHandlerMap(4)
+			routeB := newTestPacketHandlerMap(4)
+			owner := &mockPacketHandler{}
+			incumbent := &mockPacketHandler{}
+			require.True(t, routeA.Add(initial, owner))
+
+			var attempt int
+			var seenOnAttempt int
+			var firstOnAttempt, collidingOnAttempt *packetHandlerMap
+			var currentCandidate protocol.ConnectionID
+			var shutdownChecks int
+
+			wrap := func(r *packetHandlerMap) connRunnerCallbacks {
+				return connRunnerCallbacks{
+					AddConnectionID: func(c protocol.ConnectionID) error {
+						if attempt > 0 {
+							seenOnAttempt++
+							switch seenOnAttempt {
+							case 1:
+								firstOnAttempt = r
+							case 2:
+								collidingOnAttempt = r
+								require.True(t, r.Add(c, incumbent))
+								if attempt == tcCase.shutdownAttempt {
+									// The first runner already accepted c; it now records terminal
+									// shutdown before this second runner reports the collision.
+									(*Transport)(firstOnAttempt).close(readErr)
+								}
+							default:
+								t.Fatalf("unexpected AddConnectionID call %d on attempt %d", seenOnAttempt, attempt)
+							}
+						}
+						return r.addPath(c, 0, owner)
+					},
+					ShutdownError: func() error {
+						shutdownChecks++
+						// Rollback must have already removed the candidate from the first runner
+						// before any read-only shutdown check runs.
+						_, stillPresent := firstOnAttempt.Get(currentCandidate)
+						require.False(t, stillPresent, "rollback must precede read-only shutdown checks")
+						return r.shutdownError(owner, true)
+					},
+					RemoveConnectionID: r.Remove,
+					ReplaceWithClosed:  r.ReplaceWithClosed,
+				}
+			}
+
+			gen := &scriptedConnIDGenerator{
+				connLen: 4,
+				next: func(call int) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return firstIssued, nil
+					}
+					attempt = call - 1
+					seenOnAttempt = 0
+					currentCandidate = protocol.ParseConnectionID([]byte{0x40, 0x00, 0x00, byte(attempt)})
+					return currentCandidate, nil
+				},
+			}
+			var queued []wire.Frame
+			g := newConnIDGenerator(
+				routeA,
+				initial,
+				nil,
+				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+				wrap(routeA),
+				func(f wire.Frame) { queued = append(queued, f) },
+				gen,
+			)
+			require.NoError(t, g.SetMaxActiveConnIDs(2))
+			require.NoError(t, g.AddConnRunner(routeB, wrap(routeB)))
+			queued = queued[:0]
+			callsBeforeRetire := gen.calls
+
+			err := g.Retire(1, initial, monotime.Now().Add(time.Second))
+			require.ErrorIs(t, err, ErrTransportClosed)
+			require.ErrorIs(t, err, net.ErrClosed)
+			require.ErrorIs(t, err, readErr)
+			require.Equal(t, tcCase.shutdownAttempt, gen.calls-callsBeforeRetire)
+			require.Positive(t, shutdownChecks)
+			require.NotNil(t, firstOnAttempt)
+			require.NotNil(t, collidingOnAttempt)
+			require.NotSame(t, firstOnAttempt, collidingOnAttempt)
+			require.Empty(t, queued)
+			require.EqualValues(t, 1, g.highestSeq)
+			require.NotContains(t, g.activeSrcConnIDs, uint64(2))
+
+			_, ok := firstOnAttempt.Get(currentCandidate)
+			require.False(t, ok, "partial registration on closing first runner must be rolled back")
+			h, ok := collidingOnAttempt.Get(currentCandidate)
+			require.True(t, ok, "incumbent route on colliding second runner must stay intact")
+			require.Same(t, incumbent, h)
+		})
+	}
+
+	t.Run("all open runners exhaust 16 collision attempts with errConnIDRegistrationFailed", func(t *testing.T) {
+		routeA := newTestPacketHandlerMap(4)
+		routeB := newTestPacketHandlerMap(4)
+		owner := &mockPacketHandler{}
+		incumbent := &mockPacketHandler{}
+		require.True(t, routeA.Add(initial, owner))
+
+		var attempt int
+		var seenOnAttempt int
+		var candidates []protocol.ConnectionID
+		wrap := func(r *packetHandlerMap) connRunnerCallbacks {
+			return connRunnerCallbacks{
+				AddConnectionID: func(c protocol.ConnectionID) error {
+					if attempt > 0 {
+						seenOnAttempt++
+						if seenOnAttempt == 2 {
+							require.True(t, r.Add(c, incumbent))
+						}
+					}
+					return r.addPath(c, 0, owner)
+				},
+				ShutdownError:      func() error { return r.shutdownError(owner, true) },
+				RemoveConnectionID: r.Remove,
+				ReplaceWithClosed:  r.ReplaceWithClosed,
+			}
+		}
+
+		gen := &scriptedConnIDGenerator{
+			connLen: 4,
+			next: func(call int) (protocol.ConnectionID, error) {
+				if call == 1 {
+					return firstIssued, nil
+				}
+				attempt = call - 1
+				seenOnAttempt = 0
+				cid := protocol.ParseConnectionID([]byte{0x50, 0x00, 0x00, byte(attempt)})
+				candidates = append(candidates, cid)
+				return cid, nil
+			},
+		}
+		var queued []wire.Frame
+		g := newConnIDGenerator(
+			routeA,
+			initial,
+			nil,
+			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+			wrap(routeA),
+			func(f wire.Frame) { queued = append(queued, f) },
+			gen,
+		)
+		require.NoError(t, g.SetMaxActiveConnIDs(2))
+		require.NoError(t, g.AddConnRunner(routeB, wrap(routeB)))
+		queued = queued[:0]
+		callsBeforeRetire := gen.calls
+
+		err := g.Retire(1, initial, monotime.Now().Add(time.Second))
+		require.ErrorIs(t, err, errConnIDRegistrationFailed)
+		require.NotErrorIs(t, err, ErrTransportClosed)
+		require.Equal(t, maxConnIDRegistrationAttempts, gen.calls-callsBeforeRetire)
+		require.Empty(t, queued)
+		require.EqualValues(t, 1, g.highestSeq)
+		require.NotContains(t, g.activeSrcConnIDs, uint64(2))
+
+		for _, cid := range candidates {
+			hA, okA := routeA.Get(cid)
+			hB, okB := routeB.Get(cid)
+			require.True(t, okA != okB, "exactly one runner should hold the incumbent for %s", cid)
+			if okA {
+				require.Same(t, incumbent, hA)
+			} else {
+				require.Same(t, incumbent, hB)
+			}
+		}
+	})
 }

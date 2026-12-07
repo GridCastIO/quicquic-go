@@ -1099,6 +1099,16 @@ func (h *packetHandlerMap) addPath(id protocol.ConnectionID, pathID protocol.Pat
 	return h.add(id, pathID, handler, true)
 }
 
+// runnerShutdownError marks a terminal transport shutdown reported by a runner
+// during ordinary CID issuance, distinguishing it from application-supplied
+// errors (such as a custom ConnectionIDGenerator returning ErrTransportClosed).
+type runnerShutdownError struct {
+	err error
+}
+
+func (e *runnerShutdownError) Error() string { return e.err.Error() }
+func (e *runnerShutdownError) Unwrap() error { return e.err }
+
 func (t *Transport) closedErrorLocked() error {
 	if t.closeErr != nil {
 		return t.closeErr
@@ -1115,7 +1125,7 @@ func (h *packetHandlerMap) shutdownError(handler packetHandler, allowSpared bool
 func (h *packetHandlerMap) shutdownErrorLocked(handler packetHandler, allowSpared bool) error {
 	if t := (*Transport)(h); t.transportClosed {
 		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
-			return t.closedErrorLocked()
+			return &runnerShutdownError{err: t.closedErrorLocked()}
 		}
 	}
 	return nil
