@@ -154,6 +154,40 @@ func makeShortHeaderPayload(t *testing.T, frames ...wire.Frame) []byte {
 	return payload
 }
 
+type serverShortPacketSpec struct {
+	remote net.Addr
+	info   packetInfo
+	size   int
+}
+
+// enqueueServerShortPacketBatch pushes every packet under receivedPacketMx before
+// notifying the connection loop so handlePackets deterministically processes
+// them in one receive batch.
+func enqueueServerShortPacketBatch(c *Conn, specs ...serverShortPacketSpec) {
+	now := monotime.Now()
+	c.receivedPacketMx.Lock()
+	for _, spec := range specs {
+		buf := getPacketBuffer()
+		buf.Data = buf.Data[:spec.size]
+		clear(buf.Data)
+		// Initialize a valid 1-RTT short-header first byte (form=0, fixed=1) so
+		// recycled long-header buffers from earlier tests are never misclassified.
+		buf.Data[0] = 0x40
+		c.receivedPackets.PushBack(receivedPacket{
+			data:       buf.Data,
+			buffer:     buf,
+			remoteAddr: spec.remote,
+			info:       spec.info,
+			rcvTime:    now,
+		})
+	}
+	c.receivedPacketMx.Unlock()
+	select {
+	case c.notifyReceivedPacket <- struct{}{}:
+	default:
+	}
+}
+
 func enqueueServerShortPacket(c *Conn, remote net.Addr, info packetInfo, size int) {
 	buf := getPacketBuffer()
 	buf.Data = buf.Data[:size]
@@ -1698,8 +1732,11 @@ func TestServerPathResponseLegacyCandidateRetirePriorTo(t *testing.T) {
 				),
 			)
 			beforeBatch := len(raw.snapshot())
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localC, 100)
+			enqueueServerShortPacketBatch(
+				tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localC, size: 100},
+			)
 			synctest.Wait()
 
 			require.Equal(t, localC, tc.conn.activeLocalInfo())
