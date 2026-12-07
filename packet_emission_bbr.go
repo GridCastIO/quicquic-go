@@ -203,6 +203,9 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 			return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 		}
 	}
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if intent := e.policy.preparePacketSizeRecovery(now); intent.probe != nil {
 		return e.packetSizeRecovery(intent, now)
 	}

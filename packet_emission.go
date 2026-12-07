@@ -16,10 +16,43 @@ import (
 	"github.com/GridCastIO/quicquic-go/qlog"
 )
 
+var errActiveDestConnIDUnavailable = errors.New("active destination connection ID unavailable")
+
+type pinnedPathResponseKind uint8
+
+const (
+	// pathResponseActive was queued while its tuple was the active path.
+	pathResponseActive pinnedPathResponseKind = iota
+	// pathResponseCandidate was queued for a validated unpromoted candidate path.
+	pathResponseCandidate
+	// pathResponseDisplaced was queued on an active tuple that has since been
+	// replaced by promotion. Recording displacement explicitly keeps it distinct
+	// from the promoted active tuple even when local metadata was empty or
+	// displacedLease is zero (e.g. zero-length CID or withdrawn active CID).
+	pathResponseDisplaced
+)
+
+type pathResponseCIDStatus uint8
+
+const (
+	// pathResponseCIDReady means an eligible destination CID is currently
+	// available for this response's receiving tuple.
+	pathResponseCIDReady pathResponseCIDStatus = iota
+	// pathResponseCIDWithhold means the response belongs to a live candidate
+	// whose nonzero CID is currently exhausted; keep it queued and skip it.
+	pathResponseCIDWithhold
+	// pathResponseCIDOmit means no eligible destination CID remains for this
+	// response (e.g. dead candidate or exhausted displaced tuple); drop it.
+	pathResponseCIDOmit
+)
+
 type pinnedPathResponse struct {
-	data [8]byte
-	addr net.Addr
-	info packetInfo
+	data           [8]byte
+	addr           net.Addr
+	info           packetInfo
+	kind           pinnedPathResponseKind
+	candidateID    pathID
+	displacedLease displacedCIDID
 }
 
 // packetEmission owns packet construction, registration, output handoff and
@@ -111,6 +144,10 @@ type emissionPolicy interface {
 	coalescedSendMetadata(bool) sendMetadata
 	sendPathGeneration() uint64
 	isActivePathTuple(net.Addr, packetInfo) bool
+	hasActiveDestConnID() bool
+	checkOldTuplePathResponseCID(pinnedPathResponse) pathResponseCIDStatus
+	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, bool)
+	releaseDisplacedPathResponseCID(displacedCIDID)
 }
 
 type emissionStop uint8
@@ -161,21 +198,166 @@ func (e *packetEmission) drain() {
 
 // queuePathResponse records an ordinary server active-path PATH_RESPONSE with
 // its receiving (peer, local) tuple so later rebinding cannot redirect it.
+// At the global cap, it reclaims an obsolete entry or evicts the oldest
+// withheld candidate entry so active-tuple responses are not starved.
 func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info packetInfo) {
-	if len(e.pendingPathResponses) >= maxPathResponses {
+	if len(e.pendingPathResponses) >= maxPathResponses && !e.reclaimPendingPathResponseForActive() {
 		return
 	}
 	e.pendingPathResponses = append(e.pendingPathResponses, pinnedPathResponse{
 		data: data,
 		addr: addr,
 		info: info,
+		kind: pathResponseActive,
 	})
 }
 
-func (e *packetEmission) findPendingPathResponse(active bool) int {
+func (e *packetEmission) isActivePendingPathResponse(resp pinnedPathResponse) bool {
+	if resp.kind == pathResponseDisplaced {
+		return false
+	}
+	return e.policy.isActivePathTuple(resp.addr, resp.info)
+}
+
+func (e *packetEmission) reclaimPendingPathResponseForActive() bool {
+	withheldIdx := -1
 	for i, resp := range e.pendingPathResponses {
-		if e.policy.isActivePathTuple(resp.addr, resp.info) == active {
+		if e.isActivePendingPathResponse(resp) {
+			continue
+		}
+		switch e.policy.checkOldTuplePathResponseCID(resp) {
+		case pathResponseCIDReady:
+			continue
+		case pathResponseCIDOmit:
+			e.removePendingPathResponse(i)
+			return true
+		case pathResponseCIDWithhold:
+			if withheldIdx < 0 {
+				withheldIdx = i
+			}
+		}
+	}
+	if withheldIdx >= 0 {
+		e.removePendingPathResponse(withheldIdx)
+		return true
+	}
+	return false
+}
+
+// queueCandidatePathResponse records a validated, unpromoted server candidate's
+// PATH_RESPONSE with its candidate identity so emission selects a CID valid for
+// that candidate tuple.
+func (e *packetEmission) queueCandidatePathResponse(data [8]byte, addr net.Addr, info packetInfo, candidateID pathID) {
+	if len(e.pendingPathResponses) >= maxPathResponses {
+		return
+	}
+	e.pendingPathResponses = append(e.pendingPathResponses, pinnedPathResponse{
+		data:        data,
+		addr:        addr,
+		info:        info,
+		kind:        pathResponseCandidate,
+		candidateID: candidateID,
+	})
+}
+
+func (e *packetEmission) hasActivePendingPathResponses() bool {
+	return slices.ContainsFunc(e.pendingPathResponses, e.isActivePendingPathResponse)
+}
+
+// bindActivePendingPathResponses marks every queued response on the outgoing
+// active tuple as displaced and attaches lease before rebinding to a replacement.
+func (e *packetEmission) bindActivePendingPathResponses(lease displacedCIDID) {
+	var oldLeases []displacedCIDID
+	for i := range e.pendingPathResponses {
+		resp := &e.pendingPathResponses[i]
+		if !e.isActivePendingPathResponse(*resp) {
+			continue
+		}
+		if resp.displacedLease != 0 && resp.displacedLease != lease {
+			oldLeases = append(oldLeases, resp.displacedLease)
+		}
+		resp.kind = pathResponseDisplaced
+		resp.candidateID = 0
+		resp.displacedLease = lease
+	}
+	for _, old := range oldLeases {
+		if !e.hasDisplacedLease(old) {
+			e.policy.releaseDisplacedPathResponseCID(old)
+		}
+	}
+}
+
+// reconcileActivePendingPathResponses promotes any displaced response whose
+// explicit (non-empty) pinned tuple matches the newly active tuple back to
+// active ownership and releases its displaced lease when unreferenced.
+// Displaced responses with empty local metadata remain displaced so promotion
+// onto an explicit local address cannot misclassify them as active.
+func (e *packetEmission) reconcileActivePendingPathResponses() {
+	var released []displacedCIDID
+	for i := range e.pendingPathResponses {
+		resp := &e.pendingPathResponses[i]
+		if resp.kind != pathResponseDisplaced || !resp.info.addr.IsValid() {
+			continue
+		}
+		if !e.policy.isActivePathTuple(resp.addr, resp.info) {
+			continue
+		}
+		if resp.displacedLease != 0 {
+			released = append(released, resp.displacedLease)
+			resp.displacedLease = 0
+		}
+		resp.kind = pathResponseActive
+	}
+	for _, lease := range released {
+		if !e.hasDisplacedLease(lease) {
+			e.policy.releaseDisplacedPathResponseCID(lease)
+		}
+	}
+}
+
+func (e *packetEmission) hasDisplacedLease(lease displacedCIDID) bool {
+	for _, resp := range e.pendingPathResponses {
+		if resp.displacedLease == lease {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *packetEmission) hasReadyOldTuplePathResponse() bool {
+	for _, resp := range e.pendingPathResponses {
+		if e.isActivePendingPathResponse(resp) {
+			continue
+		}
+		if e.policy.checkOldTuplePathResponseCID(resp) == pathResponseCIDReady {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *packetEmission) findPendingPathResponse(active bool) int {
+	if active {
+		for i, resp := range e.pendingPathResponses {
+			if e.isActivePendingPathResponse(resp) {
+				return i
+			}
+		}
+		return -1
+	}
+	for i := 0; i < len(e.pendingPathResponses); {
+		resp := e.pendingPathResponses[i]
+		if e.isActivePendingPathResponse(resp) {
+			i++
+			continue
+		}
+		switch e.policy.checkOldTuplePathResponseCID(resp) {
+		case pathResponseCIDReady:
 			return i
+		case pathResponseCIDWithhold:
+			i++
+		case pathResponseCIDOmit:
+			e.removePendingPathResponse(i)
 		}
 	}
 	return -1
@@ -185,9 +367,13 @@ func (e *packetEmission) removePendingPathResponse(idx int) {
 	if idx < 0 || idx >= len(e.pendingPathResponses) {
 		return
 	}
+	removed := e.pendingPathResponses[idx]
 	copy(e.pendingPathResponses[idx:], e.pendingPathResponses[idx+1:])
 	e.pendingPathResponses[len(e.pendingPathResponses)-1] = pinnedPathResponse{}
 	e.pendingPathResponses = e.pendingPathResponses[:len(e.pendingPathResponses)-1]
+	if removed.displacedLease != 0 && !e.hasDisplacedLease(removed.displacedLease) {
+		e.policy.releaseDisplacedPathResponseCID(removed.displacedLease)
+	}
 }
 
 // sendOldTuplePathResponse packs, probe-registers, and asynchronously hands off
@@ -207,8 +393,15 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 		return false, true, nil
 	}
 	resp := e.pendingPathResponses[idx]
+	destConnID, ok := e.policy.acquireOldTuplePathResponseCID(resp)
+	if !ok {
+		if e.policy.checkOldTuplePathResponseCID(resp) == pathResponseCIDOmit {
+			e.removePendingPathResponse(idx)
+		}
+		return false, false, nil
+	}
 	p, buf, err := e.packer.PackPathProbePacket(
-		e.packer.destConnID.Get(),
+		destConnID,
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
 		e.version,
 	)
@@ -233,6 +426,9 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 // still active. Callers invoke this only when active-path send allowance and
 // pacing permit sending.
 func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emissionResult {
+	if !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.local != nil {
 		e.local.finish()
 	}
@@ -337,6 +533,9 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 				result.progress = result.progress || progress
 				return result
 			}
+		}
+		if e.route == nil && !e.policy.hasActiveDestConnID() {
+			return emissionResult{progress: progress, stop: emissionHardBlocked, blocked: blockModeHardBlocked}
 		}
 		if intent := e.policy.preparePacketSizeRecovery(now); intent.probe != nil {
 			return e.packetSizeRecovery(intent, now)
@@ -687,6 +886,9 @@ func (e *packetEmission) dispatch(now monotime.Time, confirmed bool) emissionRes
 }
 
 func (e *packetEmission) coalesced(now monotime.Time) emissionResult {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available()}
 	}
@@ -710,6 +912,9 @@ func (e *packetEmission) coalesced(now monotime.Time) emissionResult {
 }
 
 func (e *packetEmission) maybeSendAckOnlyPacket(now monotime.Time, confirmed bool) (bool, error) {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return false, nil
+	}
 	if !confirmed {
 		ecn := (*e.recovery).ECNMode(false)
 		packet, err := e.packer.PackCoalescedPacket(true, e.policy.maxPacketSize(), now, e.version)
@@ -1006,6 +1211,9 @@ func (e *packetEmission) clientProbe(connID protocol.ConnectionID, frame ackhand
 }
 
 func (e *packetEmission) mtuProbe(finder *mtuFinder, now monotime.Time) emissionResult {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available()}
 	}
@@ -1115,6 +1323,9 @@ func (e *packetEmission) close(cause error) ([]byte, error) {
 	// would be wrong, so this still refuses for any other caller.
 	if e.pathCredit != nil && e.pathCredit.zeroRetired() {
 		return nil, errPathZeroRetired
+	}
+	if e.pathCredit == nil && !e.policy.hasActiveDestConnID() {
+		return nil, errActiveDestConnIDUnavailable
 	}
 	var packet *coalescedPacket
 	var err error

@@ -13,6 +13,11 @@ type deliveryLifecycle interface {
 	CloseDelivery()
 }
 
+type pathProbeLifecycle interface {
+	PathProbeExpiry() monotime.Time
+	ExpirePathProbes(monotime.Time)
+}
+
 func (e *packetEmission) deliveryPendingBytes() protocol.ByteCount {
 	if e.bbr == nil {
 		return -1 // legacy queues expose no byte-credit authority

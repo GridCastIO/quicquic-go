@@ -108,6 +108,9 @@ func (h *packetSizeRecoveryHandler) OnLost(wire.Frame) {
 }
 
 func (e *packetEmission) packetSizeRecovery(intent packetSizeRecoveryIntent, now monotime.Time) emissionResult {
+	if e.route == nil && !e.policy.hasActiveDestConnID() {
+		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
+	}
 	if e.queue.WouldBlock() {
 		return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
 	}

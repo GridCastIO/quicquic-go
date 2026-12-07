@@ -170,9 +170,10 @@ type Conn struct {
 	pathGeneration        uint64
 
 	// lazily initialzed: most connections never migrate
-	pathManager         *pathManager
-	largestRcvdAppData  protocol.PacketNumber
-	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
+	pathManager                  *pathManager
+	largestRcvdAppData           protocol.PacketNumber
+	largestRcvdNonProbingAppData protocol.PacketNumber
+	pathManagerOutgoing          atomic.Pointer[pathManagerOutgoing]
 
 	streamsMap      *streamsMap
 	connIDManager   *connIDManager
@@ -601,6 +602,7 @@ func (c *Conn) preSetup() {
 		c.mtuFallback.dropped = make(chan struct{})
 	}
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
+	c.largestRcvdNonProbingAppData = protocol.InvalidPacketNumber
 	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
@@ -832,6 +834,11 @@ runLoop:
 		c.advancePacketSizeWatch(now)
 		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.ExpireDelivery(now)
+		}
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && !t.After(now) {
+				h.ExpirePathProbes(now)
+			}
 		}
 		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
 			outcome, err := c.sentPacketHandler.OnLossDetectionTimeout(now)
@@ -1104,8 +1111,15 @@ func (c *Conn) maybeResetTimer() {
 			deadline = t
 		}
 	}
-	if t := c.packetSizeRecoveryTime(); !t.IsZero() && t.Before(deadline) {
+	if t := c.packetSizeRecoveryTime(); c.hasActiveDestConnID() && !t.IsZero() && t.Before(deadline) {
 		deadline = t
+	}
+	if !c.hasActiveDestConnID() && !c.sentPacketHandler.CanSendPathProbe() && c.emission.hasReadyOldTuplePathResponse() {
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && t.Before(deadline) {
+				deadline = t
+			}
+		}
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
@@ -1639,6 +1653,9 @@ func (c *Conn) handleShortHeaderPacket(
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
+	if isNonProbing && (c.largestRcvdNonProbingAppData == protocol.InvalidPacketNumber || pn > c.largestRcvdNonProbingAppData) {
+		c.largestRcvdNonProbingAppData = pn
+	}
 	if c.isActivePathTuple(p.remoteAddr, p.info) {
 		if pathChallenge != nil {
 			info := p.info
@@ -1660,27 +1677,34 @@ func (c *Conn) handleShortHeaderPacket(
 		)
 	}
 	now := monotime.Now()
-	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
-	// We only switch paths in response to the highest-numbered non-probing packet,
-	// see section 9.3 of RFC 9000.
-	if shouldSwitchPath && pn == c.largestRcvdAppData {
-		c.pathManager.SwitchToPath(p.remoteAddr, p.info)
-		c.resetPathPacketSize(p.rcvTime, monotime.Now())
-		c.startMTUDiscovery(p.rcvTime)
-		c.pathGeneration++
-		c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
-		c.emission.rebindPath(p.remoteAddr, p.info)
-		if pathChallenge != nil {
-			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
-		}
-		return true, nil
-	}
+	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, pn, p.Size(), pathChallenge, isNonProbing)
 	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
+	// We only switch paths when the validated candidate still owns the
+	// highest-numbered admitted non-probing packet, see section 9.3 of RFC 9000.
+	if shouldSwitchPath && candidate != nil && candidate.largestNonProbingPN == c.largestRcvdNonProbingAppData {
+		hasActiveResponses := c.emission.hasActivePendingPathResponses()
+		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
+			if hasActiveResponses {
+				c.emission.bindActivePendingPathResponses(displacedLease)
+			}
+			c.pathManager.SwitchToPath(p.remoteAddr, p.info)
+			c.resetPathPacketSize(p.rcvTime, monotime.Now())
+			c.startMTUDiscovery(p.rcvTime)
+			c.pathGeneration++
+			c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
+			c.emission.rebindPath(p.remoteAddr, p.info)
+			c.emission.reconcileActivePendingPathResponses()
+			if pathChallenge != nil {
+				c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+			}
+			return true, nil
+		}
+	}
 	if candidate != nil && candidate.validated && pathChallenge != nil {
 		// Once a candidate is validated (anti-amplification lifted), route its
 		// PATH_RESPONSE through the bounded pinned queue so promoting its tuple
 		// in the same batch cannot revoke it via probeEpoch or sender generation reset.
-		c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		c.emission.queueCandidatePathResponse(pathChallenge.Data, p.remoteAddr, p.info, candidate.id)
 		frames = slices.DeleteFunc(frames, func(f ackhandler.Frame) bool {
 			_, ok := f.Frame.(*wire.PathResponseFrame)
 			return ok
@@ -1719,6 +1743,78 @@ func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
 		}
 	}
 	return false
+}
+
+func (c *Conn) hasActiveDestConnID() bool {
+	_, ok := c.activeDestConnID()
+	return ok
+}
+
+func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathResponseCIDStatus {
+	if c.connIDManager == nil {
+		return pathResponseCIDReady
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return pathResponseCIDOmit
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.HasConnIDForPath(resp.candidateID) {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDWithhold
+	case pathResponseActive, pathResponseDisplaced:
+		if resp.displacedLease != 0 {
+			if c.connIDManager.HasDisplacedConnID(resp.displacedLease) {
+				return pathResponseCIDReady
+			}
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDOmit
+	default:
+		return pathResponseCIDOmit
+	}
+}
+
+func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol.ConnectionID, bool) {
+	if c.connIDManager == nil {
+		return protocol.ConnectionID{}, true
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return protocol.ConnectionID{}, false
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return protocol.ConnectionID{}, false
+		}
+		return c.connIDManager.GetConnIDForPath(resp.candidateID)
+	case pathResponseActive, pathResponseDisplaced:
+		if resp.displacedLease != 0 {
+			return c.connIDManager.GetDisplacedConnID(resp.displacedLease)
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return protocol.ConnectionID{}, true
+		}
+		return protocol.ConnectionID{}, false
+	default:
+		return protocol.ConnectionID{}, false
+	}
+}
+
+func (c *Conn) releaseDisplacedPathResponseCID(lease displacedCIDID) {
+	if c.connIDManager == nil || lease == 0 {
+		return
+	}
+	c.connIDManager.RetireDisplacedConnID(lease)
 }
 
 func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagramPayloadChecksum qlog.DatagramPayloadChecksum) (wasProcessed bool, _ error) {
@@ -3042,7 +3138,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
 		closeOutcome = candidateCloseFailure(err)
 	}
-	c.connIDGenerator.ReplaceWithClosed(connClosePacket, drainExpiry)
+	c.connIDGenerator.ReplaceWithClosedTuple(connClosePacket, c.RemoteAddr(), c.activeLocalInfo(), drainExpiry)
 }
 
 func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monotime.Time) {

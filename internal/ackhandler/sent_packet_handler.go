@@ -1105,6 +1105,24 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 	return alarmTimer{}
 }
 
+func (h *sentPacketHandler) PathProbeExpiry() monotime.Time {
+	if !h.handshakeConfirmed || !h.appDataPackets.history.HasOutstandingPathProbes() {
+		return 0
+	}
+	if _, p := h.appDataPackets.history.EarliestOutstandingPathProbe(); p != nil {
+		return p.SendTime.Add(pathProbePacketLossTimeout)
+	}
+	return 0
+}
+
+func (h *sentPacketHandler) ExpirePathProbes(now monotime.Time) {
+	if !h.handshakeConfirmed || !h.appDataPackets.history.HasOutstandingPathProbes() {
+		return
+	}
+	h.detectLostPathProbes(now)
+	h.setLossDetectionTimer(now)
+}
+
 func (h *sentPacketHandler) detectLostPathProbes(now monotime.Time) {
 	if !h.appDataPackets.history.HasOutstandingPathProbes() {
 		return
