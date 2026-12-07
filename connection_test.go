@@ -5153,9 +5153,14 @@ func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
 
 			var transportErr *qerr.TransportError
 			require.ErrorAs(t, runErr, &transportErr)
+			require.False(t, transportErr.Remote)
 			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
 			require.ErrorContains(t, transportErr, errConnIDRegistrationFailed.Error())
-			require.ErrorAs(t, cause, &transportErr)
+			var causeTransportErr *qerr.TransportError
+			require.ErrorAs(t, cause, &causeTransportErr)
+			require.False(t, causeTransportErr.Remote)
+			require.Equal(t, qerr.InternalError, causeTransportErr.ErrorCode)
+			require.ErrorContains(t, causeTransportErr, errConnIDRegistrationFailed.Error())
 			require.False(t, errors.Is(cause, ErrTransportClosed))
 			require.Equal(t, maxConnIDRegistrationAttempts, gen.calls-callsBeforeRetire)
 			require.Empty(t, advertised)
