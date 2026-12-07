@@ -1280,8 +1280,8 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 				var released int
 				reservation, ok := newSetupReservation(time.Now().Add(time.Hour), func() bool { return true }, func() {}, func(bool) { released++ }, true)
 				require.True(t, ok && reservation.bind(c))
-				var removed []protocol.ConnectionID
-				tc.connRunner.EXPECT().Remove(gomock.Any()).Do(func(id protocol.ConnectionID) { removed = append(removed, id) }).AnyTimes()
+				removed := make(map[protocol.ConnectionID]int)
+				tc.connRunner.EXPECT().Remove(gomock.Any()).Do(func(id protocol.ConnectionID) { removed[id]++ }).AnyTimes()
 
 				writeStarted := make(chan struct{})
 				holdWrite := make(chan struct{})
@@ -1351,7 +1351,7 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 				unblock()
 				require.ErrorIs(t, <-runErr, test.want)
 				<-destroyed
-				require.Contains(t, removed, tc.srcConnID)
+				require.Equal(t, 1, removed[tc.srcConnID])
 				require.Equal(t, 1, released)
 			})
 		})
