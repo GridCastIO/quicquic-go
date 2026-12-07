@@ -5893,6 +5893,34 @@ func TestConnIDShutdownPreservedAcrossTrailingFrameParsing(t *testing.T) {
 				require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
 			})
 		})
+
+		for _, tailKind := range []string{"truncated_frame_type", "truncated_frame_body"} {
+			t.Run(fmt.Sprintf("ordinary_handler_error_then_malformed/qlog=%t/%s", traced, tailKind), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctrl := gomock.NewController(t)
+					var eventRecorder events.Recorder
+					var log func([]qlog.Frame)
+					if traced {
+						log = func(frames []qlog.Frame) {
+							eventRecorder.RecordEvent(qlog.PacketReceived{Frames: frames})
+						}
+					}
+					tc := newServerTestConnection(t, ctrl, nil, false, connectionOptHandshakeConfirmed())
+					// Retiring an unissued CID sequence number returns PROTOCOL_VIOLATION (not runner shutdown).
+					base, err := (&wire.RetireConnectionIDFrame{SequenceNumber: 99}).Append(nil, protocol.Version1)
+					require.NoError(t, err)
+					payload := appendValidThenTail(t, base, tailKind, protocol.Encryption1RTT)
+					_, _, _, err = tc.conn.handleFrames(payload, tc.srcConnID, protocol.Encryption1RTT, log, monotime.Now())
+					var transportErr *qerr.TransportError
+					require.ErrorAs(t, err, &transportErr)
+					if traced {
+						require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
+					} else {
+						require.Equal(t, qerr.ProtocolViolation, transportErr.ErrorCode)
+					}
+				})
+			})
+		}
 	}
 }
 

@@ -2230,7 +2230,7 @@ func (c *Conn) handleFrames(
 		if err != nil {
 			// The frame parser skips over PADDING frames, and returns an io.EOF if the PADDING
 			// frames were the last frames in this packet.
-			if err == io.EOF || handleErr != nil {
+			if err == io.EOF || isRunnerShutdownError(handleErr) {
 				break
 			}
 			return false, false, nil, err
@@ -2249,7 +2249,7 @@ func (c *Conn) handleFrames(
 		if frameType.IsStreamFrameType() {
 			streamFrame, l, err := c.frameParser.ParseStreamFrame(frameType, data, c.version)
 			if err != nil {
-				if handleErr != nil {
+				if isRunnerShutdownError(handleErr) {
 					break
 				}
 				return false, false, nil, err
@@ -2269,7 +2269,7 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsAckFrameType() {
 			ackFrame, l, err := c.frameParser.ParseAckFrame(frameType, data, encLevel, c.version)
 			if err != nil {
-				if handleErr != nil {
+				if isRunnerShutdownError(handleErr) {
 					break
 				}
 				return false, false, nil, err
@@ -2287,7 +2287,7 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsDatagramFrameType() {
 			datagramFrame, l, err := c.frameParser.ParseDatagramFrame(frameType, data, c.version)
 			if err != nil {
-				if handleErr != nil {
+				if isRunnerShutdownError(handleErr) {
 					break
 				}
 				return false, false, nil, err
@@ -2306,7 +2306,7 @@ func (c *Conn) handleFrames(
 		} else {
 			frame, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
 			if err != nil {
-				if handleErr != nil {
+				if isRunnerShutdownError(handleErr) {
 					break
 				}
 				return false, false, nil, err
@@ -2790,6 +2790,11 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 	}
 	c.datagramQueue.HandleDatagramFrame(f)
 	return nil
+}
+
+func isRunnerShutdownError(err error) bool {
+	_, ok := err.(*runnerShutdownError)
+	return ok
 }
 
 func (c *Conn) setCloseError(e *closeError) {
