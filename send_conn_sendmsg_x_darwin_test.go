@@ -581,6 +581,9 @@ func TestDarwinNativeBatchGenerationPromotion(t *testing.T) {
 	go func() { done <- q.Run() }()
 	q.Close()
 	require.NoError(t, <-done)
+	// Join Transport.listen before inspecting released buffers so the reader
+	// cannot recycle them from the shared bufferPool concurrently.
+	require.NoError(t, tr.Close())
 
 	subsAfter, _, _ := sendmsgXCountersSnapshot()
 	require.Greater(t, subsAfter, subsBefore, "surviving gen-1 entries must submit via native sendmsg_x")

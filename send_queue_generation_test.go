@@ -523,3 +523,67 @@ func (*gsoRebindRawConn) capabilities() connCapabilities { return connCapabiliti
 func (c *gsoRebindRawConn) WritePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) (int, error) {
 	return c.onWrite(p, addr, oob, gsoSize, ecn)
 }
+
+type noopBenchmarkRawConn struct{ rawConn }
+
+func (noopBenchmarkRawConn) LocalAddr() net.Addr            { return &net.UDPAddr{} }
+func (noopBenchmarkRawConn) capabilities() connCapabilities { return connCapabilities{} }
+func (noopBenchmarkRawConn) WritePacket(p []byte, _ net.Addr, _ []byte, _ uint16, _ protocol.ECN) (int, error) {
+	return len(p), nil
+}
+
+func BenchmarkSendQueueLegacySubmission(b *testing.B) {
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4433}
+
+	b.Run("sconn_scalar", func(b *testing.B) {
+		sc := newSendConn(noopBenchmarkRawConn{}, peer, packetInfo{}, utils.DefaultLogger)
+		q := newSendQueue(sc, nil)
+		done := make(chan error, 1)
+		go func() { done <- q.Run() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			for q.WouldBlock() {
+				<-q.Available()
+			}
+			buf := getPacketBuffer()
+			buf.Data = buf.Data[:1200]
+			q.Send(buf, 0, protocol.ECNNon, sendMetadata{})
+		}
+		b.StopTimer()
+		q.Close()
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	})
+
+	b.Run("sconn_external_batch", func(b *testing.B) {
+		ext := &externalPacketConn{
+			rawConn: noopBenchmarkRawConn{},
+			config: &externalPacketIO{
+				sendBatch: func(bufs [][]byte, _ []byte, _ *net.UDPAddr) (int, error) {
+					return len(bufs), nil
+				},
+			},
+		}
+		sc := newSendConn(ext, peer, packetInfo{}, utils.DefaultLogger)
+		q := newSendQueue(sc, nil)
+		done := make(chan error, 1)
+		go func() { done <- q.Run() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			for q.WouldBlock() {
+				<-q.Available()
+			}
+			buf := getPacketBuffer()
+			buf.Data = buf.Data[:1200]
+			q.Send(buf, 0, protocol.ECNNon, sendMetadata{})
+		}
+		b.StopTimer()
+		q.Close()
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	})
+}

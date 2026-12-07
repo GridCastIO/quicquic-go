@@ -281,6 +281,17 @@ func TestEmissionPathReplacement(t *testing.T) {
 	})
 }
 
+type equalOOBMatcher struct{ want []byte }
+
+func (m equalOOBMatcher) Matches(x any) bool {
+	got, ok := x.([]byte)
+	return ok && bytes.Equal(m.want, got)
+}
+
+func (m equalOOBMatcher) String() string {
+	return "OOB bytes equal to expected"
+}
+
 func TestEmissionPathRebinding(t *testing.T) {
 	t.Run("same generation follows rebound address and local info", func(t *testing.T) {
 		tc := newEmissionTestConnection(t, false)
@@ -295,15 +306,19 @@ func TestEmissionPathRebinding(t *testing.T) {
 		c.emission.queue = q
 		c.conn = conn
 
-		// Same-generation rebinding preserves delivery of queued untargeted bytes
-		// to the rebound destination tuple.
+		// Publish generation 3 on the old tuple first so rebindPath performs a
+		// true same-generation rebind (3 -> 3) rather than advancing from 0.
 		const gen = uint64(3)
 		c.pathGeneration = gen
+		conn.rebindRoute(oldAddr, packetInfo{}, gen)
+		require.Equal(t, gen, conn.routeSnapshot().generation)
+
 		buf := getPacketWithContents([]byte("queued before same-gen rebinding"))
 		q.Send(buf, 0, protocol.ECNNon, sendMetadata{pathGeneration: gen})
 		c.emission.rebindPath(newAddr, newInfo)
 		require.Same(t, q, c.emission.queue)
-		raw.EXPECT().WritePacket(buf.Data, newAddr, newInfo.OOB(), uint16(0), protocol.ECNNon).Return(len(buf.Data), nil)
+		require.Equal(t, gen, conn.routeSnapshot().generation, "same-generation rebind must preserve published generation")
+		raw.EXPECT().WritePacket(buf.Data, newAddr, equalOOBMatcher{want: newInfo.OOB()}, uint16(0), protocol.ECNNon).Return(len(buf.Data), nil)
 		close(q.closeCalled)
 		require.NoError(t, q.Run())
 		require.Zero(t, buf.refCount)
@@ -329,7 +344,7 @@ func TestEmissionPathRebinding(t *testing.T) {
 		fresh := getPacketWithContents([]byte("queued after promotion"))
 		q.Send(fresh, 0, protocol.ECNNon, sendMetadata{pathGeneration: c.pathGeneration})
 		require.Same(t, q, c.emission.queue)
-		raw.EXPECT().WritePacket(fresh.Data, newAddr, newInfo.OOB(), uint16(0), protocol.ECNNon).Return(len(fresh.Data), nil)
+		raw.EXPECT().WritePacket(fresh.Data, newAddr, equalOOBMatcher{want: newInfo.OOB()}, uint16(0), protocol.ECNNon).Return(len(fresh.Data), nil)
 		close(q.closeCalled)
 		require.NoError(t, q.Run())
 		require.Zero(t, stale.refCount)
