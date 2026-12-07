@@ -2773,3 +2773,153 @@ func TestServerPathResponseReturnMigrationAppliesActiveSuppression(t *testing.T)
 		require.Len(t, tc.conn.emission.pendingPathResponses, 1, "suppressed active response must remain queued until active CID is restored")
 	})
 }
+
+func TestServerOrdinaryPromotionHeldWriterDiscardsStaleQueuedPackets(t *testing.T) {
+	for _, cc := range []string{"reno", "bbrv3"} {
+		t.Run(cc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+				peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+				localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+				localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+				cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+				cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+				const connIDLen = 4
+
+				conf := &Config{
+					EnableDatagrams:         true,
+					DisablePathMTUDiscovery: true,
+				}
+				if cc == "bbrv3" {
+					require.NoError(t, conf.SetCongestionControlV1("bbrv3"))
+				}
+				unpacker := NewMockUnpacker(ctrl)
+				tc := newServerTestConnection(
+					t,
+					ctrl,
+					conf,
+					false,
+					connectionOptUnpacker(unpacker),
+					connectionOptHandshakeConfirmed(),
+					connectionOptRTT(time.Second),
+				)
+				useSchedulingPacketPacker(t, ctrl, tc, nil)
+				raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+				sc := newSendConn(raw, peerA, localA, utils.DefaultLogger)
+				q := newSendQueue(sc, &tc.conn.handshakeSendFeedback).(*sendQueue)
+				tc.conn.conn = sc
+				tc.conn.emission.queue = q
+				tc.remoteAddr = peerA
+				tc.conn.droppedInitialKeys = true
+				require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+					MaxUDPPayloadSize:    1456,
+					MaxDatagramFrameSize: 1200,
+				}))
+				configureServerDestConnIDs(t, tc, cidA, cidB)
+
+				errChan := make(chan error, 1)
+				defer func() {
+					raw.release()
+					tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+					tc.conn.destroy(nil)
+					synctest.Wait()
+					require.NoError(t, <-errChan)
+				}()
+				go func() { errChan <- tc.conn.run() }()
+				synctest.Wait()
+
+				// Validate candidate (peerB, localB) so a subsequent non-probing packet promotes it.
+				validateLegacyCandidate(t, tc, unpacker, raw, peerB, localB, connIDLen, cidB, 10, 11)
+
+				// Hold the send worker on an in-flight pre-promotion packet bound to (peerA, localA).
+				inFlightPayload := []byte("inflight-old-gen")
+				staleQueuedPayload := []byte("stale-queued-old-gen")
+				freshPayload := []byte("fresh-promoted-gen")
+				raw.hold = func(w recordedPacketWrite) bool {
+					return bytes.Contains(w.data, inFlightPayload)
+				}
+
+				require.NoError(t, tc.conn.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: inFlightPayload}))
+				tc.conn.scheduleSending()
+				synctest.Wait()
+
+				// Queue a second pre-promotion untargeted packet while the worker is held on the first.
+				require.NoError(t, tc.conn.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: staleQueuedPayload}))
+				tc.conn.scheduleSending()
+				synctest.Wait()
+				require.GreaterOrEqual(t, len(q.queue), 1, "stale pre-promotion packet must be queued behind held writer")
+
+				// Trigger ordinary server path promotion to (peerB, localB) with cidB.
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+				)
+				enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+				synctest.Wait()
+
+				require.EqualValues(t, 1, tc.conn.pathGeneration)
+				require.True(t, addrsEqual(peerB, tc.conn.RemoteAddr()))
+				require.Equal(t, localB, tc.conn.activeLocalInfo())
+				require.Equal(t, cidB, tc.conn.connIDManager.Get())
+
+				var promotedCWND protocol.ByteCount
+				if cc == "bbrv3" {
+					bbr := tc.conn.emission.bbr
+					bbr.credit.mu.Lock()
+					pendingBefore := bbr.credit.pending
+					currentBefore := bbr.credit.current
+					genBefore := bbr.credit.generation
+					bbr.credit.mu.Unlock()
+					require.Greater(t, pendingBefore, currentBefore, "held and queued old-gen reservations must remain pending beyond any gen-1 control reservation")
+					require.EqualValues(t, 1, genBefore)
+					promotedCWND = bbr.controller.GetCongestionWindow()
+				}
+
+				// Enqueue fresh post-promotion data, then release the held worker.
+				require.NoError(t, tc.conn.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: freshPayload}))
+				tc.conn.scheduleSending()
+				raw.release()
+				synctest.Wait()
+
+				var sawInFlightOnA, sawStaleAnywhere, sawFreshOnB bool
+				for _, w := range raw.snapshot() {
+					if addrsEqual(peerB, w.addr) && bytes.Equal(localB.OOB(), w.oob) {
+						require.Equal(t, cidB, shortHeaderDestConnID(t, w.data, connIDLen),
+							"promoted tuple must never carry a stale destination CID")
+					}
+					if bytes.Contains(w.data, inFlightPayload) {
+						require.True(t, addrsEqual(peerA, w.addr), "in-flight packet already bound to old snapshot finishes on old peer")
+						requireEqualOOB(t, localA.OOB(), w.oob)
+						require.Equal(t, cidA, shortHeaderDestConnID(t, w.data, connIDLen))
+						sawInFlightOnA = true
+					}
+					if bytes.Contains(w.data, staleQueuedPayload) {
+						sawStaleAnywhere = true
+					}
+					if bytes.Contains(w.data, freshPayload) {
+						require.True(t, addrsEqual(peerB, w.addr), "fresh post-promotion packet must use promoted peer")
+						requireEqualOOB(t, localB.OOB(), w.oob)
+						require.Equal(t, cidB, shortHeaderDestConnID(t, w.data, connIDLen))
+						sawFreshOnB = true
+					}
+				}
+				require.True(t, sawInFlightOnA, "already-bound in-flight packet should complete on old tuple")
+				require.False(t, sawStaleAnywhere, "stale queued pre-promotion packet must be discarded before submission")
+				require.True(t, sawFreshOnB, "fresh post-promotion packet must be written on promoted tuple with cidB")
+
+				if cc == "bbrv3" {
+					bbr := tc.conn.emission.bbr
+					bbr.credit.mu.Lock()
+					pendingAfter := bbr.credit.pending
+					currentAfter := bbr.credit.current
+					bbr.credit.mu.Unlock()
+					require.Zero(t, pendingAfter, "every old- and new-gen local byte reservation must be released")
+					require.Zero(t, currentAfter)
+					require.Equal(t, promotedCWND, bbr.controller.GetCongestionWindow(),
+						"old-generation discard must preserve new-generation BBR congestion window")
+				}
+			})
+		})
+	}
+}

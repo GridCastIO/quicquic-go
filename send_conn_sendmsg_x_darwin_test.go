@@ -546,3 +546,65 @@ func TestExternalDarwinManagedBatchDeadline(t *testing.T) {
 	require.NoError(t, tr.ConfigureManagedPacketIOV1(lease, lease, writer))
 	checkNativeBatchDeadline(t, lease, writer)
 }
+
+func TestDarwinNativeBatchGenerationPromotion(t *testing.T) {
+	major, err := getMacOSVersion()
+	require.NoError(t, err)
+	if _, ok := sendmsgXQualifiedKernel(major, runtime.GOARCH); !ok {
+		t.Skipf("unqualified Darwin kernel %d", major)
+	}
+	resetSendmsgXForTesting(t)
+	sendmsgXEnsureQualified()
+	require.True(t, sendmsgXAvailable())
+
+	oldPeer, promotedPeer := newUDPConnLocalhost(t), newUDPConnLocalhost(t)
+	tr := &Transport{Conn: newUDPConnLocalhost(t)}
+	require.NoError(t, tr.init(false))
+	defer tr.Close()
+
+	sc := newSendConn(tr.conn, oldPeer.LocalAddr(), packetInfo{}, utils.DefaultLogger)
+	q := newSendQueue(sc, nil)
+
+	stale0 := getPacketWithContents([]byte("darwin-stale-0"))
+	stale1 := getPacketWithContents([]byte("darwin-stale-1"))
+	fresh0 := getPacketWithContents([]byte("darwin-fresh-0"))
+	fresh1 := getPacketWithContents([]byte("darwin-fresh-1"))
+
+	q.Send(stale0, 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 0})
+	q.Send(stale1, 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 0})
+	sc.rebindRoute(promotedPeer.LocalAddr(), packetInfo{}, 1)
+	q.Send(fresh0, 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 1})
+	q.Send(fresh1, 0, protocol.ECNUnsupported, sendMetadata{pathGeneration: 1})
+
+	subsBefore, _, _ := sendmsgXCountersSnapshot()
+	done := make(chan error, 1)
+	go func() { done <- q.Run() }()
+	q.Close()
+	require.NoError(t, <-done)
+
+	subsAfter, _, _ := sendmsgXCountersSnapshot()
+	require.Greater(t, subsAfter, subsBefore, "surviving gen-1 entries must submit via native sendmsg_x")
+	for _, b := range []*packetBuffer{stale0, stale1, fresh0, fresh1} {
+		require.Zero(t, b.refCount)
+	}
+
+	require.NoError(t, promotedPeer.SetReadDeadline(time.Now().Add(time.Second)))
+	gotPromoted := make([]string, 0, 2)
+	for range 2 {
+		buf := make([]byte, 64)
+		n, _, err := promotedPeer.ReadFrom(buf)
+		require.NoError(t, err)
+		gotPromoted = append(gotPromoted, string(buf[:n]))
+	}
+	require.Equal(t, []string{"darwin-fresh-0", "darwin-fresh-1"}, gotPromoted)
+
+	// Confirm no extra datagram (stale payload) arrived on promotedPeer or oldPeer.
+	require.NoError(t, promotedPeer.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+	extra := make([]byte, 64)
+	_, _, err = promotedPeer.ReadFrom(extra)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+	require.NoError(t, oldPeer.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+	_, _, err = oldPeer.ReadFrom(extra)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+}

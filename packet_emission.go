@@ -1312,9 +1312,22 @@ func (e *packetEmission) leaveRoute() {
 	e.local.useRoute(nil)
 }
 
-// In-place rebinding deliberately retains the active queue: pending writes use
-// the destination current at their syscall, as before.
+// In-place rebinding retains the active queue. On legacy snapshot-aware conns,
+// it atomically publishes the destination tuple together with the connection's
+// current path generation (before any new-generation packet is enqueued), so
+// same-generation untargeted writes follow the rebound address while superseded
+// prior-generation untargeted entries are discarded before submission.
 func (e *packetEmission) rebindPath(addr net.Addr, info packetInfo) {
+	if e.local == nil {
+		if r, ok := (*e.conn).(routeSnapshotSender); ok {
+			var generation uint64
+			if e.policy != nil {
+				generation = e.policy.sendPathGeneration()
+			}
+			r.rebindRoute(addr, info, generation)
+			return
+		}
+	}
 	(*e.conn).ChangeRemoteAddr(addr, info)
 }
 
