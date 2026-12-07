@@ -68,6 +68,16 @@ func readFullResponse(t *testing.T, str io.Reader) (map[string][]string, []byte)
 	return hfs, body
 }
 
+// consumeRequestBodyEOF drains r.Body to EOF before a test handler returns so
+// normal response completion does not send STOP_SENDING(H3_NO_ERROR) while the
+// client is still closing its raw request stream.
+func consumeRequestBodyEOF(t *testing.T, r *http.Request) {
+	t.Helper()
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		t.Errorf("reading request body: %v", err)
+	}
+}
+
 func requireRemoteH3NoError(t *testing.T, conn *quic.Conn) {
 	t.Helper()
 	select {
@@ -214,6 +224,7 @@ func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
 		CloseDrainedConnectionsOnShutdown: true,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(handlerDone)
+			consumeRequestBodyEOF(t, r)
 			_, _ = w.Write([]byte("ok"))
 		}),
 		testAfterGoAwayAcked: func() {
@@ -276,6 +287,7 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			consumeRequestBodyEOF(t, r)
 			_, _ = w.Write([]byte("done"))
 		}),
 		testBeforeTrackStream: func(str *quic.Stream) {
@@ -397,6 +409,7 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			consumeRequestBodyEOF(t, r)
 			_, err := w.Write(payload)
 			writeErrCh <- err
 		}),
@@ -618,6 +631,7 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: false,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				consumeRequestBodyEOF(t, r)
 				_, _ = w.Write(payload)
 			}),
 			testBeforeTrackStream: func(str *quic.Stream) {
@@ -689,6 +703,7 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				consumeRequestBodyEOF(t, r)
 				_, _ = w.Write(payload)
 			}),
 			testBeforeTrackStream: func(str *quic.Stream) {
@@ -906,6 +921,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 			CloseDrainedConnectionsOnShutdown: true,
 			IdleTimeout:                       0,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				consumeRequestBodyEOF(t, r)
 				_, _ = w.Write([]byte("headers-finished"))
 			}),
 			testBeforeTrackStream: func(*quic.Stream) {
