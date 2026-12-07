@@ -424,7 +424,7 @@ func completeHandshakeWithoutSessionTicket(t *testing.T, clientConf, serverConf 
 	require.NoError(t, server.StartHandshake(context.Background()))
 
 	var clientComplete, serverComplete bool
-	for !(clientComplete && serverComplete) {
+	for !clientComplete || !serverComplete {
 	clientLoop:
 		for {
 			ev := client.NextEvent()
