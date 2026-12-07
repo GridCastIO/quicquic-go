@@ -26,7 +26,10 @@ const (
 	// The returned error is the underlying *StreamError.
 	StreamFINResetAckedV1
 	// StreamFINConnectionClosedV1 reports that the parent connection shut down
-	// before all written bytes and FIN (or a terminal reset) were acknowledged.
+	// before all written bytes and FIN (or a terminal reset) were acknowledged,
+	// or that a 0-RTT early stream was invalidated by server rejection
+	// (err matches [Err0RTTRejected], and callers can open a replacement stream
+	// on the reusable connection via [Conn.NextConnection]).
 	StreamFINConnectionClosedV1
 	// StreamFINExpiredV1 reports that the caller context expired or was
 	// canceled before transport acknowledgement arrived. Peer receipt remains
@@ -142,12 +145,12 @@ type streamByteRange struct {
 type sendStreamAckState struct {
 	waiters []sendStreamAckWaiter
 
-	// Populated lazily when SetReliableBoundary sets a positive reliable size so
-	// WaitFINAckedV1 can confirm RESET_STREAM_AT + reliable prefix without
-	// waiting on suffix-only frames.
+	// Populated lazily when RESET_STREAM_AT is supported and SetReliableBoundary
+	// sets a positive reliable size so WaitFINAckedV1 can confirm RESET_STREAM_AT
+	// + reliable prefix without waiting on suffix-only or standalone FIN frames.
 	reliableTracked        bool
 	preBoundaryOutstanding int64
-	postBoundaryInFlight   []streamByteRange
+	postBoundaryInFlight   map[streamByteRange]int
 }
 
 type ackWaiterNotification struct {
@@ -228,9 +231,14 @@ func (s *SendStream) beginReliableTrackingLocked() {
 		return
 	}
 	st.reliableTracked = true
-	// Every STREAM frame popped before SetReliableBoundary falls strictly within
-	// [0, s.writeOffset) <= [0, s.reliableSize).
-	st.preBoundaryOutstanding = s.numOutstandingFrames
+	// Every non-empty STREAM frame popped before SetReliableBoundary falls within
+	// [0, s.writeOffset) <= [0, s.reliableSize). Exclude any standalone zero-byte
+	// FIN frame at the boundary because it carries no reliable data bytes.
+	outstanding := s.numOutstandingFrames
+	if s.standaloneFINOutstanding && outstanding > 0 {
+		outstanding--
+	}
+	st.preBoundaryOutstanding = outstanding
 }
 
 func (s *SendStream) clearReliableTrackingLocked() {
@@ -244,23 +252,22 @@ func (s *SendStream) clearReliableTrackingLocked() {
 }
 
 func (s *SendStream) recordPostBoundaryFrameLocked(offset, length protocol.ByteCount) {
-	s.ackState.postBoundaryInFlight = append(s.ackState.postBoundaryInFlight, streamByteRange{
-		start: offset,
-		end:   offset + length,
-	})
+	if s.ackState.postBoundaryInFlight == nil {
+		s.ackState.postBoundaryInFlight = make(map[streamByteRange]int)
+	}
+	r := streamByteRange{start: offset, end: offset + length}
+	s.ackState.postBoundaryInFlight[r]++
 }
 
 func (s *SendStream) retireReliableFrameLocked(offset, length protocol.ByteCount) {
-	end := offset + length
-	inFlight := s.ackState.postBoundaryInFlight
-	for i, r := range inFlight {
-		if r.start == offset && r.end == end {
-			last := len(inFlight) - 1
-			inFlight[i] = inFlight[last]
-			inFlight[last] = streamByteRange{}
-			s.ackState.postBoundaryInFlight = inFlight[:last]
-			return
+	r := streamByteRange{start: offset, end: offset + length}
+	if n := s.ackState.postBoundaryInFlight[r]; n > 0 {
+		if n == 1 {
+			delete(s.ackState.postBoundaryInFlight, r)
+		} else {
+			s.ackState.postBoundaryInFlight[r] = n - 1
 		}
+		return
 	}
 	if s.ackState.preBoundaryOutstanding > 0 {
 		s.ackState.preBoundaryOutstanding--
@@ -283,7 +290,7 @@ func (s *SendStream) isReliablePrefixAckedLocked(reliableOffset protocol.ByteCou
 		if s.ackState.preBoundaryOutstanding > 0 {
 			return false
 		}
-		for _, r := range s.ackState.postBoundaryInFlight {
+		for r := range s.ackState.postBoundaryInFlight {
 			if r.start < reliableOffset && r.end > r.start {
 				return false
 			}

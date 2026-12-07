@@ -108,6 +108,10 @@ type datagramQueue struct {
 	closeErr error
 	closed   chan struct{}
 
+	// Test-only hook invoked right before popExpected takes sendMx so packer
+	// tests can deterministically seal between Peek and extraction. Nil in production.
+	testBeforePopExpected func()
+
 	hasData func()
 
 	logger utils.Logger
@@ -274,6 +278,9 @@ func (h *datagramQueue) pop() bool {
 // sendQueue. It returns false if expected is no longer at the queue head
 // (for example, after SealAndDiscardUnsentDatagramsV1 cleared the queue).
 func (h *datagramQueue) popExpected(expected *wire.DatagramFrame) bool {
+	if h.testBeforePopExpected != nil {
+		h.testBeforePopExpected()
+	}
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 	if h.sendQueue.Empty() || h.sendQueue.PeekFront() != expected {

@@ -784,7 +784,7 @@ func TestPackDatagramOwnershipTransferOnSeal(t *testing.T) {
 		require.Zero(t, getCalls, "must not commit destination CID when DATAGRAM extraction fails")
 	})
 
-	t.Run("jumbo follower extraction skips frames sealed concurrently", func(t *testing.T) {
+	t.Run("jumbo follower extraction skips frames sealed between peek and extraction", func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
 		c := newOwnedDatagramTestConn()
@@ -795,12 +795,15 @@ func TestPackDatagramOwnershipTransferOnSeal(t *testing.T) {
 		second := &wire.DatagramFrame{DataLenPresent: true, Data: []byte("second")}
 		require.NoError(t, tp.datagramQueue.Add(first))
 		require.NoError(t, tp.datagramQueue.Add(second))
-
-		// Extract first cleanly, then seal second before follower packing runs.
 		require.True(t, tp.datagramQueue.popExpected(first))
-		dropped := c.SealAndDiscardUnsentDatagramsV1(nil)
-		require.Equal(t, 1, dropped)
-		require.EqualValues(t, 1, tp.datagramQueue.sendDrops.Load())
+
+		// Seal deterministically AFTER appendQueuedDatagrams selects second via Peek()
+		// and BEFORE popExpected(second) acquires sendMx.
+		var dropped int
+		tp.datagramQueue.testBeforePopExpected = func() {
+			tp.datagramQueue.testBeforePopExpected = nil
+			dropped = c.SealAndDiscardUnsentDatagramsV1(nil)
+		}
 
 		pl := payload{
 			frames: []ackhandler.Frame{{Frame: first}},
@@ -808,12 +811,11 @@ func TestPackDatagramOwnershipTransferOnSeal(t *testing.T) {
 		}
 		beforeLen := pl.length
 		tp.packer.appendQueuedDatagrams(&pl, protocol.MaxPacketBufferSize*2, protocol.Version1)
+		require.Equal(t, 1, dropped)
+		require.EqualValues(t, 1, tp.datagramQueue.sendDrops.Load())
 		require.Len(t, pl.frames, 1)
 		require.Equal(t, first, pl.frames[0].Frame)
 		require.Equal(t, beforeLen, pl.length)
-
-		// Stale popExpected on the already-discarded follower must also return false.
-		require.False(t, tp.datagramQueue.popExpected(second))
 	})
 }
 

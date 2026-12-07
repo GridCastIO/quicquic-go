@@ -36,11 +36,16 @@ func (fakeBridgeStream) Context() context.Context  { return context.Background()
 
 type countingAckStreamSender struct {
 	noopAckStreamSender
-	completed int
+	completed    int
+	controlCalls int
 }
 
 func (s *countingAckStreamSender) onStreamCompleted(protocol.StreamID) {
 	s.completed++
+}
+
+func (s *countingAckStreamSender) onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter) {
+	s.controlCalls++
 }
 
 func newTestAckSendStream(window protocol.ByteCount, resetStreamAt bool) *SendStream {
@@ -989,6 +994,69 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		})
 	})
 
+	t.Run("RESET_STREAM_AT completes when standalone FIN precedes SetReliableBoundary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str := newTestAckBidiStream(protocol.MaxByteCount, true)
+			_, err := str.Write([]byte("prefix"))
+			require.NoError(t, err)
+			fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fPrefix.Frame)
+			fPrefix.Handler.OnAcked(fPrefix.Frame)
+
+			// Packetize a standalone zero-byte FIN before setting the reliable boundary.
+			require.NoError(t, str.Close())
+			fFin, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, fFin.Frame)
+			require.True(t, fFin.Frame.Fin)
+			require.Zero(t, fFin.Frame.DataLen())
+
+			str.SetReliableBoundary()
+
+			type res struct {
+				state StreamFINAckStateV1
+				err   error
+			}
+			done := make(chan res, 1)
+			go func() {
+				st, werr := str.WaitFINAckedV1(context.Background())
+				done <- res{state: st, err: werr}
+			}()
+			synctest.Wait()
+
+			str.CancelWrite(77)
+			rf, ok, _ := str.getControlFrame(monotime.Now())
+			require.True(t, ok)
+			rf.Handler.OnAcked(rf.Frame)
+
+			// Must complete immediately without waiting for the standalone FIN frame.
+			got := <-done
+			require.Equal(t, StreamFINResetAckedV1, got.state)
+			var se *StreamError
+			require.ErrorAs(t, got.err, &se)
+			require.Equal(t, StreamErrorCode(77), se.ErrorCode)
+
+			// Late standalone FIN loss retires cleanly.
+			fFin.Handler.OnLost(fFin.Frame)
+		})
+	})
+
+	t.Run("SetReliableBoundary does not allocate ackState when RESET_STREAM_AT is unsupported", func(t *testing.T) {
+		str := newTestAckBidiStream(protocol.MaxByteCount, false)
+		_, err := str.Write([]byte("data"))
+		require.NoError(t, err)
+		str.SetReliableBoundary()
+		str.sendStr.mutex.Lock()
+		require.Nil(t, str.sendStr.ackState)
+		str.sendStr.mutex.Unlock()
+
+		// Enabling RESET_STREAM_AT later preserves the boundary established earlier.
+		str.enableResetStreamAt()
+		str.sendStr.mutex.Lock()
+		require.NotNil(t, str.sendStr.ackState)
+		require.True(t, str.sendStr.ackState.reliableTracked)
+		str.sendStr.mutex.Unlock()
+	})
+
 	t.Run("RESET_STREAM_AT boundary-crossing frame must be acknowledged before reset completion", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			str := newTestAckBidiStream(protocol.MaxByteCount, true)
@@ -1083,11 +1151,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 	})
 
 	t.Run("clean FIN survives late STOP_SENDING before first wait and CancelWrite after shutdown", func(t *testing.T) {
-		type countingControlSender struct {
-			noopAckStreamSender
-			controlCalls int
-		}
-		sender := &countingControlSender{}
+		sender := &countingAckStreamSender{}
 		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
 		str := newStream(context.Background(), 4, sender, fc, false)
 

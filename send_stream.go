@@ -60,9 +60,10 @@ type SendStream struct {
 	writeLimited bool
 	// These terminal-ack state flags sit in alignment padding after writeLimited, keeping
 	// SendStream at 240 B on 64-bit.
-	finAcked        bool // set irreversibly once all bytes and FIN are acknowledged without a reset
-	resetFrameAcked bool // set once the active RESET_STREAM / RESET_STREAM_AT control frame is acknowledged
-	resetAcked      bool // set irreversibly once resetFrameAcked and any required reliable prefix are acknowledged
+	finAcked                 bool // set irreversibly once all bytes and FIN are acknowledged without a reset
+	resetFrameAcked          bool // set once the active RESET_STREAM / RESET_STREAM_AT control frame is acknowledged
+	resetAcked               bool // set irreversibly once resetFrameAcked and any required reliable prefix are acknowledged
+	standaloneFINOutstanding bool // set while a zero-byte FIN frame is in flight without data
 
 	nextFrame *wire.StreamFrame
 	// set if flow control credit for nextFrame was already consumed
@@ -368,7 +369,7 @@ func (s *SendStream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Vers
 	f, blocked, hasMoreData := s.popNewStreamFrameForPacket(maxBytes, v)
 	if f != nil {
 		s.numOutstandingFrames++
-		if s.ackState != nil && s.ackState.reliableTracked {
+		if s.ackState != nil && s.ackState.reliableTracked && f.DataLen() > 0 {
 			s.recordPostBoundaryFrameLocked(f.Offset, f.DataLen())
 		}
 	}
@@ -404,6 +405,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	if len(s.dataForWriting) == 0 && s.nextFrame == nil {
 		if s.finishedWriting && s.resetErr == nil && !s.finSent {
 			s.finSent = true
+			s.standaloneFINOutstanding = true
 			return &wire.StreamFrame{
 				StreamID:       s.streamID,
 				Offset:         s.writeOffset,
@@ -565,7 +567,10 @@ func (s *SendStream) popRetransmissionFrame(maxBytes protocol.ByteCount, v proto
 	}
 	if f != nil {
 		s.numOutstandingFrames++
-		if s.ackState != nil && s.ackState.reliableTracked {
+		if f.DataLen() == 0 && f.Fin {
+			s.standaloneFINOutstanding = true
+		}
+		if s.ackState != nil && s.ackState.reliableTracked && f.DataLen() > 0 {
 			s.recordPostBoundaryFrameLocked(f.Offset, f.DataLen())
 		}
 	}
@@ -675,7 +680,7 @@ func (s *SendStream) SetReliableBoundary() {
 	} else {
 		s.reliableSize = max(s.reliableSize, s.writeOffset)
 	}
-	if s.reliableSize > 0 {
+	if s.supportsResetStreamAt && s.reliableSize > 0 {
 		s.beginReliableTrackingLocked()
 	}
 }
@@ -743,6 +748,7 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 	finalSize := max(s.writeOffset, reliableOffset, s.flowController.BytesSent())
 	if reliableOffset == 0 {
 		s.numOutstandingFrames = 0
+		s.standaloneFINOutstanding = false
 		s.clearReliableTrackingLocked()
 		s.returnFramesToPool()
 	}
@@ -811,6 +817,9 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 func (s *SendStream) enableResetStreamAt() {
 	s.mutex.Lock()
 	s.supportsResetStreamAt = true
+	if s.reliableSize > 0 && s.resetErr == nil && !s.closedForShutdown {
+		s.beginReliableTrackingLocked()
+	}
 	s.mutex.Unlock()
 }
 
@@ -852,6 +861,7 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
 	s.resetFrameAcked = false
+	s.standaloneFINOutstanding = false
 	s.clearReliableTrackingLocked()
 	finalSize := max(s.writeOffset, s.flowController.BytesSent())
 	s.returnFramesToPool()
@@ -1006,7 +1016,7 @@ var _ ackhandler.FrameHandler = &sendStreamAckHandler{}
 
 func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	sf := f.(*wire.StreamFrame)
-	sfOffset, sfLen := sf.Offset, sf.DataLen()
+	sfOffset, sfLen, sfFin := sf.Offset, sf.DataLen(), sf.Fin
 	sf.PutBack()
 
 	s.mutex.Lock()
@@ -1018,7 +1028,10 @@ func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
 	}
-	if s.ackState != nil && s.ackState.reliableTracked {
+	if sfLen == 0 && sfFin {
+		s.standaloneFINOutstanding = false
+	}
+	if s.ackState != nil && s.ackState.reliableTracked && sfLen > 0 {
 		(*SendStream)(s).retireReliableFrameLocked(sfOffset, sfLen)
 	}
 	(*SendStream)(s).updateCleanFINAckedLocked()
@@ -1049,12 +1062,15 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		s.mutex.Unlock()
 		return
 	}
-	sfOffset, sfLen := sf.Offset, sf.DataLen()
+	sfOffset, sfLen, sfFin := sf.Offset, sf.DataLen(), sf.Fin
 	s.numOutstandingFrames--
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
 	}
-	if s.ackState != nil && s.ackState.reliableTracked {
+	if sfLen == 0 && sfFin {
+		s.standaloneFINOutstanding = false
+	}
+	if s.ackState != nil && s.ackState.reliableTracked && sfLen > 0 {
 		(*SendStream)(s).retireReliableFrameLocked(sfOffset, sfLen)
 	}
 
