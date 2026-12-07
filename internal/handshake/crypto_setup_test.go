@@ -256,9 +256,9 @@ func TestHandshakeRejectsInvalidTransportParameters(t *testing.T) {
 		t, clientConf, serverConf, utils.NewRTTStats(), utils.NewRTTStats(),
 		&wire.TransportParameters{ActiveConnectionIDLimit: 1}, &wire.TransportParameters{ActiveConnectionIDLimit: 2}, false,
 	)
+	require.NoError(t, clientErr)
 	defer client.Close()
 	defer server.Close()
-	require.NoError(t, clientErr)
 	require.IsType(t, &qerr.TransportError{}, serverErr)
 	require.ErrorIs(t, serverErr, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
 	require.ErrorContains(t, serverErr, "active_connection_id_limit")
