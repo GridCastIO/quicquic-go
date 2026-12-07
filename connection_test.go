@@ -5172,6 +5172,182 @@ func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
 			require.Same(t, incumbent, h, "incumbent route must remain intact")
 		})
 	})
+
+	t.Run("read failure wrapping remote application error removes open-runner routes immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			var eventRecorder events.Recorder
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+				connectionOptTracer(&eventRecorder),
+			)
+
+			tr := &Transport{
+				connIDLen:   tc.srcConnID.Len(),
+				handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+				resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+				logger:      utils.DefaultLogger,
+			}
+			route := (*packetHandlerMap)(tr)
+			require.True(t, route.Add(tc.srcConnID, tc.conn))
+
+			openTr := &Transport{
+				connIDLen:   tc.srcConnID.Len(),
+				handlers:    make(map[protocol.ConnectionID]packetHandlerEntry),
+				resetTokens: make(map[protocol.StatelessResetToken]packetHandler),
+				logger:      utils.DefaultLogger,
+			}
+			openRoute := (*packetHandlerMap)(openTr)
+			defer openTr.retireClosedStates(false)
+
+			running := make(chan struct{})
+			close(running)
+			srv := &baseServer{
+				errorChan:     make(chan struct{}),
+				running:       running,
+				stopAccepting: make(chan struct{}),
+			}
+			srv.handshakingCount.Add(1)
+			tr.server = srv
+
+			firstIssued := protocol.ParseConnectionID([]byte{4, 4, 4, 4, 4, 4})
+			replacement := protocol.ParseConnectionID([]byte{5, 5, 5, 5, 5, 5})
+			gen := &scriptedConnIDGenerator{
+				connLen: tc.srcConnID.Len(),
+				next: func(call int) (protocol.ConnectionID, error) {
+					if call == 1 {
+						return firstIssued, nil
+					}
+					return replacement, nil
+				},
+			}
+
+			var advertised []*wire.NewConnectionIDFrame
+			tc.conn.connIDGenerator = newConnIDGenerator(
+				route,
+				tc.srcConnID,
+				nil,
+				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+				connectionRunnerCallbacks(route, tc.conn),
+				func(f wire.Frame) {
+					if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+						advertised = append(advertised, ncid)
+					}
+					tc.conn.queueControlFrame(f)
+				},
+				gen,
+			)
+			require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
+			require.NoError(t, tc.conn.connIDGenerator.AddConnRunner(openRoute, connectionRunnerCallbacks(openRoute, tc.conn)))
+			advertised = advertised[:0]
+			callsBeforeRetire := gen.calls
+
+			var writes int
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func([]byte, uint16, protocol.ECN) error {
+					writes++
+					return nil
+				},
+			).AnyTimes()
+
+			payload, err := (&wire.RetireConnectionIDFrame{SequenceNumber: 1}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, payload, nil,
+			)
+
+			runErrChan := make(chan error, 1)
+			go func() { runErrChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			remoteAppErr := &qerr.ApplicationError{
+				Remote:       true,
+				ErrorCode:    0x42,
+				ErrorMessage: "nested peer application error",
+			}
+			closeDone := make(chan struct{})
+			releaseListener := sync.OnceFunc(func() { srv.handshakingCount.Done() })
+			defer func() {
+				releaseListener()
+				<-closeDone
+			}()
+			go func() {
+				defer close(closeDone)
+				tr.close(remoteAppErr)
+			}()
+			synctest.Wait()
+
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+
+			runErr := <-runErrChan
+			cause := context.Cause(tc.conn.Context())
+
+			require.ErrorIs(t, runErr, ErrTransportClosed)
+			require.ErrorIs(t, cause, ErrTransportClosed)
+			require.ErrorIs(t, cause, net.ErrClosed)
+			require.ErrorIs(t, cause, remoteAppErr)
+			require.Equal(t, 1, gen.calls-callsBeforeRetire)
+			require.Zero(t, writes, "immediate transport shutdown teardown must not write CONNECTION_CLOSE")
+			require.Empty(t, advertised)
+			require.EqualValues(t, 1, tc.conn.connIDGenerator.highestSeq)
+			require.NotContains(t, tc.conn.connIDGenerator.activeSrcConnIDs, uint64(2))
+
+			for _, r := range []*packetHandlerMap{route, openRoute} {
+				for _, cid := range []protocol.ConnectionID{tc.srcConnID, firstIssued, replacement} {
+					_, ok := r.Get(cid)
+					require.False(t, ok, "route %s must be removed immediately without draining", cid)
+				}
+			}
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				eventRecorder.Events(qlog.ConnectionClosed{}),
+			)
+
+			releaseListener()
+			synctest.Wait()
+			<-closeDone
+		})
+	})
+}
+
+func TestCryptoClosePreservedWhenCallbackWrapsErrTransportClosed(t *testing.T) {
+	serverTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer serverTr.Close()
+	ln, err := serverTr.Listen(&tls.Config{
+		NextProtos: []string{"test"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, fmt.Errorf("certificate lookup failed: %w", ErrTransportClosed)
+		},
+	}, nil)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer clientTr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+	defer cancel()
+	_, err = clientTr.Dial(ctx, ln.Addr(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"test"},
+	}, nil)
+	require.NoError(t, ctx.Err(), "client must receive remote TLS alert before dial deadline")
+	var transportErr *qerr.TransportError
+	require.ErrorAs(t, err, &transportErr)
+	require.True(t, transportErr.Remote)
+	require.Equal(t, qerr.TransportErrorCode(0x100+80), transportErr.ErrorCode)
 }
 
 func TestAddPathProbeAbortsOnRunnerAttachmentRefusal(t *testing.T) {

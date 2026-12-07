@@ -31,20 +31,32 @@ type connRunners map[connRunner]connRunnerCallbacks
 
 func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 	var added []connRunnerCallbacks
+	var retryableErr error
+	rollback := func() {
+		for _, previous := range added {
+			previous.RemoveConnectionID(id)
+		}
+	}
 	for _, c := range cr {
 		if c.AddConnectionID == nil {
-			for _, previous := range added {
-				previous.RemoveConnectionID(id)
-			}
-			return errConnIDRegistrationFailed
+			retryableErr = errConnIDRegistrationFailed
+			continue
 		}
-		if err := c.AddConnectionID(id); err != nil {
-			for _, previous := range added {
-				previous.RemoveConnectionID(id)
-			}
-			return err
+		err := c.AddConnectionID(id)
+		if err == nil {
+			added = append(added, c)
+			continue
 		}
-		added = append(added, c)
+		if err == errConnIDRegistrationFailed {
+			retryableErr = err
+			continue
+		}
+		rollback()
+		return err
+	}
+	if retryableErr != nil {
+		rollback()
+		return retryableErr
 	}
 	return nil
 }
@@ -172,7 +184,7 @@ func (m *connIDGenerator) issueNewConnID() error {
 			return err
 		}
 		if err := m.connRunners.AddConnectionID(connID); err != nil {
-			if errors.Is(err, errConnIDRegistrationFailed) {
+			if err == errConnIDRegistrationFailed {
 				continue
 			}
 			return err
