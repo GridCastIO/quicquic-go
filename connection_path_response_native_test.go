@@ -1150,6 +1150,7 @@ func TestServerPathResponseNativeSameBatchPromotionPreservesPriorTupleCID(t *tes
 		const connIDLen = 4
 
 		tc, unpacker, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
 		configureServerDestConnIDs(t, tc, cidA, cidB)
 		wantDestA, ok := nativeDestination(peerA)
 		require.True(t, ok)
@@ -1358,4 +1359,95 @@ func TestServerPathResponseNativeCandidateRetirePriorToExhaustion(t *testing.T) 
 			})
 		})
 	}
+}
+
+func TestServerClosedLocalConnReplayBoundToPromotedTupleNative(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		wantDestA := netip.MustParseAddrPort("192.0.2.10:4000")
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+		cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+		const connIDLen = 4
+
+		tc, unpacker, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
+		configureServerDestConnIDs(t, tc, cidA, cidB)
+
+		localCID := tc.conn.connIDGenerator.activeSrcConnIDs[0]
+		tr := &Transport{
+			responses:  newEndpointResponses(sender.endpoint),
+			connIDLen:  localCID.Len(),
+			logger:     utils.DefaultLogger,
+			listening:  make(chan struct{}),
+			closeQueue: make(chan closePacket, 8),
+			handlers:   make(map[protocol.ConnectionID]packetHandlerEntry),
+		}
+		workerDone := make(chan struct{})
+		go func() {
+			tr.runSendQueue()
+			close(workerDone)
+		}()
+		defer func() {
+			close(tr.listening)
+			<-workerDone
+		}()
+		handlers := (*packetHandlerMap)(tr)
+		require.NoError(t, tc.conn.connIDGenerator.AddConnRunner(handlers, connectionRunnerCallbacks(handlers, tc.conn)))
+
+		errChan := make(chan error, 1)
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		validateNativeCandidate(t, tc, unpacker, socket, peerA, localB, connIDLen, cidB, 10, 11)
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+			makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+		synctest.Wait()
+		require.Equal(t, localB, sender.routeInfo())
+		require.Equal(t, cidB, tc.conn.connIDManager.Get())
+
+		require.NoError(t, tc.conn.CloseWithError(0x42, "promoted native close"))
+		synctest.Wait()
+		<-errChan
+
+		closedHandler, found := handlers.Get(localCID)
+		require.True(t, found, "expected closed local handler registered on native transport")
+
+		// 1. Delayed post-close packet arriving on prior tuple (peerA, localA):
+		// replay must NEVER leave on (peerA, localA) carrying promoted cidB.
+		beforePriorTrigger := len(socket.snapshot())
+		closedHandler.handlePacket(receivedPacket{
+			remoteAddr: peerA,
+			info:       localA,
+			buffer:     getPacketBuffer(),
+		})
+		synctest.Wait()
+		priorReplayWrites := socket.snapshot()[beforePriorTrigger:]
+		require.Len(t, priorReplayWrites, 1)
+		require.Equal(t, wantDestA, priorReplayWrites[0].destination)
+		require.False(t, bytes.Equal(priorReplayWrites[0].oob, localA.OOB()), "prior tuple must never receive promoted-CID close replay")
+		require.Equal(t, localB.OOB(), priorReplayWrites[0].oob)
+		require.Equal(t, cidB, shortHeaderDestConnID(t, priorReplayWrites[0].data, connIDLen))
+
+		// 2. Same-tuple post-close packet on promoted (peerA, localB): replay works on (peerA, localB) with cidB.
+		beforeSameTrigger := len(socket.snapshot())
+		closedHandler.handlePacket(receivedPacket{
+			remoteAddr: peerA,
+			info:       localB,
+			buffer:     getPacketBuffer(),
+		})
+		synctest.Wait()
+		sameReplayWrites := socket.snapshot()[beforeSameTrigger:]
+		require.Len(t, sameReplayWrites, 1)
+		require.Equal(t, wantDestA, sameReplayWrites[0].destination)
+		require.Equal(t, localB.OOB(), sameReplayWrites[0].oob)
+		require.Equal(t, cidB, shortHeaderDestConnID(t, sameReplayWrites[0].data, connIDLen))
+	})
 }

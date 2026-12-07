@@ -22,11 +22,14 @@ type pinnedPathResponseKind uint8
 
 const (
 	// pathResponseActive was queued while its tuple was the active path.
-	// If the active tuple is later replaced, displacedLease (when non-zero)
-	// tracks the displaced CID retained by connIDManager for that old tuple.
 	pathResponseActive pinnedPathResponseKind = iota
 	// pathResponseCandidate was queued for a validated unpromoted candidate path.
 	pathResponseCandidate
+	// pathResponseDisplaced was queued on an active tuple that has since been
+	// replaced by promotion. Recording displacement explicitly keeps it distinct
+	// from the promoted active tuple even when local metadata was empty or
+	// displacedLease is zero (e.g. zero-length CID or withdrawn active CID).
+	pathResponseDisplaced
 )
 
 type pathResponseCIDStatus uint8
@@ -209,10 +212,17 @@ func (e *packetEmission) queuePathResponse(data [8]byte, addr net.Addr, info pac
 	})
 }
 
+func (e *packetEmission) isActivePendingPathResponse(resp pinnedPathResponse) bool {
+	if resp.kind == pathResponseDisplaced {
+		return false
+	}
+	return e.policy.isActivePathTuple(resp.addr, resp.info)
+}
+
 func (e *packetEmission) reclaimPendingPathResponseForActive() bool {
 	withheldIdx := -1
 	for i, resp := range e.pendingPathResponses {
-		if e.policy.isActivePathTuple(resp.addr, resp.info) {
+		if e.isActivePendingPathResponse(resp) {
 			continue
 		}
 		switch e.policy.checkOldTuplePathResponseCID(resp) {
@@ -252,26 +262,26 @@ func (e *packetEmission) queueCandidatePathResponse(data [8]byte, addr net.Addr,
 
 func (e *packetEmission) hasActivePendingPathResponses() bool {
 	for _, resp := range e.pendingPathResponses {
-		if e.policy.isActivePathTuple(resp.addr, resp.info) {
+		if e.isActivePendingPathResponse(resp) {
 			return true
 		}
 	}
 	return false
 }
 
-// bindActivePendingPathResponses attaches lease to every queued response whose
-// tuple matches the outgoing active tuple before rebinding to a replacement.
+// bindActivePendingPathResponses marks every queued response on the outgoing
+// active tuple as displaced and attaches lease before rebinding to a replacement.
 func (e *packetEmission) bindActivePendingPathResponses(lease displacedCIDID) {
 	var oldLeases []displacedCIDID
 	for i := range e.pendingPathResponses {
 		resp := &e.pendingPathResponses[i]
-		if !e.policy.isActivePathTuple(resp.addr, resp.info) {
+		if !e.isActivePendingPathResponse(*resp) {
 			continue
 		}
 		if resp.displacedLease != 0 && resp.displacedLease != lease {
 			oldLeases = append(oldLeases, resp.displacedLease)
 		}
-		resp.kind = pathResponseActive
+		resp.kind = pathResponseDisplaced
 		resp.candidateID = 0
 		resp.displacedLease = lease
 	}
@@ -291,10 +301,22 @@ func (e *packetEmission) hasDisplacedLease(lease displacedCIDID) bool {
 	return false
 }
 
+func (e *packetEmission) hasReadyOldTuplePathResponse() bool {
+	for _, resp := range e.pendingPathResponses {
+		if e.isActivePendingPathResponse(resp) {
+			continue
+		}
+		if e.policy.checkOldTuplePathResponseCID(resp) == pathResponseCIDReady {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *packetEmission) findPendingPathResponse(active bool) int {
 	if active {
 		for i, resp := range e.pendingPathResponses {
-			if e.policy.isActivePathTuple(resp.addr, resp.info) {
+			if e.isActivePendingPathResponse(resp) {
 				return i
 			}
 		}
@@ -302,7 +324,7 @@ func (e *packetEmission) findPendingPathResponse(active bool) int {
 	}
 	for i := 0; i < len(e.pendingPathResponses); {
 		resp := e.pendingPathResponses[i]
-		if e.policy.isActivePathTuple(resp.addr, resp.info) {
+		if e.isActivePendingPathResponse(resp) {
 			i++
 			continue
 		}

@@ -114,10 +114,16 @@ func checkConnIDConflict(
 	gotToken protocol.StatelessResetToken,
 ) error {
 	if haveCID != gotCID {
-		return fmt.Errorf("received conflicting connection IDs for sequence number %d", seq)
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: fmt.Sprintf("received conflicting connection IDs for sequence number %d", seq),
+		}
 	}
 	if haveToken != nil && *haveToken != gotToken {
-		return fmt.Errorf("received conflicting stateless reset tokens for sequence number %d", seq)
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ProtocolViolation,
+			ErrorMessage: fmt.Sprintf("received conflicting stateless reset tokens for sequence number %d", seq),
+		}
 	}
 	return nil
 }

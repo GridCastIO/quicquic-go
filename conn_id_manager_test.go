@@ -1384,4 +1384,61 @@ func TestConnIDManagerRetirementHorizonAndLimits(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, mkCID(2), got2)
 	})
+
+	t.Run("C-002: CID and reset-token conflicts return ProtocolViolation across all four live holders", func(t *testing.T) {
+		m := newConnIDManager(
+			mkCID(0),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			func(wire.Frame) {},
+			nil,
+		)
+		m.SetHandshakeComplete()
+		// Install seq 1 with a known token and rotate active to seq 1.
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: mkCID(1), StatelessResetToken: mkTok(1)}))
+		require.Equal(t, mkCID(1), m.Get())
+		// Add seq 2 (will become displaced), seq 3 (will become active), seq 4 (probing), seq 5 (queued spare).
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, ConnectionID: mkCID(2), StatelessResetToken: mkTok(2)}))
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 3, ConnectionID: mkCID(3), StatelessResetToken: mkTok(3)}))
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: 4, ConnectionID: mkCID(4), StatelessResetToken: mkTok(4)}))
+		// Promote path 1 (gets seq 2 -> active=seq 2, displaced=seq 1); reserve path 2 (gets seq 3); leave seq 4 in spare queue.
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		lease, promoted := m.PromoteConnIDForPath(1, true)
+		require.True(t, promoted)
+		require.NotZero(t, lease)
+		_, ok = m.GetConnIDForPath(2)
+		require.True(t, ok)
+		// Holders now: displaced=seq 1, active=seq 2 (known token mkTok(2)), probing=seq 3, queued spare=seq 4.
+		holders := []struct {
+			name string
+			seq  uint64
+		}{
+			{name: "displaced", seq: 1},
+			{name: "active", seq: 2},
+			{name: "probing", seq: 3},
+			{name: "queued-spare", seq: 4},
+		}
+		for _, h := range holders {
+			errCID := m.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      h.seq,
+				ConnectionID:        mkCID(99),
+				StatelessResetToken: mkTok(byte(h.seq)),
+			})
+			var terr *qerr.TransportError
+			require.ErrorAs(t, errCID, &terr, "%s CID mismatch must return TransportError", h.name)
+			require.Equal(t, qerr.ProtocolViolation, terr.ErrorCode, "%s CID mismatch must be ProtocolViolation", h.name)
+			require.Contains(t, terr.ErrorMessage, "conflicting connection IDs")
+
+			errTok := m.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      h.seq,
+				ConnectionID:        mkCID(byte(h.seq)),
+				StatelessResetToken: mkTok(99),
+			})
+			terr = nil
+			require.ErrorAs(t, errTok, &terr, "%s token mismatch must return TransportError", h.name)
+			require.Equal(t, qerr.ProtocolViolation, terr.ErrorCode, "%s token mismatch must be ProtocolViolation", h.name)
+			require.Contains(t, terr.ErrorMessage, "conflicting stateless reset tokens")
+		}
+	})
 }

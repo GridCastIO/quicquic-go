@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"time"
 
@@ -17,12 +18,13 @@ const maxConnIDRegistrationAttempts = 16
 var errConnIDRegistrationFailed = errors.New("cannot register connection ID")
 
 type connRunnerCallbacks struct {
-	AddConnectionID     func(protocol.ConnectionID) error
-	ShutdownError       func() error
-	AttachConnectionIDs func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
-	AddPathConnectionID func(protocol.ConnectionID, protocol.PathID) bool
-	RemoveConnectionID  func(protocol.ConnectionID)
-	ReplaceWithClosed   func([]protocol.ConnectionID, []byte, time.Duration)
+	AddConnectionID        func(protocol.ConnectionID) error
+	ShutdownError          func() error
+	AttachConnectionIDs    func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
+	AddPathConnectionID    func(protocol.ConnectionID, protocol.PathID) bool
+	RemoveConnectionID     func(protocol.ConnectionID)
+	ReplaceWithClosed      func([]protocol.ConnectionID, []byte, time.Duration)
+	ReplaceWithClosedTuple func([]protocol.ConnectionID, []byte, net.Addr, packetInfo, time.Duration)
 	// ReplaceWithClosedPaths is set on every transport that can route path CIDs.
 	ReplaceWithClosedPaths func([]protocol.ConnectionID, *closedPaths, bool, time.Duration)
 }
@@ -274,6 +276,24 @@ func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Durati
 			if slices.Contains(c.runners, runner) {
 				ids = append(ids, c.connID)
 			}
+		}
+		callbacks.ReplaceWithClosed(ids, connClose, expiry)
+	}
+}
+
+func (m *connIDGenerator) ReplaceWithClosedTuple(connClose []byte, addr net.Addr, info packetInfo, expiry time.Duration) {
+	shared := m.sharedClosingConnIDs()
+	for runner, callbacks := range m.connRunners {
+		ids := make([]protocol.ConnectionID, len(shared), len(shared)+len(m.connIDsToRetire))
+		copy(ids, shared)
+		for _, c := range m.connIDsToRetire {
+			if slices.Contains(c.runners, runner) {
+				ids = append(ids, c.connID)
+			}
+		}
+		if callbacks.ReplaceWithClosedTuple != nil {
+			callbacks.ReplaceWithClosedTuple(ids, connClose, addr, info, expiry)
+			continue
 		}
 		callbacks.ReplaceWithClosed(ids, connClose, expiry)
 	}

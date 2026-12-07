@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1378,6 +1379,33 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 		}
 		return withAuthority(newClosedLocalConn(
 			func(addr net.Addr, info packetInfo) { h.queueClose(connClosePacket, addr, info, authority, responses) },
+			h.logger,
+		), authority)
+	})
+}
+
+// ReplaceWithClosedTuple installs a cached local CONNECTION_CLOSE bound to the
+// send tuple that owns its destination CID so post-close triggers on another
+// tuple never replay that CID onto the wrong tuple.
+func (h *packetHandlerMap) ReplaceWithClosedTuple(ids []protocol.ConnectionID, connClosePacket []byte, addr net.Addr, info packetInfo, expiry time.Duration) {
+	h.replaceClosed(ids, expiry, func(authority *connAuthority, responses *endpointResponses) packetHandler {
+		if connClosePacket == nil {
+			return withAuthority(newClosedRemoteConn(), authority)
+		}
+		closeAddr := addr
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+			ap := udpAddr.AddrPort()
+			closeAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		}
+		closeInfo := info
+		return withAuthority(newClosedLocalConn(
+			func(triggerAddr net.Addr, triggerInfo packetInfo) {
+				if closeAddr != nil {
+					h.queueClose(connClosePacket, closeAddr, closeInfo, authority, responses)
+					return
+				}
+				h.queueClose(connClosePacket, triggerAddr, triggerInfo, authority, responses)
+			},
 			h.logger,
 		), authority)
 	})

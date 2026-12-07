@@ -13,6 +13,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
@@ -995,6 +996,7 @@ func TestServerPathResponseLegacyCandidateAndPromotedCID(t *testing.T) {
 		const connIDLen = 4
 
 		tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
 		configureServerDestConnIDs(t, tc, cidA, cidB)
 
 		errChan := make(chan error, 1)
@@ -1066,20 +1068,28 @@ func TestServerPathResponseLegacyCandidateAndPromotedCID(t *testing.T) {
 		responses := raw.findPathResponses(t, connIDLen)
 		require.Len(t, responses, 2)
 		require.Equal(t, unpromotedChallenge, responses[0].frame.Data)
+		require.True(t, addrsEqual(peerA, responses[0].write.addr), "unpromoted candidate PATH_RESPONSE must target peerA")
 		require.Equal(t, localB.OOB(), responses[0].write.oob)
 		require.Equal(t, cidB, shortHeaderDestConnID(t, responses[0].write.data, connIDLen), "unpromoted validated candidate PATH_RESPONSE must use cidB")
 
 		require.Equal(t, promotedChallenge, responses[1].frame.Data)
+		require.True(t, addrsEqual(peerA, responses[1].write.addr), "promoted candidate PATH_RESPONSE must target peerA")
 		require.Equal(t, localB.OOB(), responses[1].write.oob)
 		require.Equal(t, cidB, shortHeaderDestConnID(t, responses[1].write.data, connIDLen), "promoted candidate PATH_RESPONSE must use cidB")
 
 		writes := raw.snapshot()
 		require.Greater(t, len(writes), beforeOrd, "expected ordinary packet after promotion")
-		var sawOrdOnB, sawRetireSeq1 bool
+		var sawOrdPingOnB, sawRetireSeq1 bool
 		for _, w := range writes[beforeOrd:] {
-			if bytes.Equal(w.oob, localB.OOB()) {
-				require.Equal(t, cidB, shortHeaderDestConnID(t, w.data, connIDLen), "ordinary post-promotion packet must use cidB")
-				sawOrdOnB = true
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				if _, ok := f.(*wire.PingFrame); ok {
+					require.True(t, addrsEqual(peerA, w.addr), "ordinary post-promotion PING must target peerA")
+					require.Equal(t, localB.OOB(), w.oob, "ordinary post-promotion PING must leave from localB")
+					require.Equal(t, cidB, shortHeaderDestConnID(t, w.data, connIDLen), "ordinary post-promotion PING must use cidB")
+					sawOrdPingOnB = true
+				}
 			}
 		}
 		for _, w := range writes {
@@ -1091,7 +1101,7 @@ func TestServerPathResponseLegacyCandidateAndPromotedCID(t *testing.T) {
 				}
 			}
 		}
-		require.True(t, sawOrdOnB, "expected ordinary packet on localB")
+		require.True(t, sawOrdPingOnB, "expected ordinary PING packet on (peerA, localB) with cidB")
 		require.True(t, sawRetireSeq1, "displaced active CID seq 1 must be retired after promotion")
 	})
 }
@@ -1543,10 +1553,25 @@ func TestServerPathResponseLegacyCandidateRetirePriorTo(t *testing.T) {
 			synctest.Wait()
 
 			var sawActiveOnA bool
+			distinguishOOB := oobDistinguishesSources(localA, localB)
 			for _, w := range raw.snapshot()[beforeExhausted:] {
-				require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on exhausted localB")
-				if bytes.Equal(w.oob, localA.OOB()) {
-					require.Equal(t, cidC, shortHeaderDestConnID(t, w.data, connIDLen))
+				require.True(t, addrsEqual(peerA, w.addr))
+				dcid := shortHeaderDestConnID(t, w.data, connIDLen)
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pr, ok := f.(*wire.PathResponseFrame); ok {
+						require.NotEqual(t, withheldCh, pr.Data, "withheld candidate response must not emit while exhausted")
+					}
+				}
+				if distinguishOOB {
+					require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on exhausted localB")
+					if bytes.Equal(w.oob, localA.OOB()) {
+						require.Equal(t, cidC, dcid)
+						sawActiveOnA = true
+					}
+				} else {
+					require.Equal(t, cidC, dcid, "only active cidC packets may emit while localB is exhausted")
 					sawActiveOnA = true
 				}
 			}
@@ -1590,10 +1615,13 @@ func TestServerPathResponseLegacyCandidateRetirePriorTo(t *testing.T) {
 
 			var sawResumed, sawProbeOnly, sawOrdOnA bool
 			for _, w := range raw.snapshot()[beforeReplenish:] {
+				require.True(t, addrsEqual(peerA, w.addr))
 				dcid := shortHeaderDestConnID(t, w.data, connIDLen)
 				frames, err := decodeSchedulingFrames(w.data, connIDLen)
 				require.NoError(t, err)
-				if bytes.Equal(w.oob, localB.OOB()) {
+				isLocalB := (distinguishOOB && bytes.Equal(w.oob, localB.OOB())) || (!distinguishOOB && dcid == cidD)
+				isLocalA := (distinguishOOB && bytes.Equal(w.oob, localA.OOB())) || (!distinguishOOB && dcid == cidC)
+				if isLocalB {
 					require.Equal(t, peerA, w.addr)
 					require.Equal(t, cidD, dcid, "candidate responses on localB must use replacement cidD")
 					for _, f := range frames {
@@ -1606,7 +1634,7 @@ func TestServerPathResponseLegacyCandidateRetirePriorTo(t *testing.T) {
 							}
 						}
 					}
-				} else if bytes.Equal(w.oob, localA.OOB()) {
+				} else if isLocalA {
 					require.Equal(t, cidC, dcid, "ordinary traffic must remain on localA with cidC")
 					sawOrdOnA = true
 				}
@@ -1679,7 +1707,16 @@ func TestServerPathResponseLegacyCandidateRetirePriorTo(t *testing.T) {
 			// Spare cidD must not have been consumed by discarded candidate B.
 			require.True(t, tc.conn.connIDManager.HasConnIDForPath(99), "spare cidD must remain unconsumed")
 			for _, w := range raw.snapshot()[beforeBatch:] {
-				require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on discarded candidate B")
+				if oobDistinguishesSources(localB, localC) {
+					require.False(t, bytes.Equal(w.oob, localB.OOB()), "no packet may leave on discarded candidate B")
+				}
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pr, ok := f.(*wire.PathResponseFrame); ok {
+						require.NotEqual(t, deadCh, pr.Data, "discarded candidate B response must not emit")
+					}
+				}
 			}
 		})
 	})
@@ -1825,6 +1862,7 @@ func TestServerPathResponseActiveAdmissionUnderWithheldCap(t *testing.T) {
 		const connIDLen = 4
 
 		tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
 		configureServerDestConnIDs(t, tc, cidA, cidB)
 
 		errChan := make(chan error, 1)
@@ -1873,8 +1911,11 @@ func TestServerPathResponseActiveAdmissionUnderWithheldCap(t *testing.T) {
 
 		require.LessOrEqual(t, len(tc.conn.emission.pendingPathResponses), maxPathResponses)
 		var sawActive bool
+		distinguishOOB := oobDistinguishesSources(localA, localB)
 		for _, w := range raw.snapshot()[beforeActive:] {
-			require.False(t, bytes.Equal(w.oob, localB.OOB()), "withheld candidate must not emit")
+			if distinguishOOB {
+				require.False(t, bytes.Equal(w.oob, localB.OOB()), "withheld candidate must not emit")
+			}
 			frames, err := decodeSchedulingFrames(w.data, connIDLen)
 			require.NoError(t, err)
 			for _, f := range frames {
@@ -2012,11 +2053,14 @@ func TestServerActiveCIDWithdrawalSuppressesActiveSendsAndRecovers(t *testing.T)
 					synctest.Wait()
 
 					var sawCandResp bool
+					distinguishOOB := oobDistinguishesSources(localA, localB)
 					for _, w := range raw.snapshot()[beforeWithdraw:] {
 						dcid := shortHeaderDestConnID(t, w.data, connIDLen)
 						require.NotEqual(t, cidA, dcid, "withdrawn cidA must never be packed")
-						require.False(t, bytes.Equal(w.oob, localA.OOB()), "no active-tuple packet may emit while active CID is withdrawn")
-						if bytes.Equal(w.oob, localB.OOB()) {
+						if distinguishOOB {
+							require.False(t, bytes.Equal(w.oob, localA.OOB()), "no active-tuple packet may emit while active CID is withdrawn")
+						}
+						if !distinguishOOB || bytes.Equal(w.oob, localB.OOB()) {
 							require.Equal(t, cidB, dcid)
 							frames, err := decodeSchedulingFrames(w.data, connIDLen)
 							require.NoError(t, err)
@@ -2114,4 +2158,469 @@ func TestServerActiveCIDWithdrawalSuppressesActiveSendsAndRecovers(t *testing.T)
 			})
 		}
 	}
+}
+
+func oobDistinguishesSources(a, b packetInfo) bool {
+	return !bytes.Equal(a.OOB(), b.OOB())
+}
+
+func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) {
+	t.Run("eligible displaced nonzero CID", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+			localEmpty := packetInfo{}
+			localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+			cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+			cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+			const connIDLen = 4
+
+			tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localEmpty)
+			configureServerDestConnIDs(t, tc, cidA, cidB)
+
+			errChan := make(chan error, 1)
+			defer func() {
+				tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+				tc.conn.destroy(nil)
+				synctest.Wait()
+				require.NoError(t, <-errChan)
+			}()
+			go func() { errChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			validateLegacyCandidate(t, tc, unpacker, raw, peerA, localB, connIDLen, cidB, 10, 11)
+
+			// Same batch: active-tuple challenge with empty local metadata, then promotion to explicit localB.
+			priorCh := [8]byte{0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68}
+			gomock.InOrder(
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: priorCh}), nil,
+				),
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+				),
+			)
+			beforeBatch := len(raw.snapshot())
+			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
+			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			synctest.Wait()
+
+			require.Equal(t, localB, tc.conn.activeLocalInfo())
+			require.Equal(t, cidB, tc.conn.connIDManager.Get())
+			var sawDisplaced bool
+			for _, w := range raw.snapshot()[beforeBatch:] {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == priorCh {
+						require.True(t, addrsEqual(peerA, w.addr), "displaced response must target pinned peerA")
+						require.Equal(t, localEmpty.OOB(), w.oob, "displaced response must preserve empty source metadata")
+						require.Equal(t, cidA, shortHeaderDestConnID(t, w.data, connIDLen), "displaced response must use displaced cidA, never promoted cidB")
+						sawDisplaced = true
+					}
+				}
+			}
+			require.True(t, sawDisplaced, "displaced response with empty local metadata must emit with cidA")
+		})
+	})
+
+	t.Run("withdrawn nonzero active CID yields zero lease and omits displaced response", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+			localEmpty := packetInfo{}
+			localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+			cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+			cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+			const connIDLen = 4
+
+			tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localEmpty)
+			configureServerDestConnIDs(t, tc, cidA, cidB)
+
+			errChan := make(chan error, 1)
+			defer func() {
+				tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+				tc.conn.destroy(nil)
+				synctest.Wait()
+				require.NoError(t, <-errChan)
+			}()
+			go func() { errChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			validateLegacyCandidate(t, tc, unpacker, raw, peerA, localB, connIDLen, cidB, 10, 11)
+
+			// Withdraw active cidA, queue an active challenge with empty local metadata, then promote localB.
+			priorCh := [8]byte{0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78}
+			gomock.InOrder(
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t,
+						&wire.NewConnectionIDFrame{
+							SequenceNumber:      2,
+							RetirePriorTo:       2,
+							ConnectionID:        cidB,
+							StatelessResetToken: protocol.StatelessResetToken{0xbb, 2},
+						},
+						&wire.PathChallengeFrame{Data: priorCh},
+					), nil,
+				),
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+				),
+			)
+			beforeBatch := len(raw.snapshot())
+			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
+			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			synctest.Wait()
+
+			require.Equal(t, localB, tc.conn.activeLocalInfo())
+			require.Equal(t, cidB, tc.conn.connIDManager.Get())
+			require.Empty(t, tc.conn.emission.pendingPathResponses, "withdrawn displaced response must be omitted")
+			for _, w := range raw.snapshot()[beforeBatch:] {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pr, ok := f.(*wire.PathResponseFrame); ok {
+						require.NotEqual(t, priorCh, pr.Data, "withdrawn displaced response must never be emitted with promoted cidB")
+					}
+				}
+			}
+		})
+	})
+
+	t.Run("zero-length CID preserves displaced response across promotion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+			localEmpty := packetInfo{}
+			localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+
+			tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localEmpty)
+			tc.conn.connIDManager = newConnIDManager(
+				protocol.ConnectionID{},
+				func(protocol.StatelessResetToken) {},
+				func(protocol.StatelessResetToken) {},
+				tc.conn.queueControlFrame,
+				nil,
+			)
+			tc.conn.connIDManager.SetHandshakeComplete()
+
+			errChan := make(chan error, 1)
+			defer func() {
+				tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+				tc.conn.destroy(nil)
+				synctest.Wait()
+				require.NoError(t, <-errChan)
+			}()
+			go func() { errChan <- tc.conn.run() }()
+			synctest.Wait()
+
+			validateLegacyCandidate(t, tc, unpacker, raw, peerA, localB, 0, protocol.ConnectionID{}, 10, 11)
+
+			priorCh := [8]byte{0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88}
+			gomock.InOrder(
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: priorCh}), nil,
+				),
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+				),
+			)
+			beforeBatch := len(raw.snapshot())
+			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
+			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			synctest.Wait()
+
+			require.Equal(t, localB, tc.conn.activeLocalInfo())
+			var sawDisplaced bool
+			for _, w := range raw.snapshot()[beforeBatch:] {
+				frames, err := decodeSchedulingFrames(w.data, 0)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == priorCh {
+						require.True(t, addrsEqual(peerA, w.addr))
+						require.Equal(t, localEmpty.OOB(), w.oob)
+						require.Empty(t, shortHeaderDestConnID(t, w.data, 0).Bytes())
+						sawDisplaced = true
+					}
+				}
+			}
+			require.True(t, sawDisplaced, "zero-length CID displaced response must emit on pinned prior tuple")
+		})
+	})
+}
+
+func TestServerActiveCIDWithdrawalProbeHistoryExpiryResumesCandidate(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+				localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+				localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+				cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+				cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+				const connIDLen = 4
+
+				conf := &Config{DisablePathMTUDiscovery: true}
+				require.NoError(t, conf.SetCongestionControlV1(controller))
+				unpacker := NewMockUnpacker(ctrl)
+				tc := newServerTestConnection(
+					t,
+					ctrl,
+					conf,
+					false,
+					connectionOptUnpacker(unpacker),
+					connectionOptHandshakeConfirmed(),
+					connectionOptRTT(100*time.Millisecond),
+				)
+				useSchedulingPacketPacker(t, ctrl, tc, nil)
+				raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+				sc := newSendConn(raw, peerA, localA, utils.DefaultLogger)
+				tc.conn.conn = sc
+				tc.conn.emission.queue = newSendQueue(sc, &tc.conn.handshakeSendFeedback)
+				tc.remoteAddr = peerA
+				require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+				configureServerDestConnIDs(t, tc, cidA, cidB)
+
+				errChan := make(chan error, 1)
+				defer func() {
+					tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+					tc.conn.destroy(nil)
+					synctest.Wait()
+					require.NoError(t, <-errChan)
+				}()
+				go func() { errChan <- tc.conn.run() }()
+				synctest.Wait()
+
+				validateLegacyCandidate(t, tc, unpacker, raw, peerA, localB, connIDLen, cidB, 10, 11)
+
+				// Withdraw active cidA while candidate localB holds cidB.
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+						SequenceNumber:      2,
+						RetirePriorTo:       2,
+						ConnectionID:        cidB,
+						StatelessResetToken: protocol.StatelessResetToken{0xbb, 2},
+					}), nil,
+				)
+				enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+				synctest.Wait()
+				require.False(t, tc.conn.hasActiveDestConnID())
+
+				// Occupy all 32 path-probe history slots with unacked probes on localB,
+				// then queue one more challenge on localB that must wait for probe expiry.
+				var pn protocol.PacketNumber = 13
+				for tc.conn.sentPacketHandler.CanSendPathProbe() {
+					ch := [8]byte{0x90, byte(pn)}
+					unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+						makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: ch}), nil,
+					)
+					enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+					synctest.Wait()
+					pn++
+				}
+				require.False(t, tc.conn.sentPacketHandler.CanSendPathProbe(), "path-probe history must be full")
+
+				waitingCh := [8]byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}
+				unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					pn, protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+					makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: waitingCh}), nil,
+				)
+				beforeWaiting := len(raw.snapshot())
+				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+				synctest.Wait()
+				require.Empty(t, raw.snapshot()[beforeWaiting:], "waiting candidate response cannot send while probe history is full")
+
+				// Advance virtual time past pathProbePacketLossTimeout (~1s) with NO further ingress,
+				// NO spare arrival, and NO promotion: candidate response must resume on cidB while active stays suppressed.
+				time.Sleep(1500 * time.Millisecond)
+				synctest.Wait()
+
+				var sawWaiting bool
+				distinguishOOB := oobDistinguishesSources(localA, localB)
+				for _, w := range raw.snapshot()[beforeWaiting:] {
+					dcid := shortHeaderDestConnID(t, w.data, connIDLen)
+					require.NotEqual(t, cidA, dcid, "active route must stay suppressed during probe expiry")
+					if distinguishOOB {
+						require.False(t, bytes.Equal(w.oob, localA.OOB()))
+					}
+					frames, err := decodeSchedulingFrames(w.data, connIDLen)
+					require.NoError(t, err)
+					for _, f := range frames {
+						if pr, ok := f.(*wire.PathResponseFrame); ok && pr.Data == waitingCh {
+							require.True(t, addrsEqual(peerA, w.addr))
+							require.Equal(t, localB.OOB(), w.oob)
+							require.Equal(t, cidB, dcid)
+							sawWaiting = true
+						}
+					}
+				}
+				require.True(t, sawWaiting, "candidate response must emit on reserved cidB after probe-history expiry without ingress")
+				require.False(t, tc.conn.hasActiveDestConnID(), "active CID must remain withdrawn")
+			})
+		})
+	}
+}
+
+func TestServerConnIDConflictEmitsProtocolViolationClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+		cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+		const connIDLen = 4
+
+		tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
+		configureServerDestConnIDs(t, tc, cidA, cidB)
+
+		errChan := make(chan error, 1)
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Conflicting CID for live spare sequence 2 must close with PROTOCOL_VIOLATION.
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+			makeShortHeaderPayload(t, &wire.NewConnectionIDFrame{
+				SequenceNumber:      2,
+				ConnectionID:        protocol.ParseConnectionID([]byte{0x99, 0x99, 0x99, 0x99}),
+				StatelessResetToken: protocol.StatelessResetToken{0xbb, 2},
+			}), nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+		synctest.Wait()
+
+		runErr := <-errChan
+		var terr *qerr.TransportError
+		require.ErrorAs(t, runErr, &terr)
+		require.Equal(t, qerr.ProtocolViolation, terr.ErrorCode)
+
+		var sawClose bool
+		for _, w := range raw.snapshot() {
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				if cc, ok := f.(*wire.ConnectionCloseFrame); ok {
+					require.False(t, cc.IsApplicationError)
+					require.Equal(t, uint64(qerr.ProtocolViolation), cc.ErrorCode)
+					sawClose = true
+				}
+			}
+		}
+		require.True(t, sawClose, "expected CONNECTION_CLOSE with PROTOCOL_VIOLATION on wire")
+	})
+}
+
+func TestServerClosedLocalConnReplayBoundToPromotedTupleLegacy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		cidA := protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4})
+		cidB := protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})
+		const connIDLen = 4
+
+		tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localA)
+		tc.conn.droppedInitialKeys = true
+		configureServerDestConnIDs(t, tc, cidA, cidB)
+
+		localCID := tc.conn.connIDGenerator.activeSrcConnIDs[0]
+		tr := &Transport{
+			conn:       raw,
+			connIDLen:  localCID.Len(),
+			logger:     utils.DefaultLogger,
+			listening:  make(chan struct{}),
+			closeQueue: make(chan closePacket, 8),
+			handlers:   make(map[protocol.ConnectionID]packetHandlerEntry),
+		}
+		workerDone := make(chan struct{})
+		go func() {
+			tr.runSendQueue()
+			close(workerDone)
+		}()
+		defer func() {
+			close(tr.listening)
+			<-workerDone
+		}()
+		handlers := (*packetHandlerMap)(tr)
+		require.NoError(t, tc.conn.connIDGenerator.AddConnRunner(handlers, connectionRunnerCallbacks(handlers, tc.conn)))
+
+		errChan := make(chan error, 1)
+		tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		validateLegacyCandidate(t, tc, unpacker, raw, peerA, localB, connIDLen, cidB, 10, 11)
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero,
+			makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+		synctest.Wait()
+		require.Equal(t, localB, tc.conn.activeLocalInfo())
+		require.Equal(t, cidB, tc.conn.connIDManager.Get())
+
+		require.NoError(t, tc.conn.CloseWithError(0x42, "promoted local close"))
+		synctest.Wait()
+		<-errChan
+
+		closedHandler, found := handlers.Get(localCID)
+		require.True(t, found, "expected closed local handler registered on transport")
+
+		// 1. Delayed post-close packet arriving on prior tuple (peerA, localA):
+		// replay must NEVER leave on (peerA, localA) carrying promoted cidB.
+		beforePriorTrigger := len(raw.snapshot())
+		closedHandler.handlePacket(receivedPacket{
+			remoteAddr: peerA,
+			info:       localA,
+			buffer:     getPacketBuffer(),
+		})
+		synctest.Wait()
+		priorReplayWrites := raw.snapshot()[beforePriorTrigger:]
+		require.Len(t, priorReplayWrites, 1)
+		require.True(t, addrsEqual(peerA, priorReplayWrites[0].addr))
+		if oobDistinguishesSources(localA, localB) {
+			require.False(t, bytes.Equal(priorReplayWrites[0].oob, localA.OOB()), "prior tuple must never receive promoted-CID close replay")
+			require.Equal(t, localB.OOB(), priorReplayWrites[0].oob)
+		}
+		require.Equal(t, cidB, shortHeaderDestConnID(t, priorReplayWrites[0].data, connIDLen))
+
+		// 2. Same-tuple post-close packet on promoted (peerA, localB): replay works on (peerA, localB) with cidB.
+		beforeSameTrigger := len(raw.snapshot())
+		closedHandler.handlePacket(receivedPacket{
+			remoteAddr: peerA,
+			info:       localB,
+			buffer:     getPacketBuffer(),
+		})
+		synctest.Wait()
+		sameReplayWrites := raw.snapshot()[beforeSameTrigger:]
+		require.Len(t, sameReplayWrites, 1)
+		require.True(t, addrsEqual(peerA, sameReplayWrites[0].addr))
+		require.Equal(t, localB.OOB(), sameReplayWrites[0].oob)
+		require.Equal(t, cidB, shortHeaderDestConnID(t, sameReplayWrites[0].data, connIDLen))
+
+		// 3. Nil close payload (e.g. active-CID withdrawal) installs a silent closed handler with no replay.
+		withdrawnCID := protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06})
+		require.True(t, handlers.Add(withdrawnCID, newClosedRemoteConn()))
+		handlers.ReplaceWithClosedTuple([]protocol.ConnectionID{withdrawnCID}, nil, peerA, localB, time.Second)
+		silentHandler, found := handlers.Get(withdrawnCID)
+		require.True(t, found)
+		beforeSilent := len(raw.snapshot())
+		silentHandler.handlePacket(receivedPacket{remoteAddr: peerA, info: localB, buffer: getPacketBuffer()})
+		synctest.Wait()
+		require.Empty(t, raw.snapshot()[beforeSilent:], "nil close payload must not replay any packet")
+	})
 }

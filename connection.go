@@ -835,6 +835,11 @@ runLoop:
 		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.ExpireDelivery(now)
 		}
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && !t.After(now) {
+				h.ExpirePathProbes(now)
+			}
+		}
 		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
 			outcome, err := c.sentPacketHandler.OnLossDetectionTimeout(now)
 			if err != nil {
@@ -1108,6 +1113,13 @@ func (c *Conn) maybeResetTimer() {
 	}
 	if t := c.packetSizeRecoveryTime(); c.hasActiveDestConnID() && !t.IsZero() && t.Before(deadline) {
 		deadline = t
+	}
+	if !c.hasActiveDestConnID() && !c.sentPacketHandler.CanSendPathProbe() && c.emission.hasReadyOldTuplePathResponse() {
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && t.Before(deadline) {
+				deadline = t
+			}
+		}
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
@@ -1754,7 +1766,7 @@ func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathRespons
 			return pathResponseCIDReady
 		}
 		return pathResponseCIDWithhold
-	case pathResponseActive:
+	case pathResponseActive, pathResponseDisplaced:
 		if resp.displacedLease != 0 {
 			if c.connIDManager.HasDisplacedConnID(resp.displacedLease) {
 				return pathResponseCIDReady
@@ -1784,7 +1796,7 @@ func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol
 			return protocol.ConnectionID{}, false
 		}
 		return c.connIDManager.GetConnIDForPath(resp.candidateID)
-	case pathResponseActive:
+	case pathResponseActive, pathResponseDisplaced:
 		if resp.displacedLease != 0 {
 			return c.connIDManager.GetDisplacedConnID(resp.displacedLease)
 		}
@@ -3125,7 +3137,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
 		closeOutcome = candidateCloseFailure(err)
 	}
-	c.connIDGenerator.ReplaceWithClosed(connClosePacket, drainExpiry)
+	c.connIDGenerator.ReplaceWithClosedTuple(connClosePacket, c.RemoteAddr(), c.activeLocalInfo(), drainExpiry)
 }
 
 func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monotime.Time) {

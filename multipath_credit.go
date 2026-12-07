@@ -83,6 +83,7 @@ func connectionRunnerCallbacks(runner connRunner, c *Conn) connRunnerCallbacks {
 		callbacks.AddConnectionID = func(id protocol.ConnectionID) error {
 			return handlerMap.addPath(id, 0, c)
 		}
+		callbacks.ReplaceWithClosedTuple = handlerMap.ReplaceWithClosedTuple
 		callbacks.ShutdownError = func() error {
 			return handlerMap.shutdownError(c)
 		}
