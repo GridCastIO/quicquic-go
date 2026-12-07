@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -108,11 +107,14 @@ func runVersionNegotiationTest(r *http09.RoundTripper, urls []string) error {
 		return errors.New("expected at least 2 URLs")
 	}
 	protocol.SupportedVersions = []protocol.Version{0x1a2a3a4a}
-	err := downloadFile(r, urls[0], false)
+	return checkVersionNegotiationResult(downloadFile(r, urls[0], false))
+}
+
+func checkVersionNegotiationResult(err error) error {
 	if err == nil {
 		return errors.New("expected version negotiation to fail")
 	}
-	if !strings.Contains(err.Error(), "No compatible QUIC version found") {
+	if _, ok := errors.AsType[*quic.VersionNegotiationError](err); !ok {
 		return fmt.Errorf("expect version negotiation error, got: %s", err.Error())
 	}
 	return nil
