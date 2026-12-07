@@ -319,6 +319,25 @@ func (h *connIDManager) SetHandshakeComplete() {
 	h.handshakeComplete = true
 }
 
+// HasConnIDForPath reports whether GetConnIDForPath(id) would succeed without
+// consuming a spare connection ID or arming its stateless reset token.
+func (h *connIDManager) HasConnIDForPath(id pathID) bool {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		return false
+	}
+	if h.activeConnectionID.Len() == 0 {
+		return true
+	}
+	if _, ok := h.pathProbing[id]; ok {
+		return true
+	}
+	return len(h.queue) > 0
+}
+
 // GetConnIDForPath retrieves a connection ID for a new path (i.e. not the active one).
 // Once a connection ID is allocated for a path, it cannot be used for a different path.
 // When called with the same pathID, it will return the same connection ID,

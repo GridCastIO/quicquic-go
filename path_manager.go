@@ -16,8 +16,6 @@ import (
 
 type pathID int64
 
-const invalidPathID pathID = -1
-
 // Maximum number of candidate paths. At capacity, existing candidates still
 // receive traffic, while a new candidate needs an expired or idle slot.
 const maxPaths = 3

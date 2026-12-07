@@ -877,6 +877,7 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
+				pm.ValidatePendingPaths()
 				tr, ok := pm.ShouldSwitchPath()
 				if ok {
 					c.switchToNewPath(tr, now)
@@ -3664,6 +3665,7 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 
 	// Initialize the path manager
 	new := newPathManagerOutgoing(
+		c.connIDManager.HasConnIDForPath,
 		c.connIDManager.GetConnIDForPath,
 		c.connIDManager.RetireConnIDForPath,
 		c.scheduleSending,

@@ -136,6 +136,7 @@ func nativeProbeChallenge(t *testing.T, frames []ackhandler.Frame) [8]byte {
 func nativeProbeClient(t *testing.T, target *Transport) (*pathManagerOutgoing, *Path, protocol.ConnectionID, ackhandler.Frame) {
 	t.Helper()
 	manager := newPathManagerOutgoing(
+		func(pathID) bool { return true },
 		func(pathID) (protocol.ConnectionID, bool) { return nativeProbeConnID, true },
 		func(pathID) {},
 		func() {},

@@ -147,19 +147,21 @@ func (p *Path) Close() error {
 }
 
 type pathOutgoing struct {
-	pathChallenges [][8]byte // length is implicitly limited by exponential backoff
-	tr             *Transport
-	isValidated    bool
-	probeSent      chan struct{} // receives when a PATH_CHALLENGE is sent
-	validated      chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
-	validatePath   func() error
-	enablePath     func() error
-	failAttach     func(error)
+	pathChallenges  [][8]byte // length is implicitly limited by exponential backoff
+	tr              *Transport
+	isValidated     bool
+	connIDAllocated bool
+	probeSent       chan struct{} // receives when a PATH_CHALLENGE is sent
+	validated       chan struct{} // closed when the path the corresponding PATH_RESPONSE is received
+	validatePath    func() error
+	enablePath      func() error
+	failAttach      func(error)
 	// probeEpoch stops queued endpoint probes when the path or its target closes.
 	probeEpoch *responseEpoch
 }
 
 type pathManagerOutgoing struct {
+	hasConnID       func(pathID) bool
 	getConnID       func(pathID) (_ protocol.ConnectionID, ok bool)
 	retireConnID    func(pathID)
 	scheduleSending func()
@@ -177,6 +179,7 @@ type pathManagerOutgoing struct {
 // function must be side-effect free as it may be called multiple times for a
 // single connection.
 func newPathManagerOutgoing(
+	hasConnID func(pathID) bool,
 	getConnID func(pathID) (_ protocol.ConnectionID, ok bool),
 	retireConnID func(pathID),
 	scheduleSending func(),
@@ -185,6 +188,7 @@ func newPathManagerOutgoing(
 	return &pathManagerOutgoing{
 		activePath:      0, // at initialization time, we're guaranteed to be using the handshake path
 		nextPathID:      1,
+		hasConnID:       hasConnID,
 		getConnID:       getConnID,
 		retireConnID:    retireConnID,
 		scheduleSending: scheduleSending,
@@ -354,11 +358,7 @@ func (pm *pathManagerOutgoing) NewPath(t *Transport, initialRTT time.Duration, e
 	}
 }
 
-func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Transport, hasPath bool) {
-	pm.mx.Lock()
-
-	var p *pathOutgoing
-	id := invalidPathID
+func (pm *pathManagerOutgoing) validatePendingPathsLocked() {
 	kept := pm.pathsToProbe[:0]
 	for _, pID := range pm.pathsToProbe {
 		candidate, ok := pm.paths[pID]
@@ -368,6 +368,9 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		}
 		if candidate.validatePath != nil {
 			if err := candidate.validatePath(); err != nil {
+				if candidate.connIDAllocated {
+					pm.retireConnID(pID)
+				}
 				delete(pm.paths, pID)
 				if candidate.failAttach != nil {
 					candidate.failAttach(err)
@@ -375,52 +378,91 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 				continue
 			}
 		}
-		if id == invalidPathID {
-			id = pID
-			p = candidate
-		}
 		kept = append(kept, pID)
 	}
 	pm.pathsToProbe = kept
-	if id == invalidPathID {
+}
+
+func (pm *pathManagerOutgoing) ValidatePendingPaths() {
+	pm.mx.Lock()
+	defer pm.mx.Unlock()
+	pm.validatePendingPathsLocked()
+}
+
+func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ackhandler.Frame, _ *Transport, hasPath bool) {
+	pm.mx.Lock()
+
+	pm.validatePendingPathsLocked()
+	for len(pm.pathsToProbe) > 0 {
+		id := pm.pathsToProbe[0]
+		p, ok := pm.paths[id]
+		if !ok {
+			pm.pathsToProbe = pm.pathsToProbe[1:]
+			continue
+		}
+		// Check peer CID availability before enrolling routes so a candidate does not
+		// attach without a CID to probe, and defer committing the spare CID until
+		// enablePath succeeds so a target closing before enrollment does not burn it.
+		//
+		// Borrowed invariant: NextPathToProbe runs on the connection goroutine (sole
+		// mutator of connIDManager's spare queue and closed state) while holding pm.mx
+		// (serializing Path.Close -> RetireConnIDForPath), and enablePath does not
+		// mutate connIDManager, so hasConnID(id) == true stays valid across enablePath.
+		if pm.hasConnID != nil && !pm.hasConnID(id) {
+			pm.mx.Unlock()
+			return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+		}
+
+		pm.pathsToProbe = pm.pathsToProbe[1:]
+		if err := p.enablePath(); err != nil {
+			if p.connIDAllocated {
+				pm.retireConnID(id)
+			}
+			delete(pm.paths, id)
+			if p.failAttach != nil {
+				p.failAttach(err)
+			}
+			// On a recoverable legacy target rejection, continue to the next queued
+			// candidate in this same send attempt so ordinary packing cannot fall
+			// through and consume a sole spare peer CID. Fatal attachment failures
+			// (such as route collisions) stop immediately so no later target enrolls.
+			if isLegacyTargetRejection(err) {
+				continue
+			}
+			hasMore := len(pm.pathsToProbe) > 0
+			pm.mx.Unlock()
+			if hasMore {
+				pm.scheduleSending()
+			}
+			return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+		}
+
+		connID, ok := pm.getConnID(id)
+		if !ok {
+			pm.pathsToProbe = slices.Insert(pm.pathsToProbe, 0, id)
+			pm.mx.Unlock()
+			return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+		}
+		p.connIDAllocated = true
+
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		p.pathChallenges = append(p.pathChallenges, b)
+		select {
+		case p.probeSent <- struct{}{}:
+		default:
+		}
+		frame := ackhandler.Frame{
+			Frame:   &wire.PathChallengeFrame{Data: b},
+			Handler: &pathProbeHandler{epoch: p.probeEpoch},
+		}
+		tr := p.tr
 		pm.mx.Unlock()
-		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
+		return connID, frame, tr, true
 	}
 
-	connID, ok := pm.getConnID(id)
-	if !ok {
-		pm.mx.Unlock()
-		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
-	}
-
-	pm.pathsToProbe = pm.pathsToProbe[1:]
-	if err := p.enablePath(); err != nil {
-		pm.retireConnID(id)
-		delete(pm.paths, id)
-		if p.failAttach != nil {
-			p.failAttach(err)
-		}
-		hasMore := len(pm.pathsToProbe) > 0
-		pm.mx.Unlock()
-		if hasMore {
-			pm.scheduleSending()
-		}
-		return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
-	}
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	p.pathChallenges = append(p.pathChallenges, b)
-	select {
-	case p.probeSent <- struct{}{}:
-	default:
-	}
-	frame := ackhandler.Frame{
-		Frame:   &wire.PathChallengeFrame{Data: b},
-		Handler: &pathProbeHandler{epoch: p.probeEpoch},
-	}
-	tr := p.tr
 	pm.mx.Unlock()
-	return connID, frame, tr, true
+	return protocol.ConnectionID{}, ackhandler.Frame{}, nil, false
 }
 
 func (pm *pathManagerOutgoing) HandlePathResponseFrame(f *wire.PathResponseFrame) {
