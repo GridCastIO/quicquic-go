@@ -250,6 +250,20 @@ func TestHandshake(t *testing.T) {
 	require.NoError(t, serverErr)
 }
 
+func TestHandshakeRejectsInvalidTransportParameters(t *testing.T) {
+	clientConf, serverConf := getTLSConfigs()
+	client, _, clientErr, server, _, serverErr := handshakeWithTLSConf(
+		t, clientConf, serverConf, utils.NewRTTStats(), utils.NewRTTStats(),
+		&wire.TransportParameters{ActiveConnectionIDLimit: 1}, &wire.TransportParameters{ActiveConnectionIDLimit: 2}, false,
+	)
+	defer client.Close()
+	defer server.Close()
+	require.NoError(t, clientErr)
+	require.IsType(t, &qerr.TransportError{}, serverErr)
+	require.ErrorIs(t, serverErr, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
+	require.ErrorContains(t, serverErr, "active_connection_id_limit")
+}
+
 func TestHelloRetryRequest(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
 	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
