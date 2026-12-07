@@ -117,6 +117,17 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 		}
 	}
 
+	owned := h.ownsSequenceNumberLocked(f.SequenceNumber)
+	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
+	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
+	// Skip this for sequence numbers already owned by active, probing, or displaced entries.
+	if !owned && (f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired) {
+		h.queueControlFrame(&wire.RetireConnectionIDFrame{
+			SequenceNumber: f.SequenceNumber,
+		})
+		return nil
+	}
+
 	if f.RetirePriorTo != 0 {
 		for id, entry := range h.pathProbing {
 			if entry.SequenceNumber < f.RetirePriorTo {
@@ -138,17 +149,6 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 				delete(h.displaced, id)
 			}
 		}
-	}
-
-	owned := h.ownsSequenceNumberLocked(f.SequenceNumber)
-	// If the NEW_CONNECTION_ID frame is reordered, such that its sequence number is smaller than the currently active
-	// connection ID or if it was already retired, send the RETIRE_CONNECTION_ID frame immediately.
-	// Skip this for sequence numbers already owned by active, probing, or displaced entries.
-	if !owned && (f.SequenceNumber < max(h.activeSequenceNumber, h.highestProbingID) || f.SequenceNumber < h.highestRetired) {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
-		return nil
 	}
 
 	// Retire elements in the queue.
@@ -226,7 +226,10 @@ func (h *connIDManager) updateConnectionID() {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: h.activeSequenceNumber,
 	})
-	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
+	// highestRetired is an exclusive bound (matching RetirePriorTo): every
+	// unowned sequence number < highestRetired is already retired, and every
+	// entry remaining in the sorted ascending queue is >= retiredSeq+1.
+	h.highestRetired = max(h.highestRetired, h.activeSequenceNumber+1)
 	if h.activeStatelessResetToken != nil {
 		h.removeStatelessResetToken(*h.activeStatelessResetToken)
 	}
@@ -491,7 +494,7 @@ func (h *connIDManager) PromoteConnIDForPath(id pathID, retainDisplaced bool) (d
 		h.queueControlFrame(&wire.RetireConnectionIDFrame{
 			SequenceNumber: h.activeSequenceNumber,
 		})
-		h.highestRetired = max(h.highestRetired, h.activeSequenceNumber)
+		h.highestRetired = max(h.highestRetired, h.activeSequenceNumber+1)
 		if h.activeStatelessResetToken != nil {
 			h.removeStatelessResetToken(*h.activeStatelessResetToken)
 		}
@@ -524,6 +527,7 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: entry.SequenceNumber,
 	})
+	h.highestRetired = max(h.highestRetired, entry.SequenceNumber+1)
 	h.removeStatelessResetToken(entry.StatelessResetToken)
 	delete(h.pathProbing, pathID)
 }
@@ -599,7 +603,7 @@ func (h *connIDManager) RetireDisplacedConnID(id displacedCIDID) {
 	h.queueControlFrame(&wire.RetireConnectionIDFrame{
 		SequenceNumber: entry.seq,
 	})
-	h.highestRetired = max(h.highestRetired, entry.seq)
+	h.highestRetired = max(h.highestRetired, entry.seq+1)
 	if entry.hasResetToken {
 		h.removeStatelessResetToken(entry.resetToken)
 	}
