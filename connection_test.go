@@ -5636,6 +5636,10 @@ func TestCryptoClosePreservedWhenWrapSessionFails(t *testing.T) {
 			err:  func() error { return errors.New("wrap session failed") },
 		},
 		{
+			name: "error containing session ticket keys unavailable",
+			err:  func() error { return errors.New("KMS session ticket keys unavailable") },
+		},
+		{
 			name: "wrapped remote ApplicationError",
 			err: func() error {
 				return fmt.Errorf("wrap session failed: %w", &qerr.ApplicationError{
