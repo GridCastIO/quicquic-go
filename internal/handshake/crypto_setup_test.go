@@ -506,16 +506,76 @@ func TestGetSessionTicketWrapsSendSessionTicketErrors(t *testing.T) {
 		require.Nil(t, ticket)
 	})
 
-	t.Run("session ticket keys unavailable preserves nil ticket and nil error", func(t *testing.T) {
+	t.Run("SessionTicketsDisabled via GetConfigForClient returns nil ticket and nil error", func(t *testing.T) {
 		clientConf, serverConf := getTLSConfigs()
+		baseServerConf := &tls.Config{
+			GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				conf := serverConf.Clone()
+				conf.SessionTicketsDisabled = true
+				return conf, nil
+			},
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, baseServerConf)
+		ticket, err := server.GetSessionTicket()
+		require.NoError(t, err)
+		require.Nil(t, ticket)
+	})
+
+	t.Run("WrapSession error containing session ticket keys unavailable becomes local crypto 0x150", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		sentinel := errors.New("KMS session ticket keys unavailable")
 		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
-			return nil, errors.New("tls: internal error: session ticket keys unavailable")
+			return nil, sentinel
 		}
 
 		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
 		ticket, err := server.GetSessionTicket()
-		require.NoError(t, err)
 		require.Nil(t, ticket)
+		te, ok := err.(*qerr.TransportError)
+		require.True(t, ok, "expected direct *qerr.TransportError, got %T (%v)", err, err)
+		require.False(t, te.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x150), te.ErrorCode)
+		require.Empty(t, te.ErrorMessage)
+		require.ErrorIs(t, err, sentinel)
+	})
+
+	t.Run("WrapSession error matching historical session ticket keys unavailable message becomes local crypto 0x150", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		sentinel := errors.New("tls: internal error: session ticket keys unavailable")
+		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+			return nil, sentinel
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.Nil(t, ticket)
+		te, ok := err.(*qerr.TransportError)
+		require.True(t, ok, "expected direct *qerr.TransportError, got %T (%v)", err, err)
+		require.False(t, te.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x150), te.ErrorCode)
+		require.Empty(t, te.ErrorMessage)
+		require.ErrorIs(t, err, sentinel)
+	})
+
+	t.Run("WrapSession error containing session ticket keys unavailable with tls.AlertError preserves alert code", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		const customAlert = tls.AlertError(40) // handshake_failure (0x28)
+		sentinel := fmt.Errorf("KMS session ticket keys unavailable: %w", customAlert)
+		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+			return nil, sentinel
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.Nil(t, ticket)
+		te, ok := err.(*qerr.TransportError)
+		require.True(t, ok, "expected direct *qerr.TransportError, got %T (%v)", err, err)
+		require.False(t, te.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x100+uint64(customAlert)), te.ErrorCode)
+		require.Empty(t, te.ErrorMessage)
+		require.ErrorIs(t, err, sentinel)
+		require.ErrorIs(t, err, customAlert)
 	})
 }
 
