@@ -384,6 +384,47 @@ func TestDialSetupAdmissionFailureRelease(t *testing.T) {
 	}
 }
 
+func TestDialRefusesOccupiedInitialCID(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(map[bool]string{false: "regular", true: "early"}[early], func(t *testing.T) {
+			id := randConnID(8)
+			calls := 0
+			tr := &Transport{Conn: newUDPConnLocalhost(t), ConnectionIDGenerator: initialLifetimeIDGenerator(func() (ConnectionID, error) {
+				calls++
+				return id, nil
+			})}
+			t.Cleanup(func() { tr.Close() })
+			dial := tr.DialEarly
+			var budget *setupBudget
+			if !early {
+				dial = tr.Dial
+				budget = newSetupBudget(1, 1, time.Minute)
+				dials := &correlatedDials{budget: budget}
+				require.NoError(t, configureDialSetupAdmission(t, tr, dials.acquire))
+			}
+			require.NoError(t, tr.init(false))
+			routes := (*packetHandlerMap)(tr)
+			incumbent := &closedRemoteConn{}
+			require.True(t, routes.Add(id, incumbent))
+			constructed := countClientConstructors(t)
+
+			conn, err := dial(t.Context(), newUDPConnLocalhost(t).LocalAddr(), candidateClientTLS(), &Config{HandshakeIdleTimeout: time.Second})
+			require.ErrorIs(t, err, errConnIDRegistrationFailed)
+			require.Nil(t, conn)
+			require.Equal(t, 1, calls)
+			require.Zero(t, constructed.Load())
+			owner, ok := routes.Get(id)
+			require.True(t, ok)
+			require.Same(t, incumbent, owner)
+			if budget != nil {
+				state := budget.state(t)
+				require.Equal(t, []bool{false}, state.settlements)
+				require.Zero(t, state.held)
+			}
+		})
+	}
+}
+
 // A connection recreated for version negotiation keeps its dial's reservation:
 // the old connection detaches it without teardown and the recreated connection
 // rebinds it without reacquisition or a new deadline.

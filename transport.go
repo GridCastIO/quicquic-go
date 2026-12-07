@@ -375,6 +375,11 @@ func (t *Transport) doDial(
 		setup.teardown()
 		return nil, errCandidateFenced
 	}
+	if _, occupied := t.handlers[srcConnID]; occupied {
+		t.mutex.Unlock()
+		setup.teardown()
+		return nil, errConnIDRegistrationFailed
+	}
 
 	var qlogTrace qlogwriter.Trace
 	if config.Tracer != nil {
@@ -1332,6 +1337,10 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	}
 	if _, ok := h.handlers[clientDestConnID]; ok {
 		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", clientDestConnID)
+		return false
+	}
+	if _, ok := h.handlers[newConnID]; ok {
+		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", newConnID)
 		return false
 	}
 	h.handlers[clientDestConnID] = packetHandlerEntry{handler: handler}

@@ -724,9 +724,6 @@ func testTransportDialingVersionNegotiation(t *testing.T, lowered bool) {
 
 	conn := &connTestHooks{
 		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
-		run: func() error {
-			return &errCloseForRecreating{nextPacketNumber: 109, nextVersion: 789, initialPacketSizeLowered: lowered}
-		},
 	}
 	conn2 := &connTestHooks{
 		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
@@ -745,9 +742,9 @@ func testTransportDialingVersionNegotiation(t *testing.T, lowered bool) {
 	newClientConnection = func(
 		_ context.Context,
 		_ sendConn,
-		_ connRunner,
+		runner connRunner,
 		_ protocol.ConnectionID,
-		_ protocol.ConnectionID,
+		srcConnID protocol.ConnectionID,
 		_ ConnectionIDGenerator,
 		_ *statelessResetter,
 		_ *Config,
@@ -764,6 +761,11 @@ func testTransportDialingVersionNegotiation(t *testing.T, lowered bool) {
 		connChan <- connParams{pn: pn, hasNegotiatedVersion: hasNegotiatedVersion, lowered: initialPacketSizeLowered, version: v}
 		if counter == 0 {
 			counter++
+			conn.run = func() error {
+				// A real connection releases its routes before requesting recreation.
+				runner.Remove(srcConnID)
+				return &errCloseForRecreating{nextPacketNumber: 109, nextVersion: 789, initialPacketSizeLowered: lowered}
+			}
 			return &wrappedConn{testHooks: conn}
 		}
 		return &wrappedConn{testHooks: conn2}

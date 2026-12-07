@@ -69,7 +69,7 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 	verifySourceAddress := func(net.Addr) bool { return serverOpts.useRetry }
 	config := populateConfig(serverOpts.config)
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
-	tr.init(true)
+	require.NoError(t, tr.init(false))
 	connContext := serverOpts.connContext
 	if connContext == nil {
 		connContext = func(ctx context.Context, _ *ClientInfo) (context.Context, error) { return ctx, nil }
@@ -77,7 +77,7 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 	s := newServer(
 		c,
 		(*packetHandlerMap)(tr),
-		&protocol.DefaultConnectionIDGenerator{},
+		tr.connIDGenerator,
 		&statelessResetter{},
 		connContext,
 		&tls.Config{},
