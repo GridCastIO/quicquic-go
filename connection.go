@@ -3888,6 +3888,38 @@ func (c *Conn) SealDatagramAdmissionV1(reason error) {
 	}
 }
 
+// SealAndDiscardUnsentDatagramsV1 permanently seals send admission, discards
+// every queued unsent best-effort DATAGRAM frame, and wakes blocked Datagram
+// operations without closing reliable streams. It returns the number of queued
+// unsent DATAGRAM frames discarded.
+//
+// Blocked and subsequent senders that reach the queue admission check observe
+// reason; nil defaults to [ErrDatagramAdmissionSealedV1]. Existing
+// pre-admission precedence still applies before the queue check: an
+// already-canceled context returns ctx.Err(), disabled DATAGRAM support or a
+// peer max_datagram_frame_size below 2 returns its validation error, and
+// oversized payloads return [*DatagramTooLargeError]. Like
+// [Conn.SealDatagramAdmissionV1], the first terminal cause wins: if connection
+// shutdown or an earlier seal already closed the queue, that original cause is
+// preserved while any remaining queued unsent frames are still discarded.
+//
+// Because sealing closes the shared queue channel, a ReceiveDatagram call
+// parked on an empty queue with a live context wakes with the first terminal
+// cause (subject to concurrent payload arrival or context cancellation).
+// Enabled receives can still drain already-queued or later incoming payloads;
+// once empty, ReceiveDatagram returns the first terminal cause. An owner
+// keeping the connection live must continue draining incoming DATAGRAMs or
+// proceed with teardown to avoid filling the shared receive and packet bound.
+func (c *Conn) SealAndDiscardUnsentDatagramsV1(reason error) int {
+	if reason == nil {
+		reason = ErrDatagramAdmissionSealedV1
+	}
+	if q := c.datagramQueue; q != nil {
+		return q.sealAndDiscardUnsent(reason)
+	}
+	return 0
+}
+
 func (c *Conn) sendDatagram(ctx context.Context, p []byte, copyPayload bool) error {
 	maxFrameSize := c.peerDatagramLimit()
 	if maxFrameSize <= 0 {

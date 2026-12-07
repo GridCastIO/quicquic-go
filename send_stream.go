@@ -31,7 +31,8 @@ func decodeStreamPriority(priorityValue uint64) (urgency int8, incremental bool,
 type SendStream struct {
 	mutex sync.Mutex
 
-	numOutstandingFrames int64 // outstanding STREAM and RESET_STREAM frames
+	numOutstandingFrames int32 // outstanding STREAM and RESET_STREAM frames
+	numReliableInFlight  int32 // outstanding non-empty STREAM frames starting before reliableSize
 	retransmissionQueue  []*wire.StreamFrame
 
 	ctx       context.Context
@@ -58,6 +59,9 @@ type SendStream struct {
 	// Set by the packetizer when writeLimiter reduces the allowed byte count. It makes the blocked
 	// WriteWithLimit return ErrWriteLimitReached and prevents another dequeue before it wakes up.
 	writeLimited bool
+	// Packed terminal-ack state flags; sits in alignment padding after writeLimited, keeping
+	// SendStream at 152 B on 32-bit and 240 B on 64-bit.
+	ackFlags uint8
 
 	nextFrame *wire.StreamFrame
 	// set if flow control credit for nextFrame was already consumed
@@ -176,11 +180,11 @@ func (s *SendStream) tryWriteAll(p []byte) (bool /* is newly completed */, bool 
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), false, s.resetErr
 	}
-	if s.shutdownErr != nil {
-		return false, false, s.shutdownErr
-	}
 	if s.finishedWriting {
 		return false, false, fmt.Errorf("write on closed stream %d", s.streamID)
+	}
+	if s.shutdownErr != nil {
+		return false, false, s.shutdownErr
 	}
 	if len(p) == 0 {
 		return false, false, nil
@@ -237,11 +241,11 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), 0, s.resetErr
 	}
-	if s.shutdownErr != nil {
-		return false, 0, s.shutdownErr
-	}
 	if s.finishedWriting {
 		return false, 0, fmt.Errorf("write on closed stream %d", s.streamID)
+	}
+	if s.shutdownErr != nil {
+		return false, 0, s.shutdownErr
 	}
 	if !s.deadline.IsZero() && !monotime.Now().Before(s.deadline) {
 		return false, 0, errDeadline
@@ -363,6 +367,9 @@ func (s *SendStream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Vers
 	f, blocked, hasMoreData := s.popNewStreamFrameForPacket(maxBytes, v)
 	if f != nil {
 		s.numOutstandingFrames++
+		if s.reliableSize > 0 && f.DataLen() > 0 && f.Offset < s.reliableSize {
+			s.numReliableInFlight++
+		}
 	}
 	s.mutex.Unlock()
 	if blocked != nil {
@@ -396,6 +403,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	if len(s.dataForWriting) == 0 && s.nextFrame == nil {
 		if s.finishedWriting && s.resetErr == nil && !s.finSent {
 			s.finSent = true
+			s.setAckFlag(sendAckFlagStandaloneFINOutstanding)
 			return &wire.StreamFrame{
 				StreamID:       s.streamID,
 				Offset:         s.writeOffset,
@@ -557,6 +565,12 @@ func (s *SendStream) popRetransmissionFrame(maxBytes protocol.ByteCount, v proto
 	}
 	if f != nil {
 		s.numOutstandingFrames++
+		if f.DataLen() == 0 && f.Fin {
+			s.setAckFlag(sendAckFlagStandaloneFINOutstanding)
+		}
+		if s.reliableSize > 0 && f.DataLen() > 0 && f.Offset < s.reliableSize {
+			s.numReliableInFlight++
+		}
 	}
 	s.mutex.Unlock()
 
@@ -655,14 +669,20 @@ func (s *SendStream) SetReliableBoundary() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.resetErr != nil {
+	if s.resetErr != nil || s.closedForShutdown {
 		return
 	}
 
+	var newSize protocol.ByteCount
 	if s.nextFrame != nil {
-		s.reliableSize = max(s.reliableSize, s.writeOffset+s.nextFrame.DataLen())
+		newSize = max(s.reliableSize, s.writeOffset+s.nextFrame.DataLen())
 	} else {
-		s.reliableSize = max(s.reliableSize, s.writeOffset)
+		newSize = max(s.reliableSize, s.writeOffset)
+	}
+	if newSize > s.reliableSize {
+		s.reliableSize = newSize
+		// Every non-empty STREAM frame currently in flight has Offset + DataLen <= writeOffset <= newSize.
+		s.syncReliableInFlightLocked()
 	}
 }
 
@@ -688,16 +708,19 @@ func (s *SendStream) returnFramesToPool() {
 // Note that there is no guarantee if the peer will receive the FIN or the cancellation error first.
 func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 	s.mutex.Lock()
-	if s.shutdownErr != nil {
+	if s.closedForShutdown || s.shutdownErr != nil {
 		s.mutex.Unlock()
 		return
 	}
 	// Once a drain-tracked send half has reached an acknowledged FIN without a
-	// prior reset, that terminal disposition is irreversible. If s.resetErr is
-	// already set (e.g. peer STOP_SENDING), fall through to the resetErr branch
-	// below so cancellationFlagged and onStreamCompleted still release stream
-	// credit without queueing a fresh RESET_STREAM.
-	if s.resetErr == nil && s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
+	// prior reset, that terminal disposition is irreversible. Callers without
+	// drain tracking (such as HTTP/3 response-validation error signaling) keep
+	// explicit CancelWrite emission while WaitFINAckedV1 preserves any earlier
+	// confirmed clean FIN via sendAckFlagFINAcked. If s.resetErr is already set
+	// (e.g. peer STOP_SENDING), fall through to the resetErr branch below so
+	// cancellationFlagged and onStreamCompleted still release stream credit
+	// without queueing a fresh RESET_STREAM.
+	if s.resetErr == nil && s.terminalAckTracked && s.isTerminalAckedLocked() {
 		s.mutex.Unlock()
 		return
 	}
@@ -722,12 +745,18 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		return
 	}
 	s.resetErr = &StreamError{StreamID: s.streamID, ErrorCode: errorCode, Remote: false}
+	s.clearAckFlag(sendAckFlagResetFrameAcked)
 	s.ctxCancel(s.resetErr)
 
 	reliableOffset := s.reliableOffset()
 	finalSize := max(s.writeOffset, reliableOffset, s.flowController.BytesSent())
 	if reliableOffset == 0 {
+		// Commit the plain-reset offset so late RESET_STREAM_AT negotiation
+		// cannot shift reliableOffset() out from under the active RESET_STREAM.
+		s.reliableSize = 0
 		s.numOutstandingFrames = 0
+		s.numReliableInFlight = 0
+		s.clearAckFlag(sendAckFlagStandaloneFINOutstanding)
 		s.returnFramesToPool()
 	}
 	s.queuedResetStreamFrame = &wire.ResetStreamFrame{
@@ -814,14 +843,14 @@ func (s *SendStream) updateSendWindow(limit protocol.ByteCount) {
 
 func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	s.mutex.Lock()
-	if s.shutdownErr != nil {
+	if s.closedForShutdown || s.shutdownErr != nil {
 		s.mutex.Unlock()
 		return
 	}
 	// Once a drain-tracked send half has reached an acknowledged terminal
 	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
 	// do not queue a fresh RESET_STREAM after the terminal callback fired.
-	if s.terminalAckTracked && !s.closedForShutdown && s.isTerminalAckedLocked() {
+	if s.terminalAckTracked && (s.hasAckFlag(sendAckFlagFINAcked) || s.hasAckFlag(sendAckFlagResetAcked) || s.isTerminalAckedLocked()) {
 		s.mutex.Unlock()
 		return
 	}
@@ -835,6 +864,8 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	// if the peer stopped reading from the stream, there's no need to transmit any data reliably
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
+	s.numReliableInFlight = 0
+	s.clearAckFlag(sendAckFlagResetFrameAcked | sendAckFlagResetAcked | sendAckFlagStandaloneFINOutstanding)
 	finalSize := max(s.writeOffset, s.flowController.BytesSent())
 	s.returnFramesToPool()
 	if s.resetErr == nil {
@@ -952,9 +983,11 @@ func (s *SendStream) closeForShutdown(err error) {
 	s.completed = true
 	s.closedForShutdown = true
 	s.queuedResetStreamFrame = nil
-	if s.shutdownErr == nil && !s.finishedWriting {
+	if s.shutdownErr == nil {
 		s.shutdownErr = err
-		s.returnFramesToPool()
+		if !s.finishedWriting {
+			s.returnFramesToPool()
+		}
 	}
 	var ackNotifications []ackWaiterNotification
 	if s.ackState != nil {
@@ -986,6 +1019,7 @@ var _ ackhandler.FrameHandler = &sendStreamAckHandler{}
 
 func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	sf := f.(*wire.StreamFrame)
+	sfOffset, sfLen, sfFin := sf.Offset, sf.DataLen(), sf.Fin
 	sf.PutBack()
 
 	s.mutex.Lock()
@@ -997,6 +1031,17 @@ func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
 	}
+	if sfLen == 0 && sfFin {
+		(*SendStream)(s).clearAckFlag(sendAckFlagStandaloneFINOutstanding)
+	}
+	if s.reliableSize > 0 && sfLen > 0 && sfOffset < s.reliableSize {
+		s.numReliableInFlight--
+		if s.numReliableInFlight < 0 {
+			panic("numReliableInFlight negative")
+		}
+	}
+	(*SendStream)(s).updateCleanFINAckedLocked()
+	(*SendStream)(s).updateResetAckedLocked()
 	completed := (*SendStream)(s).isNewlyCompleted()
 	var ackNotifications []ackWaiterNotification
 	if s.ackState != nil {
@@ -1023,9 +1068,19 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		s.mutex.Unlock()
 		return
 	}
+	sfOffset, sfLen, sfFin := sf.Offset, sf.DataLen(), sf.Fin
 	s.numOutstandingFrames--
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
+	}
+	if sfLen == 0 && sfFin {
+		(*SendStream)(s).clearAckFlag(sendAckFlagStandaloneFINOutstanding)
+	}
+	if s.reliableSize > 0 && sfLen > 0 && sfOffset < s.reliableSize {
+		s.numReliableInFlight--
+		if s.numReliableInFlight < 0 {
+			panic("numReliableInFlight negative")
+		}
 	}
 
 	if s.resetErr != nil && (*SendStream)(s).reliableOffset() > 0 {
@@ -1033,6 +1088,7 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		// it doesn't need to be retransmitted.
 		if sf.Offset >= (*SendStream)(s).reliableOffset() {
 			sf.PutBack()
+			(*SendStream)(s).updateResetAckedLocked()
 			// If this frame was the last one tracked, losing it might cause the stream to be completed.
 			completed := (*SendStream)(s).isNewlyCompleted()
 			var ackNotifications []ackWaiterNotification
@@ -1083,6 +1139,8 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 	if s.numOutstandingFrames < 0 {
 		panic("numOutStandingFrames negative")
 	}
+	(*SendStream)(s).setAckFlag(sendAckFlagResetFrameAcked)
+	(*SendStream)(s).updateResetAckedLocked()
 	completed := (*SendStream)(s).isNewlyCompleted()
 	var ackNotifications []ackWaiterNotification
 	if s.ackState != nil {
