@@ -32,6 +32,7 @@ type connRunners map[connRunner]connRunnerCallbacks
 
 func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 	var added []connRunnerCallbacks
+	var visited []connRunnerCallbacks
 	var retryableErr error
 	rollback := func() {
 		for _, previous := range added {
@@ -49,7 +50,9 @@ func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 			continue
 		}
 		if c.AddConnectionID == nil {
+			prior := added
 			rollback()
+			visited = append(prior, c)
 			retryableErr = errConnIDRegistrationFailed
 			continue
 		}
@@ -58,12 +61,23 @@ func (cr connRunners) AddConnectionID(id protocol.ConnectionID) error {
 			added = append(added, c)
 			continue
 		}
+		prior := added
 		rollback()
 		if err == errConnIDRegistrationFailed {
+			visited = append(prior, c)
 			retryableErr = err
 			continue
 		}
 		return err
+	}
+	if retryableErr != nil {
+		for _, c := range visited {
+			if c.ShutdownError != nil {
+				if err := c.ShutdownError(); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return retryableErr
 }

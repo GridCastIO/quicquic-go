@@ -2230,7 +2230,7 @@ func (c *Conn) handleFrames(
 		if err != nil {
 			// The frame parser skips over PADDING frames, and returns an io.EOF if the PADDING
 			// frames were the last frames in this packet.
-			if err == io.EOF {
+			if err == io.EOF || isRunnerShutdownError(handleErr) {
 				break
 			}
 			return false, false, nil, err
@@ -2249,6 +2249,9 @@ func (c *Conn) handleFrames(
 		if frameType.IsStreamFrameType() {
 			streamFrame, l, err := c.frameParser.ParseStreamFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2266,6 +2269,9 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsAckFrameType() {
 			ackFrame, l, err := c.frameParser.ParseAckFrame(frameType, data, encLevel, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2281,6 +2287,9 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsDatagramFrameType() {
 			datagramFrame, l, err := c.frameParser.ParseDatagramFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2297,6 +2306,9 @@ func (c *Conn) handleFrames(
 		} else {
 			frame, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2780,15 +2792,18 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 	return nil
 }
 
+func isRunnerShutdownError(err error) bool {
+	_, ok := err.(*runnerShutdownError)
+	return ok
+}
+
 func (c *Conn) setCloseError(e *closeError) {
-	// Promote direct transport-shutdown errors to immediate teardown so
+	// Promote runner-reported transport shutdown to immediate teardown so
 	// handleCloseError removes routes without sending CONNECTION_CLOSE; do not
-	// match unrelated errors (such as TLS callback crypto errors) that wrap
-	// ErrTransportClosed in their chain.
-	if !e.immediate {
-		if _, ok := e.err.(*errTransportClosed); ok {
-			e = &closeError{err: e.err, immediate: true}
-		}
+	// match user-supplied ErrTransportClosed values (such as a custom
+	// ConnectionIDGenerator or TLS callback cause).
+	if shutdownErr, ok := e.err.(*runnerShutdownError); ok {
+		e = &closeError{err: shutdownErr.err, immediate: true}
 	}
 	c.closeErr.CompareAndSwap(nil, e)
 	select {
@@ -2859,6 +2874,10 @@ func (c *Conn) closeWithTransportError(code TransportErrorCode) {
 }
 
 func (c *Conn) handleCloseError(closeErr *closeError) {
+	if shutdownErr, ok := closeErr.err.(*runnerShutdownError); ok {
+		closeErr.err = shutdownErr.err
+		closeErr.immediate = true
+	}
 	if c.pathCredit != nil {
 		c.pathCredit.seal()
 	}
@@ -2900,9 +2919,34 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	var reason string
 	var transportErrorCode *qlog.TransportErrorCode
 	var applicationErrorCode *qlog.ApplicationErrorCode
-	// Originating transport shutdown stays immediate and locally attributed even
-	// if its wrapped PacketConn read cause contains a QUIC error.
-	if _, ok := e.(*errTransportClosed); !ok {
+	switch direct := e.(type) {
+	case *errTransportClosed:
+		if !closeErr.immediate {
+			// A bare ErrTransportClosed from a non-immediate path (e.g. a custom
+			// ConnectionIDGenerator on an open transport) is not runner shutdown;
+			// close locally with INTERNAL_ERROR like any other ordinary error.
+			te := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: e.Error(),
+			}
+			e = te
+			reason = te.ErrorMessage
+			code := te.ErrorCode
+			transportErrorCode = &code
+		}
+		// Otherwise originating transport shutdown stays immediate and locally
+		// attributed even if its wrapped PacketConn read cause contains a QUIC error.
+	case *TransportError:
+		// Prioritize an outer TransportError (such as a local TLS crypto alert)
+		// over any QUIC error wrapped inside its cause chain.
+		isRemoteClose = direct.Remote
+		reason = direct.ErrorMessage
+		transportErrorCode = &direct.ErrorCode
+	case *ApplicationError:
+		isRemoteClose = direct.Remote
+		reason = direct.ErrorMessage
+		applicationErrorCode = &direct.ErrorCode
+	default:
 		switch {
 		case errors.Is(e, qerr.ErrIdleTimeout),
 			errors.Is(e, qerr.ErrHandshakeTimeout):
@@ -2949,7 +2993,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	// handler map when it is closed, so we need to make sure that this happens last.
 	defer c.connIDManager.Close()
 
-	if c.qlogger != nil && !errors.As(e, &recreateErr) {
+	if c.qlogger != nil && recreateErr == nil {
 		initiator := qlog.InitiatorLocal
 		if isRemoteClose {
 			initiator = qlog.InitiatorRemote
