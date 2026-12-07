@@ -261,12 +261,7 @@ func (e *packetEmission) queueCandidatePathResponse(data [8]byte, addr net.Addr,
 }
 
 func (e *packetEmission) hasActivePendingPathResponses() bool {
-	for _, resp := range e.pendingPathResponses {
-		if e.isActivePendingPathResponse(resp) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(e.pendingPathResponses, e.isActivePendingPathResponse)
 }
 
 // bindActivePendingPathResponses marks every queued response on the outgoing
