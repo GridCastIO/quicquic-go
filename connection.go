@@ -878,23 +878,27 @@ runLoop:
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
 				pm.ValidatePendingPaths()
-				if c.closeErr.Load() != nil {
-					break runLoop
-				}
-				if pm.HasPendingSwitch() {
-					// Borrowed invariant: once pathToSwitchTo is set, only Conn.run clears it
-					// via ShouldSwitchPath, so while draining != nil the loop always continues
-					// here and never calls triggerSending (or e.queue.Send) on the draining queue.
-					if draining := c.emission.beginPathDrain(); draining != nil {
-						sendQueueAvailable = draining
-						c.pacingDeadline = 0
-						c.blocked = blockModeHardBlocked
-						continue
+				if c.emission.local == nil {
+					if pm.HasPendingSwitch() {
+						// Borrowed invariant: once pathToSwitchTo is set, only Conn.run clears it
+						// via ShouldSwitchPath, so while draining != nil the loop always continues
+						// here and never calls triggerSending (or e.queue.Send) on the draining queue.
+						draining := c.emission.beginPathDrain()
+						if c.closeErr.Load() != nil {
+							break runLoop
+						}
+						if draining != nil {
+							sendQueueAvailable = draining
+							c.pacingDeadline = 0
+							c.blocked = blockModeHardBlocked
+							continue
+						}
+						if tr, ok := pm.ShouldSwitchPath(); ok {
+							c.switchToNewPath(tr, now)
+						}
 					}
-					if tr, ok := pm.ShouldSwitchPath(); ok {
-						c.switchToNewPath(tr, now)
-						sendQueueAvailable = nil
-					}
+				} else if tr, ok := pm.ShouldSwitchPath(); ok {
+					c.switchToNewPath(tr, now)
 				}
 			}
 		}

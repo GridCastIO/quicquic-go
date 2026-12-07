@@ -6351,6 +6351,177 @@ func TestAddPathProbeRejectsInvalidTargetsAheadOfEmissionGates(t *testing.T) {
 		})
 	})
 
+	t.Run("close published before origin drain finishes in same iteration sends CONNECTION_CLOSE on origin", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+			)
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				ActiveConnectionIDLimit:         4,
+			}))
+			tc.conn.applyTransportParameters()
+			tc.conn.sentFirstPacket = true
+			spareCID := protocol.ParseConnectionID([]byte{0x10, 0x20, 0x30, 0x40})
+			require.NoError(t, tc.conn.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      1,
+				ConnectionID:        spareCID,
+				StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+			}))
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().ReplaceWithClosed(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+
+			originAddr := tc.conn.LocalAddr()
+			var holdOriginWrite atomic.Bool
+			var originPacketsMu sync.Mutex
+			var originPackets [][]byte
+			releaseQueue := make(chan struct{})
+			released := false
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(b []byte, _ uint16, _ protocol.ECN) error {
+				originPacketsMu.Lock()
+				originPackets = append(originPackets, append([]byte(nil), b...))
+				originPacketsMu.Unlock()
+				if holdOriginWrite.CompareAndSwap(true, false) {
+					<-releaseQueue
+				}
+				return nil
+			}).AnyTimes()
+
+			runErr := make(chan error, 1)
+			go func() { runErr <- tc.conn.run() }()
+			defer func() {
+				if !released {
+					close(releaseQueue)
+				}
+				_ = tc.conn.CloseWithError(0, "cleanup")
+				synctest.Wait()
+				select {
+				case <-runErr:
+				default:
+				}
+			}()
+			synctest.Wait()
+
+			var validWrites atomic.Int32
+			validAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54329}
+			validPackets := make(chan []byte, 4)
+			validTarget := &Transport{
+				conn: &recordingProbeRawConn{
+					writes:    &validWrites,
+					localAddr: validAddr,
+					onWrite: func(pkt []byte) {
+						select {
+						case validPackets <- pkt:
+						default:
+						}
+					},
+				},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			validTarget.initOnce.Do(func() {})
+			validPath, err := tc.conn.AddPath(validTarget)
+			require.NoError(t, err)
+
+			liveCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			validErr := make(chan error, 1)
+			go func() { validErr <- validPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			probePkt := <-validPackets
+			challenge, err := decodeSchedulingProbe(probePkt, spareCID)
+			require.NoError(t, err)
+			respPayload, err := (&wire.PathResponseFrame{Data: challenge.Data}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, respPayload, nil,
+			)
+			tc.conn.handlePacket(receivedPacket{
+				data:       make([]byte, 100),
+				buffer:     getPacketBuffer(),
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			})
+			synctest.Wait()
+			require.NoError(t, <-validErr)
+			require.EqualValues(t, 1, validWrites.Load())
+
+			// Hold one origin write in flight and initiate pending-switch drain.
+			holdOriginWrite.Store(true)
+			q := tc.conn.emission.queue.(*sendQueue)
+			inFlight := getPacketBuffer()
+			inFlight.Data = append(inFlight.Data, 0xff)
+			q.Send(inFlight, 0, protocol.ECNUnsupported, sendMetadata{})
+			synctest.Wait()
+
+			require.NoError(t, validPath.Switch())
+			tc.conn.scheduleSending()
+			synctest.Wait()
+
+			// On the next wakeup, publish CloseWithError AND finish draining the origin
+			// worker before beginPathDrain polls runStopped in that same loop iteration.
+			var syncWrites atomic.Int32
+			syncTarget := &Transport{
+				conn:      &recordingProbeRawConn{writes: &syncWrites},
+				connIDLen: tc.srcConnID.Len(),
+				handlers:  make(map[protocol.ConnectionID]packetHandlerEntry),
+				logger:    utils.DefaultLogger,
+			}
+			syncTarget.initOnce.Do(func() {})
+			syncPath, err := tc.conn.AddPath(syncTarget)
+			require.NoError(t, err)
+			closeDone := make(chan error, 1)
+			var once sync.Once
+			syncPath.validatePath = func() error {
+				once.Do(func() {
+					go func() { closeDone <- tc.conn.CloseWithError(42, "close during same-turn drain") }()
+					<-tc.conn.closeChan
+					close(releaseQueue)
+					released = true
+					<-q.runStopped
+				})
+				return net.ErrClosed
+			}
+
+			syncErr := make(chan error, 1)
+			go func() { syncErr <- syncPath.Probe(liveCtx) }()
+			synctest.Wait()
+
+			require.NoError(t, <-closeDone)
+			<-runErr
+			require.ErrorIs(t, <-syncErr, net.ErrClosed)
+
+			require.Equal(t, originAddr, tc.conn.LocalAddr(), "origin must stay active when close overlaps drain completion")
+			require.EqualValues(t, 1, validWrites.Load(), "unapplied switch target must receive zero post-probe writes")
+			originPacketsMu.Lock()
+			lastOrigin := originPackets[len(originPackets)-1]
+			originPacketsMu.Unlock()
+			frames, err := decodeSchedulingFrames(lastOrigin, tc.destConnID.Len())
+			require.NoError(t, err)
+			var sawClose bool
+			for _, f := range frames {
+				if cc, ok := f.(*wire.ConnectionCloseFrame); ok && cc.IsApplicationError && cc.ErrorCode == 42 {
+					sawClose = true
+				}
+			}
+			require.True(t, sawClose, "CONNECTION_CLOSE must be sent on the origin path")
+		})
+	})
+
 	t.Run("superseded switch during origin queue drain applies latest target", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
