@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -129,4 +130,250 @@ func TestSendQueueAckPermissionRetryProgress(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSendQueueGSOScalarFallbackSizeFeedback(t *testing.T) {
+	einvalErr := &os.SyscallError{Syscall: "sendmsg", Err: unix.EINVAL}
+	for _, tc := range []struct {
+		name           string
+		gsoErr         error
+		segment        uint16
+		prefixSegments int
+		tailSize       int
+		mtuProbe       bool
+		wantPending    bool
+		wantSize       protocol.ByteCount
+	}{
+		{
+			name:           "small scalar tail after accepted jumbo prefix publishes no jumbo feedback",
+			gsoErr:         errGSO,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1200,
+			wantPending:    false,
+		},
+		{
+			name:           "max standard scalar tail after accepted jumbo prefix publishes no jumbo feedback",
+			gsoErr:         errGSO,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       protocol.MaxPacketBufferSize,
+			wantPending:    false,
+		},
+		{
+			name:           "jumbo scalar tail publishes its actual length",
+			gsoErr:         errGSO,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1700,
+			wantPending:    true,
+			wantSize:       1700,
+		},
+		{
+			name:           "small scalar tail after jumbo EINVAL fallback publishes no jumbo feedback",
+			gsoErr:         einvalErr,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1200,
+			wantPending:    false,
+		},
+		{
+			name:           "jumbo scalar tail after jumbo EINVAL fallback publishes its actual length",
+			gsoErr:         einvalErr,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1700,
+			wantPending:    true,
+			wantSize:       1700,
+		},
+		{
+			name:           "refused full-size jumbo scalar segment publishes its length",
+			gsoErr:         errGSO,
+			segment:        2000,
+			prefixSegments: 0,
+			tailSize:       1200,
+			wantPending:    true,
+			wantSize:       2000,
+		},
+		{
+			name:           "direct whole-GSO EMSGSIZE uses declared segment size",
+			gsoErr:         unix.EMSGSIZE,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1200,
+			wantPending:    true,
+			wantSize:       2000,
+		},
+		{
+			name:           "MTU probe excludes refused jumbo scalar tail",
+			gsoErr:         errGSO,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1700,
+			mtuProbe:       true,
+			wantPending:    false,
+		},
+		{
+			name:           "MTU probe excludes direct whole-GSO EMSGSIZE",
+			gsoErr:         unix.EMSGSIZE,
+			segment:        2000,
+			prefixSegments: 1,
+			tailSize:       1200,
+			mtuProbe:       true,
+			wantPending:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := NewMockRawConn(gomock.NewController(t))
+			raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+			peer := &net.UDPAddr{}
+			buf := getPacketBufferForCeiling(8972)
+			seg := int(tc.segment)
+			buf.Data = buf.Data[:seg+tc.tailSize]
+			calls := []any{
+				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), tc.segment, protocol.ECNNon).Return(0, tc.gsoErr),
+			}
+			if tc.gsoErr != unix.EMSGSIZE {
+				if tc.prefixSegments == 0 {
+					calls = append(calls,
+						raw.EXPECT().WritePacket(buf.Data[:seg], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+					)
+				} else {
+					calls = append(calls,
+						raw.EXPECT().WritePacket(buf.Data[:seg], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(seg, nil),
+						raw.EXPECT().WritePacket(buf.Data[seg:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+					)
+				}
+			}
+			gomock.InOrder(calls...)
+
+			conn := newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger)
+			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+			q := newSendQueue(conn, nil).(*sendQueue)
+			q.refusals = feedback
+			q.Send(buf, tc.segment, protocol.ECNNon, sendMetadata{
+				pathGeneration: 7,
+				mtuProbe:       tc.mtuProbe,
+			})
+			close(q.closeCalled)
+			require.NoError(t, q.Run())
+
+			generation, size, pending := feedback.take()
+			require.Equal(t, tc.wantPending, pending)
+			if tc.wantPending {
+				require.EqualValues(t, 7, generation)
+				require.Equal(t, tc.wantSize, size)
+			}
+		})
+	}
+}
+
+func TestSendQueueGSOScalarFallbackAckAndFeedback(t *testing.T) {
+	t.Run("jumbo scalar tail publishes feedback before waking refused ACK owner", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			raw := NewMockRawConn(gomock.NewController(t))
+			raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+			peer := &net.UDPAddr{}
+			buf := getPacketBufferForCeiling(8972)
+			buf.Data = buf.Data[:2000+1700]
+			h, wake := bindQueuedAck(t, buf, len(buf.Data))
+			now := monotime.Now()
+			proof := &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}}
+
+			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+			checkpointHit := false
+			q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+			q.refusals = &ackRefusalFeedbackCheckpoint{
+				packetSizeFeedback: feedback,
+				beforePublish: func() {
+					checkpointHit = true
+					require.Empty(t, feedback.wakeup)
+					require.Empty(t, wake, "MTU feedback must be published before waking the ACK owner")
+					require.False(t, h.AcknowledgeAckSubmission(proof, now))
+					require.Nil(t, h.JumboAckRefusalAwaitingMTU())
+				},
+			}
+			gomock.InOrder(
+				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(2000), protocol.ECNNon).Return(0, errGSO),
+				raw.EXPECT().WritePacket(buf.Data[:2000], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(2000, nil),
+				raw.EXPECT().WritePacket(buf.Data[2000:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+			)
+			q.Send(buf, 2000, protocol.ECNNon, sendMetadata{pathGeneration: 9})
+			startAndFinishQueue(t, q, nil)
+
+			require.True(t, checkpointHit)
+			require.Len(t, wake, 1)
+			generation, size, pending := feedback.take()
+			require.True(t, pending)
+			require.EqualValues(t, 9, generation)
+			require.EqualValues(t, 1700, size)
+			receipt := h.JumboAckRefusalAwaitingMTU()
+			require.NotNil(t, receipt)
+			receipt.ReleaseJumboSizeRefusal()
+			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
+		})
+	})
+
+	t.Run("small scalar tail keeps paced ACK refusal and publishes no jumbo feedback", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			raw := NewMockRawConn(gomock.NewController(t))
+			raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+			peer := &net.UDPAddr{}
+			buf := getPacketBufferForCeiling(8972)
+			buf.Data = buf.Data[:2000+1200]
+			h, wake := bindQueuedAck(t, buf, len(buf.Data))
+			now := monotime.Now()
+			pto := utils.NewRTTStats().PTO(true)
+			// Establish an initial size refusal so the second refusal is paced by PTO.
+			publishTestSizeRefusal(buf.ackReport.receipt, now)
+			require.NotNil(t, h.GetAckFrame(protocol.Encryption1RTT, now, true))
+			buf.ackReport.receipt = h.TakeAckSubmission(1)
+
+			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+			q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+			q.refusals = feedback
+			gomock.InOrder(
+				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(2000), protocol.ECNNon).Return(0, errGSO),
+				raw.EXPECT().WritePacket(buf.Data[:2000], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(2000, nil),
+				raw.EXPECT().WritePacket(buf.Data[2000:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+			)
+			q.Send(buf, 2000, protocol.ECNNon, sendMetadata{pathGeneration: 9})
+			startAndFinishQueue(t, q, nil)
+
+			_, _, pending := feedback.take()
+			require.False(t, pending)
+			require.Len(t, wake, 1)
+			require.Nil(t, h.JumboAckRefusalAwaitingMTU())
+			require.Equal(t, now.Add(pto), h.GetAlarmTimeout())
+		})
+	})
+
+	t.Run("accepted prefix completes ACK while refused small tail publishes no jumbo feedback", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			raw := NewMockRawConn(gomock.NewController(t))
+			raw.EXPECT().LocalAddr().Return(&net.UDPAddr{})
+			peer := &net.UDPAddr{}
+			buf := getPacketBufferForCeiling(8972)
+			buf.Data = buf.Data[:2000+1200]
+			h, wake := bindQueuedAck(t, buf, 2000)
+
+			feedback := &packetSizeFeedback{wakeup: make(chan struct{}, 1)}
+			q := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+			q.refusals = feedback
+			gomock.InOrder(
+				raw.EXPECT().WritePacket(buf.Data, peer, gomock.Any(), uint16(2000), protocol.ECNNon).Return(0, errGSO),
+				raw.EXPECT().WritePacket(buf.Data[:2000], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(2000, nil),
+				raw.EXPECT().WritePacket(buf.Data[2000:], peer, gomock.Any(), uint16(0), protocol.ECNNon).Return(0, unix.EMSGSIZE),
+			)
+			q.Send(buf, 2000, protocol.ECNNon, sendMetadata{pathGeneration: 9})
+			startAndFinishQueue(t, q, nil)
+
+			_, _, pending := feedback.take()
+			require.False(t, pending)
+			require.Len(t, wake, 1)
+			require.Nil(t, h.JumboAckRefusalAwaitingMTU())
+			require.Zero(t, h.GetAlarmTimeout())
+			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
+		})
+	})
 }

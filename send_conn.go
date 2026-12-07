@@ -82,14 +82,16 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 }
 
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
-	return c.writeAuthorized(p, gsoSize, ecn, submissionPermit{}, nil)
+	_, err := c.writeAuthorized(p, gsoSize, ecn, submissionPermit{}, nil)
+	return err
 }
 
 // writeAuthorized is Write with each socket submission authorized by permit
 // immediately before it is issued: the first attempt, every segment of a GSO
 // fallback and the first-send permission retry. A denied submission ends the
-// write with errSubmissionDenied.
-func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
+// write with errSubmissionDenied. On a non-nil error it also reports the byte
+// length of the datagram or GSO segment whose submission failed.
+func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error) {
 	ai := c.remoteAddrInfo.Load()
 	n, noProgress, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
 	if carrier != nil && carrier.ackReport != nil && err == nil {
@@ -129,7 +131,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 				if carrier != nil {
 					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, noProgress && scalarNoProgress, err)
 				}
-				return err
+				return protocol.ByteCount(l), err
 			}
 			if carrier != nil && carrier.ackReport != nil {
 				start := len(carrier.Data) - len(p)
@@ -141,12 +143,16 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		}
 		// Every scalar submission succeeded, so segmentation itself failed.
 		c.gotGSOError.Store(true)
-		return nil
+		return 0, nil
 	}
 	if err != nil {
 		carrier.failAckWrite(0, len(p), gsoSize, noProgress, err)
+		if gsoSize != 0 {
+			return protocol.ByteCount(gsoSize), err
+		}
+		return protocol.ByteCount(len(p)), err
 	}
-	return err
+	return 0, nil
 }
 
 // These decorators forward scalar writes to the selected socket. Managed
