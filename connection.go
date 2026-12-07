@@ -271,6 +271,10 @@ type Conn struct {
 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
+	// activeCIDUnavailableDeadline is the fixed deadline bounding one continuous
+	// period without a usable nonzero active destination CID on an ordinary
+	// connection (Conn.run only; zero when an active destination CID is usable).
+	activeCIDUnavailableDeadline monotime.Time
 
 	// peerParams is written solely on Conn.run under connStateMutex; published
 	// structs are immutable. Off-run-loop readers must hold connStateMutex or
@@ -796,6 +800,9 @@ runLoop:
 		// * the pacer allows us to send more packets immediately
 		shouldProceedImmediately := sendQueueAvailable == nil && (processed || c.pacingDeadline.Equal(deadlineSendImmediately))
 		if !shouldProceedImmediately {
+			if processed {
+				c.maybeResetTimer()
+			}
 			// 3rd: wait for something to happen:
 			// * closing of the connection
 			// * timer firing
@@ -859,21 +866,25 @@ runLoop:
 			}
 		}
 
+		if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
+			c.destroyImpl(qerr.ErrHandshakeTimeout)
+			break runLoop
+		}
+		idleTimeoutStartTime := c.idleTimeoutStartTime()
+		if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
+			(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
+			c.destroyImpl(qerr.ErrIdleTimeout)
+			break runLoop
+		}
+		if c.activeCIDUnavailableExpired(now) {
+			c.destroyImpl(qerr.ErrIdleTimeout)
+			break runLoop
+		}
 		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
 			// send a PING frame since there is no activity in the connection
 			c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
 			c.framer.QueueControlFrame(&wire.PingFrame{})
 			c.keepAlivePingSent = true
-		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
-			c.destroyImpl(qerr.ErrHandshakeTimeout)
-			break runLoop
-		} else {
-			idleTimeoutStartTime := c.idleTimeoutStartTime()
-			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
-				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
-				c.destroyImpl(qerr.ErrIdleTimeout)
-				break runLoop
-			}
 		}
 
 		if c.pathCredit != nil {
@@ -1059,10 +1070,37 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 	}
 }
 
+func (c *Conn) effectiveIdleTimeout() time.Duration {
+	return max(c.idleTimeout, c.observedRTT().PTO(true)*3)
+}
+
 // Time when the connection should time out
 func (c *Conn) nextIdleTimeoutTime() monotime.Time {
-	idleTimeout := max(c.idleTimeout, c.observedRTT().PTO(true)*3)
-	return c.idleTimeoutStartTime().Add(idleTimeout)
+	return c.idleTimeoutStartTime().Add(c.effectiveIdleTimeout())
+}
+
+// syncActiveCIDUnavailableDeadline arms a fixed deadline when peer retirement
+// leaves an ordinary connection without a usable nonzero active destination CID
+// and clears it as soon as a usable active destination CID is restored.
+func (c *Conn) syncActiveCIDUnavailableDeadline(at monotime.Time) {
+	if c.pathCredit != nil || c.hasActiveDestConnID() {
+		c.activeCIDUnavailableDeadline = 0
+		return
+	}
+	if !c.activeCIDUnavailableDeadline.IsZero() {
+		return
+	}
+	if at.IsZero() {
+		at = monotime.Now()
+	}
+	c.activeCIDUnavailableDeadline = at.Add(c.effectiveIdleTimeout())
+}
+
+func (c *Conn) activeCIDUnavailableExpired(now monotime.Time) bool {
+	return c.pathCredit == nil &&
+		!c.activeCIDUnavailableDeadline.IsZero() &&
+		!c.hasActiveDestConnID() &&
+		!now.Before(c.activeCIDUnavailableDeadline)
 }
 
 // Time when the next keep-alive packet should be sent.
@@ -1125,6 +1163,9 @@ func (c *Conn) maybeResetTimer() {
 				deadline = t
 			}
 		}
+	}
+	if c.pathCredit == nil && !c.activeCIDUnavailableDeadline.IsZero() && !c.hasActiveDestConnID() && c.activeCIDUnavailableDeadline.Before(deadline) {
+		deadline = c.activeCIDUnavailableDeadline
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
@@ -1689,6 +1730,7 @@ func (c *Conn) handleShortHeaderPacket(
 	if shouldSwitchPath && candidate != nil && candidate.largestNonProbingPN == c.largestRcvdNonProbingAppData {
 		hasActiveResponses := c.emission.hasActivePendingPathResponses()
 		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
+			c.syncActiveCIDUnavailableDeadline(p.rcvTime)
 			if hasActiveResponses {
 				c.emission.bindActivePendingPathResponses(displacedLease)
 			}
@@ -2500,6 +2542,9 @@ func (c *Conn) handleFrame(
 	case *wire.NewConnectionIDFrame:
 		if c.pathCredit == nil {
 			err = c.connIDManager.Add(frame)
+			if err == nil {
+				c.syncActiveCIDUnavailableDeadline(rcvTime)
+			}
 		} else {
 			err = c.pathCredit.receiveCID(&wire.PathNewConnectionIDFrame{PathID: 0, SequenceNumber: frame.SequenceNumber, RetirePriorTo: frame.RetirePriorTo, ConnectionID: frame.ConnectionID, StatelessResetToken: frame.StatelessResetToken}, rcvTime)
 		}
@@ -3985,6 +4030,7 @@ func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
 // connIDManager.Add invokes this callback while holding pathMx, so it must never
 // call back into connIDManager.
 func (c *Conn) onActiveConnIDChange(connID protocol.ConnectionID) {
+	c.activeCIDUnavailableDeadline = 0
 	c.pathZeroDestConnIDLen = connID.Len()
 	c.publishPathZeroDatagramLimit(c.maxPacketSize(), c.pathZeroDestConnIDLen)
 }
