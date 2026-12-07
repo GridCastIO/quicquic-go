@@ -80,7 +80,7 @@ func newSinglePathDatagramConn(t *testing.T, ctrl *gomock.Controller, dcidLen in
 	c.emission.queue = mockSender
 
 	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-	tp.packer.getDestConnID = c.connIDManager.Get
+	tp.packer.destConnID = c.connIDManager
 	tp.packer.datagramQueue = c.datagramQueue
 	c.emission.packer = tp.packer
 
@@ -191,9 +191,7 @@ func TestDatagramAdmissionJumboFallbackLongDCID(t *testing.T) {
 		buf := getPacketBuffer()
 		defer buf.Release()
 		// Keep CID pinned to 20B for the packing check.
-		tp.packer.getDestConnID = func() protocol.ConnectionID {
-			return protocol.ParseConnectionID(bytes.Repeat([]byte{0xaa}, 20))
-		}
+		tp.packer.destConnID = staticDestConnID(protocol.ParseConnectionID(bytes.Repeat([]byte{0xaa}, 20)))
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
 		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(6), protocol.PacketNumberLen4)
 		tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(6))
@@ -1045,7 +1043,7 @@ func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
 			// Fitting 500B frame leaves on the very first eligible send opportunity (even with an ACK).
 			buf := getPacketBuffer()
 			defer buf.Release()
-			tp.packer.getDestConnID = func() protocol.ConnectionID { return protocol.ParseConnectionID([]byte{0xaa, 0xaa, 0xaa, 0xaa}) }
+			tp.packer.destConnID = staticDestConnID(protocol.ParseConnectionID([]byte{0xaa, 0xaa, 0xaa, 0xaa}))
 			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
 			tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(2), protocol.PacketNumberLen2)
 			tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(2))

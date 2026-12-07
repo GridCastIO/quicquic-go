@@ -65,7 +65,7 @@ func TestBBRECNCoalescedAndPathProbeMarking(t *testing.T) {
 		sealing.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
 		sealing.EXPECT().GetHandshakeSealer().Return(newTestLongHeaderSealer(), nil).AnyTimes()
 		sealing.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(ctrl), nil).AnyTimes()
-		c.emission.packer = newPacketPacker(tc.srcConnID, c.connIDManager.Get, c.cryptoStreamManager, c.sentPacketHandler, c.retransmissionQueue, sealing, c.framer, &c.receivedPacketHandler, c.datagramQueue, c.perspective)
+		c.emission.packer = newPacketPacker(tc.srcConnID, c.connIDManager, c.cryptoStreamManager, c.sentPacketHandler, c.retransmissionQueue, sealing, c.framer, &c.receivedPacketHandler, c.datagramQueue, c.perspective)
 		c.cryptoStreamManager.handshakeStream.Write([]byte("handshake"))
 		c.queueControlFrame(&wire.PingFrame{})
 		result := c.emission.sendBounded(monotime.Now(), false)

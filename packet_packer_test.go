@@ -63,7 +63,7 @@ func newTestPacketPacker(t testing.TB, mockCtrl *gomock.Controller, pers protoco
 		retransmissionQueue: retransmissionQueue,
 		packer: newPacketPacker(
 			protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}),
-			func() protocol.ConnectionID { return destConnID },
+			staticDestConnID(destConnID),
 			manager,
 			pnManager,
 			retransmissionQueue,
@@ -1966,4 +1966,212 @@ func TestPacketPackerDeliveryLimitationPostHandshakeCrypto(t *testing.T) {
 	cf := tp.cryptoStreamManager.GetPostHandshakeData(protocol.MaxPostHandshakeCryptoFrameSize)
 	require.NotNil(t, cf)
 	require.Equal(t, congestion.SendApplicationLimited, tp.packer.deliveryLimitation())
+}
+
+func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
+	initialCID := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	longSpareCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xab}, 20))
+	spareToken := protocol.StatelessResetToken{0xab, 0xcd}
+
+	newArmedManager := func(t *testing.T) (*connIDManager, *[]wire.Frame, *[]protocol.StatelessResetToken) {
+		t.Helper()
+		var frames []wire.Frame
+		var tokens []protocol.StatelessResetToken
+		m := newConnIDManager(
+			initialCID,
+			func(tok protocol.StatelessResetToken) { tokens = append(tokens, tok) },
+			func(protocol.StatelessResetToken) {},
+			func(f wire.Frame) { frames = append(frames, f) },
+			nil,
+		)
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber:      1,
+			ConnectionID:        longSpareCID,
+			StatelessResetToken: spareToken,
+		}))
+		m.SetHandshakeComplete()
+		return m, &frames, &tokens
+	}
+
+	assertUntouched := func(t *testing.T, m *connIDManager, frames *[]wire.Frame, tokens *[]protocol.StatelessResetToken) {
+		t.Helper()
+		require.Zero(t, m.activeSequenceNumber, "active CID must stay at sequence 0")
+		require.Equal(t, initialCID, m.activeConnectionID)
+		require.Len(t, m.queue, 1, "spare CID must remain queued")
+		require.Empty(t, *frames, "must not queue RETIRE_CONNECTION_ID")
+		require.Empty(t, *tokens, "must not arm spare stateless reset token")
+	}
+
+	t.Run("appendPacket ordinary empty", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.framer.EXPECT().HasData().Return(false)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		_, err := tp.packer.AppendPacket(buf, 1200, monotime.Now(), protocol.Version1)
+		require.ErrorIs(t, err, errNothingToPack)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("appendPacket onlyAck empty", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		_, buf, err := tp.packer.PackAckOnlyPacket(1200, monotime.Now(), protocol.Version1)
+		require.ErrorIs(t, err, errNothingToPack)
+		require.Nil(t, buf)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("appendPreparedPacket ordinary empty", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.framer.EXPECT().HasData().Return(false)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		prepared := ackhandler.PreparePacket()
+		defer prepared.Discard()
+		var header nativeHeaderFacts
+		err := tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, false, monotime.Now(), protocol.Version1, &prepared, &header)
+		require.ErrorIs(t, err, errNothingToPack)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("appendPreparedPacket datagramOnly non-fitting", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'d'}, 1190)}))
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		prepared := ackhandler.PreparePacket()
+		defer prepared.Discard()
+		var header nativeHeaderFacts
+		err := tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, true, monotime.Now(), protocol.Version1, &prepared, &header)
+		require.ErrorIs(t, err, errNothingToPack)
+		require.NotNil(t, tp.datagramQueue.Peek(), "non-fitting datagram must stay queued")
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("AppendDatagramPacket non-fitting", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'d'}, 1190)}))
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		_, err := tp.packer.AppendDatagramPacket(nil, buf, 1200, protocol.Version1)
+		require.ErrorIs(t, err, errNothingToPack)
+		require.NotNil(t, tp.datagramQueue.Peek())
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("PackCoalescedPacket empty 1-RTT", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysDropped)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.framer.EXPECT().HasData().Return(false)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		pkt, err := tp.packer.PackCoalescedPacket(false, 1200, monotime.Now(), protocol.Version1)
+		require.NoError(t, err)
+		require.Nil(t, pkt)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("packPTOProbePacket1RTT empty without ping", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.framer.EXPECT().HasData().Return(false)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		pkt, err := tp.packer.PackPTOProbePacket(protocol.Encryption1RTT, 1200, false, monotime.Now(), protocol.Version1)
+		require.NoError(t, err)
+		require.Nil(t, pkt)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("datagramRoom does not rotate", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+
+		room, ok := tp.packer.datagramRoom(nil, 1200)
+		require.True(t, ok)
+		require.Equal(t, 1200-wire.ShortHeaderLen(longSpareCID, protocol.PacketNumberLen2)-protocol.ByteCount(sealer.Overhead()), room)
+		assertUntouched(t, m, frames, tokens)
+	})
+
+	t.Run("non-empty ordinary pack commits rotated longer CID with exact header sizing", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
+		m, frames, tokens := newArmedManager(t)
+		tp.packer.destConnID = m
+		sealer := newMockShortHeaderSealer(ctrl)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(1))
+		tp.framer.EXPECT().HasData().Return(false)
+		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+
+		// Fill exact payload room for the rotated 20-byte CID; would overflow if sized for the 4-byte initial CID.
+		maxPayload := 1200 - wire.ShortHeaderLen(longSpareCID, protocol.PacketNumberLen2) - protocol.ByteCount(sealer.Overhead())
+		// DatagramFrame with DataLenPresent=false has 1-byte type header.
+		require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{Data: bytes.Repeat([]byte{'x'}, int(maxPayload-1))}))
+
+		buf := getPacketBuffer()
+		defer buf.Release()
+		pkt, err := tp.packer.AppendPacket(buf, 1200, monotime.Now(), protocol.Version1)
+		require.NoError(t, err)
+		require.Equal(t, longSpareCID, pkt.DestConnID)
+		require.Equal(t, protocol.ByteCount(1200), buf.Len())
+		require.EqualValues(t, 1, m.activeSequenceNumber)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, *frames)
+		require.Equal(t, []protocol.StatelessResetToken{spareToken}, *tokens)
+	})
 }

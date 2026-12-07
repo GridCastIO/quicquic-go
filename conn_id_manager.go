@@ -303,6 +303,20 @@ func (h *connIDManager) currentDestConnID() (protocol.ConnectionID, bool) {
 	return h.activeConnectionID, true
 }
 
+// Peek returns the destination connection ID that Get would return for the next
+// packet without rotating the active connection ID or mutating manager state.
+func (h *connIDManager) Peek() protocol.ConnectionID {
+	h.assertNotClosed()
+	if h.pathCIDs != nil {
+		set := h.pathCIDs[0]
+		return set.records[set.active].ConnectionID
+	}
+	if h.shouldUpdateConnID() {
+		return h.queue[0].ConnectionID
+	}
+	return h.activeConnectionID
+}
+
 func (h *connIDManager) Get() protocol.ConnectionID {
 	h.assertNotClosed()
 	if h.pathCIDs != nil {

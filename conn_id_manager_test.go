@@ -584,3 +584,109 @@ func TestConnIDManagerHasConnIDForPath(t *testing.T) {
 	m.Close()
 	require.Panics(t, func() { m.HasConnIDForPath(1) })
 }
+
+func TestConnIDManagerPeek(t *testing.T) {
+	initial := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+	seq1 := protocol.ParseConnectionID([]byte{5, 6, 7, 8, 9, 10, 11, 12}) // different length (8B vs 4B)
+	seq2 := protocol.ParseConnectionID([]byte{0xaa, 0xbb})
+	seq3 := protocol.ParseConnectionID([]byte{0xcc, 0xdd})
+
+	var addedTokens, removedTokens []protocol.StatelessResetToken
+	var controlFrames []wire.Frame
+	var activeChanges []protocol.ConnectionID
+	m := newConnIDManager(
+		initial,
+		func(tok protocol.StatelessResetToken) { addedTokens = append(addedTokens, tok) },
+		func(tok protocol.StatelessResetToken) { removedTokens = append(removedTokens, tok) },
+		func(f wire.Frame) { controlFrames = append(controlFrames, f) },
+		func(cid protocol.ConnectionID) { activeChanges = append(activeChanges, cid) },
+	)
+
+	// Before handshake completion, Peek returns the active CID without mutating state.
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        seq1,
+		StatelessResetToken: protocol.StatelessResetToken{1},
+	}))
+	require.Equal(t, initial, m.Peek())
+	require.Empty(t, addedTokens)
+	require.Empty(t, controlFrames)
+	require.Empty(t, activeChanges)
+	require.Equal(t, initial, m.Get())
+
+	// After handshake completion with seq 0 active and 1 spare queued, Peek predicts seq 1
+	// without consuming the spare, arming its reset token, queueing RETIRE_CONNECTION_ID,
+	// or invoking onActiveConnIDChange.
+	m.SetHandshakeComplete()
+	require.Equal(t, seq1, m.Peek())
+	require.Equal(t, seq1, m.Peek(), "repeated Peek calls must remain read-only")
+	require.Zero(t, m.activeSequenceNumber)
+	require.Equal(t, initial, m.activeConnectionID)
+	require.Len(t, m.queue, 1)
+	require.Empty(t, addedTokens)
+	require.Empty(t, removedTokens)
+	require.Empty(t, controlFrames)
+	require.Empty(t, activeChanges)
+
+	// Get commits the exact CID that Peek predicted.
+	require.Equal(t, seq1, m.Get())
+	require.EqualValues(t, 1, m.activeSequenceNumber)
+	require.Equal(t, []protocol.StatelessResetToken{{1}}, addedTokens)
+	require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, controlFrames)
+	require.Equal(t, []protocol.ConnectionID{seq1}, activeChanges)
+
+	// Later packet-count rotation: queue enough spares (>= MaxActiveConnectionIDs/2)
+	// and reach the packet threshold; Peek predicts seq 2 without rotating.
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      2,
+		ConnectionID:        seq2,
+		StatelessResetToken: protocol.StatelessResetToken{2},
+	}))
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      3,
+		ConnectionID:        seq3,
+		StatelessResetToken: protocol.StatelessResetToken{3},
+	}))
+	require.Equal(t, seq1, m.Peek(), "packet threshold not yet reached")
+	m.packetsSinceLastChange = m.packetsPerConnectionID
+	require.Equal(t, seq2, m.Peek())
+	require.EqualValues(t, 1, m.activeSequenceNumber)
+	require.Len(t, m.queue, 2)
+	require.Len(t, controlFrames, 1)
+	require.Equal(t, seq2, m.Get())
+	require.EqualValues(t, 2, m.activeSequenceNumber)
+
+	// Zero-length destination CID stays empty without rotating.
+	zero := newConnIDManager(
+		protocol.ConnectionID{},
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		func(wire.Frame) {},
+		nil,
+	)
+	zero.SetHandshakeComplete()
+	require.Equal(t, protocol.ConnectionID{}, zero.Peek())
+	require.Equal(t, protocol.ConnectionID{}, zero.Get())
+
+	// Private multipath pathCIDs returns path 0's active CID without rotating.
+	mp := newConnIDManager(
+		initial,
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		func(wire.Frame) {},
+		nil,
+	)
+	require.NoError(t, mp.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber:      1,
+		ConnectionID:        seq1,
+		StatelessResetToken: protocol.StatelessResetToken{1},
+	}))
+	mp.SetHandshakeComplete()
+	mp.enablePathCIDs()
+	require.Equal(t, initial, mp.Peek())
+	require.Equal(t, initial, mp.Get())
+
+	// Closed manager panics, matching Get().
+	m.Close()
+	require.Panics(t, func() { m.Peek() })
+}
