@@ -1622,7 +1622,11 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	if c.isActivePathTuple(p.remoteAddr, p.info) {
 		if pathChallenge != nil {
-			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+			info := p.info
+			if !info.addr.IsValid() {
+				info = c.activeLocalInfo()
+			}
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, info)
 		}
 		return true, nil
 	}
@@ -1638,22 +1642,25 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	now := monotime.Now()
 	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, p.Size(), pathChallenge, isNonProbing)
+	// We only switch paths in response to the highest-numbered non-probing packet,
+	// see section 9.3 of RFC 9000.
+	if shouldSwitchPath && pn == c.largestRcvdAppData {
+		c.pathManager.SwitchToPath(p.remoteAddr, p.info)
+		c.resetPathPacketSize(p.rcvTime, monotime.Now())
+		c.startMTUDiscovery(p.rcvTime)
+		c.pathGeneration++
+		c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
+		c.emission.rebindPath(p.remoteAddr, p.info)
+		if pathChallenge != nil {
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+		}
+		return true, nil
+	}
 	if len(frames) > 0 {
 		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr, p.info), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
 			return true, err
 		}
 	}
-	// We only switch paths in response to the highest-numbered non-probing packet,
-	// see section 9.3 of RFC 9000.
-	if !shouldSwitchPath || pn != c.largestRcvdAppData {
-		return true, nil
-	}
-	c.pathManager.SwitchToPath(p.remoteAddr, p.info)
-	c.resetPathPacketSize(p.rcvTime, monotime.Now())
-	c.startMTUDiscovery(p.rcvTime)
-	c.pathGeneration++
-	c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
-	c.emission.rebindPath(p.remoteAddr, p.info)
 	return true, nil
 }
 

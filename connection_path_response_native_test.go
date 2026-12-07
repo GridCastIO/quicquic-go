@@ -363,3 +363,288 @@ func TestServerPathResponseNativeInFlightRebindAndRegistrationOrder(t *testing.T
 		require.Equal(t, localA.OOB(), foundWrite.oob, "in-flight PATH_RESPONSE must keep its pinned local endpoint")
 	})
 }
+
+func TestServerPathResponseNativeEmptyInfoPreservesActiveSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		tc, unpacker, socket, _ := newWildcardServerNativeConnection(t, ctrl, peerA, localB)
+		connIDLen := tc.conn.connIDManager.Get().Len()
+		wantDestA, ok := nativeDestination(peerA)
+		require.True(t, ok)
+		wantDestB, ok := nativeDestination(peerB)
+		require.True(t, ok)
+
+		errChan := make(chan error, 1)
+		defer func() {
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Validate candidate (peerB, localA).
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0}, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localA, protocol.MinInitialPacketSize)
+		synctest.Wait()
+
+		var serverChallenge *wire.PathChallengeFrame
+		for _, w := range socket.snapshot() {
+			if w.destination == wantDestB {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pc, ok := f.(*wire.PathChallengeFrame); ok {
+						serverChallenge = pc
+					}
+				}
+			}
+		}
+		require.NotNil(t, serverChallenge)
+
+		valPayload := makeShortHeaderPayload(t, &wire.PathResponseFrame{Data: serverChallenge.Data})
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(11), protocol.PacketNumberLen2, protocol.KeyPhaseZero, valPayload, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		synctest.Wait()
+
+		challenge := [8]byte{0xc2, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17}
+		chPayload := makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: challenge})
+		rebindPayload := makeShortHeaderPayload(t, &wire.PingFrame{})
+		gomock.InOrder(
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero, chPayload, nil,
+			),
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
+			),
+		)
+		enqueueServerShortPacket(tc.conn, peerA, packetInfo{}, 100)
+		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		synctest.Wait()
+
+		responses := socket.findPathResponses(t, connIDLen)
+		require.Len(t, responses, 1)
+		require.Equal(t, challenge, responses[0].frame.Data)
+		require.Equal(t, wantDestA, responses[0].write.destination)
+		require.Equal(t, localB.OOB(), responses[0].write.oob, "peer-only match must preserve active source metadata across rebind")
+	})
+}
+
+func TestServerPathResponseNativePromotionKeepsResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		tc, unpacker, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerA, localA)
+		connIDLen := tc.conn.connIDManager.Get().Len()
+		wantDestA, ok := nativeDestination(peerA)
+		require.True(t, ok)
+
+		errChan := make(chan error, 1)
+		defer func() {
+			socket.release()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Step 1: validate second-IP candidate (peerA, localB) with a probing packet.
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0}, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localB, protocol.MinInitialPacketSize)
+		synctest.Wait()
+
+		var serverChallenge *wire.PathChallengeFrame
+		for _, w := range socket.snapshot() {
+			if bytes.Equal(w.oob, localB.OOB()) {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pc, ok := f.(*wire.PathChallengeFrame); ok {
+						serverChallenge = pc
+					}
+				}
+			}
+		}
+		require.NotNil(t, serverChallenge)
+
+		valPayload := makeShortHeaderPayload(t, &wire.PathResponseFrame{Data: serverChallenge.Data})
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(11), protocol.PacketNumberLen2, protocol.KeyPhaseZero, valPayload, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+		synctest.Wait()
+		require.Equal(t, localA, sender.routeInfo(), "must stay on localA until non-probing packet arrives on localB")
+
+		// Step 2: hold the writer with admission room, then deliver a highest-numbered
+		// packet carrying BOTH PING (promotion trigger) and PATH_CHALLENGE on (peerA, localB).
+		socket.hold = func(w recordedNativeWrite) bool {
+			return bytes.Equal(w.data, []byte("occupy native"))
+		}
+		require.NoError(t, sender.endpoint.offer(sender.participant, 0, endpointTestRequest(sender.participant.id, "occupy native")))
+		synctest.Wait()
+
+		challenge := [8]byte{0xc6, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+		promoPayload := makeShortHeaderPayload(t, &wire.PingFrame{}, &wire.PathChallengeFrame{Data: challenge})
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero, promoPayload, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+		synctest.Wait()
+		require.Equal(t, localB, sender.routeInfo(), "candidate must have promoted to localB")
+
+		// Release writer and confirm the response was not revoked by SwitchToPath or rebind.
+		socket.release()
+		synctest.Wait()
+
+		var found []*wire.PathResponseFrame
+		var foundWrite recordedNativeWrite
+		for _, w := range socket.snapshot() {
+			if bytes.Equal(w.data, []byte("occupy native")) {
+				continue
+			}
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				if pr, ok := f.(*wire.PathResponseFrame); ok {
+					found = append(found, pr)
+					foundWrite = w
+				}
+			}
+		}
+		require.Len(t, found, 1)
+		require.Equal(t, challenge, found[0].Data)
+		require.Equal(t, wantDestA, foundWrite.destination)
+		require.Equal(t, localB.OOB(), foundWrite.oob)
+	})
+}
+
+func TestServerPathResponseNativeControlLaneBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		tc, unpacker, socket, sender := newWildcardServerNativeConnection(t, ctrl, peerA, localA)
+		connIDLen := tc.conn.connIDManager.Get().Len()
+		wantDestA, ok := nativeDestination(peerA)
+		require.True(t, ok)
+		wantDestB, ok := nativeDestination(peerB)
+		require.True(t, ok)
+
+		errChan := make(chan error, 1)
+		defer func() {
+			socket.release()
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Validate candidate (peerB, localB) first.
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0}, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localB, protocol.MinInitialPacketSize)
+		synctest.Wait()
+
+		var serverChallenge *wire.PathChallengeFrame
+		for _, w := range socket.snapshot() {
+			if w.destination == wantDestB {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pc, ok := f.(*wire.PathChallengeFrame); ok {
+						serverChallenge = pc
+					}
+				}
+			}
+		}
+		require.NotNil(t, serverChallenge)
+
+		valPayload := makeShortHeaderPayload(t, &wire.PathResponseFrame{Data: serverChallenge.Data})
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(11), protocol.PacketNumberLen2, protocol.KeyPhaseZero, valPayload, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		synctest.Wait()
+
+		// Fill all 4 participant retained slots on the native endpoint while holding the writer.
+		socket.hold = func(w recordedNativeWrite) bool {
+			return bytes.HasPrefix(w.data, []byte("occupy-"))
+		}
+		for i := range 4 {
+			req := endpointTestRequest(sender.participant.id, "occupy-"+string(rune('0'+i)))
+			req.identity.generation = 0 // do not cancel on rebind so slots stay full
+			require.NoError(t, sender.endpoint.offer(sender.participant, 0, req))
+		}
+		synctest.Wait()
+
+		// Deliver same-batch active-path PATH_CHALLENGE + rebind to (peerB, localB).
+		beforePN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+		challenge := [8]byte{0xc9, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+		chPayload := makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: challenge})
+		rebindPayload := makeShortHeaderPayload(t, &wire.PingFrame{})
+		gomock.InOrder(
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero, chPayload, nil,
+			),
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
+			),
+		)
+		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		synctest.Wait()
+
+		// Control-lane capacity is exhausted: response stays pending, no PN consumed, readiness armed.
+		require.Len(t, tc.conn.emission.pendingPathResponses, 1, "response must remain pending while control lane is full")
+		afterPN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+		require.Equal(t, beforePN, afterPN, "capacity refusal must not consume a packet number")
+		sender.endpoint.do(func(*endpointState) {
+			require.True(t, sender.participant.wait[nativeProbeLane].pending, "control-lane readiness must stay armed")
+		})
+
+		// Release writer: retained slots drain, readiness wakes Conn.run(), and the response emits once.
+		socket.release()
+		synctest.Wait()
+
+		require.Empty(t, tc.conn.emission.pendingPathResponses)
+		var found []*wire.PathResponseFrame
+		var foundWrite recordedNativeWrite
+		for _, w := range socket.snapshot() {
+			if bytes.HasPrefix(w.data, []byte("occupy-")) {
+				continue
+			}
+			frames, err := decodeSchedulingFrames(w.data, connIDLen)
+			require.NoError(t, err)
+			for _, f := range frames {
+				if pr, ok := f.(*wire.PathResponseFrame); ok {
+					found = append(found, pr)
+					foundWrite = w
+				}
+			}
+		}
+		require.Len(t, found, 1)
+		require.Equal(t, challenge, found[0].Data)
+		require.Equal(t, wantDestA, foundWrite.destination)
+		require.Equal(t, localA.OOB(), foundWrite.oob)
+	})
+}

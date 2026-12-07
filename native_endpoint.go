@@ -748,6 +748,43 @@ func (s *endpointState) cancelAdmission(admission endpointAdmission) {
 	record.reset()
 }
 
+// reserveProbe acquires control-lane admission before destructive packing. On
+// errEndpointCapacity, the participant's probe-lane readiness wait remains armed
+// so completion of earlier work wakes the connection without dropping the frame.
+func (e *nativeEndpoint) reserveProbe(p *endpointParticipant, size int) (endpointAdmission, error) {
+	var admission endpointAdmission
+	err := net.ErrClosed
+	e.do(func(s *endpointState) {
+		if s.sealed || s.faulted || !s.valid(p) || p.draining {
+			return
+		}
+		admission, err = s.admit(p, nativeProbeLane, size)
+	})
+	return admission, err
+}
+
+func (e *nativeEndpoint) commitProbe(admission endpointAdmission, request endpointRequest) {
+	e.do(func(s *endpointState) {
+		record := &s.records[admission.index]
+		if !record.used || !record.reserved || record.serial != admission.serial {
+			s.releasePayload(request)
+			return
+		}
+		if s.sealed || s.faulted || !s.valid(record.participant) || record.participant.draining || !request.authorized() {
+			s.cancelAdmission(admission)
+			s.releasePayload(request)
+			return
+		}
+		s.commit(admission, request)
+	})
+}
+
+func (e *nativeEndpoint) cancelProbe(admission endpointAdmission) {
+	e.do(func(s *endpointState) {
+		s.cancelAdmission(admission)
+	})
+}
+
 func (e *nativeEndpoint) take(p *endpointParticipant) (endpointResult, bool) {
 	var result endpointResult
 	var ok bool

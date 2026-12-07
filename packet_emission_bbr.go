@@ -173,8 +173,8 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 			}
 		}
 	}()
-	if len(e.pendingPathResponses) > 0 {
-		sent, blocked, err := e.sendPendingPathResponse(now)
+	if len(e.pendingPathResponses) > 0 && !e.policy.isActivePathTuple(e.pendingPathResponses[0].addr, e.pendingPathResponses[0].info) {
+		sent, blocked, err := e.sendOldTuplePathResponse(now)
 		if err != nil {
 			return emissionResult{err: err}
 		}
@@ -274,6 +274,12 @@ func (e *packetEmission) sendBounded(now monotime.Time, confirmed bool) (result 
 		return result
 	}
 	e.confirmSupplyGap(now)
+	if len(e.pendingPathResponses) > 0 {
+		if !e.reserveLocal(protocol.MinInitialPacketSize, true, false, now) {
+			return e.waitForReservation(now, confirmed, size, protocol.MinInitialPacketSize, true, false)
+		}
+		return e.sendActivePathResponse(now)
+	}
 	request := plan.request
 	if confirmed && e.largeNativeBBRGSO(e.route, size) {
 		e.reservation = p.credit.reserveUpTo(request, p.creditLimit(), size)

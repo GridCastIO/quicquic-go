@@ -420,7 +420,13 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 	nativeGSO := s.nativeGSO
 	epoch := s.constructionEpoch()
 	routed := true
-	if route := s.route; route != nil {
+	if metadata.target != nil {
+		destination, routed = nativeDestination(metadata.target.addr)
+		base, writeState = metadata.target.oob, nil
+		nativeGSO = false
+		epoch = nil
+		record.identity.generation = 0
+	} else if route := s.route; route != nil {
 		destination, routed = nativeDestination(route.addr)
 		base, writeState = route.info.OOB(), &route.writeState
 	} else if conn, ok := s.connection.conn.(*nativeOrdinaryConn); ok {
@@ -446,7 +452,7 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 		s.settleLocal(record, errEndpointRequest)
 		return
 	}
-	if metadata.handshake || metadata.mtuProbe || len(metadata.terminalReceipts) != 0 {
+	if metadata.target != nil || metadata.handshake || metadata.mtuProbe || len(metadata.terminalReceipts) != 0 {
 		s.finish()
 	}
 }
@@ -621,17 +627,6 @@ func (s *nativeOrdinarySender) reserveTarget(target *Transport) error {
 // every charge and leaves the next attempt to the validation budget. Results stay
 // best effort; the endpoint fault channel reports endpoint-wide failure.
 func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch) error {
-	return s.sendProbeWithGeneration(buffer, target, address, info, epoch, s.generation)
-}
-
-// sendPathResponse submits a pinned active-path PATH_RESPONSE on the control lane
-// with generation 0 so a later path rebind does not revoke it via cancelGeneration,
-// while endpoint close, detach, sealing, faulting, and deadlines still apply.
-func (s *nativeOrdinarySender) sendPathResponse(buffer *packetBuffer, address net.Addr, info packetInfo) error {
-	return s.sendProbeWithGeneration(buffer, nil, address, info, nil, 0)
-}
-
-func (s *nativeOrdinarySender) sendProbeWithGeneration(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch, generation uint64) error {
 	participant := s.origin
 	if target != nil {
 		participant = s.probeParticipant(nativeTransportEndpoint(target))
@@ -642,7 +637,7 @@ func (s *nativeOrdinarySender) sendProbeWithGeneration(buffer *packetBuffer, tar
 		return errLocalPacketRoute
 	}
 	err := participant.endpoint.offer(participant, nativeProbeLane, endpointRequest{
-		identity:    endpointIdentity{connection: participant.id, generation: generation, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
+		identity:    endpointIdentity{connection: participant.id, generation: s.generation, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
 		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}}, epoch: epoch,
 	})
 	if err == nil {
@@ -654,6 +649,52 @@ func (s *nativeOrdinarySender) sendProbeWithGeneration(buffer *packetBuffer, tar
 		return nil
 	}
 	return err
+}
+
+// reservePathResponse reserves control-lane admission on the origin endpoint
+// before destructive packing, keeping probe-lane readiness armed on capacity
+// refusal instead of dropping the response.
+func (s *nativeOrdinarySender) reservePathResponse(address net.Addr) (localProbeReservation, bool, error) {
+	participant := s.origin
+	if _, ok := nativeDestination(address); participant == nil || !ok {
+		return localProbeReservation{}, false, errLocalPacketRoute
+	}
+	admission, err := participant.endpoint.reserveProbe(participant, int(protocol.MaxPacketBufferSize))
+	if errors.Is(err, errEndpointCapacity) {
+		return localProbeReservation{}, true, nil
+	}
+	if err != nil {
+		return localProbeReservation{}, false, err
+	}
+	return localProbeReservation(admission), false, nil
+}
+
+// commitPathResponse submits a pinned PATH_RESPONSE into a reserved control-lane
+// slot with generation 0 so a later path rebind does not revoke it via
+// cancelGeneration, while endpoint close, detach, sealing, faulting, and
+// deadlines still apply.
+func (s *nativeOrdinarySender) commitPathResponse(res localProbeReservation, buffer *packetBuffer, address net.Addr, info packetInfo) {
+	participant := s.origin
+	destination, ok := nativeDestination(address)
+	admission := endpointAdmission(res)
+	if participant == nil || !ok {
+		buffer.Release()
+		if participant != nil {
+			participant.endpoint.cancelProbe(admission)
+		}
+		return
+	}
+	participant.endpoint.commitProbe(admission, endpointRequest{
+		identity:    endpointIdentity{connection: participant.id, generation: 0, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
+		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}},
+	})
+}
+
+func (s *nativeOrdinarySender) cancelPathResponse(res localProbeReservation) {
+	if s.origin == nil {
+		return
+	}
+	s.origin.endpoint.cancelProbe(endpointAdmission(res))
 }
 
 // probesPending reports whether a probe under epoch can still reach the socket.
@@ -895,7 +936,7 @@ func (s *nativeOrdinarySender) consumeResult(participant *endpointParticipant, t
 				if member.metadata.handshake && member.datagrams == 1 && member.bytes > protocol.MinInitialPacketSize {
 					s.connection.handshakeSendFeedback.publish(member.metadata.pathGeneration)
 				}
-			} else if err != nil && !localEndpointBackpressure(err) && !errors.Is(err, errEndpointRevoked) && !s.pathSendFailed(participant, identity, err) && !s.endpointOwnsResult(participant) {
+			} else if err != nil && identity.generation != 0 && !localEndpointBackpressure(err) && !errors.Is(err, errEndpointRevoked) && !s.pathSendFailed(participant, identity, err) && !s.endpointOwnsResult(participant) {
 				s.err = errors.Join(s.err, err)
 			}
 		}
@@ -941,7 +982,7 @@ func (s *nativeOrdinarySender) reject() {
 }
 
 func (s *nativeOrdinarySender) reset() {
-	s.cancelLocal(nil)
+	s.cancelGenerationLocal(s.generation)
 	s.endpoint.cancelGeneration(s.participant, s.generation)
 	for _, target := range s.targets {
 		target.endpoint.cancelGeneration(target, s.generation)

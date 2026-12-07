@@ -198,6 +198,17 @@ func (s *nativeOrdinarySender) cancelLocal(p *endpointParticipant) {
 	}
 }
 
+// cancelGenerationLocal settles only staged records belonging to generation,
+// preserving generation-0 pinned PATH_RESPONSE records across a path rebind.
+func (s *nativeOrdinarySender) cancelGenerationLocal(generation uint64) {
+	for i := range s.records {
+		r := &s.records[i]
+		if r.identity.generation == generation {
+			s.settleLocal(r, errEndpointRevoked)
+		}
+	}
+}
+
 func (s *nativeOrdinarySender) expireLocal() {
 	now := monotime.Now()
 	for i := range s.records {

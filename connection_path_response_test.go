@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
@@ -614,4 +615,191 @@ func TestPathManagerDistinctLocalIPCandidates(t *testing.T) {
 
 	pm.SwitchToPath(peer, local2)
 	require.Equal(t, []protocol.ConnectionID{connIDs[0]}, retired)
+}
+
+func TestServerPathResponseLegacyEmptyInfoPreservesActiveSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+		peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5000}
+		localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+		localB := packetInfo{addr: netip.MustParseAddr("127.0.0.2")}
+		// Start with active secondary local IP (localB).
+		tc, unpacker, raw := newWildcardServerLegacyConnection(t, ctrl, peerA, localB)
+		connIDLen := tc.conn.connIDManager.Get().Len()
+
+		errChan := make(chan error, 1)
+		defer func() {
+			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+			tc.conn.destroy(nil)
+			synctest.Wait()
+			require.NoError(t, <-errChan)
+		}()
+		go func() { errChan <- tc.conn.run() }()
+		synctest.Wait()
+
+		// Validate candidate (peerB, localA).
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(10), protocol.PacketNumberLen2, protocol.KeyPhaseZero, []byte{0}, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localA, protocol.MinInitialPacketSize)
+		synctest.Wait()
+
+		var serverChallenge *wire.PathChallengeFrame
+		for _, w := range raw.snapshot() {
+			if addrsEqual(w.addr, peerB) {
+				frames, err := decodeSchedulingFrames(w.data, connIDLen)
+				require.NoError(t, err)
+				for _, f := range frames {
+					if pc, ok := f.(*wire.PathChallengeFrame); ok {
+						serverChallenge = pc
+					}
+				}
+			}
+		}
+		require.NotNil(t, serverChallenge)
+
+		valPayload := makeShortHeaderPayload(t, &wire.PathResponseFrame{Data: serverChallenge.Data})
+		unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+			protocol.PacketNumber(11), protocol.PacketNumberLen2, protocol.KeyPhaseZero, valPayload, nil,
+		)
+		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		synctest.Wait()
+
+		// Deliver active-path challenge with empty packetInfo{}, followed in the same batch
+		// by a rebind to (peerB, localA). The response must snapshot active localB.
+		challenge := [8]byte{0xc2, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+		chPayload := makeShortHeaderPayload(t, &wire.PathChallengeFrame{Data: challenge})
+		rebindPayload := makeShortHeaderPayload(t, &wire.PingFrame{})
+		gomock.InOrder(
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(12), protocol.PacketNumberLen2, protocol.KeyPhaseZero, chPayload, nil,
+			),
+			unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
+			),
+		)
+		enqueueServerShortPacket(tc.conn, peerA, packetInfo{}, 100)
+		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		synctest.Wait()
+
+		responses := raw.findPathResponses(t, connIDLen)
+		require.Len(t, responses, 1)
+		require.Equal(t, challenge, responses[0].frame.Data)
+		require.Equal(t, peerA, responses[0].write.addr)
+		require.Equal(t, localB.OOB(), responses[0].write.oob, "peer-only match must preserve active source metadata across rebind")
+	})
+}
+
+func TestServerPathResponseActiveCongestionAccounting(t *testing.T) {
+	for _, controller := range []string{"reno", "bbrv3"} {
+		t.Run(controller, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
+			localA := packetInfo{addr: netip.MustParseAddr("127.0.0.1")}
+			conf := &Config{DisablePathMTUDiscovery: true}
+			require.NoError(t, conf.SetCongestionControlV1(controller))
+
+			unpacker := NewMockUnpacker(ctrl)
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				conf,
+				false,
+				connectionOptUnpacker(unpacker),
+				connectionOptHandshakeConfirmed(),
+				connectionOptRTT(100*time.Millisecond),
+			)
+			useSchedulingPacketPacker(t, ctrl, tc, nil)
+			raw := newRecordingRawConn(&net.UDPAddr{IP: net.IPv4zero, Port: 443})
+			sc := newSendConn(raw, peerA, localA, utils.DefaultLogger)
+			q := newSendQueue(sc, &tc.conn.handshakeSendFeedback).(*sendQueue)
+			tc.conn.conn = sc
+			tc.conn.emission.queue = q
+			tc.remoteAddr = peerA
+			require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{MaxUDPPayloadSize: 1456}))
+
+			// Fill the active congestion window so SendMode cannot admit another 1200B packet.
+			now := monotime.Now()
+			var fillerPNs []protocol.PacketNumber
+			for i := range 64 {
+				if tc.conn.sentPacketHandler.SendMode(now) != ackhandler.SendAny {
+					break
+				}
+				if bbr, ok := tc.conn.sentPacketHandler.(boundedRecovery); ok {
+					bbr.PrepareBBRSend(now)
+					if _, allowance := bbr.SendAllowance(now); allowance < protocol.MinInitialPacketSize {
+						break
+					}
+				}
+				pn := tc.conn.sentPacketHandler.PopPacketNumber(protocol.Encryption1RTT)
+				tc.conn.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []ackhandler.Frame{{Frame: &wire.PingFrame{}, Handler: emptyHandler{}}}, protocol.Encryption1RTT, protocol.ECNNon, protocol.MinInitialPacketSize, false, false)
+				fillerPNs = append(fillerPNs, pn)
+				_ = i
+			}
+			require.NotEmpty(t, fillerPNs)
+
+			challenge := [8]byte{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0}
+			tc.conn.emission.queuePathResponse(challenge, peerA, localA)
+
+			// While congestion-limited, the steady active-path response must wait.
+			beforePN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+			res := tc.conn.emission.send(now, true)
+			require.NoError(t, res.err)
+			require.Len(t, tc.conn.emission.pendingPathResponses, 1, "active-path response must wait while cwnd is exhausted")
+			afterPN, _ := tc.conn.sentPacketHandler.PeekPacketNumber(protocol.Encryption1RTT)
+			require.Equal(t, beforePN, afterPN)
+
+			// Acknowledge the in-flight filler packets (excluding any randomly skipped PNs)
+			// so send allowance reopens deterministically.
+			now = now.Add(20 * time.Millisecond)
+			var ackRanges []wire.AckRange
+			for i := len(fillerPNs) - 1; i >= 0; i-- {
+				pn := fillerPNs[i]
+				if len(ackRanges) > 0 && pn == ackRanges[len(ackRanges)-1].Smallest-1 {
+					ackRanges[len(ackRanges)-1].Smallest = pn
+				} else {
+					ackRanges = append(ackRanges, wire.AckRange{Smallest: pn, Largest: pn})
+				}
+			}
+			_, err := tc.conn.sentPacketHandler.ReceivedAck(
+				&wire.AckFrame{AckRanges: ackRanges},
+				protocol.Encryption1RTT,
+				now,
+			)
+			require.NoError(t, err)
+
+			// Now the response must emit and charge its 1200B to active-path in-flight accounting.
+			var beforeAllowance protocol.ByteCount
+			if bbr, ok := tc.conn.sentPacketHandler.(boundedRecovery); ok {
+				bbr.PrepareBBRSend(now)
+				_, beforeAllowance = bbr.SendAllowance(now)
+			}
+			res = tc.conn.emission.send(now, true)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Empty(t, tc.conn.emission.pendingPathResponses)
+			require.Equal(t, 1, len(q.queue))
+			entry := <-q.queue
+			require.EqualValues(t, protocol.MinInitialPacketSize, entry.buf.Len())
+			require.NotNil(t, entry.metadata.target)
+			require.Equal(t, peerA, entry.metadata.target.addr)
+			require.Equal(t, localA.OOB(), entry.metadata.target.oob)
+			if bbr, ok := tc.conn.sentPacketHandler.(boundedRecovery); ok {
+				bbr.PrepareBBRSend(now)
+				_, afterAllowance := bbr.SendAllowance(now)
+				require.Equal(t, beforeAllowance-protocol.MinInitialPacketSize, afterAllowance, "active-path response must deduct 1200B from BBR send allowance")
+			}
+			// Drain entry cleanly.
+			entry.release()
+			// Confirm in-flight charge via ordinary appData history: acknowledging the response PN succeeds and counts as valid.
+			acked, err := tc.conn.sentPacketHandler.ReceivedAck(
+				&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: beforePN, Largest: beforePN}}},
+				protocol.Encryption1RTT,
+				now.Add(10*time.Millisecond),
+			)
+			require.NoError(t, err)
+			require.True(t, acked.Valid)
+		})
+	}
 }

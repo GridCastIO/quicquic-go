@@ -2,6 +2,7 @@ package quic
 
 import (
 	"net"
+	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -15,13 +16,23 @@ type localBufferReservation struct {
 	finished  bool
 }
 
+// localProbeReservation is a platform-neutral handle for a reserved native
+// control-lane admission held between pre-pack reservation and commit/cancel.
+type localProbeReservation struct {
+	index    int
+	serial   uint64
+	deadline time.Time
+}
+
 type localPacketSender interface {
 	sender
 	register(ackhandler.LocalCompletionToken, bool)
 	registerMTUProbe(*mtuFinderAckHandler)
 	probeTargetReady(*Transport) (bool, error)
 	sendProbe(*packetBuffer, *Transport, net.Addr, packetInfo, *responseEpoch) error
-	sendPathResponse(*packetBuffer, net.Addr, packetInfo) error
+	reservePathResponse(net.Addr) (localProbeReservation, bool, error)
+	commitPathResponse(localProbeReservation, *packetBuffer, net.Addr, packetInfo)
+	cancelPathResponse(localProbeReservation)
 	probesPending(*Transport, *responseEpoch) bool
 	useRoute(*pathRoute)
 	steer(*pathRoute) bool
