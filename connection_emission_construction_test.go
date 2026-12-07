@@ -111,7 +111,9 @@ func TestEmissionConstructionStartHandshakeError(t *testing.T) {
 		cs := mocks.NewMockCryptoSetup(ctrl)
 		want := errors.New("StartHandshake failed")
 		cs.EXPECT().StartHandshake(gomock.Any()).Return(want)
-		cs.EXPECT().Close().Return(nil).MaxTimes(1)
+		cs.EXPECT().Close().Return(nil)
+		tc.connRunner.EXPECT().Remove(protocol.ConnectionID{})
+		tc.connRunner.EXPECT().Remove(tc.srcConnID)
 		c.cryptoStreamHandler = cs
 		q := c.emission.queue.(*sendQueue)
 		buf := getPacketBuffer()

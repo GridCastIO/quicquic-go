@@ -8744,3 +8744,275 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 		})
 	})
 }
+
+type failingTestRandReader struct{ err error }
+
+func (r failingTestRandReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestStartHandshakeFailureImmediateTeardown(t *testing.T) {
+	t.Run("client dial TLS Rand failure cleans up CID, qlog, and setup without CONNECTION_CLOSE", func(t *testing.T) {
+		peerConn := newUDPConnLocalhost(t)
+		defer peerConn.Close()
+
+		recorder := newClosingEventRecorder()
+		budget := newSetupBudget(1, 0, time.Minute)
+		clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer clientTr.Close()
+		require.NoError(t, configureDialSetupAdmission(t, clientTr, (&correlatedDials{budget: budget}).acquire))
+
+		randErr := errors.New("rand reader failure")
+		ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(5*time.Second))
+		defer cancel()
+
+		_, dialErr := clientTr.Dial(ctx, peerConn.LocalAddr(), &tls.Config{
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"hq-interop"},
+			Rand:               failingTestRandReader{err: randErr},
+		}, &Config{
+			Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+				return &events.Trace{Recorder: recorder}
+			},
+		})
+		require.NoError(t, ctx.Err())
+		var transportErr *qerr.TransportError
+		require.ErrorAs(t, dialErr, &transportErr)
+		require.False(t, transportErr.Remote)
+		require.True(t, transportErr.ErrorCode.IsCryptoError())
+		require.ErrorContains(t, transportErr, randErr.Error())
+
+		clientTr.mutex.Lock()
+		remainingHandlers := len(clientTr.handlers)
+		clientTr.mutex.Unlock()
+		require.Zero(t, remainingHandlers, "registered client source CID must be removed on StartHandshake failure")
+
+		select {
+		case <-recorder.closed:
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for client qlog recorder to close")
+		}
+
+		wantCode := transportErr.ErrorCode
+		require.Equal(t,
+			[]qlogwriter.Event{qlog.ConnectionClosed{
+				Initiator:       qlog.InitiatorLocal,
+				ConnectionError: &wantCode,
+				Reason:          transportErr.ErrorMessage,
+			}},
+			recorder.Events(qlog.ConnectionClosed{}),
+		)
+		for _, ev := range recorder.Events(qlog.PacketSent{}) {
+			ps := ev.(qlog.PacketSent)
+			for _, f := range ps.Frames {
+				_, isClose := f.Frame.(*qlog.ConnectionCloseFrame)
+				require.False(t, isClose, "StartHandshake failure must not emit CONNECTION_CLOSE")
+			}
+		}
+
+		select {
+		case transferred := <-budget.settled:
+			require.False(t, transferred)
+		case <-time.After(scaleDuration(5 * time.Second)):
+			t.Fatal("timed out waiting for dial setup reservation teardown")
+		}
+		st := budget.state(t)
+		require.Zero(t, st.held, "dial setup reservation must be torn down, not leaked or detached")
+		require.Equal(t, []bool{false}, st.settlements)
+	})
+
+	t.Run("server StartHandshake failure removes both registered CIDs, closes crypto and qlog, stops timer, and emits no CONNECTION_CLOSE", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			recorder := newClosingEventRecorder()
+			tc := newServerTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptCryptoSetup(cs),
+				connectionOptTracer(recorder),
+			)
+
+			clientDestCID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+			route := newTestPacketHandlerMap(tc.srcConnID.Len())
+			require.True(t, route.AddWithConnID(clientDestCID, tc.srcConnID, tc.conn))
+			tc.conn.connIDGenerator = newConnIDGenerator(
+				route,
+				tc.srcConnID,
+				&clientDestCID,
+				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+				connectionRunnerCallbacks(route, tc.conn),
+				tc.conn.queueControlFrame,
+				&protocol.DefaultConnectionIDGenerator{},
+			)
+
+			wantErr := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: "server handshake start failed",
+			}
+			gomock.InOrder(
+				cs.EXPECT().StartHandshake(gomock.Any()).Return(wantErr),
+				cs.EXPECT().Close(),
+			)
+
+			err := tc.conn.run()
+			require.ErrorIs(t, err, wantErr)
+			require.ErrorIs(t, context.Cause(tc.conn.Context()), wantErr)
+			require.False(t, tc.conn.timer.Stop(), "Conn.run must stop handshake idle timer on StartHandshake failure")
+
+			_, ok := route.Get(clientDestCID)
+			require.False(t, ok, "initial client destination CID must be removed on server StartHandshake failure")
+			_, ok = route.Get(tc.srcConnID)
+			require.False(t, ok, "server source CID must be removed on server StartHandshake failure")
+
+			select {
+			case <-recorder.closed:
+			default:
+				t.Fatal("server qlog recorder must be closed on StartHandshake failure")
+			}
+
+			wantCode := wantErr.ErrorCode
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{
+					Initiator:       qlog.InitiatorLocal,
+					ConnectionError: &wantCode,
+					Reason:          wantErr.ErrorMessage,
+				}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			require.Empty(t, recorder.Events(qlog.PacketSent{}), "StartHandshake failure must not emit packets or CONNECTION_CLOSE")
+		})
+	})
+
+	t.Run("foreign errCloseForRecreating from StartHandshake is wrapped and runs immediate teardown", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			recorder := newClosingEventRecorder()
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptCryptoSetup(cs),
+				connectionOptTracer(recorder),
+			)
+
+			foreignRecreate := &errCloseForRecreating{
+				nextPacketNumber: 7,
+				nextVersion:      protocol.Version2,
+			}
+			gomock.InOrder(
+				cs.EXPECT().StartHandshake(gomock.Any()).Return(foreignRecreate),
+				cs.EXPECT().Close(),
+			)
+			tc.connRunner.EXPECT().Remove(tc.srcConnID)
+
+			err := tc.conn.run()
+			require.Error(t, err)
+			_, isDirectRecreate := err.(*errCloseForRecreating)
+			require.False(t, isDirectRecreate, "StartHandshake failure must not surface a direct foreign *errCloseForRecreating")
+			require.ErrorIs(t, err, foreignRecreate)
+			require.ErrorIs(t, context.Cause(tc.conn.Context()), err)
+			require.False(t, tc.conn.timer.Stop(), "Conn.run must stop handshake idle timer on StartHandshake failure")
+
+			select {
+			case <-recorder.closed:
+			default:
+				t.Fatal("qlog recorder must be closed on StartHandshake failure")
+			}
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			require.Empty(t, recorder.Events(qlog.PacketSent{}))
+		})
+	})
+
+	t.Run("seals packet admission before closing qlog so late dispatch on saturated queue does not log during Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(ctrl)
+			var late receivedPacket
+			var recorder *admissionOrderRecorder
+			var conn *Conn
+			recorder = &admissionOrderRecorder{
+				onClose: func() {
+					// Simulate a transport reader that captured the handler before CID
+					// removal and dispatches a packet while qlog.Close is running.
+					conn.handlePacket(late)
+				},
+			}
+			tc := newClientTestConnection(
+				t,
+				ctrl,
+				nil,
+				false,
+				connectionOptCryptoSetup(cs),
+				connectionOptTracer(recorder),
+			)
+			conn = tc.conn
+
+			for range protocol.MaxConnUnprocessedPackets {
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data, 0)
+				tc.conn.handlePacket(receivedPacket{
+					data:       buf.Data,
+					buffer:     buf,
+					remoteAddr: tc.remoteAddr,
+					rcvTime:    monotime.Now(),
+				})
+			}
+
+			lateBuf := getPacketBuffer()
+			lateBuf.Data = append(lateBuf.Data, 0)
+			late = receivedPacket{
+				data:       lateBuf.Data,
+				buffer:     lateBuf,
+				remoteAddr: tc.remoteAddr,
+				rcvTime:    monotime.Now(),
+			}
+
+			wantErr := errors.New("start handshake failed")
+			gomock.InOrder(
+				cs.EXPECT().StartHandshake(gomock.Any()).Return(wantErr),
+				cs.EXPECT().Close(),
+			)
+			tc.connRunner.EXPECT().Remove(tc.srcConnID)
+
+			err := tc.conn.run()
+			require.ErrorIs(t, err, wantErr)
+			require.True(t, recorder.closed, "qlog recorder must be closed")
+			require.Zero(t, recorder.eventsDuringOrAfterClose, "late dispatch must not record qlog events during or after Close")
+			require.Empty(t, recorder.Events(qlog.PacketDropped{}), "late dispatch must not emit PacketDropped after startup teardown")
+			require.Equal(t,
+				[]qlogwriter.Event{qlog.ConnectionClosed{Initiator: qlog.InitiatorLocal}},
+				recorder.Events(qlog.ConnectionClosed{}),
+			)
+			require.Zero(t, late.buffer.refCount, "late packet must be released when admission is sealed")
+		})
+	})
+}
+
+type admissionOrderRecorder struct {
+	events.Recorder
+	onClose                  func()
+	closed                   bool
+	eventsDuringOrAfterClose int
+}
+
+func (r *admissionOrderRecorder) RecordEvent(ev qlogwriter.Event) {
+	if r.closed {
+		r.eventsDuringOrAfterClose++
+		return
+	}
+	r.Recorder.RecordEvent(ev)
+}
+
+func (r *admissionOrderRecorder) Close() error {
+	r.closed = true
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return r.Recorder.Close()
+}

@@ -150,6 +150,8 @@ func TestConnectionRetainedLifetimeTermination(t *testing.T) {
 				switch mode {
 				case "start handshake":
 					cs.EXPECT().StartHandshake(gomock.Any()).Return(wantErr)
+					cs.EXPECT().Close()
+					tc.connRunner.EXPECT().Remove(gomock.Any())
 				case "handshake event":
 					cs.EXPECT().StartHandshake(gomock.Any())
 					cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: &wire.TransportParameters{}})
