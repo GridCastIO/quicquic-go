@@ -80,6 +80,109 @@ func TestEmissionDropsBlockedReportsOn0RTTRejection(t *testing.T) {
 	require.Empty(t, packet.streamFrames)
 }
 
+func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T) {
+	c := newClientTestConnection(t, gomock.NewController(t), &Config{
+		InitialPacketSize:       1200,
+		DisablePathMTUDiscovery: true,
+	}, true).conn
+	now := monotime.Now()
+	earlyParams := &wire.TransportParameters{
+		InitialMaxData:                 1024,
+		InitialMaxStreamDataBidiLocal:  1024,
+		InitialMaxStreamDataBidiRemote: 1024,
+		MaxBidiStreamNum:               1,
+		ActiveConnectionIDLimit:        2,
+	}
+	require.NoError(t, c.restoreTransportParameters(earlyParams))
+
+	earlyStr, err := c.OpenStream()
+	require.NoError(t, err)
+	reusedStreamID := earlyStr.StreamID()
+	earlyStr.CancelRead(42)
+
+	// Reaching the restored 0-RTT stream limit queues a STREAMS_BLOCKED frame.
+	_, err = c.OpenStream()
+	var streamLimitErr *StreamLimitReachedError
+	require.ErrorAs(t, err, &streamLimitErr)
+
+	ping := &wire.PingFrame{}
+	c.framer.QueueControlFrame(ping)
+
+	compose := func(ackAllowed bool) payload {
+		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, ackAllowed, false, false, now, protocol.Version1, nil)
+	}
+
+	// Pack the 0-RTT packet through the real packer so it attaches the shared
+	// application-data retransmission handler to STOP_SENDING and STREAMS_BLOCKED.
+	earlyPacket := compose(false)
+	var sawStopSending, sawStreamsBlocked, sawPing bool
+	var preservedNonStream []wire.Frame
+	for _, f := range earlyPacket.frames {
+		require.NotNil(t, f.Handler)
+		switch f.Frame.(type) {
+		case *wire.StopSendingFrame:
+			sawStopSending = true
+		case *wire.StreamsBlockedFrame:
+			sawStreamsBlocked = true
+		case *wire.PingFrame:
+			sawPing = true
+			preservedNonStream = append(preservedNonStream, f.Frame)
+		default:
+			preservedNonStream = append(preservedNonStream, f.Frame)
+		}
+	}
+	require.True(t, sawStopSending, "expected 0-RTT packet to pack STOP_SENDING")
+	require.True(t, sawStreamsBlocked, "expected 0-RTT packet to pack STREAMS_BLOCKED")
+	require.True(t, sawPing, "expected 0-RTT packet to pack PING")
+
+	// Register the 0-RTT packet and trigger Retry so recovery requeues its frames
+	// into retransmissionQueue.
+	pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption0RTT)
+	c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, earlyPacket.streamFrames, earlyPacket.frames, protocol.Encryption0RTT, protocol.ECNNon, 100, false, false)
+	c.sentPacketHandler.ResetForRetry(now)
+
+	// Also queue the remaining 0-RTT stream-scoped and flow-control frame types
+	// through the 0-RTT loss handler.
+	lostEarlyFrame := c.retransmissionQueue.AckHandler(protocol.Encryption0RTT)
+	lostEarlyFrame.OnLost(&wire.MaxStreamDataFrame{StreamID: reusedStreamID, MaximumStreamData: 2048})
+	lostEarlyFrame.OnLost(&wire.MaxDataFrame{MaximumData: 4096})
+	lostEarlyFrame.OnLost(&wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 4})
+	lostEarlyFrame.OnLost(&wire.DataBlockedFrame{MaximumData: 0})
+	lostEarlyFrame.OnLost(&wire.StreamDataBlockedFrame{StreamID: reusedStreamID, MaximumStreamData: 0})
+
+	// Reject 0-RTT and open a replacement 1-RTT stream reusing the same stream ID.
+	c.dropEncryptionLevel(protocol.Encryption0RTT, now)
+	c.streamsMap.UseResetMaps()
+	c.streamsMap.HandleTransportParameters(&wire.TransportParameters{
+		InitialMaxData:                 1024,
+		InitialMaxStreamDataBidiLocal:  1024,
+		InitialMaxStreamDataBidiRemote: 1024,
+		MaxBidiStreamNum:               1,
+	})
+	c.connFlowController.UpdateSendWindow(1024)
+
+	replacement, err := c.OpenStream()
+	require.NoError(t, err)
+	require.Equal(t, reusedStreamID, replacement.StreamID())
+	n, err := replacement.Write([]byte("fresh"))
+	require.NoError(t, err)
+	require.Equal(t, len("fresh"), n)
+
+	packet := compose(true)
+	var emittedFrames []wire.Frame
+	for _, f := range packet.frames {
+		emittedFrames = append(emittedFrames, f.Frame)
+	}
+	require.Equal(t, preservedNonStream, emittedFrames)
+	require.Len(t, packet.streamFrames, 1)
+	require.Equal(t, reusedStreamID, packet.streamFrames[0].Frame.StreamID)
+	require.Equal(t, []byte("fresh"), packet.streamFrames[0].Frame.Data)
+
+	nextPacket := compose(true)
+	require.Empty(t, nextPacket.frames)
+	require.Empty(t, nextPacket.streamFrames)
+}
+
 func TestEmissionReceiveFairness(t *testing.T) {
 	for _, gso := range []bool{false, true} {
 		t.Run(map[bool]string{false: "ordinary", true: "GSO"}[gso], func(t *testing.T) {
