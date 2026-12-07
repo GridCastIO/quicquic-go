@@ -1130,7 +1130,7 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 						closing = r
 						(*Transport)(r).close(readErr)
 					}
-					return r.shutdownError(owner, true)
+					return r.shutdownError(owner)
 				},
 				RemoveConnectionID: r.Remove,
 				ReplaceWithClosed:  r.ReplaceWithClosed,
@@ -1239,7 +1239,7 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 						// before any read-only shutdown check runs.
 						_, stillPresent := firstOnAttempt.Get(currentCandidate)
 						require.False(t, stillPresent, "rollback must precede read-only shutdown checks")
-						return r.shutdownError(owner, true)
+						return r.shutdownError(owner)
 					},
 					RemoveConnectionID: r.Remove,
 					ReplaceWithClosed:  r.ReplaceWithClosed,
@@ -1315,7 +1315,7 @@ func TestConnIDGeneratorAbortsImmediatelyOnTransportShutdown(t *testing.T) {
 					}
 					return r.addPath(c, 0, owner)
 				},
-				ShutdownError:      func() error { return r.shutdownError(owner, true) },
+				ShutdownError:      func() error { return r.shutdownError(owner) },
 				RemoveConnectionID: r.Remove,
 				ReplaceWithClosed:  r.ReplaceWithClosed,
 			}

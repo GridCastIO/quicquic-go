@@ -1116,10 +1116,10 @@ func (t *Transport) closedErrorLocked() error {
 	return ErrTransportClosed
 }
 
-func (h *packetHandlerMap) shutdownError(handler packetHandler, allowSpared bool) error {
+func (h *packetHandlerMap) shutdownError(handler packetHandler) error {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	return h.shutdownErrorLocked(handler, allowSpared)
+	return h.shutdownErrorLocked(handler, true)
 }
 
 func (h *packetHandlerMap) shutdownErrorLocked(handler packetHandler, allowSpared bool) error {
