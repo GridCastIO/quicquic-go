@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"reflect"
 	"runtime"
 	"slices"
@@ -169,9 +170,10 @@ type Conn struct {
 	pathGeneration        uint64
 
 	// lazily initialzed: most connections never migrate
-	pathManager         *pathManager
-	largestRcvdAppData  protocol.PacketNumber
-	pathManagerOutgoing atomic.Pointer[pathManagerOutgoing]
+	pathManager                  *pathManager
+	largestRcvdAppData           protocol.PacketNumber
+	largestRcvdNonProbingAppData protocol.PacketNumber
+	pathManagerOutgoing          atomic.Pointer[pathManagerOutgoing]
 
 	streamsMap      *streamsMap
 	connIDManager   *connIDManager
@@ -439,7 +441,7 @@ var newConnection = func(
 		s.version,
 	)
 	s.cryptoStreamHandler = cs
-	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective)
+	packer := newPacketPacker(srcConnID, s.connIDManager, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective)
 	s.initPacketEmission(packer)
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
 	return &wrappedConn{Conn: s}
@@ -576,7 +578,7 @@ var newClientConnection = func(
 	)
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	packer := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective)
+	packer := newPacketPacker(srcConnID, s.connIDManager, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective)
 	s.initPacketEmission(packer)
 	if len(tlsConf.ServerName) > 0 {
 		s.tokenStoreKey = tlsConf.ServerName
@@ -600,6 +602,7 @@ func (c *Conn) preSetup() {
 		c.mtuFallback.dropped = make(chan struct{})
 	}
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
+	c.largestRcvdNonProbingAppData = protocol.InvalidPacketNumber
 	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
@@ -627,6 +630,7 @@ func (c *Conn) preSetup() {
 		c.ctx,
 		c,
 		c.queueControlFrame,
+		c.queueMaxStreams,
 		c.newFlowController,
 		uint64(c.config.MaxIncomingStreams),
 		uint64(c.config.MaxIncomingUniStreams),
@@ -698,7 +702,17 @@ func (c *Conn) run() (err error) {
 		return err
 	}
 	if err := c.handleHandshakeEvents(monotime.Now()); err != nil {
-		return err
+		c.timer.Stop()
+		c.cryptoStreamHandler.Close()
+		closeErr := &closeError{err: err, immediate: true}
+		c.handleCloseError(closeErr)
+		if c.emission.local != nil {
+			c.emission.local.Close()
+		}
+		if c.qlogger != nil {
+			c.qlogger.Close()
+		}
+		return closeErr.err
 	}
 	if c.emission.local == nil {
 		go func() {
@@ -821,6 +835,11 @@ runLoop:
 		if h, ok := c.sentPacketHandler.(deliveryLifecycle); ok {
 			h.ExpireDelivery(now)
 		}
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && !t.After(now) {
+				h.ExpirePathProbes(now)
+			}
+		}
 		if timeout := c.sentPacketHandler.GetLossDetectionTimeout(); !timeout.IsZero() && !timeout.After(now) {
 			outcome, err := c.sentPacketHandler.OnLossDetectionTimeout(now)
 			if err != nil {
@@ -865,8 +884,27 @@ runLoop:
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
 			if pm != nil {
-				tr, ok := pm.ShouldSwitchPath()
-				if ok {
+				pm.ValidatePendingPaths()
+				if c.emission.local == nil {
+					if pm.HasPendingSwitch() {
+						// Borrowed invariant: once pathToSwitchTo is set, only Conn.run clears it
+						// via ShouldSwitchPath, so while draining != nil the loop always continues
+						// here and never calls triggerSending (or e.queue.Send) on the draining queue.
+						draining := c.emission.beginPathDrain()
+						if c.closeErr.Load() != nil {
+							break runLoop
+						}
+						if draining != nil {
+							sendQueueAvailable = draining
+							c.pacingDeadline = 0
+							c.blocked = blockModeHardBlocked
+							continue
+						}
+						if tr, ok := pm.ShouldSwitchPath(); ok {
+							c.switchToNewPath(tr, now)
+						}
+					}
+				} else if tr, ok := pm.ShouldSwitchPath(); ok {
 					c.switchToNewPath(tr, now)
 				}
 			}
@@ -1073,8 +1111,15 @@ func (c *Conn) maybeResetTimer() {
 			deadline = t
 		}
 	}
-	if t := c.packetSizeRecoveryTime(); !t.IsZero() && t.Before(deadline) {
+	if t := c.packetSizeRecoveryTime(); c.hasActiveDestConnID() && !t.IsZero() && t.Before(deadline) {
 		deadline = t
+	}
+	if !c.hasActiveDestConnID() && !c.sentPacketHandler.CanSendPathProbe() && c.emission.hasReadyOldTuplePathResponse() {
+		if h, ok := c.sentPacketHandler.(pathProbeLifecycle); ok {
+			if t := h.PathProbeExpiry(); !t.IsZero() && t.Before(deadline) {
+				deadline = t
+			}
+		}
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
@@ -1215,8 +1260,12 @@ func (c *Conn) effectivePacketCeiling() protocol.ByteCount {
 	return maxPacketSize
 }
 
-func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
-	defer close(c.handshakeCompleteChan)
+func (c *Conn) handleHandshakeComplete(now monotime.Time) (err error) {
+	defer func() {
+		if err == nil {
+			close(c.handshakeCompleteChan)
+		}
+	}()
 	c.setup.handshakeFinished()
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
@@ -1235,7 +1284,9 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	// The server applies transport parameters right away, but the client side has to wait for handshake completion.
 	// During a 0-RTT connection, the client is only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveClient {
-		c.applyTransportParameters()
+		if err := c.applyTransportParameters(); err != nil {
+			return err
+		}
 		return c.activateMultipath()
 	}
 
@@ -1602,7 +1653,17 @@ func (c *Conn) handleShortHeaderPacket(
 	if c.perspective == protocol.PerspectiveClient {
 		return true, nil
 	}
-	if addrsEqual(p.remoteAddr, c.RemoteAddr()) {
+	if isNonProbing && (c.largestRcvdNonProbingAppData == protocol.InvalidPacketNumber || pn > c.largestRcvdNonProbingAppData) {
+		c.largestRcvdNonProbingAppData = pn
+	}
+	if c.isActivePathTuple(p.remoteAddr, p.info) {
+		if pathChallenge != nil {
+			info := p.info
+			if !info.addr.IsValid() {
+				info = c.activeLocalInfo()
+			}
+			c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, info)
+		}
 		return true, nil
 	}
 
@@ -1616,24 +1677,144 @@ func (c *Conn) handleShortHeaderPacket(
 		)
 	}
 	now := monotime.Now()
-	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, now, p.Size(), pathChallenge, isNonProbing)
+	destConnID, frames, shouldSwitchPath := c.pathManager.HandlePacket(p.remoteAddr, p.info, now, pn, p.Size(), pathChallenge, isNonProbing)
+	candidate := c.pathManager.getPath(p.remoteAddr, p.info)
+	// We only switch paths when the validated candidate still owns the
+	// highest-numbered admitted non-probing packet, see section 9.3 of RFC 9000.
+	if shouldSwitchPath && candidate != nil && candidate.largestNonProbingPN == c.largestRcvdNonProbingAppData {
+		hasActiveResponses := c.emission.hasActivePendingPathResponses()
+		if displacedLease, ok := c.connIDManager.PromoteConnIDForPath(candidate.id, hasActiveResponses); ok {
+			if hasActiveResponses {
+				c.emission.bindActivePendingPathResponses(displacedLease)
+			}
+			c.pathManager.SwitchToPath(p.remoteAddr, p.info)
+			c.resetPathPacketSize(p.rcvTime, monotime.Now())
+			c.startMTUDiscovery(p.rcvTime)
+			c.pathGeneration++
+			c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
+			c.emission.rebindPath(p.remoteAddr, p.info)
+			c.emission.reconcileActivePendingPathResponses()
+			if pathChallenge != nil {
+				c.emission.queuePathResponse(pathChallenge.Data, p.remoteAddr, p.info)
+			}
+			return true, nil
+		}
+	}
+	if candidate != nil && candidate.validated && pathChallenge != nil {
+		// Once a candidate is validated (anti-amplification lifted), route its
+		// PATH_RESPONSE through the bounded pinned queue so promoting its tuple
+		// in the same batch cannot revoke it via probeEpoch or sender generation reset.
+		c.emission.queueCandidatePathResponse(pathChallenge.Data, p.remoteAddr, p.info, candidate.id)
+		frames = slices.DeleteFunc(frames, func(f ackhandler.Frame) bool {
+			_, ok := f.Frame.(*wire.PathResponseFrame)
+			return ok
+		})
+	}
 	if len(frames) > 0 {
-		if err := c.emission.serverProbe(destConnID, frames, c.pathManager.getPath(p.remoteAddr), p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
+		if err := c.emission.serverProbe(destConnID, frames, candidate, p.remoteAddr, p.info, datagramPayloadChecksum, p.rcvTime); err != nil {
 			return true, err
 		}
 	}
-	// We only switch paths in response to the highest-numbered non-probing packet,
-	// see section 9.3 of RFC 9000.
-	if !shouldSwitchPath || pn != c.largestRcvdAppData {
-		return true, nil
-	}
-	c.pathManager.SwitchToPath(p.remoteAddr)
-	c.resetPathPacketSize(p.rcvTime, monotime.Now())
-	c.startMTUDiscovery(p.rcvTime)
-	c.pathGeneration++
-	c.emission.resetLocalPath(c.pathGeneration, p.rcvTime)
-	c.emission.rebindPath(p.remoteAddr, p.info)
 	return true, nil
+}
+
+func (c *Conn) activeLocalInfo() packetInfo {
+	if infoConn, ok := c.conn.(interface{ localPacketInfo() packetInfo }); ok {
+		return infoConn.localPacketInfo()
+	}
+	return packetInfo{}
+}
+
+// isActivePathTuple reports whether (remoteAddr, info) matches the connection's
+// active path tuple, incorporating receiving local endpoint identity when available.
+func (c *Conn) isActivePathTuple(remoteAddr net.Addr, info packetInfo) bool {
+	if !addrsEqual(remoteAddr, c.RemoteAddr()) {
+		return false
+	}
+	if !info.addr.IsValid() {
+		return true
+	}
+	if activeInfo := c.activeLocalInfo(); activeInfo.addr.IsValid() {
+		return packetInfoEqual(activeInfo, info)
+	}
+	if localUDP, ok := c.LocalAddr().(*net.UDPAddr); ok && localUDP != nil {
+		if localIP, ok := netip.AddrFromSlice(localUDP.IP); ok && !localIP.IsUnspecified() {
+			return localIP.Unmap() == info.addr.Unmap()
+		}
+	}
+	return false
+}
+
+func (c *Conn) hasActiveDestConnID() bool {
+	_, ok := c.activeDestConnID()
+	return ok
+}
+
+func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathResponseCIDStatus {
+	if c.connIDManager == nil {
+		return pathResponseCIDReady
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return pathResponseCIDOmit
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.HasConnIDForPath(resp.candidateID) {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDWithhold
+	case pathResponseActive, pathResponseDisplaced:
+		if resp.displacedLease != 0 {
+			if c.connIDManager.HasDisplacedConnID(resp.displacedLease) {
+				return pathResponseCIDReady
+			}
+			return pathResponseCIDOmit
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return pathResponseCIDReady
+		}
+		return pathResponseCIDOmit
+	default:
+		return pathResponseCIDOmit
+	}
+}
+
+func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol.ConnectionID, bool) {
+	if c.connIDManager == nil {
+		return protocol.ConnectionID{}, true
+	}
+	switch resp.kind {
+	case pathResponseCandidate:
+		if c.pathManager == nil {
+			return protocol.ConnectionID{}, false
+		}
+		cand := c.pathManager.getPath(resp.addr, resp.info)
+		if cand == nil || cand.id != resp.candidateID {
+			return protocol.ConnectionID{}, false
+		}
+		return c.connIDManager.GetConnIDForPath(resp.candidateID)
+	case pathResponseActive, pathResponseDisplaced:
+		if resp.displacedLease != 0 {
+			return c.connIDManager.GetDisplacedConnID(resp.displacedLease)
+		}
+		if c.connIDManager.usesZeroLengthConnID() {
+			return protocol.ConnectionID{}, true
+		}
+		return protocol.ConnectionID{}, false
+	default:
+		return protocol.ConnectionID{}, false
+	}
+}
+
+func (c *Conn) releaseDisplacedPathResponseCID(lease displacedCIDID) {
+	if c.connIDManager == nil || lease == 0 {
+		return
+	}
+	c.connIDManager.RetireDisplacedConnID(lease)
 }
 
 func (c *Conn) handleLongHeaderPacket(p receivedPacket, hdr *wire.Header, datagramPayloadChecksum qlog.DatagramPayloadChecksum) (wasProcessed bool, _ error) {
@@ -2145,7 +2326,7 @@ func (c *Conn) handleFrames(
 		if err != nil {
 			// The frame parser skips over PADDING frames, and returns an io.EOF if the PADDING
 			// frames were the last frames in this packet.
-			if err == io.EOF {
+			if err == io.EOF || isRunnerShutdownError(handleErr) {
 				break
 			}
 			return false, false, nil, err
@@ -2164,6 +2345,9 @@ func (c *Conn) handleFrames(
 		if frameType.IsStreamFrameType() {
 			streamFrame, l, err := c.frameParser.ParseStreamFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2181,6 +2365,9 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsAckFrameType() {
 			ackFrame, l, err := c.frameParser.ParseAckFrame(frameType, data, encLevel, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2196,6 +2383,9 @@ func (c *Conn) handleFrames(
 		} else if frameType.IsDatagramFrameType() {
 			datagramFrame, l, err := c.frameParser.ParseDatagramFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2212,6 +2402,9 @@ func (c *Conn) handleFrames(
 		} else {
 			frame, l, err := c.frameParser.ParseLessCommonFrame(frameType, data, c.version)
 			if err != nil {
+				if isRunnerShutdownError(handleErr) {
+					break
+				}
 				return false, false, nil, err
 			}
 			data = data[l:]
@@ -2504,8 +2697,9 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 		case handshake.EventReceivedTransportParameters:
 			err = c.handleTransportParameters(ev.TransportParameters)
 		case handshake.EventRestoredTransportParameters:
-			c.restoreTransportParameters(ev.TransportParameters)
-			close(c.earlyConnReadyChan)
+			if err = c.restoreTransportParameters(ev.TransportParameters); err == nil {
+				close(c.earlyConnReadyChan)
+			}
 		case handshake.EventReceived0RTTReadKeys,
 			handshake.EventReceivedHandshakeReadKeys,
 			handshake.EventReceived1RTTReadKeys:
@@ -2694,7 +2888,19 @@ func (c *Conn) handleDatagramFrame(f *wire.DatagramFrame) error {
 	return nil
 }
 
+func isRunnerShutdownError(err error) bool {
+	_, ok := err.(*runnerShutdownError)
+	return ok
+}
+
 func (c *Conn) setCloseError(e *closeError) {
+	// Promote runner-reported transport shutdown to immediate teardown so
+	// handleCloseError removes routes without sending CONNECTION_CLOSE; do not
+	// match user-supplied ErrTransportClosed values (such as a custom
+	// ConnectionIDGenerator or TLS callback cause).
+	if shutdownErr, ok := e.err.(*runnerShutdownError); ok {
+		e = &closeError{err: shutdownErr.err, immediate: true}
+	}
 	c.closeErr.CompareAndSwap(nil, e)
 	select {
 	case c.closeChan <- struct{}{}:
@@ -2764,6 +2970,10 @@ func (c *Conn) closeWithTransportError(code TransportErrorCode) {
 }
 
 func (c *Conn) handleCloseError(closeErr *closeError) {
+	if shutdownErr, ok := closeErr.err.(*runnerShutdownError); ok {
+		closeErr.err = shutdownErr.err
+		closeErr.immediate = true
+	}
 	if c.pathCredit != nil {
 		c.pathCredit.seal()
 	}
@@ -2805,34 +3015,63 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	var reason string
 	var transportErrorCode *qlog.TransportErrorCode
 	var applicationErrorCode *qlog.ApplicationErrorCode
-	switch {
-	case errors.Is(e, qerr.ErrIdleTimeout),
-		errors.Is(e, qerr.ErrHandshakeTimeout):
-		trigger = qlog.ConnectionCloseTriggerIdleTimeout
-	case errors.As(e, &statelessResetErr):
-		trigger = qlog.ConnectionCloseTriggerStatelessReset
-	case errors.As(e, &versionNegotiationErr):
-		trigger = qlog.ConnectionCloseTriggerVersionMismatch
-	case errors.As(e, &recreateErr):
-	case errors.As(e, &applicationErr):
-		isRemoteClose = applicationErr.Remote
-		reason = applicationErr.ErrorMessage
-		applicationErrorCode = &applicationErr.ErrorCode
-	case errors.As(e, &transportErr):
-		isRemoteClose = transportErr.Remote
-		reason = transportErr.ErrorMessage
-		transportErrorCode = &transportErr.ErrorCode
-	case closeErr.immediate:
-		e = closeErr.err
-	default:
-		te := &qerr.TransportError{
-			ErrorCode:    qerr.InternalError,
-			ErrorMessage: e.Error(),
+	switch direct := e.(type) {
+	case *errTransportClosed:
+		if !closeErr.immediate {
+			// A bare ErrTransportClosed from a non-immediate path (e.g. a custom
+			// ConnectionIDGenerator on an open transport) is not runner shutdown;
+			// close locally with INTERNAL_ERROR like any other ordinary error.
+			te := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: e.Error(),
+			}
+			e = te
+			reason = te.ErrorMessage
+			code := te.ErrorCode
+			transportErrorCode = &code
 		}
-		e = te
-		reason = te.ErrorMessage
-		code := te.ErrorCode
-		transportErrorCode = &code
+		// Otherwise originating transport shutdown stays immediate and locally
+		// attributed even if its wrapped PacketConn read cause contains a QUIC error.
+	case *TransportError:
+		// Prioritize an outer TransportError (such as a local TLS crypto alert)
+		// over any QUIC error wrapped inside its cause chain.
+		isRemoteClose = direct.Remote
+		reason = direct.ErrorMessage
+		transportErrorCode = &direct.ErrorCode
+	case *ApplicationError:
+		isRemoteClose = direct.Remote
+		reason = direct.ErrorMessage
+		applicationErrorCode = &direct.ErrorCode
+	default:
+		switch {
+		case errors.Is(e, qerr.ErrIdleTimeout),
+			errors.Is(e, qerr.ErrHandshakeTimeout):
+			trigger = qlog.ConnectionCloseTriggerIdleTimeout
+		case errors.As(e, &statelessResetErr):
+			trigger = qlog.ConnectionCloseTriggerStatelessReset
+		case errors.As(e, &versionNegotiationErr):
+			trigger = qlog.ConnectionCloseTriggerVersionMismatch
+		case errors.As(e, &recreateErr):
+		case errors.As(e, &applicationErr):
+			isRemoteClose = applicationErr.Remote
+			reason = applicationErr.ErrorMessage
+			applicationErrorCode = &applicationErr.ErrorCode
+		case errors.As(e, &transportErr):
+			isRemoteClose = transportErr.Remote
+			reason = transportErr.ErrorMessage
+			transportErrorCode = &transportErr.ErrorCode
+		case closeErr.immediate:
+			e = closeErr.err
+		default:
+			te := &qerr.TransportError{
+				ErrorCode:    qerr.InternalError,
+				ErrorMessage: e.Error(),
+			}
+			e = te
+			reason = te.ErrorMessage
+			code := te.ErrorCode
+			transportErrorCode = &code
+		}
 	}
 
 	c.streamsMap.CloseWithError(e)
@@ -2850,7 +3089,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 	// handler map when it is closed, so we need to make sure that this happens last.
 	defer c.connIDManager.Close()
 
-	if c.qlogger != nil && !errors.As(e, &recreateErr) {
+	if c.qlogger != nil && recreateErr == nil {
 		initiator := qlog.InitiatorLocal
 		if isRemoteClose {
 			initiator = qlog.InitiatorRemote
@@ -2899,7 +3138,7 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 		c.logger.Debugf("Error sending CONNECTION_CLOSE: %s", err)
 		closeOutcome = candidateCloseFailure(err)
 	}
-	c.connIDGenerator.ReplaceWithClosed(connClosePacket, drainExpiry)
+	c.connIDGenerator.ReplaceWithClosedTuple(connClosePacket, c.RemoteAddr(), c.activeLocalInfo(), drainExpiry)
 }
 
 func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monotime.Time) {
@@ -2924,7 +3163,7 @@ func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monoti
 }
 
 // is called for the client, when restoring transport parameters saved for 0-RTT
-func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
+func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) error {
 	if c.logger.Debug() {
 		c.logger.Debugf("Restoring Transport Parameters: %s", params)
 	}
@@ -2962,10 +3201,13 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
 	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
 	if c.pathSurface == nil {
-		c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
+		if err := c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit); err != nil {
+			return err
+		}
 	}
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
+	return nil
 }
 
 func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error {
@@ -2994,7 +3236,9 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 	// On the client side we have to wait for handshake completion.
 	// During a 0-RTT connection, we are only allowed to use the new transport parameters for 1-RTT packets.
 	if c.perspective == protocol.PerspectiveServer {
-		c.applyTransportParameters()
+		if err := c.applyTransportParameters(); err != nil {
+			return err
+		}
 		// On the server side, the early connection is ready as soon as we processed
 		// the client's transport parameters.
 		close(c.earlyConnReadyChan)
@@ -3041,7 +3285,7 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 	return nil
 }
 
-func (c *Conn) applyTransportParameters() {
+func (c *Conn) applyTransportParameters() error {
 	params := c.peerParams
 	// Our local idle timeout will always be > 0.
 	c.idleTimeout = c.config.MaxIdleTimeout
@@ -3055,7 +3299,9 @@ func (c *Conn) applyTransportParameters() {
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.rttStats.SetMaxAckDelay(params.MaxAckDelay)
 	if !c.negotiatesMultipath(params) { // activation issues path zero's CIDs
-		c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit)
+		if err := c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit); err != nil {
+			return err
+		}
 	}
 	if params.StatelessResetToken != nil {
 		c.connIDManager.SetStatelessResetToken(*params.StatelessResetToken)
@@ -3074,6 +3320,7 @@ func (c *Conn) applyTransportParameters() {
 	c.publishCurrentPathZeroDatagramLimit(c.maxPacketSize())
 	c.zeroRTTParamsActive = false
 	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
+	return nil
 }
 
 // newPathMTUFinder attaches the connection's settled signal to every finder, so a
@@ -3403,6 +3650,11 @@ func (c *Conn) queueControlFrame(f wire.Frame) {
 	c.scheduleSending()
 }
 
+func (c *Conn) queueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
+	c.framer.QueueMaxStreams(t, num)
+	c.scheduleSending()
+}
+
 func (c *Conn) onHasConnectionData() { c.scheduleSending() }
 
 func (c *Conn) onHasStreamData(id protocol.StreamID, str *SendStream) {
@@ -3415,8 +3667,8 @@ func (c *Conn) onHasStreamRetransmission(id protocol.StreamID, str *SendStream) 
 	c.scheduleSending()
 }
 
-func (c *Conn) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
-	c.framer.AddStreamWithControlFrames(id, str)
+func (c *Conn) onHasStreamControlFrame(_ protocol.StreamID, str streamControlFrameGetter) {
+	c.framer.AddStreamWithControlFrames(str)
 	c.scheduleSending()
 }
 
@@ -3584,9 +3836,11 @@ func (c *Conn) getPathManager() *pathManagerOutgoing {
 
 	// Initialize the path manager
 	new := newPathManagerOutgoing(
+		c.connIDManager.HasConnIDForPath,
 		c.connIDManager.GetConnIDForPath,
 		c.connIDManager.RetireConnIDForPath,
 		c.scheduleSending,
+		c.Context(),
 	)
 	if c.pathManagerOutgoing.CompareAndSwap(old, new) {
 		return new
@@ -3613,19 +3867,30 @@ func (c *Conn) AddPath(t *Transport) (*Path, error) {
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
-	return c.getPathManager().NewPath(
+	path := c.getPathManager().NewPath(
 		t,
 		200*time.Millisecond, // initial RTT estimate
-		func() {
+		func() error {
 			runner := (*packetHandlerMap)(t)
 			if err := c.connIDGenerator.AddConnRunner(runner, connectionRunnerCallbacks(runner, c)); err != nil {
-				c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+				if !isLegacyTargetRejection(err) {
+					c.closeLocal(&qerr.TransportError{ErrorCode: qerr.InternalError, ErrorMessage: err.Error()})
+				}
+				return err
 			}
+			return nil
 		},
-	), nil
+	)
+	path.validatePath = func() error {
+		return c.connIDGenerator.validateLegacyRunner((*packetHandlerMap)(t))
+	}
+	return path, nil
 }
 
-// HandshakeComplete blocks until the handshake completes (or fails).
+// HandshakeComplete returns a channel that is closed when the handshake completes successfully.
+// If the connection closes before the handshake completes, this channel remains open and
+// [Conn.Context] is canceled with the terminal error; callers waiting for either outcome
+// should select on both HandshakeComplete and Context().Done().
 // For the client, data sent before completion of the handshake is encrypted with 0-RTT keys.
 // For the server, data sent before completion of the handshake is encrypted with 1-RTT keys,
 // however the client's identity is only verified once the handshake completes.

@@ -76,7 +76,7 @@ func TestConnectionUnvalidatedPathAmplification(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, processed)
 				require.Len(t, writes, 1)
-				require.EqualValues(t, received[addr.String()], c.pathManager.getPath(addr).bytesReceived)
+				require.EqualValues(t, received[addr.String()], c.pathManager.getPath(addr, packetInfo{}).bytesReceived)
 			}
 		})
 	}

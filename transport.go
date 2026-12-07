@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -710,7 +712,7 @@ func (t *Transport) close(e error) {
 		t.mutex.Lock()
 	}
 
-	t.endHandlers(e, readFailed)
+	t.endHandlers(e, t.readFailed)
 
 	if t.Tracer != nil {
 		t.Tracer.Close()
@@ -1082,29 +1084,168 @@ var _ connRunner = &packetHandlerMap{}
 // Add registers an ordinary path-zero CID, including the server's original
 // destination-CID alias, whose long-header length can differ from connIDLen.
 func (h *packetHandlerMap) Add(id protocol.ConnectionID, handler packetHandler) bool /* was added */ {
-	return h.add(id, 0, handler)
+	return h.add(id, 0, handler, false) == nil
 }
 
 // AddPath registers a locally issued CID under the transport's fixed decoder.
 // The caller owns issuance and its resource budget; ingress never calls this.
 func (h *packetHandlerMap) AddPath(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
-	if id.Len() != h.connIDLen || id.Len() == 0 && pathID != 0 {
-		return false
-	}
-	return h.add(id, pathID, handler)
+	return h.addPath(id, pathID, handler) == nil
 }
 
-func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) bool {
+func (h *packetHandlerMap) addPath(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler) error {
+	if id.Len() != h.connIDLen || id.Len() == 0 && pathID != 0 {
+		return errConnIDRegistrationFailed
+	}
+	return h.add(id, pathID, handler, true)
+}
+
+// runnerShutdownError marks a terminal transport shutdown reported by a runner
+// during ordinary CID issuance, distinguishing it from application-supplied
+// errors (such as a custom ConnectionIDGenerator returning ErrTransportClosed).
+type runnerShutdownError struct {
+	err error
+}
+
+func (e *runnerShutdownError) Error() string { return e.err.Error() }
+func (e *runnerShutdownError) Unwrap() error { return e.err }
+
+func (t *Transport) closedErrorLocked() error {
+	if t.closeErr != nil {
+		return t.closeErr
+	}
+	return ErrTransportClosed
+}
+
+func (h *packetHandlerMap) shutdownError(handler packetHandler) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.shutdownErrorLocked(handler, true)
+}
+
+func (h *packetHandlerMap) shutdownErrorLocked(handler packetHandler, allowSpared bool) error {
+	if t := (*Transport)(h); t.transportClosed {
+		if !allowSpared || !t.readFailed || !h.canRenewAfterReadFailureLocked(handler) {
+			return &runnerShutdownError{err: t.closedErrorLocked()}
+		}
+	}
+	return nil
+}
+
+type legacyTargetRejectionError struct {
+	err error
+}
+
+func (e *legacyTargetRejectionError) Error() string { return e.err.Error() }
+func (e *legacyTargetRejectionError) Unwrap() error { return e.err }
+
+func isLegacyTargetRejection(err error) bool {
+	_, ok := errors.AsType[*legacyTargetRejectionError](err)
+	return ok
+}
+
+func handlerConn(h packetHandler) *Conn {
+	switch h := h.(type) {
+	case *wrappedConn:
+		return h.Conn
+	case *Conn:
+		return h
+	default:
+		return nil
+	}
+}
+
+func (h *packetHandlerMap) canRenewAfterReadFailureLocked(handler packetHandler) bool {
+	c := handlerConn(handler)
+	if c == nil {
+		return false
+	}
+	p := c.failureOwner.Load()
+	if p == nil || p.failures.isSealed() {
+		return false
+	}
+	for _, entry := range h.handlers {
+		if handlerConn(entry.handler) == c {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *packetHandlerMap) add(id protocol.ConnectionID, pathID protocol.PathID, handler packetHandler, allowSpared bool) error {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if err := h.shutdownErrorLocked(handler, allowSpared); err != nil {
+		return err
+	}
 	if _, ok := h.handlers[id]; ok {
 		h.logger.Debugf("Not adding connection ID %s, as it already exists.", id)
-		return false
+		return errConnIDRegistrationFailed
 	}
 	h.handlers[id] = packetHandlerEntry{handler: handler, pathID: pathID}
 	h.logger.Debugf("Adding connection ID %s.", id)
-	return true
+	return nil
+}
+
+func (h *packetHandlerMap) validateLegacyTargetLocked(localIDs []protocol.ConnectionID, localLen int) error {
+	if (*Transport)(h).transportClosed {
+		return &legacyTargetRejectionError{err: fmt.Errorf("%w: the target transport is closed", net.ErrClosed)}
+	}
+	if len(localIDs) > 0 {
+		for _, id := range localIDs {
+			if id.Len() != h.connIDLen {
+				return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, id.Len())}
+			}
+		}
+		return nil
+	}
+	if localLen >= 0 && localLen != h.connIDLen {
+		return &legacyTargetRejectionError{err: fmt.Errorf("quic: target transport connection ID length %d does not match connection ID length %d", h.connIDLen, localLen)}
+	}
+	return nil
+}
+
+func (h *packetHandlerMap) validateLegacyTarget(localIDs []protocol.ConnectionID, localLen int) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.validateLegacyTargetLocked(localIDs, localLen)
+}
+
+// attachLegacyRoutes validates target liveness, short-header decoder width for
+// locally issued CIDs, and route occupancy atomically under h.mutex. The
+// server's original destination-CID alias (when non-nil) is exempt from
+// h.connIDLen because long headers encode its length directly.
+func (h *packetHandlerMap) attachLegacyRoutes(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int, handler packetHandler) error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	if err := h.validateLegacyTargetLocked(localIDs, localLen); err != nil {
+		return err
+	}
+	if alias != nil {
+		if _, ok := h.handlers[*alias]; ok {
+			return errConnIDRegistrationFailed
+		}
+	}
+	for i, id := range localIDs {
+		if alias != nil && *alias == id {
+			return errConnIDRegistrationFailed
+		}
+		if slices.Contains(localIDs[:i], id) {
+			return errConnIDRegistrationFailed
+		}
+		if _, ok := h.handlers[id]; ok {
+			return errConnIDRegistrationFailed
+		}
+	}
+	if alias != nil {
+		h.handlers[*alias] = packetHandlerEntry{handler: handler}
+	}
+	for _, id := range localIDs {
+		h.handlers[id] = packetHandlerEntry{handler: handler}
+	}
+	return nil
 }
 
 // pathRouteEntry is one locally issued CID and the path it binds.
@@ -1183,6 +1324,9 @@ func (h *packetHandlerMap) AddWithConnID(clientDestConnID, newConnID protocol.Co
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
+	if (*Transport)(h).transportClosed {
+		return false
+	}
 	if _, ok := h.handlers[clientDestConnID]; ok {
 		h.logger.Debugf("Not adding connection ID %s for a new connection, as it already exists.", clientDestConnID)
 		return false
@@ -1235,6 +1379,33 @@ func (h *packetHandlerMap) ReplaceWithClosed(ids []protocol.ConnectionID, connCl
 		}
 		return withAuthority(newClosedLocalConn(
 			func(addr net.Addr, info packetInfo) { h.queueClose(connClosePacket, addr, info, authority, responses) },
+			h.logger,
+		), authority)
+	})
+}
+
+// ReplaceWithClosedTuple installs a cached local CONNECTION_CLOSE bound to the
+// send tuple that owns its destination CID so post-close triggers on another
+// tuple never replay that CID onto the wrong tuple.
+func (h *packetHandlerMap) ReplaceWithClosedTuple(ids []protocol.ConnectionID, connClosePacket []byte, addr net.Addr, info packetInfo, expiry time.Duration) {
+	h.replaceClosed(ids, expiry, func(authority *connAuthority, responses *endpointResponses) packetHandler {
+		if connClosePacket == nil {
+			return withAuthority(newClosedRemoteConn(), authority)
+		}
+		closeAddr := addr
+		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr != nil {
+			ap := udpAddr.AddrPort()
+			closeAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		}
+		closeInfo := info
+		return withAuthority(newClosedLocalConn(
+			func(triggerAddr net.Addr, triggerInfo packetInfo) {
+				if closeAddr != nil {
+					h.queueClose(connClosePacket, closeAddr, closeInfo, authority, responses)
+					return
+				}
+				h.queueClose(connClosePacket, triggerAddr, triggerInfo, authority, responses)
+			},
 			h.logger,
 		), authority)
 	})

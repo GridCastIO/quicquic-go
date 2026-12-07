@@ -61,8 +61,8 @@ func TestStreamResetStreamAtFlowControl(t *testing.T) {
 	str := newStream(context.Background(), streamID, mockSender, streamFC, true)
 
 	mockSender.EXPECT().onHasStreamData(streamID, gomock.Any()).Times(2)
-	mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Do(func(id protocol.StreamID, s streamControlFrameGetter) {
-		fr.AddStreamWithControlFrames(id, s)
+	mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Do(func(_ protocol.StreamID, s streamControlFrameGetter) {
+		fr.AddStreamWithControlFrames(s)
 	}).Times(2)
 
 	_, err := str.Write([]byte("foobar"))
@@ -167,7 +167,9 @@ func TestStreamBlockedWriteResetReturnsCredit(t *testing.T) {
 				var credits []wire.Frame
 				streams := newIncomingStreamsMap(protocol.StreamTypeBidi, func(id protocol.StreamID) *Stream {
 					return newStream(context.Background(), id, sender, newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount), false)
-				}, 1, func(f wire.Frame) { credits = append(credits, f) }, protocol.PerspectiveServer)
+				}, 1, func(typ protocol.StreamType, num protocol.StreamNum) {
+					credits = append(credits, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+				}, protocol.PerspectiveServer)
 				str, err := streams.GetOrOpenStream(streamID)
 				require.NoError(t, err)
 				accepted, err := streams.AcceptStream(context.Background())
@@ -214,6 +216,72 @@ func TestStreamBlockedWriteResetReturnsCredit(t *testing.T) {
 				_, err = streams.GetOrOpenStream(4)
 				require.NoError(t, err, "returned credit must admit the next stream")
 			})
+		})
+	}
+}
+
+func TestStreamReplacementControlFrameAfter0RTTRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		retiredBeforeLive bool
+	}{
+		{name: "retired notification arrives before replacement control frame", retiredBeforeLive: true},
+		{name: "retired notification arrives after replacement control frame", retiredBeforeLive: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const streamID protocol.StreamID = 0
+			ctrl := gomock.NewController(t)
+			sender := NewMockStreamSender(ctrl)
+			connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+			connFC.UpdateSendWindow(100)
+			fr := newFramer(connFC)
+
+			oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
+			oldStr := newStream(context.Background(), streamID, sender, oldFC, true)
+			sender.EXPECT().onHasStreamData(streamID, oldStr.sendStr)
+			_, err := oldStr.Write([]byte("foobar"))
+			require.NoError(t, err)
+			oldStr.SetReliableBoundary()
+
+			var retiredNotifies []func()
+			sender.EXPECT().onHasStreamControlFrame(streamID, oldStr).Times(2).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+				retiredNotifies = append(retiredNotifies, func() { fr.AddStreamWithControlFrames(g) })
+			})
+			oldStr.CancelWrite(42)
+			oldStr.CancelRead(99)
+			require.Len(t, retiredNotifies, 2)
+
+			oldStr.closeForShutdown(Err0RTTRejected)
+			fr.Handle0RTTRejection()
+			connFC.Reset()
+			connFC.UpdateSendWindow(100)
+
+			newFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 100, utils.NewRTTStats(), utils.DefaultLogger)
+			newStr := newStream(context.Background(), streamID, sender, newFC, true)
+			sender.EXPECT().onHasStreamControlFrame(streamID, newStr).Do(func(_ protocol.StreamID, g streamControlFrameGetter) {
+				fr.AddStreamWithControlFrames(g)
+			})
+
+			deliverRetired := func() {
+				for _, notify := range retiredNotifies {
+					notify()
+				}
+			}
+			if tc.retiredBeforeLive {
+				deliverRetired()
+				newStr.CancelWrite(77)
+			} else {
+				newStr.CancelWrite(77)
+				deliverRetired()
+			}
+
+			frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+			require.Len(t, frames, 1)
+			require.Equal(t, &wire.ResetStreamFrame{StreamID: streamID, FinalSize: 0, ErrorCode: 77}, frames[0].Frame)
+			require.False(t, fr.HasData())
+			require.Zero(t, oldFC.BytesSent())
+			require.Equal(t, protocol.ByteCount(100), connFC.SendWindowSize())
+			require.True(t, ctrl.Satisfied())
 		})
 	}
 }

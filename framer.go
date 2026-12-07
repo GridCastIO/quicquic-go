@@ -28,6 +28,9 @@ type streamFrameGetter interface {
 	popRetransmissionFrame(protocol.ByteCount, protocol.Version) (ackhandler.StreamFrame, bool)
 }
 
+// streamControlFrameGetter implementations must be comparable (pointer types),
+// because the framer deduplicates pending stream control-frame registrations
+// by getter instance rather than stream ID across 0-RTT rejection.
 type streamControlFrameGetter interface {
 	getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, hasMore bool)
 }
@@ -60,17 +63,23 @@ type framer struct {
 	// we round-robin between incremental and non-incremental streams.
 	lastSendWasIncremental [8]bool
 
-	streamsWithControlFrames map[protocol.StreamID]streamControlFrameGetter
+	streamsWithControlFrames map[streamControlFrameGetter]struct{}
 	// Retransmissions are not incremental: repair all lost data for the first queued stream.
 	// New losses extend its batch, so A, B, A is repaired as A, A, B, delaying B.
 	// The ring buffer provides FIFO scheduling while reusing its storage.
 	retransmissionQueue [8]ringbuffer.RingBuffer[protocol.StreamID]
 
-	controlFrameMutex          sync.Mutex
-	controlFramesClosed        bool
-	controlFrames              []wire.Frame
-	pathResponses              []*wire.PathResponseFrame
-	connFlowController         *connectionFlowController
+	controlFrameMutex   sync.Mutex
+	controlFramesClosed bool
+	controlFrames       []wire.Frame
+	pathResponses       []*wire.PathResponseFrame
+	connFlowController  *connectionFlowController
+
+	maxStreamsUni        protocol.StreamNum // the latest MAX_STREAMS limit
+	maxStreamsBidi       protocol.StreamNum // the latest MAX_STREAMS limit
+	maxStreamsUniQueued  bool               // a MAX_STREAMS frame needs to be sent
+	maxStreamsBidiQueued bool               // a MAX_STREAMS frame needs to be sent
+
 	queuedTooManyControlFrames bool
 }
 
@@ -78,14 +87,15 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	return &framer{
 		activeStreams:            make(map[protocol.StreamID]queuedStream),
 		retransmissionStreams:    make(map[protocol.StreamID]streamFrameGetter),
-		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
+		streamsWithControlFrames: make(map[streamControlFrameGetter]struct{}),
 		connFlowController:       connFlowController,
 	}
 }
 
 func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
-	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
+	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
+		f.maxStreamsUniQueued || f.maxStreamsBidiQueued
 	f.controlFrameMutex.Unlock()
 
 	if hasControlFrames {
@@ -124,6 +134,27 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 		return
 	}
 	f.controlFrames = append(f.controlFrames, frame)
+}
+
+// QueueMaxStreams queues a MAX_STREAMS frame, replacing a lower queued limit for the same stream type.
+func (f *framer) QueueMaxStreams(t protocol.StreamType, num protocol.StreamNum) {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	switch t {
+	case protocol.StreamTypeUni:
+		if num <= f.maxStreamsUni {
+			return
+		}
+		f.maxStreamsUni = num
+		f.maxStreamsUniQueued = true
+	case protocol.StreamTypeBidi:
+		if num <= f.maxStreamsBidi {
+			return
+		}
+		f.maxStreamsBidi = num
+		f.maxStreamsBidiQueued = true
+	}
 }
 
 func (f *framer) AppendControlFrames(
@@ -284,8 +315,27 @@ func (f *framer) appendControlFrames(
 		}
 	}
 
+	if f.maxStreamsUniQueued {
+		frame := wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: f.maxStreamsUni}
+		if frameLen := frame.Length(v); length+frameLen <= maxLen {
+			msf := frame
+			frames = append(frames, ackhandler.Frame{Frame: &msf, Handler: (*framerMaxStreamsHandler)(f)})
+			length += frameLen
+			f.maxStreamsUniQueued = false
+		}
+	}
+	if f.maxStreamsBidiQueued {
+		frame := wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: f.maxStreamsBidi}
+		if frameLen := frame.Length(v); length+frameLen <= maxLen {
+			msf := frame
+			frames = append(frames, ackhandler.Frame{Frame: &msf, Handler: (*framerMaxStreamsHandler)(f)})
+			length += frameLen
+			f.maxStreamsBidiQueued = false
+		}
+	}
+
 	// add stream-related control frames
-	for id, str := range f.streamsWithControlFrames {
+	for str := range f.streamsWithControlFrames {
 	start:
 		remainingLen := maxLen - length
 		if remainingLen <= maxStreamControlFrameSize {
@@ -293,7 +343,7 @@ func (f *framer) appendControlFrames(
 		}
 		fr, ok, hasMore := str.getControlFrame(now)
 		if !hasMore {
-			delete(f.streamsWithControlFrames, id)
+			delete(f.streamsWithControlFrames, str)
 		}
 		if !ok {
 			continue
@@ -367,16 +417,14 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 	f.retransmissionStreams[id] = str
 }
 
-func (f *framer) AddStreamWithControlFrames(id protocol.StreamID, str streamControlFrameGetter) {
+func (f *framer) AddStreamWithControlFrames(str streamControlFrameGetter) {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
 	if f.controlFramesClosed {
 		return
 	}
 
-	if _, ok := f.streamsWithControlFrames[id]; !ok {
-		f.streamsWithControlFrames[id] = str
-	}
+	f.streamsWithControlFrames[str] = struct{}{}
 }
 
 // Close releases all stream references retained by the framer on connection
@@ -533,11 +581,15 @@ func (f *framer) Handle0RTTRejection() {
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
 	clear(f.streamsWithControlFrames)
+	f.maxStreamsUni = 0
+	f.maxStreamsBidi = 0
+	f.maxStreamsUniQueued = false
+	f.maxStreamsBidiQueued = false
 
 	var j int
 	for i, frame := range f.controlFrames {
 		switch frame.(type) {
-		case *wire.MaxDataFrame, *wire.MaxStreamDataFrame, *wire.MaxStreamsFrame,
+		case *wire.MaxDataFrame, *wire.MaxStreamDataFrame,
 			*wire.DataBlockedFrame, *wire.StreamDataBlockedFrame, *wire.StreamsBlockedFrame:
 			continue
 		default:
@@ -546,4 +598,28 @@ func (f *framer) Handle0RTTRejection() {
 		}
 	}
 	f.controlFrames = slices.Delete(f.controlFrames, j, len(f.controlFrames))
+}
+
+type framerMaxStreamsHandler framer
+
+var _ ackhandler.FrameHandler = &framerMaxStreamsHandler{}
+
+func (f *framerMaxStreamsHandler) OnAcked(wire.Frame) {}
+
+// OnLost queues the frame again, unless it was superseded by a newer limit.
+func (f *framerMaxStreamsHandler) OnLost(frame wire.Frame) {
+	msf := frame.(*wire.MaxStreamsFrame)
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	switch msf.Type {
+	case protocol.StreamTypeUni:
+		if msf.MaxStreamNum == f.maxStreamsUni {
+			f.maxStreamsUniQueued = true
+		}
+	case protocol.StreamTypeBidi:
+		if msf.MaxStreamNum == f.maxStreamsBidi {
+			f.maxStreamsBidiQueued = true
+		}
+	}
 }

@@ -78,7 +78,7 @@ func TestPackerReservesPeriodicPingForFullAckBundle(t *testing.T) {
 			tc := newEmissionTestConnection(t, false)
 			c := tc.conn
 			p := c.emission.packer
-			p.getDestConnID = func() protocol.ConnectionID { return protocol.ParseConnectionID(make([]byte, 20)) }
+			p.destConnID = staticDestConnID(protocol.ParseConnectionID(make([]byte, 20)))
 			p.numNonAckElicitingAcks = protocol.MaxNonAckElicitingAcks
 			require.NoError(t, c.receivedPacketHandler.AddPath(64))
 			now := monotime.Now()

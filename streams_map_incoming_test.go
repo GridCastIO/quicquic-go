@@ -62,7 +62,7 @@ func TestStreamsMapIncomingSparseStreamAllocation(t *testing.T) {
 						return &mockStream{id: id}
 					},
 					uint64(protocol.MaxStreamCount),
-					func(wire.Frame) {},
+					func(protocol.StreamType, protocol.StreamNum) {},
 					perspective,
 				)
 				id := protocol.MaxStreamCount.StreamID(streamType, perspective.Opposite())
@@ -98,7 +98,9 @@ func TestStreamsMapIncomingSparseStreamLifecycle(t *testing.T) {
 						return &mockStream{id: id}
 					},
 					6,
-					func(f wire.Frame) { frames = append(frames, f) },
+					func(typ protocol.StreamType, num protocol.StreamNum) {
+						frames = append(frames, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+					},
 					perspective,
 				)
 				first := protocol.StreamNum(1).StreamID(streamType, perspective.Opposite())
@@ -174,7 +176,7 @@ func TestStreamsMapIncomingSparseStreamConcurrentAccept(t *testing.T) {
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 			num,
-			func(wire.Frame) {},
+			func(protocol.StreamType, protocol.StreamNum) {},
 			protocol.PerspectiveServer,
 		)
 		type result struct {
@@ -223,7 +225,7 @@ func testStreamsMapIncomingGettingStreams(t *testing.T, perspective protocol.Per
 			return &mockStream{id: id}
 		},
 		maxNumStreams,
-		func(f wire.Frame) {},
+		func(protocol.StreamType, protocol.StreamNum) {},
 		perspective,
 	)
 
@@ -266,7 +268,7 @@ func TestStreamsMapIncomingAcceptingStreams(t *testing.T) {
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 			5,
-			func(f wire.Frame) {},
+			func(protocol.StreamType, protocol.StreamNum) {},
 			protocol.PerspectiveClient,
 		)
 
@@ -339,7 +341,9 @@ func testStreamsMapIncomingDeletingStreams(t *testing.T, perspective protocol.Pe
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 		5,
-		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		func(typ protocol.StreamType, num protocol.StreamNum) {
+			frameQueue = append(frameQueue, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+		},
 		perspective,
 	)
 	err := m.DeleteStream(firstStream + 1337*4)
@@ -394,7 +398,9 @@ func testStreamsMapIncomingDeletingStreamsWithHighLimits(t *testing.T, pers prot
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 		uint64(protocol.MaxStreamCount-2),
-		func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+		func(typ protocol.StreamType, num protocol.StreamNum) {
+			frameQueue = append(frameQueue, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
+		},
 		pers,
 	)
 
@@ -431,7 +437,7 @@ func TestStreamsMapIncomingClosing(t *testing.T) {
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 			5,
-			func(f wire.Frame) {},
+			func(protocol.StreamType, protocol.StreamNum) {},
 			protocol.PerspectiveServer,
 		)
 
@@ -482,7 +488,7 @@ func TestStreamsMapIncomingRandomized(t *testing.T) {
 			streamType,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 			num,
-			func(f wire.Frame) {},
+			func(protocol.StreamType, protocol.StreamNum) {},
 			protocol.PerspectiveServer,
 		)
 
@@ -536,7 +542,7 @@ func TestStreamsMapIncomingCloseWithErrorDistinguishesUnacceptedAndClearsMap(t *
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
 		10,
-		func(wire.Frame) {},
+		func(protocol.StreamType, protocol.StreamNum) {},
 		protocol.PerspectiveServer,
 	)
 
@@ -575,7 +581,7 @@ func TestStreamsMapIncomingCloseRetiresUnacceptedReceiveStreamStorage(t *testing
 			return newReceiveStream(id, sender, newTestStreamFlowController(id))
 		},
 		10,
-		func(wire.Frame) {},
+		func(protocol.StreamType, protocol.StreamNum) {},
 		protocol.PerspectiveServer,
 	)
 

@@ -20,10 +20,23 @@ type sender interface {
 	Close()
 }
 
+// sendTarget pins one queued packet to its receiving (peer, local) tuple so
+// concurrent path rebinding cannot redirect it at socket submission time.
+type sendTarget struct {
+	addr net.Addr
+	info packetInfo
+	oob  []byte
+}
+
+func newSendTarget(addr net.Addr, info packetInfo) *sendTarget {
+	return &sendTarget{addr: addr, info: info, oob: info.OOB()}
+}
+
 // sendMetadata is captured by the connection loop, never read from it by the worker.
 type sendMetadata struct {
 	terminalReceipts           []*pathAbandonReceipt // nil unless the packet carries PATH_ABANDON
 	credit                     *sendReservation
+	target                     *sendTarget // nil uses the active connection tuple
 	handshake                  bool
 	mtuProbe                   bool
 	shortSoftwareDatagramGroup bool
@@ -158,14 +171,17 @@ type batchSender interface {
 
 type sendQueue struct {
 	queue       chan queueEntry
-	closeCalled chan struct{} // runStopped when Close() is called
-	runStopped  chan struct{} // runStopped when the run loop returns
+	closeOnce   sync.Once
+	closeCalled chan struct{} // closed when drain/Close is initiated
+	runStopped  chan struct{} // closed when the run loop returns
 	available   chan struct{}
 	conn        sendConn
 	// authorized is conn when it authorizes each of several submissions.
 	authorized authorizedWriter
-	feedback   *handshakeSendFeedback
-	refusals   interface {
+	// targeted is conn when it authorizes submissions to an explicit tuple.
+	targeted targetedAuthorizedWriter
+	feedback *handshakeSendFeedback
+	refusals interface {
 		publish(generation uint64, size protocol.ByteCount)
 	}
 	// authority is checked again before each socket submission of queued
@@ -203,10 +219,19 @@ type authorizedWriter interface {
 	writeAuthorized(b []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error)
 }
 
+// targetedAuthorizedWriter is a sendConn that authorizes a socket submission to
+// an explicit peer address and local control-message metadata instead of the
+// mutable active tuple.
+type targetedAuthorizedWriter interface {
+	writeAuthorizedTo(b []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error
+}
+
 func newSendQueue(conn sendConn, feedback *handshakeSendFeedback) sender {
 	authorized, _ := conn.(authorizedWriter)
+	targeted, _ := conn.(targetedAuthorizedWriter)
 	return &sendQueue{
 		authorized:  authorized,
+		targeted:    targeted,
 		conn:        conn,
 		feedback:    feedback,
 		runStopped:  make(chan struct{}),
@@ -265,13 +290,14 @@ func (h *sendQueue) Run() error {
 	qos := h.qos.begin()
 	defer qos.release()
 	var shouldClose bool
+	closeCalled := h.closeCalled
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
 		}
 		select {
-		case <-h.closeCalled:
-			h.closeCalled = nil // prevent this case from being selected again
+		case <-closeCalled:
+			closeCalled = nil // prevent this case from being selected again
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
@@ -311,7 +337,17 @@ func (h *sendQueue) writeEntry(e queueEntry) error {
 		size protocol.ByteCount
 		err  error
 	)
-	if h.authorized != nil {
+	if target := e.metadata.target; target != nil {
+		if h.targeted != nil {
+			err = h.targeted.writeAuthorizedTo(e.buf.Data, target.addr, target.oob, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
+		} else {
+			err = h.conn.WriteTo(e.buf.Data, target.addr, target.info)
+		}
+		if errors.Is(err, errNetworkAdmissionDenied) {
+			return err
+		}
+		return nil
+	} else if h.authorized != nil {
 		size, err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
@@ -363,7 +399,9 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 	defer func() { h.batchScratch = group[:0] }()
 	for len(h.queue) > 0 && len(group) < maxSendBatch {
 		next := <-h.queue
-		if next.gsoSize != group[0].gsoSize || next.ecn != group[0].ecn || next.metadata.hasTerminalReceipt() || group[0].metadata.hasTerminalReceipt() {
+		if next.gsoSize != group[0].gsoSize || next.ecn != group[0].ecn ||
+			next.metadata.hasTerminalReceipt() || group[0].metadata.hasTerminalReceipt() ||
+			next.metadata.target != nil || group[0].metadata.target != nil {
 			if err := h.sendBatchEntries(group, bs); err != nil {
 				next.release()
 				return err
@@ -397,7 +435,7 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 		if !h.authority.permitsWork() {
 			return nil // the deferred release retires the revoked remainder
 		}
-		if remaining := group[i:]; len(remaining) >= 2 && remaining[0].gsoSize == 0 && bs.batchSendAvailable() {
+		if remaining := group[i:]; len(remaining) >= 2 && remaining[0].gsoSize == 0 && remaining[0].metadata.target == nil && bs.batchSendAvailable() {
 			bufs := h.bufsScratch[:0]
 			ackIndex := -1
 			for j, e := range remaining {
@@ -444,8 +482,21 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 	return nil
 }
 
+// startClose initiates draining without blocking on the worker. It returns
+// runStopped while the worker is still running, or nil once the worker has
+// stopped. Calling startClose repeatedly or calling Close afterward is safe.
+func (h *sendQueue) startClose() <-chan struct{} {
+	h.closeOnce.Do(func() { close(h.closeCalled) })
+	select {
+	case <-h.runStopped:
+		return nil
+	default:
+		return h.runStopped
+	}
+}
+
 func (h *sendQueue) Close() {
-	close(h.closeCalled)
+	h.closeOnce.Do(func() { close(h.closeCalled) })
 	// wait until the run loop returned
 	<-h.runStopped
 	// The producer has stopped and the worker can no longer own a queued entry.

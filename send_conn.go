@@ -22,7 +22,15 @@ type sendConn interface {
 
 type remoteAddrInfo struct {
 	addr net.Addr
+	info packetInfo
 	oob  []byte
+}
+
+func packetInfoOOBWithCapacity(info packetInfo) []byte {
+	oob := info.OOB()
+	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
+	l := len(oob)
+	return append(oob, make([]byte, 64)...)[:l]
 }
 
 type sconn struct {
@@ -59,10 +67,7 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 		}
 	}
 
-	oob := info.OOB()
-	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
-	l := len(oob)
-	oob = append(oob, make([]byte, 64)...)[:l]
+	oob := packetInfoOOBWithCapacity(info)
 	sc := &sconn{
 		rawConn:   c,
 		localAddr: localAddr,
@@ -76,6 +81,7 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 	}
 	sc.remoteAddrInfo.Store(&remoteAddrInfo{
 		addr: remote,
+		info: info,
 		oob:  oob,
 	})
 	return sc
@@ -93,11 +99,20 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 // length of the datagram or GSO segment whose submission failed.
 func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error) {
 	ai := c.remoteAddrInfo.Load()
-	n, noProgress, err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn, permit)
+	return c.writeAuthorizedTarget(p, ai.addr, ai.oob, gsoSize, ecn, permit, carrier)
+}
+
+func (c *sconn) writeAuthorizedTo(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) error {
+	_, err := c.writeAuthorizedTarget(p, addr, oob, gsoSize, ecn, permit, carrier)
+	return err
+}
+
+func (c *sconn) writeAuthorizedTarget(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN, permit submissionPermit, carrier *packetBuffer) (protocol.ByteCount, error) {
+	n, noProgress, err := c.writePacket(p, addr, oob, gsoSize, ecn, permit)
 	if carrier != nil && carrier.ackReport != nil && err == nil {
 		if n == len(p) {
 			carrier.finishAckReport(true)
-		} else if n == 0 && gsoSize == 0 && scalarZeroMayHaveSubmitted(c.rawConn, ai.addr) {
+		} else if n == 0 && gsoSize == 0 && scalarZeroMayHaveSubmitted(c.rawConn, addr) {
 			carrier.uncertainAckReport()
 		} else {
 			carrier.finishAckReport(false)
@@ -116,7 +131,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 			c.gotGSOError.Store(true)
 		}
 		if c.logger.Debug() {
-			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
+			c.logger.Debugf("GSO failed when sending to %s", addr)
 		}
 		if !noProgress {
 			// Preserve possible submission if scalar fallback stops before
@@ -126,7 +141,7 @@ func (c *sconn) writeAuthorized(p []byte, gsoSize uint16, ecn protocol.ECN, perm
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
-			n, scalarNoProgress, err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn, permit)
+			n, scalarNoProgress, err := c.writePacket(p[:l], addr, oob, 0, ecn, permit)
 			if err != nil {
 				if carrier != nil {
 					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, noProgress && scalarNoProgress, err)
@@ -202,9 +217,12 @@ func (c *sconn) capabilities() connCapabilities {
 func (c *sconn) ChangeRemoteAddr(addr net.Addr, info packetInfo) {
 	c.remoteAddrInfo.Store(&remoteAddrInfo{
 		addr: addr,
-		oob:  info.OOB(),
+		info: info,
+		oob:  packetInfoOOBWithCapacity(info),
 	})
 }
+
+func (c *sconn) localPacketInfo() packetInfo { return c.remoteAddrInfo.Load().info }
 
 func (c *sconn) RemoteAddr() net.Addr { return c.remoteAddrInfo.Load().addr }
 func (c *sconn) LocalAddr() net.Addr  { return c.localAddr }

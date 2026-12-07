@@ -132,7 +132,7 @@ func TestCIDPathIssuedBindingLifetime(t *testing.T) {
 	require.True(t, m.Add(initial, handler))
 	var frame *wire.NewConnectionIDFrame
 	g := newConnIDGenerator(m, initial, nil, newStatelessResetter(&StatelessResetKey{1}), connRunnerCallbacks{
-		AddConnectionID:    func(cid protocol.ConnectionID) { require.True(t, m.Add(cid, handler)) },
+		AddConnectionID:    func(cid protocol.ConnectionID) error { return m.addPath(cid, 0, handler) },
 		RemoveConnectionID: m.Remove,
 		ReplaceWithClosed:  m.ReplaceWithClosed,
 	}, func(f wire.Frame) { frame = f.(*wire.NewConnectionIDFrame) }, &protocol.DefaultConnectionIDGenerator{ConnLen: 4})

@@ -207,7 +207,7 @@ func TestFixedPeerRejectsAlternatePaths(t *testing.T) {
 			defer target.Close()
 			c := &Conn{conn: newSendConn(origin.conn, peer, packetInfo{}, utils.DefaultLogger), peerParams: &wire.TransportParameters{}}
 			c.emission.conn = &c.conn
-			c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, func() {}))
+			c.pathManagerOutgoing.Store(newPathManagerOutgoing(nil, nil, nil, func() {}, nil))
 			path, err := c.AddPath(target)
 			require.ErrorContains(t, err, "fixed peer")
 			require.Nil(t, path, "no handle can be probed or switched")
