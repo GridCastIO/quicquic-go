@@ -1974,7 +1974,7 @@ func TestPackPostHandshakeCryptoCompetesWithControlAndStream(t *testing.T) {
 	ticket := bytes.Repeat([]byte{'t'}, 1050) // packet 1 takes 1000B (996B data), leaving 54B short tail
 	require.NoError(t, tp.cryptoStreamManager.Write(protocol.Encryption1RTT, ticket))
 
-	stream := NewMockStreamFrameGetter(ctrl)
+	stream := newLiveMockStreamFrameGetter(ctrl)
 	stream.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
 	streamRemaining := 300
 	stream.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(

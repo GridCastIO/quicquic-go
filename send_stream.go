@@ -1009,6 +1009,12 @@ func (s *SendStream) signalWrite() {
 	}
 }
 
+func (s *SendStream) isClosedForShutdown() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.closedForShutdown
+}
+
 func (s *SendStream) priority() (urgency int8, incremental bool, generation uint32) {
 	return decodeStreamPriority(s.priorityValue.Load())
 }

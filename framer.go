@@ -23,6 +23,7 @@ const (
 const maxStreamControlFrameSize = 25
 
 type streamFrameGetter interface {
+	isClosedForShutdown() bool
 	priority() (urgency int8, incremental bool, generation uint32)
 	popStreamFrame(protocol.ByteCount, protocol.Version) (_ ackhandler.StreamFrame, _ *wire.StreamDataBlockedFrame, hasMoreData bool)
 	popRetransmissionFrame(protocol.ByteCount, protocol.Version) (ackhandler.StreamFrame, bool)
@@ -383,7 +384,9 @@ func (f *framer) QueuedTooManyControlFrames() bool {
 func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
-	if f.closed {
+	// Rejection retires the old streams before clearing the framer under this lock.
+	// Ignore their notifications before recording an owner for a reused stream ID.
+	if f.closed || str.isClosedForShutdown() {
 		return
 	}
 	if f.deliveryStreams != nil {
