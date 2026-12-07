@@ -68,6 +68,24 @@ func readFullResponse(t *testing.T, str io.Reader) (map[string][]string, []byte)
 	return hfs, body
 }
 
+// consumeRequestBodyEOF drains r.Body to EOF before a test handler returns so
+// normal response completion does not send STOP_SENDING(H3_NO_ERROR) while the
+// client is still closing its raw request stream.
+func consumeRequestBodyEOF(r *http.Request) error {
+	_, err := io.Copy(io.Discard, r.Body)
+	return err
+}
+
+func requireReqBodyRead(t *testing.T, ch <-chan error) {
+	t.Helper()
+	select {
+	case err := <-ch:
+		require.NoError(t, err)
+	default:
+		t.Fatal("handler did not report request body read result")
+	}
+}
+
 func requireRemoteH3NoError(t *testing.T, conn *quic.Conn) {
 	t.Helper()
 	select {
@@ -208,12 +226,14 @@ func newCustomConnPair(t *testing.T, clientConf, serverConf *quic.Config, useRel
 func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
 	var serverRecorder events.Recorder
 	handlerDone := make(chan struct{})
+	reqBodyErrCh := make(chan error, 1)
 	goAwayAcked := make(chan struct{})
 	var goAwayAckOnce sync.Once
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(handlerDone)
+			reqBodyErrCh <- consumeRequestBodyEOF(r)
 			_, _ = w.Write([]byte("ok"))
 		}),
 		testAfterGoAwayAcked: func() {
@@ -238,6 +258,7 @@ func TestServerOptInShutdownClosesDrainedNonClosingPeer(t *testing.T) {
 	require.Equal(t, []string{"200"}, hfs[":status"])
 	require.Equal(t, []byte("ok"), body)
 	<-handlerDone
+	requireReqBodyRead(t, reqBodyErrCh)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -271,11 +292,13 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 
 	goAwayAcked := make(chan struct{})
 	drainDecision := make(chan bool, 1)
+	reqBodyErrCh := make(chan error, 1)
 	var goAwayAckOnce sync.Once
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBodyErrCh <- consumeRequestBodyEOF(r)
 			_, _ = w.Write([]byte("done"))
 		}),
 		testBeforeTrackStream: func(str *quic.Stream) {
@@ -314,6 +337,7 @@ func TestServerOptInShutdownHoldsUntilGoAwayAcked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not finish")
 	}
+	requireReqBodyRead(t, reqBodyErrCh)
 	select {
 	case err := <-respAcked:
 		require.NoError(t, err)
@@ -392,11 +416,13 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	// plus FIN stay buffered in SendStream.nextFrame so the worker exits and
 	// clearStream runs while FIN is still unacknowledged.
 	payload := bytes.Repeat([]byte("a"), 1024+256)
+	reqBodyErrCh := make(chan error, 1)
 	writeErrCh := make(chan error, 1)
 	s := &Server{
 		CloseDrainedConnectionsOnShutdown: true,
 		IdleTimeout:                       0,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqBodyErrCh <- consumeRequestBodyEOF(r)
 			_, err := w.Write(payload)
 			writeErrCh <- err
 		}),
@@ -456,6 +482,7 @@ func TestServerOptInShutdownHoldsUntilResponseFinAcked(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not complete")
 	}
+	requireReqBodyRead(t, reqBodyErrCh)
 	select {
 	case err := <-writeErrCh:
 		require.NoError(t, err)
@@ -615,9 +642,11 @@ func TestServerShutdownSlowReader(t *testing.T) {
 
 	t.Run("default preserves unread buffered response bytes", func(t *testing.T) {
 		respAcked := make(chan error, 1)
+		reqBodyErrCh := make(chan error, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: false,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqBodyErrCh <- consumeRequestBodyEOF(r)
 				_, _ = w.Write(payload)
 			}),
 			testBeforeTrackStream: func(str *quic.Stream) {
@@ -658,6 +687,7 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("response FIN was not transport-acknowledged")
 		}
+		requireReqBodyRead(t, reqBodyErrCh)
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -684,11 +714,13 @@ func TestServerShutdownSlowReader(t *testing.T) {
 	t.Run("opt-in closes after transport ACK and FIN", func(t *testing.T) {
 		var serverRecorder events.Recorder
 		respAcked := make(chan error, 1)
+		reqBodyErrCh := make(chan error, 1)
 		goAwayAcked := make(chan struct{})
 		var goAwayAckOnce sync.Once
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqBodyErrCh <- consumeRequestBodyEOF(r)
 				_, _ = w.Write(payload)
 			}),
 			testBeforeTrackStream: func(str *quic.Stream) {
@@ -731,6 +763,7 @@ func TestServerShutdownSlowReader(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("response FIN was not transport-acknowledged")
 		}
+		requireReqBodyRead(t, reqBodyErrCh)
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -902,10 +935,12 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		releaseClose := func() { allowCloseOnce.Do(func() { close(allowClose) }) }
 		t.Cleanup(releaseClose)
 		var goAwayAckOnce sync.Once
+		reqBodyErrCh := make(chan error, 1)
 		s := &Server{
 			CloseDrainedConnectionsOnShutdown: true,
 			IdleTimeout:                       0,
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reqBodyErrCh <- consumeRequestBodyEOF(r)
 				_, _ = w.Write([]byte("headers-finished"))
 			}),
 			testBeforeTrackStream: func(*quic.Stream) {
@@ -977,6 +1012,7 @@ func TestServerOptInShutdownWaitsForActiveHeaderRead(t *testing.T) {
 		hfs, body := readFullResponse(t, reqStr)
 		require.Equal(t, []string{"200"}, hfs[":status"])
 		require.Equal(t, []byte("headers-finished"), body)
+		requireReqBodyRead(t, reqBodyErrCh)
 		require.True(t, <-drainDecision)
 		releaseClose()
 
