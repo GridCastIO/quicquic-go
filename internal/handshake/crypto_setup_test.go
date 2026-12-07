@@ -395,6 +395,130 @@ func TestHandlingNewSessionTicketFails(t *testing.T) {
 	require.True(t, err.(*qerr.TransportError).ErrorCode.IsCryptoError())
 }
 
+func completeHandshakeWithoutSessionTicket(t *testing.T, clientConf, serverConf *tls.Config) (CryptoSetup, CryptoSetup) {
+	t.Helper()
+	client := NewCryptoSetupClient(
+		protocol.ConnectionID{},
+		&wire.TransportParameters{ActiveConnectionIDLimit: 2},
+		clientConf,
+		false,
+		utils.NewRTTStats(),
+		nil,
+		utils.DefaultLogger.WithPrefix("client"),
+		protocol.Version1,
+	)
+	var token protocol.StatelessResetToken
+	server := NewCryptoSetupServer(
+		protocol.ConnectionID{},
+		&net.UDPAddr{IP: net.IPv6loopback, Port: 1234},
+		&net.UDPAddr{IP: net.IPv6loopback, Port: 4321},
+		&wire.TransportParameters{ActiveConnectionIDLimit: 2, StatelessResetToken: &token},
+		serverConf,
+		false,
+		utils.NewRTTStats(),
+		nil,
+		utils.DefaultLogger.WithPrefix("server"),
+		protocol.Version1,
+	)
+	require.NoError(t, client.StartHandshake(context.Background()))
+	require.NoError(t, server.StartHandshake(context.Background()))
+
+	var clientComplete, serverComplete bool
+	for !(clientComplete && serverComplete) {
+	clientLoop:
+		for {
+			ev := client.NextEvent()
+			switch ev.Kind {
+			case EventNoEvent:
+				break clientLoop
+			case EventWriteInitialData:
+				require.NoError(t, server.HandleMessage(ev.Data, protocol.EncryptionInitial))
+			case EventWriteHandshakeData:
+				require.NoError(t, server.HandleMessage(ev.Data, protocol.EncryptionHandshake))
+			case EventHandshakeComplete:
+				clientComplete = true
+			}
+		}
+	serverLoop:
+		for {
+			ev := server.NextEvent()
+			switch ev.Kind {
+			case EventNoEvent:
+				break serverLoop
+			case EventWriteInitialData:
+				require.NoError(t, client.HandleMessage(ev.Data, protocol.EncryptionInitial))
+			case EventWriteHandshakeData:
+				require.NoError(t, client.HandleMessage(ev.Data, protocol.EncryptionHandshake))
+			case EventHandshakeComplete:
+				serverComplete = true
+			}
+		}
+	}
+	return client, server
+}
+
+func TestGetSessionTicketWrapsSendSessionTicketErrors(t *testing.T) {
+	t.Run("ordinary WrapSession error becomes local crypto 0x150", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		sentinel := errors.New("wrap session failed")
+		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+			return nil, sentinel
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.Nil(t, ticket)
+		te, ok := err.(*qerr.TransportError)
+		require.True(t, ok, "expected direct *qerr.TransportError, got %T (%v)", err, err)
+		require.False(t, te.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x150), te.ErrorCode)
+		require.Empty(t, te.ErrorMessage)
+		require.ErrorIs(t, err, sentinel)
+	})
+
+	t.Run("custom tls.AlertError from WrapSession preserves alert code", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		const customAlert = tls.AlertError(40) // handshake_failure (0x28)
+		sentinel := fmt.Errorf("ticket rejected: %w", customAlert)
+		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+			return nil, sentinel
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.Nil(t, ticket)
+		te, ok := err.(*qerr.TransportError)
+		require.True(t, ok, "expected direct *qerr.TransportError, got %T (%v)", err, err)
+		require.False(t, te.Remote)
+		require.Equal(t, qerr.TransportErrorCode(0x100+uint64(customAlert)), te.ErrorCode)
+		require.Empty(t, te.ErrorMessage)
+		require.ErrorIs(t, err, sentinel)
+		require.ErrorIs(t, err, customAlert)
+	})
+
+	t.Run("SessionTicketsDisabled returns nil ticket and nil error", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		serverConf.SessionTicketsDisabled = true
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.NoError(t, err)
+		require.Nil(t, ticket)
+	})
+
+	t.Run("session ticket keys unavailable preserves nil ticket and nil error", func(t *testing.T) {
+		clientConf, serverConf := getTLSConfigs()
+		serverConf.WrapSession = func(tls.ConnectionState, *tls.SessionState) ([]byte, error) {
+			return nil, errors.New("tls: internal error: session ticket keys unavailable")
+		}
+
+		_, server := completeHandshakeWithoutSessionTicket(t, clientConf, serverConf)
+		ticket, err := server.GetSessionTicket()
+		require.NoError(t, err)
+		require.Nil(t, ticket)
+	})
+}
+
 func TestSessionResumption(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
 	csc := newMockClientSessionCache()

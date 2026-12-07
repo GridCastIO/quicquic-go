@@ -390,7 +390,7 @@ func (h *cryptoSetup) GetSessionTicket() ([]byte, error) {
 		if strings.Contains(err.Error(), "session ticket keys unavailable") {
 			return nil, nil
 		}
-		return nil, err
+		return nil, wrapError(err)
 	}
 	// If session tickets are disabled, NextEvent will immediately return QUICNoEvent,
 	// and we will return a nil ticket.
