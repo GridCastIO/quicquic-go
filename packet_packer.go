@@ -131,11 +131,6 @@ type destConnIDSource interface {
 	Peek() protocol.ConnectionID
 }
 
-type staticDestConnID protocol.ConnectionID
-
-func (id staticDestConnID) Get() protocol.ConnectionID  { return protocol.ConnectionID(id) }
-func (id staticDestConnID) Peek() protocol.ConnectionID { return protocol.ConnectionID(id) }
-
 type packetPacker struct {
 	srcConnID          protocol.ConnectionID
 	destConnID         destConnIDSource
@@ -635,7 +630,7 @@ func (p *packetPacker) datagramRoom(route *pathRoute, maxSize protocol.ByteCount
 }
 
 // datagramRoomForConnID is the frame length a fresh path-zero 1-RTT packet with
-// an already-observed connID can carry at maxSize, without calling getDestConnID
+// an already-observed connID can carry at maxSize, without calling destConnID.Get
 // (which can rotate the connection ID). When 1-RTT keys are not yet available on
 // a client, it uses the 0-RTT sealer's AEAD overhead (or the RFC 9001 16-byte
 // short-header AEAD tag overhead after 0-RTT keys are dropped on rejection) so
@@ -663,8 +658,9 @@ func (p *packetPacker) datagramRoomForConnID(connID protocol.ConnectionID, maxSi
 	return maxSize - wire.ShortHeaderLen(connID, pnLen) - protocol.ByteCount(overhead), true
 }
 
-// shortHeaderIdentity is the one seam between a selected route and packing: context,
-// packet numbers and destination CID. The sealer follows the context.
+// shortHeaderIdentity resolves context, packet numbers, and a committed
+// destination CID for always-emitting short-header packets. Potentially empty
+// paths use peekShortHeaderIdentity followed by commitShortHeaderConnID.
 func (p *packetPacker) shortHeaderIdentity(route *pathRoute) (ackhandler.PacketContext, packetNumberManager, protocol.ConnectionID) {
 	if route != nil {
 		return route.context, route.recovery, route.connID

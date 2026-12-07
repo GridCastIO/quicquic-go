@@ -26,6 +26,11 @@ import (
 
 const testPackerConnIDLen = 4
 
+type staticDestConnID protocol.ConnectionID
+
+func (id staticDestConnID) Get() protocol.ConnectionID  { return protocol.ConnectionID(id) }
+func (id staticDestConnID) Peek() protocol.ConnectionID { return protocol.ConnectionID(id) }
+
 type testPacketPacker struct {
 	cryptoStreamManager *cryptoStreamManager
 	packer              *packetPacker
