@@ -2864,6 +2864,8 @@ func TestServerOrdinaryPromotionHeldWriterDiscardsStaleQueuedPackets(t *testing.
 				require.Equal(t, cidB, tc.conn.connIDManager.Get())
 
 				var promotedCWND protocol.ByteCount
+				var promotedTokens int64
+				beforeReleaseWrites := len(raw.snapshot())
 				if cc == "bbrv3" {
 					bbr := tc.conn.emission.bbr
 					bbr.credit.mu.Lock()
@@ -2874,12 +2876,47 @@ func TestServerOrdinaryPromotionHeldWriterDiscardsStaleQueuedPackets(t *testing.
 					require.Greater(t, pendingBefore, currentBefore, "held and queued old-gen reservations must remain pending beyond any gen-1 control reservation")
 					require.EqualValues(t, 1, genBefore)
 					promotedCWND = bbr.controller.GetCongestionWindow()
+					promotedTokens = bbr.tokens
 				}
 
-				// Enqueue fresh post-promotion data, then release the held worker.
+				// Release the held worker first so old-generation completion and discard settle
+				// before any fresh post-promotion data is enqueued.
+				raw.release()
+				synctest.Wait()
+
+				if cc == "bbrv3" {
+					bbr := tc.conn.emission.bbr
+					bbr.credit.mu.Lock()
+					pendingAfterDiscard := bbr.credit.pending
+					currentAfterDiscard := bbr.credit.current
+					bbr.credit.mu.Unlock()
+					require.Zero(t, pendingAfterDiscard, "every old-gen local byte reservation must be released")
+					require.Zero(t, currentAfterDiscard)
+					require.Equal(t, promotedCWND, bbr.controller.GetCongestionWindow(),
+						"old-generation discard must preserve new-generation BBR congestion window")
+					// Only new-generation paced packets written on (peerB, localB) (e.g. RETIRE_CONNECTION_ID)
+					// may draw from promotedTokens; old-generation completion/discard draws zero.
+					var pacedGen1Bytes int64
+					for _, w := range raw.snapshot()[beforeReleaseWrites:] {
+						if !addrsEqual(peerB, w.addr) || !bytes.Equal(localB.OOB(), w.oob) {
+							continue
+						}
+						frames, err := decodeSchedulingFrames(w.data, connIDLen)
+						require.NoError(t, err)
+						for _, f := range frames {
+							if _, ok := f.(*wire.AckFrame); !ok {
+								pacedGen1Bytes += int64(len(w.data))
+								break
+							}
+						}
+					}
+					require.Equal(t, promotedTokens-pacedGen1Bytes*1e9, bbr.tokens,
+						"old-generation completion/discard must preserve new-generation BBR pacing credit")
+				}
+
+				// Now enqueue fresh post-promotion data and verify it leaves on the promoted tuple with cidB.
 				require.NoError(t, tc.conn.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: freshPayload}))
 				tc.conn.scheduleSending()
-				raw.release()
 				synctest.Wait()
 
 				var sawInFlightOnA, sawStaleAnywhere, sawFreshOnB bool
@@ -2916,8 +2953,6 @@ func TestServerOrdinaryPromotionHeldWriterDiscardsStaleQueuedPackets(t *testing.
 					bbr.credit.mu.Unlock()
 					require.Zero(t, pendingAfter, "every old- and new-gen local byte reservation must be released")
 					require.Zero(t, currentAfter)
-					require.Equal(t, promotedCWND, bbr.controller.GetCongestionWindow(),
-						"old-generation discard must preserve new-generation BBR congestion window")
 				}
 			})
 		})
