@@ -608,7 +608,9 @@ func TestConnIDManagerPeek(t *testing.T) {
 		ConnectionID:        seq1,
 		StatelessResetToken: protocol.StatelessResetToken{1},
 	}))
-	require.Equal(t, initial, m.Peek())
+	peeked, willRotate := m.Peek()
+	require.Equal(t, initial, peeked)
+	require.False(t, willRotate)
 	require.Empty(t, addedTokens)
 	require.Empty(t, controlFrames)
 	require.Empty(t, activeChanges)
@@ -618,8 +620,12 @@ func TestConnIDManagerPeek(t *testing.T) {
 	// without consuming the spare, arming its reset token, queueing RETIRE_CONNECTION_ID,
 	// or invoking onActiveConnIDChange.
 	m.SetHandshakeComplete()
-	require.Equal(t, seq1, m.Peek())
-	require.Equal(t, seq1, m.Peek(), "repeated Peek calls must remain read-only")
+	peeked, willRotate = m.Peek()
+	require.Equal(t, seq1, peeked)
+	require.True(t, willRotate)
+	peeked, willRotate = m.Peek()
+	require.Equal(t, seq1, peeked, "repeated Peek calls must remain read-only")
+	require.True(t, willRotate)
 	require.Zero(t, m.activeSequenceNumber)
 	require.Equal(t, initial, m.activeConnectionID)
 	require.Len(t, m.queue, 1)
@@ -647,9 +653,13 @@ func TestConnIDManagerPeek(t *testing.T) {
 		ConnectionID:        seq3,
 		StatelessResetToken: protocol.StatelessResetToken{3},
 	}))
-	require.Equal(t, seq1, m.Peek(), "packet threshold not yet reached")
+	peeked, willRotate = m.Peek()
+	require.Equal(t, seq1, peeked, "packet threshold not yet reached")
+	require.False(t, willRotate)
 	m.packetsSinceLastChange = m.packetsPerConnectionID
-	require.Equal(t, seq2, m.Peek())
+	peeked, willRotate = m.Peek()
+	require.Equal(t, seq2, peeked)
+	require.True(t, willRotate)
 	require.EqualValues(t, 1, m.activeSequenceNumber)
 	require.Len(t, m.queue, 2)
 	require.Len(t, controlFrames, 1)
@@ -665,7 +675,9 @@ func TestConnIDManagerPeek(t *testing.T) {
 		nil,
 	)
 	zero.SetHandshakeComplete()
-	require.Equal(t, protocol.ConnectionID{}, zero.Peek())
+	peeked, willRotate = zero.Peek()
+	require.Equal(t, protocol.ConnectionID{}, peeked)
+	require.False(t, willRotate)
 	require.Equal(t, protocol.ConnectionID{}, zero.Get())
 
 	// Private multipath pathCIDs returns path 0's active CID without rotating.
@@ -683,10 +695,12 @@ func TestConnIDManagerPeek(t *testing.T) {
 	}))
 	mp.SetHandshakeComplete()
 	mp.enablePathCIDs()
-	require.Equal(t, initial, mp.Peek())
+	peeked, willRotate = mp.Peek()
+	require.Equal(t, initial, peeked)
+	require.False(t, willRotate)
 	require.Equal(t, initial, mp.Get())
 
 	// Closed manager panics, matching Get().
 	m.Close()
-	require.Panics(t, func() { m.Peek() })
+	require.Panics(t, func() { _, _ = m.Peek() })
 }

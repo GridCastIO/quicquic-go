@@ -1871,12 +1871,37 @@ func TestDatagramAdmissionRotationDiscardAndFollowerProgress(t *testing.T) {
 		require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'a'}, 1163)))
 
 		// Packing sizes for the eligible 20B CID, discards the non-fitting 1163B frame,
-		// and commits rotation so the published admission limit immediately drops to 1156B.
+		// commits rotation (dropping admission to 1156B), and immediately emits
+		// RETIRE_CONNECTION_ID(0) on the rotated 20B CID so the new CID is used on the wire.
 		res := c.triggerSending(monotime.Now())
 		require.NoError(t, res.err)
+		require.True(t, res.progress, "rotation committed on discard must emit RETIRE_CONNECTION_ID(0) on the rotated CID")
 		require.Nil(t, c.datagramQueue.Peek())
 		require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
 		require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+		require.NotEmpty(t, q.queue)
+		var sawRetire bool
+		for len(q.queue) > 0 {
+			entry := <-q.queue
+			raw := append([]byte(nil), entry.buf.Data...)
+			entry.release()
+			require.Equal(t, longCID, protocol.ParseConnectionID(raw[1:1+longCID.Len()]))
+			hdrLen, _, _, _, err := wire.ParseShortHeader(raw, longCID.Len())
+			require.NoError(t, err)
+			parser := wire.NewFrameParser(true, false, false)
+			b := raw[hdrLen : len(raw)-sealer.Overhead()]
+			for len(b) > 0 {
+				typ, l, err := parser.ParseType(b, protocol.Encryption1RTT)
+				require.NoError(t, err)
+				f, n, err := parser.ParseLessCommonFrame(typ, b[l:], protocol.Version1)
+				require.NoError(t, err)
+				if r, ok := f.(*wire.RetireConnectionIDFrame); ok && r.SequenceNumber == 0 {
+					sawRetire = true
+				}
+				b = b[l+n:]
+			}
+		}
+		require.True(t, sawRetire, "RETIRE_CONNECTION_ID(0) must be emitted on the rotated 20B CID")
 
 		// Subsequent 1163B submissions immediately receive DatagramTooLargeError(1156)
 		// instead of being silently admitted and dropped again.

@@ -129,7 +129,7 @@ type ackFrameSource interface {
 
 type destConnIDSource interface {
 	Get() protocol.ConnectionID
-	Peek() protocol.ConnectionID
+	Peek() (protocol.ConnectionID, bool)
 }
 
 type packetPacker struct {
@@ -246,7 +246,7 @@ func (p *packetPacker) PackPathClose(route *pathRoute, frame *wire.ConnectionClo
 	if err != nil {
 		return shortHeaderPacket{}, nil, err
 	}
-	context, numbers, connID := p.peekShortHeaderIdentity(route)
+	context, numbers, connID, _ := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	pl := payload{frames: []ackhandler.Frame{{Frame: frame}}, length: frame.Length(v)}
 	if size := p.shortHeaderPacketLength(connID, pnLen, pl) + protocol.ByteCount(sealer.Overhead()); size > maxPacketSize {
@@ -472,6 +472,7 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	var zeroRTTSealer sealer
 	var oneRTTSealer handshake.ShortHeaderSealer
 	var connID protocol.ConnectionID
+	var oneRTTConnIDCommitted bool
 	var kp protocol.KeyPhaseBit
 	if (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize) {
 		var err error
@@ -481,10 +482,19 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		}
 		if err == nil { // 1-RTT
 			kp = oneRTTSealer.KeyPhase()
-			connID = p.destConnID.Peek()
+			var willRotate bool
+			connID, willRotate = p.destConnID.Peek()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
 			oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, now, v, nil)
+			if oneRTTPayload.length == 0 && willRotate && oneRTTPayload.discardedDatagram {
+				// A real origin DATAGRAM was discarded using the rotated CID's header
+				// length. Commit rotation and re-compose so the newly queued
+				// RETIRE_CONNECTION_ID frame leaves on the rotated CID immediately.
+				connID = p.destConnID.Get()
+				oneRTTConnIDCommitted = true
+				oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, false, now, v, nil)
+			}
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -504,9 +514,6 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	}
 
 	if initialPayload.length == 0 && handshakePayload.length == 0 && zeroRTTPayload.length == 0 && oneRTTPayload.length == 0 {
-		if oneRTTPayload.discardedDatagram {
-			_ = p.destConnID.Get()
-		}
 		return nil, nil
 	}
 
@@ -543,7 +550,9 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		}
 		packet.longHdrPackets = append(packet.longHdrPackets, longHdrPacket)
 	} else if oneRTTPayload.length > 0 {
-		connID = p.destConnID.Get()
+		if !oneRTTConnIDCommitted {
+			connID = p.destConnID.Get()
+		}
 		shp, err := p.appendShortHeaderPacket(context, buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, kp, oneRTTPayload, 0, maxSize, oneRTTSealer, false, v)
 		if err != nil {
 			buffer.Release()
@@ -593,7 +602,7 @@ func (p *packetPacker) AppendDatagramPacket(route *pathRoute, buf *packetBuffer,
 	if f == nil {
 		return shortHeaderPacket{}, errNothingToPack
 	}
-	context, numbers, connID := p.peekShortHeaderIdentity(route)
+	context, numbers, connID, _ := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	pl, err := p.datagramPayload(route, f, maxSize, connID, pnLen, sealer, v)
 	if err != nil {
@@ -628,7 +637,7 @@ func (p *packetPacker) datagramRoom(route *pathRoute, maxSize protocol.ByteCount
 	if err != nil {
 		return 0, false
 	}
-	_, numbers, connID := p.peekShortHeaderIdentity(route)
+	_, numbers, connID, _ := p.peekShortHeaderIdentity(route)
 	_, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	return maxSize - wire.ShortHeaderLen(connID, pnLen) - protocol.ByteCount(sealer.Overhead()), true
 }
@@ -672,13 +681,14 @@ func (p *packetPacker) shortHeaderIdentity(route *pathRoute) (ackhandler.PacketC
 	return p.pathZeroContext(), p.pnManager, p.destConnID.Get()
 }
 
-// peekShortHeaderIdentity returns the context, packet numbers, and next destination CID
-// for header sizing without rotating path zero's active destination CID.
-func (p *packetPacker) peekShortHeaderIdentity(route *pathRoute) (ackhandler.PacketContext, packetNumberManager, protocol.ConnectionID) {
+// peekShortHeaderIdentity returns the context, packet numbers, next destination CID,
+// and whether committing that CID will rotate path zero's active destination CID.
+func (p *packetPacker) peekShortHeaderIdentity(route *pathRoute) (ackhandler.PacketContext, packetNumberManager, protocol.ConnectionID, bool) {
 	if route != nil {
-		return route.context, route.recovery, route.connID
+		return route.context, route.recovery, route.connID, false
 	}
-	return p.pathZeroContext(), p.pnManager, p.destConnID.Peek()
+	cid, willRotate := p.destConnID.Peek()
+	return p.pathZeroContext(), p.pnManager, cid, willRotate
 }
 
 // commitShortHeaderConnID commits path zero's destination CID once a packet is
@@ -707,20 +717,26 @@ func (p *packetPacker) appendPacket(
 	if err != nil {
 		return shortHeaderPacket{}, err
 	}
-	context, numbers, connID := p.peekShortHeaderIdentity(route)
+	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	pl := p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, true, now, v, nil)
 	if pl.length == 0 {
-		if pl.discardedDatagram {
-			// A real origin DATAGRAM was discarded using the peeked CID's header
-			// length. Commit any pending rotation so onActiveConnIDChange updates
-			// the published admission limit instead of dropping repeated sends.
-			_ = p.commitShortHeaderConnID(route, connID)
+		if !willRotate || !pl.discardedDatagram {
+			return shortHeaderPacket{}, errNothingToPack
 		}
-		return shortHeaderPacket{}, errNothingToPack
+		// A real origin DATAGRAM was discarded using the rotated CID's header
+		// length. Commit rotation so onActiveConnIDChange lowers the admission
+		// limit, and re-compose once to emit the newly queued RETIRE_CONNECTION_ID
+		// on the rotated CID rather than arming an unused CID.
+		connID = p.commitShortHeaderConnID(route, connID)
+		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, false, now, v, nil)
+		if pl.length == 0 {
+			return shortHeaderPacket{}, errNothingToPack
+		}
+	} else {
+		connID = p.commitShortHeaderConnID(route, connID)
 	}
-	connID = p.commitShortHeaderConnID(route, connID)
 	kp := sealer.KeyPhase()
 
 	return p.appendShortHeaderPacket(context, buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
@@ -748,7 +764,7 @@ func (p *packetPacker) appendPreparedPacketProtected(route *pathRoute, acks ackh
 			return errNothingToPack
 		}
 	}
-	context, numbers, connID := p.peekShortHeaderIdentity(route)
+	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	var pl payload
@@ -757,16 +773,22 @@ func (p *packetPacker) appendPreparedPacketProtected(route *pathRoute, acks ackh
 		if err != nil {
 			return err
 		}
+		connID = p.commitShortHeaderConnID(route, connID)
 	} else {
 		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, true, now, v, prepared.StreamStorage())
 		if pl.length == 0 {
-			if pl.discardedDatagram {
-				_ = p.commitShortHeaderConnID(route, connID)
+			if !willRotate || !pl.discardedDatagram {
+				return errNothingToPack
 			}
-			return errNothingToPack
+			connID = p.commitShortHeaderConnID(route, connID)
+			pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, false, now, v, prepared.StreamStorage())
+			if pl.length == 0 {
+				return errNothingToPack
+			}
+		} else {
+			connID = p.commitShortHeaderConnID(route, connID)
 		}
 	}
-	connID = p.commitShortHeaderConnID(route, connID)
 	kp := sealer.KeyPhase()
 	seal, err := p.prepareShortHeaderPayload(context, buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
 	if err != nil {
@@ -990,29 +1012,12 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 	if p.datagramQueue != nil {
-		for {
-			f := p.datagramQueue.Peek()
-			if f == nil {
-				break
-			}
-			size := f.Length(v)
-			if size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
-				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
-				pl.length += size
-				p.datagramQueue.Pop()
-				break
-			}
-			if allowDatagramDiscard && !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0 {
-				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK.
-				// Discard this frame. There's no point in retrying this in the next packet,
-				// as it's unlikely that the available packet size will increase.
-				p.datagramQueue.Pop()
-				pl.discardedDatagram = true
-				continue
-			}
-			// If the DATAGRAM frame was too large and the packet contained an ACK,
-			// or discard is disabled for coalesced/0-RTT packing, we'll try to send it out later.
-			break
+		allowDiscard := allowDatagramDiscard && !p.holdDatagrams && pl.ack == nil && len(pl.frames) == 0
+		f, discarded := p.datagramQueue.popFitting(maxPayloadSize-pl.length, allowDiscard, v)
+		pl.discardedDatagram = discarded
+		if f != nil {
+			pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
+			pl.length += f.Length(v)
 		}
 	}
 
@@ -1175,7 +1180,7 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 		return nil, err
 	}
 	kp := s.KeyPhase()
-	context, numbers, connID := p.peekShortHeaderIdentity(route)
+	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	available := maxPacketSize - protocol.ByteCount(s.Overhead()) - hdrLen
@@ -1184,6 +1189,12 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 		available -= immediate.Length(v)
 	}
 	pl := p.maybeGetAppDataPacket(route, acks, available, false, true, maxPacketSize > protocol.MaxPacketBufferSize, p.ackFrequency == nil, now, v, nil)
+	var committed bool
+	if pl.length == 0 && !addPingIfEmpty && willRotate && pl.discardedDatagram {
+		connID = p.commitShortHeaderConnID(route, connID)
+		committed = true
+		pl = p.maybeGetAppDataPacket(route, acks, available, false, true, maxPacketSize > protocol.MaxPacketBufferSize, false, now, v, nil)
+	}
 	if p.ackFrequency != nil && (pl.length > 0 || addPingIfEmpty) {
 		pl.frames = append(pl.frames, ackhandler.Frame{Frame: immediate, Handler: emptyHandler{}})
 		pl.length += immediate.Length(v)
@@ -1191,9 +1202,6 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 	}
 	if pl.length == 0 {
 		if !addPingIfEmpty {
-			if pl.discardedDatagram {
-				_ = p.commitShortHeaderConnID(route, connID)
-			}
 			return nil, nil
 		}
 		ping := &wire.PingFrame{}
@@ -1204,7 +1212,9 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 			*p.pingCount(route) = 0
 		}
 	}
-	connID = p.commitShortHeaderConnID(route, connID)
+	if !committed {
+		connID = p.commitShortHeaderConnID(route, connID)
+	}
 	buffer := getPacketBufferForCeiling(packetCeiling(maxPacketSize))
 	packet := &coalescedPacket{buffer: buffer}
 	shp, err := p.appendShortHeaderPacket(context, buffer, connID, pn, pnLen, kp, pl, 0, maxPacketSize, s, false, v)
