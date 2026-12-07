@@ -1969,3 +1969,42 @@ func TestReceiveStreamCancelReadDuringPostShutdownDrain(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 	})
 }
+
+func TestReceiveStreamShutdownClearsControlFrames(t *testing.T) {
+	t.Run("STOP_SENDING", func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		str := newReceiveStream(streamID, sender, newTestStreamFlowController(streamID))
+
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.CancelRead(99)
+		str.closeForShutdown(Err0RTTRejected)
+
+		_, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		require.False(t, hasMore)
+		require.True(t, ctrl.Satisfied())
+	})
+
+	t.Run("MAX_STREAM_DATA", func(t *testing.T) {
+		const streamID protocol.StreamID = 42
+		ctrl := gomock.NewController(t)
+		sender := NewMockStreamSender(ctrl)
+		connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
+		fc := newStreamFlowController(streamID, connFC, 10, 100, 0, utils.NewRTTStats(), utils.DefaultLogger)
+		str := newReceiveStream(streamID, sender, fc)
+
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{StreamID: streamID, Offset: 0, Data: []byte("123456")}, monotime.Now()))
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		n, err := str.Read(make([]byte, 6))
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+
+		str.closeForShutdown(Err0RTTRejected)
+		_, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		require.False(t, hasMore)
+		require.True(t, ctrl.Satisfied())
+	})
+}

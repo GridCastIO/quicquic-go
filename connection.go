@@ -3571,8 +3571,8 @@ func (c *Conn) onHasStreamRetransmission(id protocol.StreamID, str *SendStream) 
 	c.scheduleSending()
 }
 
-func (c *Conn) onHasStreamControlFrame(id protocol.StreamID, str streamControlFrameGetter) {
-	c.framer.AddStreamWithControlFrames(id, str)
+func (c *Conn) onHasStreamControlFrame(_ protocol.StreamID, str streamControlFrameGetter) {
+	c.framer.AddStreamWithControlFrames(str)
 	c.scheduleSending()
 }
 

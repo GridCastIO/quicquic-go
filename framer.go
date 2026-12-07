@@ -28,6 +28,9 @@ type streamFrameGetter interface {
 	popRetransmissionFrame(protocol.ByteCount, protocol.Version) (ackhandler.StreamFrame, bool)
 }
 
+// streamControlFrameGetter implementations must be comparable (pointer types),
+// because the framer deduplicates pending stream control-frame registrations
+// by getter instance rather than stream ID across 0-RTT rejection.
 type streamControlFrameGetter interface {
 	getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, hasMore bool)
 }
@@ -60,7 +63,7 @@ type framer struct {
 	// we round-robin between incremental and non-incremental streams.
 	lastSendWasIncremental [8]bool
 
-	streamsWithControlFrames map[protocol.StreamID]streamControlFrameGetter
+	streamsWithControlFrames map[streamControlFrameGetter]struct{}
 	// Retransmissions are not incremental: repair all lost data for the first queued stream.
 	// New losses extend its batch, so A, B, A is repaired as A, A, B, delaying B.
 	// The ring buffer provides FIFO scheduling while reusing its storage.
@@ -84,7 +87,7 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	return &framer{
 		activeStreams:            make(map[protocol.StreamID]queuedStream),
 		retransmissionStreams:    make(map[protocol.StreamID]streamFrameGetter),
-		streamsWithControlFrames: make(map[protocol.StreamID]streamControlFrameGetter),
+		streamsWithControlFrames: make(map[streamControlFrameGetter]struct{}),
 		connFlowController:       connFlowController,
 	}
 }
@@ -332,7 +335,7 @@ func (f *framer) appendControlFrames(
 	}
 
 	// add stream-related control frames
-	for id, str := range f.streamsWithControlFrames {
+	for str := range f.streamsWithControlFrames {
 	start:
 		remainingLen := maxLen - length
 		if remainingLen <= maxStreamControlFrameSize {
@@ -340,7 +343,7 @@ func (f *framer) appendControlFrames(
 		}
 		fr, ok, hasMore := str.getControlFrame(now)
 		if !hasMore {
-			delete(f.streamsWithControlFrames, id)
+			delete(f.streamsWithControlFrames, str)
 		}
 		if !ok {
 			continue
@@ -414,16 +417,14 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 	f.retransmissionStreams[id] = str
 }
 
-func (f *framer) AddStreamWithControlFrames(id protocol.StreamID, str streamControlFrameGetter) {
+func (f *framer) AddStreamWithControlFrames(str streamControlFrameGetter) {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
 	if f.controlFramesClosed {
 		return
 	}
 
-	if _, ok := f.streamsWithControlFrames[id]; !ok {
-		f.streamsWithControlFrames[id] = str
-	}
+	f.streamsWithControlFrames[str] = struct{}{}
 }
 
 // Close releases all stream references retained by the framer on connection
