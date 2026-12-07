@@ -22,6 +22,7 @@ type connRunnerCallbacks struct {
 	ShutdownError          func() error
 	AttachConnectionIDs    func(alias *protocol.ConnectionID, localIDs []protocol.ConnectionID, localLen int) error
 	AddPathConnectionID    func(protocol.ConnectionID, protocol.PathID) error
+	RollbackConnectionID   func(protocol.ConnectionID)
 	RemoveConnectionID     func(protocol.ConnectionID)
 	ReplaceWithClosed      func([]protocol.ConnectionID, []byte, time.Duration)
 	ReplaceWithClosedTuple func([]protocol.ConnectionID, []byte, net.Addr, packetInfo, time.Duration)
@@ -50,7 +51,11 @@ func (cr connRunners) registerCID(id protocol.ConnectionID, path *protocol.PathI
 	var retryableErr error
 	rollback := func() {
 		for _, previous := range added {
-			previous.RemoveConnectionID(id)
+			if previous.RollbackConnectionID != nil {
+				previous.RollbackConnectionID(id)
+			} else {
+				previous.RemoveConnectionID(id)
+			}
 		}
 		added = nil
 	}

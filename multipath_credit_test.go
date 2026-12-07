@@ -610,6 +610,12 @@ func unusedCreditTestCID(route *packetHandlerMap, prefix byte) protocol.Connecti
 }
 
 func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
+	t.Run("partial registration", func(t *testing.T) { testMultipathRegistrationRollback(t, false) })
+	t.Run("reassigned route", func(t *testing.T) { testMultipathRegistrationRollback(t, true) })
+}
+
+func testMultipathRegistrationRollback(t *testing.T, reassigned bool) {
+	t.Helper()
 	tc, routeA, _ := newCreditTestConnection(t, 2, 1)
 	_ = packedCreditFrames(t, tc) // drain initial activation frames
 
@@ -638,6 +644,10 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 				} else {
 					declining = r
 					require.True(t, r.AddPath(colliding, path, incumbent))
+					if reassigned {
+						firstAccepted.Remove(cid)
+						require.True(t, firstAccepted.AddPath(cid, 0, incumbent))
+					}
 				}
 			}
 			return baseAddPath(cid, path)
@@ -676,9 +686,14 @@ func TestMultipathIssuePathCIDsMultiTransportRollback(t *testing.T) {
 	require.Equal(t, firstNew, set.active[seqBefore])
 	require.NotContains(t, set.active, seqBefore+1)
 
-	_, ok = firstAccepted.Get(colliding)
-	require.False(t, ok, "partial registration on first transport must be rolled back")
-	h, ok := declining.Get(colliding)
+	h, ok := firstAccepted.Get(colliding)
+	if reassigned {
+		require.True(t, ok, "rollback must preserve the replacement route")
+		require.Same(t, incumbent, h)
+	} else {
+		require.False(t, ok, "partial registration on first transport must be rolled back")
+	}
+	h, ok = declining.Get(colliding)
 	require.True(t, ok)
 	require.Same(t, incumbent, h, "incumbent route on declining transport must stay intact")
 
