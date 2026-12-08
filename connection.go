@@ -3404,9 +3404,10 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
 	// Connection IDs wait for the server's negotiated parameters (#1787). NEW_CONNECTION_ID
 	// frames sent in 0-RTT are lost if the server rejects 0-RTT, and the server may lower
-	// active_connection_id_limit when it does. The server can't use a spare before the
-	// handshake is confirmed anyway (RFC 9000, Section 9). applyTransportParameters issues
-	// an ordinary peer's IDs, and multipath activation issues path zero's.
+	// active_connection_id_limit when it does. Waiting delays the server's spares by about
+	// a round trip; the client can't migrate before the handshake is confirmed anyway
+	// (RFC 9000, Section 9). applyTransportParameters issues an ordinary peer's IDs, and
+	// multipath activation issues path zero's.
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
 }

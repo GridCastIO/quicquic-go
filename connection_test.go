@@ -5070,7 +5070,7 @@ func TestClientConnIDIssuanceFollowsNegotiatedLimitAfter0RTTRejection(t *testing
 	require.Equal(t, tc.conn.connIDGenerator.activeSrcConnIDs[1], advertised[0].ConnectionID)
 }
 
-// Issuance now first happens when the client applies the server's transport
+// A client first issues connection IDs when it applies the server's transport
 // parameters at handshake completion. A partial registration failure there
 // must end the connection and leave no route of this connection behind.
 func TestConnIDIssuanceFailureClientHandshakeCompletePartialRegistration(t *testing.T) {
