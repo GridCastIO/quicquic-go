@@ -19,7 +19,7 @@ Reno remains default and BBRv3 remains experimental, opt-in and unqualified in t
 
 ## Negotiated ACK frequency
 
-This API is available on the development branch after v0.64.0.
+This API is available on the development branch after v0.64.0 and is prepared for the unreleased [v0.65.0](../CHANGELOG.md#v0650--unreleased) ([release #1802](https://github.com/GridCastIO/quicquic-go/issues/1802)).
 
 Call `Config.ConfigureAckFrequencyV1(true, 0)` on a bulk receiver to advertise a minimum ACK delay of 1 ms. Call `Config.ConfigureAckFrequencyV1(true, 16)` on its sender to request groups of up to 16 ack-eliciting packets. The sender also advertises receive support. Each direction uses the peer's transport parameters from the current connection. With the zero-value configuration, both endpoints use ordinary ACKs. Selecting the extension together with multipath or a transport-wide `ConfigureAckThresholdV1` policy produces a configuration error, including refusal on a conflicting `GetConfigForClient` selection. [IETF draft-14](https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency-14)
 
@@ -84,7 +84,7 @@ Check fallback handling, DATAGRAM sizing and application-inactivity policy again
 
 ## CRYPTO stream receive windows
 
-**Availability:** the 64 KiB Handshake and 1-RTT receive windows are unreleased behavior on `main`, introduced after [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) by [PR #1694](https://github.com/GridCastIO/quicquic-go/pull/1694) ([Issue #1691](https://github.com/GridCastIO/quicquic-go/issues/1691)). Tag `v0.64.0` enforces a 16 KiB sliding receive window at all three `CRYPTO` encryption levels (Initial, Handshake, and 1-RTT).
+**Availability:** the 64 KiB Handshake and 1-RTT receive windows are unreleased behavior on `main`, introduced after [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0) by [PR #1694](https://github.com/GridCastIO/quicquic-go/pull/1694) ([Issue #1691](https://github.com/GridCastIO/quicquic-go/issues/1691)). They are prepared for the unreleased [v0.65.0](../CHANGELOG.md#v0650--unreleased). Tag `v0.64.0` enforces a 16 KiB sliding receive window at all three `CRYPTO` encryption levels (Initial, Handshake, and 1-RTT).
 
 Each `CRYPTO` stream bounds out-of-order receipt by an offset span ahead of `ReadPos` (clamped at `protocol.MaxByteCount`), rejecting any frame whose end offset exceeds `ReadPos + window` with `CRYPTO_BUFFER_EXCEEDED`:
 
