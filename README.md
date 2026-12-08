@@ -16,7 +16,7 @@ Shipped capabilities combine this project's own work and selected upstream fixes
 
 - **Application-owned transport integration.** External packet I/O, reusable managed socket leases, fixed-peer filtering, bounded connection setup, candidate selection and receive-phase control give applications explicit resource and traffic ownership.
 - **Managed ECN and path-MTU discovery.** Qualified managed paths preserve ECN on Linux, macOS, FreeBSD and Windows, with path-MTU discovery on qualified Linux and macOS leases.
-- **Burst capacity and ACK control.** Bounded 1,024-entry received-DATAGRAM queues expose drop counters. Releases since v0.64.0 support opt-in local ACK thresholds of 2–32 packets for known compatible peer controllers, and v0.65.0 adds single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency).
+- **Burst capacity and ACK control.** Bounded 1,024-entry received-DATAGRAM queues expose drop counters. Opt-in local ACK thresholds of 2–32 packets serve known compatible peer controllers, and v0.65.0 adds single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency).
 - **Native batching across platforms.** Linux GRO, Windows USO/URO and qualified macOS batch sends move more packets per socket call. Equal-size short DATAGRAM packets share segmented sends, with capability checks and ordinary socket fallbacks.
 - **Lower allocation and linear stream copying.** Reject DATAGRAM overflow before allocation and remove an intermediate parser copy. Large `TryWriteAll` transfers replace quadratic tail copying with linear copying. HTTP/3 tracing and receive cleanup reduce allocation and retained memory.
 - **Recovery from spurious loss.** Reno restores a cutback when all supporting losses are proved spurious.
