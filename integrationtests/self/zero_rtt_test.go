@@ -949,6 +949,106 @@ func (m metadataClientSessionCache) Put(key string, session *tls.ClientSessionSt
 	m.cache.Put(key, session)
 }
 
+// newConnectionIDSeqs returns the sequence numbers of the NEW_CONNECTION_ID frames in frames.
+func newConnectionIDSeqs(frames []qlog.Frame) []uint64 {
+	var seqs []uint64
+	for _, f := range frames {
+		if ncid, ok := f.Frame.(*qlog.NewConnectionIDFrame); ok {
+			seqs = append(seqs, ncid.SequenceNumber)
+		}
+	}
+	return seqs
+}
+
+// The client issues its spare connection IDs from the server's negotiated
+// transport parameters, never from remembered ones, so a 0-RTT rejection
+// cannot discard them along with the 0-RTT packets (#1787).
+func Test0RTTConnectionIDsReachServer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		allow0RTT bool
+	}{
+		{name: "accepted", allow0RTT: true},
+		{name: "rejected", allow0RTT: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const rtt = 5 * time.Millisecond
+				router := &zeroRTTCountingRouter{Router: &simnet.PerfectRouter{}}
+				clientPacketConn, serverPacketConn, closeFn := newSimnetLinkWithRouter(t, rtt, router)
+				defer closeFn(t)
+
+				tlsConf := getTLSConfig()
+				tr := &quic.Transport{Conn: serverPacketConn}
+				defer tr.Close()
+				ln, err := tr.ListenEarly(tlsConf, getQuicConfig(&quic.Config{Allow0RTT: true}))
+				require.NoError(t, err)
+				clientTLSConf := dialAndReceiveTicket(t, ln, clientPacketConn, nil)
+				require.NoError(t, ln.Close())
+
+				serverCounter, serverTracer := newPacketTracer()
+				ln, err = tr.ListenEarly(tlsConf, getQuicConfig(&quic.Config{
+					Allow0RTT: tc.allow0RTT,
+					Tracer:    func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return serverTracer },
+				}))
+				require.NoError(t, err)
+				defer ln.Close()
+
+				clientCounter, clientTracer := newPacketTracer()
+				clientTr := &quic.Transport{Conn: clientPacketConn, ConnectionIDLength: 4}
+				defer clientTr.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				conn, err := clientTr.DialEarly(ctx, ln.Addr(), clientTLSConf, getQuicConfig(&quic.Config{
+					Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace { return clientTracer },
+				}))
+				require.NoError(t, err)
+				defer conn.CloseWithError(0, "")
+				str, err := conn.OpenUniStream()
+				require.NoError(t, err)
+				_, err = str.Write([]byte("early data"))
+				require.NoError(t, err)
+				require.NoError(t, str.Close())
+
+				select {
+				case <-conn.HandshakeComplete():
+				case <-time.After(time.Second):
+					t.Fatal("timeout waiting for handshake to complete")
+				}
+				serverConn, err := ln.Accept(ctx)
+				require.NoError(t, err)
+				defer serverConn.CloseWithError(0, "")
+
+				require.NotZero(t, router.Num0RTTPackets(), "the client must attempt 0-RTT")
+				require.Equal(t, tc.allow0RTT, conn.ConnectionState().Used0RTT)
+				require.Equal(t, tc.allow0RTT, serverConn.ConnectionState().Used0RTT)
+
+				want := map[uint64]bool{1: true, 2: true, 3: true}
+				received := make(map[uint64]bool)
+				deadline := time.Now().Add(time.Second)
+				for len(received) < len(want) && time.Now().Before(deadline) {
+					time.Sleep(rtt)
+					synctest.Wait()
+					for _, p := range serverCounter.getRcvdShortHeaderPackets() {
+						for _, seq := range newConnectionIDSeqs(p.frames) {
+							received[seq] = true
+						}
+					}
+				}
+				require.Equal(t, want, received, "the server must learn sequence numbers 1-3 in 1-RTT")
+
+				for _, ev := range clientCounter.recorder.Events(qlog.PacketSent{}) {
+					sent := ev.(qlog.PacketSent)
+					if sent.Header.PacketType != qlog.PacketType0RTT {
+						continue
+					}
+					require.Empty(t, newConnectionIDSeqs(sent.Frames), "0-RTT packet %d carries NEW_CONNECTION_ID", sent.Header.PacketNumber)
+				}
+			})
+		})
+	}
+}
+
 func Test0RTTWithSessionTicketData(t *testing.T) {
 	const rtt = 5 * time.Millisecond
 

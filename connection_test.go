@@ -5019,11 +5019,69 @@ func TestConnIDIssuanceFailureClientHandshakeComplete(t *testing.T) {
 	require.Zero(t, tc.conn.connIDGenerator.highestSeq)
 }
 
-func TestConnIDIssuanceFailureZeroRTTRestoration(t *testing.T) {
+func activeSrcConnIDSeqs(g *connIDGenerator) map[uint64]bool {
+	seqs := make(map[uint64]bool, len(g.activeSrcConnIDs))
+	for seq := range g.activeSrcConnIDs {
+		seqs[seq] = true
+	}
+	return seqs
+}
+
+// Client-side coverage for #1787. The stock server always advertises a limit
+// of 4, so the measured wire case was 4 → 4 (see
+// Test0RTTConnectionIDsReachServer); a server lowering the limit after
+// rejecting 0-RTT is only reachable here.
+func TestClientConnIDIssuanceFollowsNegotiatedLimitAfter0RTTRejection(t *testing.T) {
+	tc := newClientTestConnection(t, gomock.NewController(t), nil, true)
+	route := newTestPacketHandlerMap(tc.srcConnID.Len())
+	require.True(t, route.Add(tc.srcConnID, tc.conn))
+	var advertised []*wire.NewConnectionIDFrame
+	tc.conn.connIDGenerator = newConnIDGenerator(
+		route,
+		tc.srcConnID,
+		nil,
+		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+		connectionRunnerCallbacks(route, tc.conn),
+		func(f wire.Frame) {
+			if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+				advertised = append(advertised, ncid)
+			}
+			tc.conn.queueControlFrame(f)
+		},
+		&protocol.DefaultConnectionIDGenerator{ConnLen: tc.srcConnID.Len()},
+	)
+
+	tc.conn.restoreTransportParameters(&wire.TransportParameters{ActiveConnectionIDLimit: 4})
+	require.Equal(t, map[uint64]bool{0: true}, activeSrcConnIDSeqs(tc.conn.connIDGenerator))
+	require.Empty(t, advertised)
+
+	tc.conn.dropEncryptionLevel(protocol.Encryption0RTT, monotime.Now())
+	require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+		InitialSourceConnectionID:       tc.conn.handshakeDestConnID,
+		OriginalDestinationConnectionID: tc.conn.origDestConnID,
+		ActiveConnectionIDLimit:         2,
+	}))
+	require.Equal(t, map[uint64]bool{0: true}, activeSrcConnIDSeqs(tc.conn.connIDGenerator))
+	require.NoError(t, tc.conn.handleHandshakeComplete(monotime.Now()))
+
+	require.Equal(t, map[uint64]bool{0: true, 1: true}, activeSrcConnIDSeqs(tc.conn.connIDGenerator))
+	require.Len(t, advertised, 1)
+	require.Equal(t, uint64(1), advertised[0].SequenceNumber)
+	require.Equal(t, tc.conn.connIDGenerator.activeSrcConnIDs[1], advertised[0].ConnectionID)
+}
+
+// A client first issues connection IDs when it applies the server's transport
+// parameters at handshake completion. A partial registration failure there
+// must end the connection and leave no route of this connection behind.
+func TestConnIDIssuanceFailureClientHandshakeCompletePartialRegistration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		cs := mocks.NewMockCryptoSetup(ctrl)
-		tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs))
+		unpacker := NewMockUnpacker(ctrl)
+		tc := newClientTestConnection(t, ctrl, nil, true, connectionOptCryptoSetup(cs), connectionOptUnpacker(unpacker))
+		useLifecyclePacketPacker(t, ctrl, tc)
+		tc.conn.cryptoStreamManager.handshakeStream.Write([]byte("client handshake flight"))
+		tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 		route := newTestPacketHandlerMap(tc.srcConnID.Len())
 		incumbent := &mockPacketHandler{}
@@ -5050,27 +5108,88 @@ func TestConnIDIssuanceFailureZeroRTTRestoration(t *testing.T) {
 			},
 		)
 
+		serverSrcConnID := protocol.ParseConnectionID([]byte{7, 7, 7, 7, 7, 7})
+		hdr := &wire.ExtendedHeader{
+			Header: wire.Header{
+				Type:             protocol.PacketTypeHandshake,
+				Version:          protocol.Version1,
+				SrcConnectionID:  serverSrcConnID,
+				DestConnectionID: tc.srcConnID,
+			},
+			PacketNumberLen: protocol.PacketNumberLen2,
+		}
+		data, err := (&wire.CryptoFrame{Data: []byte("server flight")}).Append(nil, protocol.Version1)
+		require.NoError(t, err)
+		serverParams := &wire.TransportParameters{
+			InitialSourceConnectionID:       serverSrcConnID,
+			OriginalDestinationConnectionID: tc.conn.origDestConnID,
+			ActiveConnectionIDLimit:         3,
+		}
+
+		cs.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
+		restored := make(chan struct{})
 		gomock.InOrder(
 			cs.EXPECT().StartHandshake(gomock.Any()).Return(nil),
-			cs.EXPECT().NextEvent().Return(handshake.Event{
-				Kind:                handshake.EventRestoredTransportParameters,
-				TransportParameters: &wire.TransportParameters{ActiveConnectionIDLimit: 3},
+			cs.EXPECT().NextEvent().DoAndReturn(func() handshake.Event {
+				close(restored)
+				return handshake.Event{
+					Kind:                handshake.EventRestoredTransportParameters,
+					TransportParameters: &wire.TransportParameters{ActiveConnectionIDLimit: 3},
+				}
 			}),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
+			cs.EXPECT().DiscardInitialKeys(),
+			unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(
+				&unpackedPacket{hdr: hdr, encryptionLevel: protocol.EncryptionHandshake, data: data}, nil,
+			),
+			cs.EXPECT().HandleMessage([]byte("server flight"), protocol.EncryptionHandshake),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventReceivedTransportParameters, TransportParameters: serverParams}),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventDiscard0RTTKeys}),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventHandshakeComplete}),
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent}),
 			cs.EXPECT().Close(),
 		)
 
-		err := tc.conn.run()
-		require.ErrorIs(t, err, errConnIDRegistrationFailed)
-		require.ErrorIs(t, context.Cause(tc.conn.Context()), errConnIDRegistrationFailed)
+		errChan := make(chan error, 1)
+		go func() { errChan <- tc.conn.run() }()
+		<-restored
+		synctest.Wait()
 		select {
 		case <-tc.conn.earlyConnReady():
-			t.Fatal("earlyConnReadyChan must not close when 0-RTT CID issuance fails")
+		default:
+			t.Fatal("restoring transport parameters must make the early connection ready")
+		}
+		require.Equal(t, map[uint64]bool{0: true}, activeSrcConnIDSeqs(tc.conn.connIDGenerator), "restoration must not issue connection IDs")
+
+		p := getLongHeaderPacket(t, tc.remoteAddr, hdr, nil)
+		tc.conn.handlePacket(receivedPacket{data: p.data, buffer: p.buffer, rcvTime: monotime.Now()})
+
+		// Failures while handling a packet close the connection with a local INTERNAL_ERROR.
+		for _, err := range []error{<-errChan, context.Cause(tc.conn.Context())} {
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, err, &transportErr)
+			require.False(t, transportErr.Remote)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+			require.ErrorContains(t, transportErr, errConnIDRegistrationFailed.Error())
+		}
+		select {
+		case <-tc.conn.HandshakeComplete():
+			t.Fatal("handshake completion must stay unsignaled when client CID issuance fails")
 		default:
 		}
+		// The sent CONNECTION_CLOSE keeps this connection's IDs on a closed
+		// handler until the drain period ends; then teardown removes them.
+		for _, id := range []protocol.ConnectionID{tc.srcConnID, firstIssued} {
+			h, ok := route.Get(id)
+			require.True(t, ok, "%s must route to the closed connection while draining", id)
+			require.NotSame(t, tc.conn, h, "%s must no longer route to the connection", id)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
 		_, ok := route.Get(tc.srcConnID)
-		require.False(t, ok, "initial srcConnID must be removed on 0-RTT startup failure")
+		require.False(t, ok, "initial srcConnID must be removed on teardown")
 		_, ok = route.Get(firstIssued)
-		require.False(t, ok, "earlier issued CID must be removed on 0-RTT startup failure")
+		require.False(t, ok, "the spare that registered must be removed on teardown")
 		h, ok := route.Get(colliding)
 		require.True(t, ok)
 		require.Same(t, incumbent, h, "incumbent route must stay intact")

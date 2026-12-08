@@ -2823,9 +2823,8 @@ func (c *Conn) handleHandshakeEvents(now monotime.Time) error {
 		case handshake.EventReceivedTransportParameters:
 			err = c.handleTransportParameters(ev.TransportParameters)
 		case handshake.EventRestoredTransportParameters:
-			if err = c.restoreTransportParameters(ev.TransportParameters); err == nil {
-				close(c.earlyConnReadyChan)
-			}
+			c.restoreTransportParameters(ev.TransportParameters)
+			close(c.earlyConnReadyChan)
 		case handshake.EventReceived0RTTReadKeys,
 			handshake.EventReceivedHandshakeReadKeys,
 			handshake.EventReceived1RTTReadKeys:
@@ -3368,7 +3367,7 @@ func (c *Conn) dropEncryptionLevel(encLevel protocol.EncryptionLevel, now monoti
 }
 
 // is called for the client, when restoring transport parameters saved for 0-RTT
-func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) error {
+func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) {
 	if c.logger.Debug() {
 		c.logger.Debugf("Restoring Transport Parameters: %s", params)
 	}
@@ -3403,16 +3402,14 @@ func (c *Conn) restoreTransportParameters(params *wire.TransportParameters) erro
 	c.connStateMutex.Unlock()
 	c.zeroRTTParamsActive = true
 	c.setPeerDatagramLimit(params.MaxDatagramFrameSize)
-	// A session ticket doesn't record multipath, so this waits for the peer's parameters:
-	// activation issues path zero's CIDs, and an ordinary peer gets them when they apply.
-	if c.pathSurface == nil {
-		if err := c.connIDGenerator.SetMaxActiveConnIDs(params.ActiveConnectionIDLimit); err != nil {
-			return err
-		}
-	}
+	// Connection IDs wait for the server's negotiated parameters (#1787). NEW_CONNECTION_ID
+	// frames sent in 0-RTT are lost if the server rejects 0-RTT, and the server may lower
+	// active_connection_id_limit when it does. Waiting delays the server's spares by about
+	// a round trip; the client can't migrate before the handshake is confirmed anyway
+	// (RFC 9000, Section 9). applyTransportParameters issues an ordinary peer's IDs, and
+	// multipath activation issues path zero's.
 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
 	c.streamsMap.HandleTransportParameters(params)
-	return nil
 }
 
 func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error {

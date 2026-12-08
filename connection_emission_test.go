@@ -93,7 +93,7 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 		MaxBidiStreamNum:               1,
 		ActiveConnectionIDLimit:        2,
 	}
-	require.NoError(t, c.restoreTransportParameters(earlyParams))
+	c.restoreTransportParameters(earlyParams)
 
 	earlyStr, err := c.OpenStream()
 	require.NoError(t, err)
