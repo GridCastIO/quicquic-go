@@ -40,7 +40,7 @@ func TestBBRProbeRTTLongRoundGate(t *testing.T) {
 		t.Run(map[bool]string{false: "rejected rate", true: "originless rate"}[originless], func(t *testing.T) {
 			x := newBBRProbeTrace()
 			x.cruise()
-			probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			e := probeRTTEvent(x, 201*time.Millisecond, 100*time.Millisecond, 1, 0)
 			e.Delivery.Valid = false
 			if originless {
@@ -63,7 +63,7 @@ func TestBBRProbeRTTLongRoundGate(t *testing.T) {
 				x.cruise()
 			}
 			cap := protocol.ByteCount(5000)
-			probeRTTAck(x, 6*time.Second, 2*time.Second, rate, cap)
+			probeRTTAck(x, 11*time.Second, 2*time.Second, rate, cap)
 			require.Equal(t, cap, x.b.GetCongestionWindow())
 			boundary := x.delivered
 			// Receipt of a packet registered before the hold is not its new round.
@@ -107,7 +107,7 @@ func TestBBRProbeRTTSizeAndReset(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			x := newBBRProbeTrace()
 			x.cruise()
-			probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			require.EqualValues(t, 5000, x.b.GetCongestionWindow())
 			switch action {
 			case "size":
@@ -140,7 +140,7 @@ func TestBBRProbeRTTSendSideExitGate(t *testing.T) {
 		t.Run(map[bool]string{false: "no qualifying round", true: "completed round"}[roundDone], func(t *testing.T) {
 			x := newBBRProbeTrace()
 			x.cruise()
-			probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			holdStart := x.now
 			if roundDone {
 				probeRTTAck(x, 100*time.Millisecond, 100*time.Millisecond, 100000, 0)
@@ -161,10 +161,12 @@ func TestBBRProbeRTTSendSideExitGate(t *testing.T) {
 func TestBBRProbeRTTRisingBase(t *testing.T) {
 	x := newBBRProbeTrace()
 	x.cruise()
-	// A real increase in propagation delay is eventually learned, but cannot
-	// enlarge the probe that first observes expiration of the old minimum.
-	for _, want := range []protocol.ByteCount{5000, 5000, 10000} {
-		probeRTTAck(x, 5*time.Second+time.Nanosecond, 200*time.Millisecond, 100000, 0)
+	// A real increase in propagation delay replaces the expired minimum on the
+	// expiry ACK, but the saved pre-expiration cap bounds that first probe.
+	// The next probe, ten seconds after the exit stamp, uses the new minimum.
+	for _, want := range []protocol.ByteCount{5000, 10000, 10000} {
+		probeRTTAck(x, 10*time.Second+time.Nanosecond, 200*time.Millisecond, 100000, 0)
+		require.True(t, x.b.InProbeRTT())
 		require.Equal(t, want, x.b.GetCongestionWindow())
 		probeRTTAck(x, 201*time.Millisecond, 200*time.Millisecond, 100000, 0)
 		require.False(t, x.b.InProbeRTT())
@@ -176,13 +178,30 @@ func TestBBRProbeRTTRisingBase(t *testing.T) {
 		// A timer is not an RTT observation, even if it has a RawRTT value.
 		x.b.Feedback(FeedbackEvent{Time: stamp.Add(time.Second), RawRTT: time.Nanosecond})
 		x.now = stamp
-		probeRTTAck(x, 5*time.Second, 200*time.Millisecond, 100000, 0)
-		require.False(t, x.b.InProbeRTT(), "five-second scheduling boundary is strict")
+		probeRTTAck(x, 10*time.Second, 200*time.Millisecond, 100000, 0)
+		require.False(t, x.b.InProbeRTT(), "the single ten-second filter boundary is strict")
 		e := probeRTTEvent(x, time.Nanosecond, 200*time.Millisecond, 100000, 0)
 		e.RawRTT = 0 // no new eligible measurement; do not re-read recovery's estimate
 		x.b.Feedback(e)
-		require.True(t, x.b.InProbeRTT())
+		require.True(t, x.b.InProbeRTT(), "expiry without a sample still enters")
+		require.Equal(t, 100*time.Millisecond, x.b.minimumRTT, "no sample keeps the old minimum")
 		require.EqualValues(t, 5000, x.b.GetCongestionWindow())
+	})
+	t.Run("steady path probes ten seconds after exit", func(t *testing.T) {
+		x := newBBRProbeTrace()
+		x.cruise()
+		probeRTTAck(x, 10*time.Second+time.Nanosecond, 100*time.Millisecond, 100000, 0)
+		probeRTTAck(x, 201*time.Millisecond, 100*time.Millisecond, 100000, 0)
+		require.False(t, x.b.InProbeRTT())
+		exit := x.now
+		// Equal samples never refresh the minimum's stamp; only exit does.
+		for x.now < exit.Add(10*time.Second) {
+			probeRTTAck(x, 500*time.Millisecond, 100*time.Millisecond, 100000, 0)
+			require.False(t, x.b.InProbeRTT(), "probed %v after exit", x.now.Sub(exit))
+		}
+		require.Equal(t, exit.Add(10*time.Second), x.now)
+		probeRTTAck(x, time.Nanosecond, 100*time.Millisecond, 100000, 0)
+		require.True(t, x.b.InProbeRTT())
 	})
 }
 
@@ -194,14 +213,22 @@ func TestBBRProbeRTTAlreadyInflatedCap(t *testing.T) {
 	probeRTTAck(x, time.Second, time.Second, 100000, 0)
 	// An already inflated measured minimum is not known propagation truth.
 	// The safeguard preserves its 50kB half-BDP estimate, not a four-M drain.
-	probeRTTAck(x, 6*time.Second, 2*time.Second, 100000, 60000)
+	probeRTTAck(x, 11*time.Second, 2*time.Second, 100000, 60000)
 	require.True(t, x.b.InProbeRTT())
 	require.EqualValues(t, 50000, x.b.probeRTTCap)
 	require.False(t, x.b.probeRTTRoundDone)
 	probeRTTAck(x, 100*time.Millisecond, 50*time.Millisecond, 100000, 60000)
-	require.EqualValues(t, 4800, x.b.GetCongestionWindow(), "a smaller fresh estimate may lower the saved cap")
-	probeRTTAck(x, 2*time.Second, 2*time.Second, 200000, 60000)
-	require.EqualValues(t, 4800, x.b.GetCongestionWindow(), "inflation cannot undo a smaller target")
+	require.EqualValues(t, 4800, x.b.GetCongestionWindow(), "a smaller fresh estimate lowers the target")
+	// Draft-07 recomputes min(current, saved) on every bound, with no ratchet:
+	// a later burst sample raises the current target, and ACK growth follows.
+	probeRTTAck(x, 100*time.Millisecond, 2*time.Second, 300000, 60000)
+	require.EqualValues(t, 6000, x.b.GetCongestionWindow())
+	for range 60 {
+		probeRTTAck(x, 100*time.Millisecond, 2*time.Second, 4000000, 60000)
+		require.LessOrEqual(t, x.b.GetCongestionWindow(), protocol.ByteCount(50000), "never above the saved cap")
+	}
+	require.EqualValues(t, 50000, x.b.GetCongestionWindow(), "the saved cap, not the 50ms minimum, bounds the probe")
+	require.True(t, x.b.InProbeRTT())
 }
 
 func TestBBRProbeRTTRestoreBounds(t *testing.T) {
@@ -214,7 +241,7 @@ func TestBBRProbeRTTRestoreBounds(t *testing.T) {
 				x.cruise()
 			}
 			saved := x.b.GetCongestionWindow()
-			probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			x.lose(3000, SendUnknown)
 			probeRTTAck(x, 201*time.Millisecond, 200*time.Millisecond, 100000, 0)
 			require.False(t, x.b.InProbeRTT())
@@ -227,7 +254,7 @@ func TestBBRProbeRTTRestoreBounds(t *testing.T) {
 		t.Run(map[protocol.ByteCount]string{-1: "unknown local debt", 9000: "pending local debt"}[pending], func(t *testing.T) {
 			x := newBBRProbeTrace()
 			x.cruise()
-			e := probeRTTEvent(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			e := probeRTTEvent(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			e.PendingLocal = pending
 			x.b.Feedback(e)
 			e = probeRTTEvent(x, time.Second, 200*time.Millisecond, 100000, 0)
@@ -246,7 +273,7 @@ func TestBBRProbeRTTRestoreBounds(t *testing.T) {
 		x.lose(20000, SendUnknown)
 		x.ackFlight(100000, 20000, 18000, SendUnknown)
 		cap := x.b.GetCongestionWindow()
-		probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+		probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 		probeRTTAck(x, 201*time.Millisecond, 200*time.Millisecond, 100000, 0)
 		require.False(t, x.b.InProbeRTT())
 		require.Less(t, x.b.GetCongestionWindow(), cap, "Cruise restoration still respects long-term headroom")

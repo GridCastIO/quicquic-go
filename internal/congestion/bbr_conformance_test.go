@@ -13,8 +13,8 @@ import (
 // correction choice. Each oracle failed on the C1-C3 service layer before its
 // conformance change; each control passes on both.
 
-// startupLossExit drives a qualifying Startup-loss exit: six discontiguous
-// losses in one recovery episode, then a loss-round boundary ACK with exitRTT.
+// startupLossExit drives a qualifying Startup-loss exit: six lost packets in
+// one recovery episode, then a loss-round boundary ACK with exitRTT.
 func startupLossExit(t *testing.T, rate uint64, rtt, exitRTT time.Duration) *BBRSender {
 	t.Helper()
 	b := NewBBRSender(1200)
@@ -99,11 +99,11 @@ func TestBBRUndoRestoresLossDrivenPhase(t *testing.T) {
 	for _, all := range []bool{true, false} {
 		t.Run(map[bool]string{true: "ProbeRTT keeps measuring, then returns to Startup", false: "control: mixed ProbeRTT exit returns to Cruise"}[all], func(t *testing.T) {
 			b := startupLossExit(t, 100000, 100*time.Millisecond, 100*time.Millisecond)
-			feedbackRound(b, 52, 3600, 100000, SendUnknown, 0)
+			feedbackRound(b, 102, 3600, 100000, SendUnknown, 0)
 			require.True(t, b.InProbeRTT())
-			spuriousUndo(b, monotime.Time(7150*time.Millisecond), all)
+			spuriousUndo(b, monotime.Time(12150*time.Millisecond), all)
 			require.True(t, b.InProbeRTT(), "undo does not complete a measurement")
-			feedbackRound(b, 55, 4800, 100000, SendUnknown, 0)
+			feedbackRound(b, 105, 4800, 100000, SendUnknown, 0)
 			require.False(t, b.InProbeRTT())
 			require.Equal(t, all, b.InSlowStart())
 		})
@@ -114,7 +114,7 @@ func TestBBRUndoRestoresLossDrivenPhase(t *testing.T) {
 		x.up(t)
 		x.b.Feedback(FeedbackEvent{Time: x.now, RecoveryEpisode: RecoveryEpisode{ID: 1, Boundary: x.ordinal, Entered: true, Active: true, UndoPossible: true}})
 		x.lose(20000, SendUnknown)
-		probeRTTAck(x, 6*time.Second, 100*time.Millisecond, 100000, 0)
+		probeRTTAck(x, 11*time.Second, 100*time.Millisecond, 100000, 0)
 		require.True(t, x.b.InProbeRTT())
 		spuriousUndo(x.b, x.now.Add(time.Millisecond), true)
 		require.True(t, x.b.InProbeRTT(), "the draft restarts no probe from ProbeRTT")
@@ -203,17 +203,16 @@ func TestBBRPhaseDecisionsUsePreUpdateMinRTT(t *testing.T) {
 			x.ack(100000, 20000, SendUnknown)
 		}
 		require.Equal(t, bbrDrain, x.b.phase)
-		// An idle restart suppresses ProbeRTT entry while the five-second filter
-		// takes 200ms; the ten-second minimum still holds 100ms.
-		x.b.BeforeSend(x.now.Add(4900*time.Millisecond), true)
-		probeRTTAck(x, 4900*time.Millisecond, 200*time.Millisecond, 100000, 30000)
-		require.Equal(t, bbrDrain, x.b.phase)
-		require.Equal(t, 100*time.Millisecond, x.b.minimumRTT)
-		require.Equal(t, 200*time.Millisecond, x.b.probeRTTMinimum)
-		probeRTTAck(x, 4900*time.Millisecond, 200*time.Millisecond, 100000, 15000)
-		require.Equal(t, 200*time.Millisecond, x.b.minimumRTT, "the expired minimum is replaced on this ACK")
+		// An idle restart suppresses ProbeRTT entry on the ten-second filter's
+		// expiry; the first post-idle sample replaces the minimum directly.
+		x.b.BeforeSend(x.now.Add(10*time.Second), true)
+		probeRTTAck(x, 10*time.Second, 200*time.Millisecond, 100000, 30000)
 		require.False(t, x.b.InProbeRTT())
-		require.Equal(t, bbrDrain, x.b.phase, "15000 bytes exceeds the old 10000-byte target")
+		require.Equal(t, bbrDrain, x.b.phase, "30000 bytes exceeds the old 10000-byte target")
+		require.Equal(t, 200*time.Millisecond, x.b.minimumRTT, "the expired minimum is replaced on this ACK")
+		probeRTTAck(x, 100*time.Millisecond, 200*time.Millisecond, 100000, 15000)
+		require.False(t, x.b.InProbeRTT(), "the replacement restamped the filter")
+		require.NotEqual(t, bbrDrain, x.b.phase, "the replaced 200ms minimum admits 15000 bytes")
 	})
 
 	for _, tc := range []struct {
@@ -222,9 +221,9 @@ func TestBBRPhaseDecisionsUsePreUpdateMinRTT(t *testing.T) {
 		rtt      time.Duration
 		rejected bool
 	}{
-		{"lower RTT", 6 * time.Second, 50 * time.Millisecond, false},
+		{"lower RTT", 11 * time.Second, 50 * time.Millisecond, false},
 		{"expired higher minimum", 11 * time.Second, time.Second, false},
-		{"rejected rate", 6 * time.Second, 50 * time.Millisecond, true},
+		{"rejected rate", 11 * time.Second, 50 * time.Millisecond, true},
 	} {
 		t.Run("control: same-ACK ProbeRTT entry, "+tc.name, func(t *testing.T) {
 			x := newBBRProbeTrace()
@@ -236,7 +235,8 @@ func TestBBRPhaseDecisionsUsePreUpdateMinRTT(t *testing.T) {
 			x.b.Feedback(e)
 			require.True(t, x.b.InProbeRTT(), "the expiry result reaches the ProbeRTT check")
 			require.Equal(t, tc.rtt, x.b.minimumRTT)
-			require.EqualValues(t, max(4800, min(5000, x.b.probeRTTTarget())), x.b.probeRTTCap, "saved pre-update cap, lowered only by a smaller new target")
+			require.EqualValues(t, 5000, x.b.probeRTTCap, "the cap is saved from the pre-update model")
+			require.EqualValues(t, max(4800, min(5000, x.b.probeRTTTarget())), x.b.GetCongestionWindow(), "a smaller new target lowers the window; the floor applies after the min")
 		})
 	}
 }

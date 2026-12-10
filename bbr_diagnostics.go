@@ -20,5 +20,5 @@ func (c *Conn) traceBBR(now monotime.Time) {
 	pending, current := p.credit.pending, p.credit.current
 	p.credit.mu.Unlock()
 	recovery := c.sentPacketHandler.(interface{ BBRDiagnostics() string }).BBRDiagnostics()
-	c.qlogger.RecordEvent(qlog.DebugEvent{EventName: "congestion_control", Message: fmt.Sprintf("selected=bbrv3 policy=bbrv3-draft06-classic-ecn-v1 %s pacing=%d quantum=%d pending=%d old_pending=%d %s", p.controller.Diagnostics(), p.rate, p.quantum, pending, pending-current, recovery)})
+	c.qlogger.RecordEvent(qlog.DebugEvent{EventName: "congestion_control", Message: fmt.Sprintf("selected=bbrv3 policy=bbrv3-draft07-classic-ecn-v1 %s pacing=%d quantum=%d pending=%d old_pending=%d %s", p.controller.Diagnostics(), p.rate, p.quantum, pending, pending-current, recovery)})
 }

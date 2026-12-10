@@ -38,8 +38,7 @@ type BBRSender struct {
 	probeRTTHoldUntil monotime.Time
 	probeRTTRoundDone bool
 
-	minimumStamp, probeRTTStamp      monotime.Time
-	probeRTTMinimum                  time.Duration
+	minimumStamp                     monotime.Time
 	probeRTTCap, probeRTTSavedWindow protocol.ByteCount
 	probeRTTReturnStartup            bool
 
@@ -351,10 +350,10 @@ func (b *BBRSender) boundWindow() {
 		cap = min(cap, b.headroom())
 	}
 	if b.phase == bbrProbeRTT {
-		// The current packet-size floor belongs to output, not historical cap
-		// evidence. A temporary floor increase must not enlarge that evidence.
-		b.probeRTTCap = min(b.probeRTTCap, b.probeRTTTarget())
-		cap = min(cap, b.probeRTTCap)
+		// Draft-07's ProbeRTTCwnd(): the current half-BDP, never above the cap
+		// saved at entry. It is recomputed on every bound, so it can rise back
+		// toward the saved cap; the final four-M floor applies after the min.
+		cap = min(cap, b.probeRTTCap, b.probeRTTTarget())
 	}
 	if b.ce.active {
 		cap = min(cap, b.ce.flight)

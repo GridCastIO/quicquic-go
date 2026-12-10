@@ -307,7 +307,7 @@ func TestBBRCEFailureRecovery(t *testing.T) {
 func TestBBRCECapsSurviveProbeAndIdle(t *testing.T) {
 	t.Run("same ACK probe entry and CE", func(t *testing.T) {
 		x := ceTrace(t)
-		e := probeRTTEvent(x, 6*time.Second, 200*time.Millisecond, 100000, 4900)
+		e := probeRTTEvent(x, 11*time.Second, 200*time.Millisecond, 100000, 4900)
 		e.ECN = ECNResult{Eligible: true, Ordinal: x.ordinal, Delta: ECNCounts{CE: 1}}
 		x.b.Feedback(e)
 		require.True(t, x.b.InProbeRTT())
@@ -324,7 +324,7 @@ func TestBBRCECapsSurviveProbeAndIdle(t *testing.T) {
 				x = newBBRProbeTrace()
 				x.ack(100000, 20000, SendUnknown)
 			}
-			probeRTTAck(x, 6*time.Second, 200*time.Millisecond, 100000, 0)
+			probeRTTAck(x, 11*time.Second, 200*time.Millisecond, 100000, 0)
 			require.True(t, x.b.InProbeRTT())
 			x.b.Feedback(ceEvent(x, x.ordinal, 1))
 			rate, window := ceRate(x.b), x.b.GetCongestionWindow()

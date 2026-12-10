@@ -200,8 +200,8 @@ func TestBBRStartupLossEvents(t *testing.T) {
 		length      protocol.ByteCount
 		wantStartup bool
 	}{
-		{"six ranges", 6, 2, 1200, false},
-		{"five ranges", 5, 2, 1200, true},
+		{"six discontiguous", 6, 2, 1200, false},
+		{"five discontiguous", 5, 2, 1200, true},
 		{"five contiguous", 5, 1, 1200, true},
 		{"contiguous burst", 6, 1, 1200, false},
 		{"lost GSO batch", 8, 1, 1200, false},
@@ -265,7 +265,7 @@ func TestBBRStartupLossEvents(t *testing.T) {
 			if !tc.wantStartup {
 				require.EqualValues(t, 50000, b.PacingRate())
 			}
-			if tc.name == "six ranges" {
+			if tc.name == "six discontiguous" {
 				p := PacketInfo{Ordinal: 21, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Delivered: 2400, Lost: 7200, PostInFlight: 18000, Valid: true}}
 				b.Sent(SendEvent{Packet: p})
 				b.Feedback(FeedbackEvent{Time: monotime.Time(4 * time.Second), HasAck: true, Acked: []PacketInfo{p}, PostInFlight: 20000, Delivery: DeliverySample{Delivered: 3600, Lost: 7200, Ordinal: 21, BytesPerSecond: 100000, Interval: 100 * time.Millisecond, Valid: true}})
@@ -318,8 +318,8 @@ func feedbackRound(b *BBRSender, ordinal, delivered, rate uint64, limited SendLi
 }
 
 func feedbackRoundRTT(b *BBRSender, ordinal, delivered, rate uint64, limited SendLimitation, flight protocol.ByteCount, rtt time.Duration) {
-	// Keep round/loss tests below the independent five-second ProbeRTT
-	// schedule, while retaining ordinal 1 at 2s for explicit ordering cases.
+	// Keep round/loss tests below the ten-second ProbeRTT filter, while
+	// retaining ordinal 1 at 2s for explicit ordering cases.
 	now := monotime.Time(1900*time.Millisecond) + monotime.Time(ordinal)*monotime.Time(100*time.Millisecond)
 	p := PacketInfo{PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Ordinal: ordinal, Length: 1200, AckEliciting: true, RegistrationValid: true, SendTime: now.Add(-rtt), Delivery: DeliverySnapshot{Delivered: delivered - 1200, Valid: true}}
 	b.Sent(SendEvent{Packet: p})
