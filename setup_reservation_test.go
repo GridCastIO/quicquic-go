@@ -152,7 +152,7 @@ func (b *setupBudget) requireSettlement(t *testing.T, transferred bool) {
 	select {
 	case got := <-b.settled:
 		require.Equal(t, transferred, got)
-	case <-time.After(5 * time.Second):
+	case <-time.After(scaleDuration(5 * time.Second)):
 		t.Fatal("reservation was not settled")
 	}
 }
