@@ -10,25 +10,33 @@ sender's transition trace (send.bbr-trace.json), and writes summary.json:
   startup_exits counts every exit (undo and ProbeRTT can return to Startup);
   startup_loss_rounds lists each Startup loss-round close (the exit test's
   count, lost packets, loss bytes, loss flight, recovery eligibility).
-- startup_peak_wait_ms: the largest forward FIFO wait (one-way queueing delay,
-  the RTT inflation; the reverse path carries only ACKs) of a packet admitted
-  before the first Startup exit; startup_drain_peak_wait_ms extends the window
+- startup_peak_wait_ms: the peak forward FIFO wait, a proxy for queue-induced
+  RTT inflation (the reverse FIFO also carries the fixture's 32-byte control
+  replies, which it does not measure), over the relay's nominal 10 ms buckets
+  that end before the first Startup exit; startup_drain_peak_wait_ms extends the window
   to Drain's end, where the Startup queue usually peaks.
 - probe_rtt_entries, probe_rtt_per_minute, probe_rtt_intervals_s (between
-  entries) and probe_rtt_pauses_ms (entry to exit).
+  entries) and probe_rtt_pauses_ms (entry to exit): entries inside the
+  measured window [0, measure_ms) only; a pause that ends after the window
+  keeps its observed exit, and one with no exit is None (unfinished).
 - goodput_mbps over the whole measured window (warmup is 0, so it includes
   Startup) and goodput_after_10s_mbps from the receiver's per-second bytes.
-- time_to_90pct_ms: the end of the first 100 ms window whose forward delivered
-  IP bytes reach 90% of the 100 Mbit/s link rate (reported for every
-  condition; the plan asks for it on c4).
+- time_to_90pct_ms: the end of the first window of ten relay buckets whose
+  forward delivered IP bytes, over the window's elapsed time from the previous
+  bucket's timestamp, reach 90% of the 100 Mbit/s link rate (reported for every
+  condition; the plan asks for it on c4). The buckets are timestamped when the
+  sampler runs, so a window can be longer than 100 ms.
 
 A pair uses its rerun (observations-rerun) when matrix.judge rejects either
 main observation and the rerun's are both usable; the substitution is
-recorded. Medians are per arm and of the per-pair after - before difference.
+recorded. An even pair uses its registered-order run (observations-order)
+when both of its observations are usable, recorded in order_substitutions;
+QUIC1809_BEFORE_FIRST=1 ignores them and writes summary-before-first.json. Medians are per arm and of the per-pair after - before difference.
 
 Usage: analyze.py [phase]   (default main; `smoke` for the development pairs)
 """
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -56,7 +64,7 @@ def trace_metrics(d, cfg):
                                        recovery_eligible=bool(r[14]), overflow=bool(r[15])) for r in t['rows'] if r[0] == 3]
     drain_end = next((ms(r) for r in t['rows'] if r[0] in (1, 2) and phases[r[3]] == 'drain' and exits and r[1] >= exits[0][1]), None)
     out['drain_end_ms'] = drain_end
-    enters = [r for r in t['rows'] if r[0] == 4]
+    enters = [r for r in t['rows'] if r[0] == 4 and 0 <= ms(r) < cfg['measure_ms']]
     leaves = [r for r in t['rows'] if r[0] == 5]
     out['probe_rtt_entries_ms'] = [ms(r) for r in enters]
     out['probe_rtt_entries'] = len(enters)
@@ -79,9 +87,10 @@ def relay_metrics(d, startup_exit_ms, drain_end_ms):
     peak = lambda end: max((s[1] for s in series if 0 <= s[0] <= end), default=0) / 1e6 if end is not None else None
     target = 0.9 * LINK_BPS / 8 * WINDOW_SAMPLES * 0.01
     t90 = None
-    for i in range(len(series) - WINDOW_SAMPLES + 1):
+    for i in range(1, len(series) - WINDOW_SAMPLES + 1):
         w = series[i:i + WINDOW_SAMPLES]
-        if w[0][0] >= 0 and sum(s[2] for s in w) >= target:
+        elapsed_ms = w[-1][0] - series[i - 1][0]
+        if series[i - 1][0] >= 0 and sum(s[2] for s in w) >= target * elapsed_ms / (WINDOW_SAMPLES * 10):
             t90 = w[-1][0]
             break
     fwd = relay['Forward']['Stats']
@@ -121,7 +130,8 @@ def pair_dirs(root, phase, path, pair):
 
 def main(argv):
     phase = argv[1] if len(argv) > 1 else 'main'
-    summary = dict(phase=phase, conditions={}, substitutions=[], unusable=[])
+    before_first = os.environ.get('QUIC1809_BEFORE_FIRST') == '1'
+    summary = dict(phase=phase, conditions={}, substitutions=[], order_substitutions=[], unusable=[])
     paths = sorted({json.loads(m.read_text())['path'] for m in run.OBS.glob(f'{phase}-*/meta.json')})
     for path in paths:
         cond = path.split('@')[0]
@@ -138,6 +148,11 @@ def main(argv):
                 if all(d.exists() for d in rerun.values()) and all(v[0] for v in rv.values()):
                     dirs, source = rerun, 'observations-rerun'
                     summary['substitutions'].append(dict(path=path, pair=pair, main=verdicts))
+            if pair % 2 == 0 and not before_first:
+                ordered = pair_dirs(run.ART / 'observations-order', phase, path, pair)
+                if all(d.exists() for d in ordered.values()) and all(matrix.judge(d)[0] for d in ordered.values()):
+                    summary['order_substitutions'].append(dict(path=path, pair=pair, replaced=source))
+                    dirs, source = ordered, 'observations-order'
             ok = {}
             for arm, d in dirs.items():
                 try:
@@ -157,7 +172,7 @@ def main(argv):
             medians={arm: {m: stats([p[arm][m] for p in pairs]) for m in METRICS} for arm in ['before', 'after']},
             median_after_minus_before={m: stats([p['after_minus_before'][m] for p in pairs]) for m in METRICS},
             startup_exit_causes={arm: [p[arm]['startup_exit_cause'] for p in pairs] for arm in ['before', 'after']})
-    out = run.ART / ('summary.json' if phase == 'main' else f'summary-{phase}.json')
+    out = run.ART / (('summary-before-first.json' if before_first else 'summary.json') if phase == 'main' else f'summary-{phase}.json')
     run.write(out, summary)
     for path, c in summary['conditions'].items():
         for p in c['pairs']:

@@ -4,14 +4,20 @@
 Adapted from #808's readiness matrix.py (itself #739's, which kept #736's
 arms, rotation and #738's quiet-host gate). Kept verbatim: host_facts,
 wait_quiet (#738's gate: 60 s with the fixture cores and their SMT siblings
-under 0.05 cores mean and 0.30 peak, giving up after six hours), rotated, and
+under 0.05 cores mean and 0.30 peak, giving up after six hours) and
 the rerun rule (one same-seed rerun of a contaminated or unusable block under a
 separate observation root, `observations-rerun`, so no original is replaced).
 Recorded changes:
 - Arms are `before` and `after`, both BBRv3 (run.py's fixture binaries).
 - Stages are the four #1809 conditions (run.CONDITIONS), five pairs each, one
-  pair per block, stream only. rotated() over two arms alternates the order:
-  odd pairs run before then after, even pairs after then before. Each
+  pair per block, stream only. rotated() alternates the order: odd pairs run
+  before then after, even pairs after then before. The copied rotated() also
+  reversed even blocks, which over two arms cancels the rotation, so the
+  December 10 campaign ran before first in every pair (PR #1816 RAS C-004);
+  the reversal is removed.
+- `order <stage>` reruns the even pairs in the registered after-first order,
+  same seeds, under a separate root, `observations-order`; analyze.py uses
+  them for those pairs and keeps the before-first originals. Each
   condition has fixed seeds (base + pair), shared by both arms of a pair.
 - A failed observation no longer stops a stage: block() records it in
   failures.json and goes on (#739's CLAUDEFABLE-F-001 behavior, without
@@ -33,6 +39,7 @@ Usage: matrix.py <stage>                   (c1-taildrop, c2-random, c3-steady, c
        matrix.py smoke [attempt]
        matrix.py follow <stage>
        matrix.py rerun <stage> <pair>
+       matrix.py order <stage>
 """
 import hashlib
 import json
@@ -103,8 +110,7 @@ def wait_quiet():
 
 def rotated(arms, block):
     k = (block - 1) % len(arms)
-    order = arms[k:] + arms[:k]
-    return list(reversed(order)) if block % 2 == 0 else order
+    return arms[k:] + arms[:k]
 
 
 # ---- #712's registered contamination rule (verbatim from localize.py) ----
@@ -235,6 +241,14 @@ def main(argv):
         run.OBS = run.ART / 'observations-rerun'
         rows = block('main', name, pair)
         stage = f'rerun-{name}-p{pair}'
+    elif stage == 'order':
+        # The even pairs in the registered after-first order, same seeds, under a separate root.
+        name = argv[2]
+        run.OBS = run.ART / 'observations-order'
+        rows = []
+        for pair in range(2, PAIRS + 1, 2):
+            rows += block('main', name, pair)
+        stage = f'order-{name}'
     else:
         assert stage in run.CONDITIONS, stage
         rows = []
