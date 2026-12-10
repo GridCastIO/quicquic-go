@@ -200,10 +200,10 @@ func TestBBRStartupLossEvents(t *testing.T) {
 		length      protocol.ByteCount
 		wantStartup bool
 	}{
-		{"six discontiguous", 6, 2, 1200, false},
-		{"five discontiguous", 5, 2, 1200, true},
-		{"five contiguous", 5, 1, 1200, true},
-		{"contiguous burst", 6, 1, 1200, false},
+		{"six scattered packets", 6, 2, 1200, false},
+		{"five scattered packets", 5, 2, 1200, true},
+		{"five adjacent packets", 5, 1, 1200, true},
+		{"six adjacent packets", 6, 1, 1200, false},
 		{"lost GSO batch", 8, 1, 1200, false},
 		{"across spaces", 6, 1, 1200, false},
 		{"exact two percent", 6, 2, 200, true},
@@ -265,7 +265,7 @@ func TestBBRStartupLossEvents(t *testing.T) {
 			if !tc.wantStartup {
 				require.EqualValues(t, 50000, b.PacingRate())
 			}
-			if tc.name == "six discontiguous" {
+			if tc.name == "six scattered packets" {
 				p := PacketInfo{Ordinal: 21, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Delivered: 2400, Lost: 7200, PostInFlight: 18000, Valid: true}}
 				b.Sent(SendEvent{Packet: p})
 				b.Feedback(FeedbackEvent{Time: monotime.Time(4 * time.Second), HasAck: true, Acked: []PacketInfo{p}, PostInFlight: 20000, Delivery: DeliverySample{Delivered: 3600, Lost: 7200, Ordinal: 21, BytesPerSecond: 100000, Interval: 100 * time.Millisecond, Valid: true}})

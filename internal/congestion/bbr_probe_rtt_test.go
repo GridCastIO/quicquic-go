@@ -186,6 +186,28 @@ func TestBBRProbeRTTRisingBase(t *testing.T) {
 		require.True(t, x.b.InProbeRTT(), "expiry without a sample still enters")
 		require.Equal(t, 100*time.Millisecond, x.b.minimumRTT, "no sample keeps the old minimum")
 		require.EqualValues(t, 5000, x.b.GetCongestionWindow())
+		// Draft-07's UpdateMinRTT() re-saves BBR.probe_rtt_cwnd on every ACK
+		// while the filter stays expired, each time from the pre-update model.
+		noSample := func(rate uint64) {
+			e := probeRTTEvent(x, time.Millisecond, 100*time.Millisecond, rate, 0)
+			e.RawRTT = 0
+			x.b.Feedback(e)
+		}
+		noSample(200000)
+		require.EqualValues(t, 5000, x.b.probeRTTCap, "the save precedes this ACK's bandwidth update")
+		require.EqualValues(t, 5000, x.b.GetCongestionWindow())
+		noSample(200000)
+		require.True(t, x.b.InProbeRTT())
+		require.EqualValues(t, 10000, x.b.probeRTTCap, "the still-expired filter re-saves the cap")
+		require.EqualValues(t, 6200, x.b.GetCongestionWindow(), "the window regrows one packet per ACK toward it")
+		probeRTTAck(x, time.Millisecond, 100*time.Millisecond, 100000, 0)
+		require.Equal(t, x.now, x.b.minimumStamp, "a sample ends the expiry")
+		for range 8 {
+			probeRTTAck(x, time.Millisecond, 100*time.Millisecond, 400000, 0)
+		}
+		require.True(t, x.b.InProbeRTT())
+		require.EqualValues(t, 10000, x.b.probeRTTCap, "once the filter is fresh the saved cap holds")
+		require.EqualValues(t, 10000, x.b.GetCongestionWindow(), "a higher current target cannot exceed it")
 	})
 	t.Run("steady path probes ten seconds after exit", func(t *testing.T) {
 		x := newBBRProbeTrace()

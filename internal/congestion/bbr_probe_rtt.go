@@ -11,8 +11,9 @@ import (
 // Draft-07's single ten-second BBR.min_rtt filter both models the path and
 // schedules ProbeRTT. On expiry the current sample replaces the minimum, even
 // if queued; the cap saved from the pre-expiration model keeps that sample from
-// making the very probe intended to drain the queue more permissive. Only a
-// strictly lower sample or a probe's exit restamps it.
+// making the very probe intended to drain the queue more permissive. Only the
+// first sample, a sample on an expired filter, a strictly lower sample or a
+// probe's exit restamps it; an equal sample does not.
 func (b *BBRSender) updateRTT(now monotime.Time, raw time.Duration) bool {
 	expired := b.minimumRTT > 0 && now.Sub(b.minimumStamp) > 10*time.Second
 	if raw > 0 && (b.minimumRTT == 0 || raw < b.minimumRTT || expired) {
@@ -28,6 +29,13 @@ func (b *BBRSender) probeRTTTarget() protocol.ByteCount {
 }
 
 func (b *BBRSender) checkProbeRTT(e FeedbackEvent, expired bool, oldCap protocol.ByteCount) {
+	// Draft-07's UpdateMinRTT() saves BBR.probe_rtt_cwnd on every expiry ACK.
+	// An ACK without an RTT sample leaves the filter expired, so during a probe
+	// each such ACK re-saves the cap from the still-old minimum. Outside
+	// ProbeRTT the saved value is unused until entry sets it.
+	if b.phase == bbrProbeRTT && expired {
+		b.probeRTTCap = oldCap
+	}
 	if b.phase != bbrProbeRTT && expired && !b.idleRestart {
 		b.probeRTTReturnStartup = b.phase == bbrStartup
 		b.phase = bbrProbeRTT
