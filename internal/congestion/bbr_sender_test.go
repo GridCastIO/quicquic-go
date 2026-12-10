@@ -190,7 +190,9 @@ func TestBBRDrainFlightAndRoundExit(t *testing.T) {
 	}
 }
 
-func TestBBRStartupLossRanges(t *testing.T) {
+// Draft-07 counts one Startup loss event per lost QUIC packet, whatever its
+// packet-number contiguity, space or send batch (#1809).
+func TestBBRStartupLossEvents(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		count       int
@@ -200,7 +202,10 @@ func TestBBRStartupLossRanges(t *testing.T) {
 	}{
 		{"six ranges", 6, 2, 1200, false},
 		{"five ranges", 5, 2, 1200, true},
-		{"contiguous burst", 6, 1, 1200, true},
+		{"five contiguous", 5, 1, 1200, true},
+		{"contiguous burst", 6, 1, 1200, false},
+		{"lost GSO batch", 8, 1, 1200, false},
+		{"across spaces", 6, 1, 1200, false},
 		{"exact two percent", 6, 2, 200, true},
 		{"originless", 6, 2, 1200, false},
 		{"backdated", 6, 2, 1200, false},
@@ -215,6 +220,15 @@ func TestBBRStartupLossRanges(t *testing.T) {
 			var lost []PacketInfo
 			for i := 0; i < tc.count; i++ {
 				lost = append(lost, PacketInfo{Space: protocol.Encryption1RTT, PacketNumber: protocol.PacketNumber(i) * tc.step, Ordinal: uint64(i + 2), Length: tc.length, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Valid: true, PostInFlight: 60000}})
+			}
+			if tc.name == "across spaces" {
+				// Equal numbers in two spaces are distinct packets, not one range.
+				for i := range lost {
+					lost[i].PacketNumber = protocol.PacketNumber(i / 2)
+					if i%2 == 0 {
+						lost[i].Space = protocol.EncryptionHandshake
+					}
+				}
 			}
 			if tc.name == "originless" {
 				for i := range lost {
@@ -258,6 +272,28 @@ func TestBBRStartupLossRanges(t *testing.T) {
 				require.Equal(t, bbrDrain, b.phase)
 				require.EqualValues(t, 18000, b.inflightLong, "safe Drain feedback raises the finite Startup-loss cap")
 			}
+		})
+	}
+	for _, undo := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control: losses before and after an ordinary episode", true: "spurious-loss undo resets the count"}[undo], func(t *testing.T) {
+			b := NewBBRSender(1200)
+			feedbackRound(b, 1, 1200, 100000, SendApplicationLimited, 60000)
+			lose := func(ordinal uint64, episode RecoveryEpisode) {
+				var lost []PacketInfo
+				for i := range uint64(3) {
+					lost = append(lost, PacketInfo{Space: protocol.Encryption1RTT, PacketNumber: protocol.PacketNumber(10 * (ordinal + i)), Ordinal: ordinal + i, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Valid: true, PostInFlight: 60000}})
+				}
+				b.Feedback(FeedbackEvent{SampleGeneration: b.sampleGeneration, Time: monotime.Time(2100*time.Millisecond + time.Duration(ordinal)*time.Millisecond), Lost: lost, PriorInFlight: 60000, PostInFlight: 56400, Delivery: DeliverySample{Delivered: 1200}, RecoveryEpisode: episode})
+			}
+			lose(2, RecoveryEpisode{ID: 1, Entered: true, Active: true, Boundary: 4})
+			if undo {
+				b.Feedback(FeedbackEvent{SampleGeneration: b.sampleGeneration, Time: monotime.Time(2150 * time.Millisecond), Delivery: DeliverySample{Delivered: 1200}, RecoveryEpisode: RecoveryEpisode{ID: 1, UndoEligible: true}})
+				lose(5, RecoveryEpisode{ID: 2, Entered: true, Active: true, Boundary: 7})
+			} else {
+				lose(5, RecoveryEpisode{ID: 1, Active: true, Boundary: 7})
+			}
+			feedbackRound(b, 20, 2400, 100000, SendApplicationLimited, 20000)
+			require.Equal(t, undo, b.InSlowStart(), "undone losses no longer count toward the six events")
 		})
 	}
 	t.Run("model floor differs from sampling high-water mark", func(t *testing.T) {
