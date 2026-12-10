@@ -30,7 +30,8 @@ sender's transition trace (send.bbr-trace.json), and writes summary.json:
 A pair uses its rerun (observations-rerun) when matrix.judge rejects either
 main observation and the rerun's are both usable; the substitution is
 recorded. An even pair uses its registered-order run (observations-order)
-when both of its observations are usable, recorded in order_substitutions;
+when both of its observations are usable, or else its order rerun
+(observations-order-rerun) when both of those are, recorded in order_substitutions;
 QUIC1809_BEFORE_FIRST=1 ignores them and writes summary-before-first.json. Medians are per arm and of the per-pair after - before difference.
 
 Usage: analyze.py [phase]   (default main; `smoke` for the development pairs)
@@ -149,10 +150,12 @@ def main(argv):
                     dirs, source = rerun, 'observations-rerun'
                     summary['substitutions'].append(dict(path=path, pair=pair, main=verdicts))
             if pair % 2 == 0 and not before_first:
-                ordered = pair_dirs(run.ART / 'observations-order', phase, path, pair)
-                if all(d.exists() for d in ordered.values()) and all(matrix.judge(d)[0] for d in ordered.values()):
-                    summary['order_substitutions'].append(dict(path=path, pair=pair, replaced=source))
-                    dirs, source = ordered, 'observations-order'
+                for root in ('observations-order', 'observations-order-rerun'):
+                    ordered = pair_dirs(run.ART / root, phase, path, pair)
+                    if all(d.exists() for d in ordered.values()) and all(matrix.judge(d)[0] for d in ordered.values()):
+                        summary['order_substitutions'].append(dict(path=path, pair=pair, replaced=source, root=root))
+                        dirs, source = ordered, root
+                        break
             ok = {}
             for arm, d in dirs.items():
                 try:

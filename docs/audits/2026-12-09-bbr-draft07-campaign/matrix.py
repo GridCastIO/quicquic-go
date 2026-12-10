@@ -17,7 +17,9 @@ Recorded changes:
   the reversal is removed.
 - `order <stage>` reruns the even pairs in the registered after-first order,
   same seeds, under a separate root, `observations-order`; analyze.py uses
-  them for those pairs and keeps the before-first originals. Each
+  them for those pairs and keeps the before-first originals. `order <stage>
+  <pair>` is the one same-seed rerun of a contaminated or unusable order pair,
+  under `observations-order-rerun`. Each
   condition has fixed seeds (base + pair), shared by both arms of a pair.
 - A failed observation no longer stops a stage: block() records it in
   failures.json and goes on (#739's CLAUDEFABLE-F-001 behavior, without
@@ -39,7 +41,7 @@ Usage: matrix.py <stage>                   (c1-taildrop, c2-random, c3-steady, c
        matrix.py smoke [attempt]
        matrix.py follow <stage>
        matrix.py rerun <stage> <pair>
-       matrix.py order <stage>
+       matrix.py order <stage> [pair]
 """
 import hashlib
 import json
@@ -244,11 +246,17 @@ def main(argv):
     elif stage == 'order':
         # The even pairs in the registered after-first order, same seeds, under a separate root.
         name = argv[2]
+        pairs = range(2, PAIRS + 1, 2)
         run.OBS = run.ART / 'observations-order'
-        rows = []
-        for pair in range(2, PAIRS + 1, 2):
-            rows += block('main', name, pair)
         stage = f'order-{name}'
+        if len(argv) > 3:
+            pairs = [int(argv[3])]
+            assert pairs[0] % 2 == 0, pairs
+            run.OBS = run.ART / 'observations-order-rerun'
+            stage = f'order-rerun-{name}-p{pairs[0]}'
+        rows = []
+        for pair in pairs:
+            rows += block('main', name, pair)
     else:
         assert stage in run.CONDITIONS, stage
         rows = []
