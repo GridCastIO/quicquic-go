@@ -350,9 +350,10 @@ func (b *BBRSender) boundWindow() {
 		cap = min(cap, b.headroom())
 	}
 	if b.phase == bbrProbeRTT {
-		// Draft-07's ProbeRTTCwnd(): the current half-BDP, never above the cap
-		// saved at entry. It is recomputed on every bound, so it can rise back
-		// toward the saved cap; the final four-M floor applies after the min.
+		// Draft-07's ProbeRTTCwnd(): the current half-BDP, never above the
+		// latest saved pre-update cap (saved at entry, and again on each ACK
+		// while the filter stays expired). It is recomputed on every bound, so
+		// it can rise back toward that cap; the four-M floor applies after it.
 		cap = min(cap, b.probeRTTCap, b.probeRTTTarget())
 	}
 	if b.ce.active {

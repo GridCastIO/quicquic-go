@@ -206,9 +206,9 @@ func TestBBRPhaseDecisionsUsePreUpdateMinRTT(t *testing.T) {
 		// An idle restart suppresses ProbeRTT entry on the ten-second filter's
 		// expiry; the first post-idle sample replaces the minimum directly.
 		x.b.BeforeSend(x.now.Add(10*time.Second), true)
-		probeRTTAck(x, 10*time.Second, 200*time.Millisecond, 100000, 30000)
+		probeRTTAck(x, 10*time.Second, 200*time.Millisecond, 100000, 15000)
 		require.False(t, x.b.InProbeRTT())
-		require.Equal(t, bbrDrain, x.b.phase, "30000 bytes exceeds the old 10000-byte target")
+		require.Equal(t, bbrDrain, x.b.phase, "Drain decides on the old 100ms minimum: 15000 bytes exceeds its 10000-byte target")
 		require.Equal(t, 200*time.Millisecond, x.b.minimumRTT, "the expired minimum is replaced on this ACK")
 		probeRTTAck(x, 100*time.Millisecond, 200*time.Millisecond, 100000, 15000)
 		require.False(t, x.b.InProbeRTT(), "the replacement restamped the filter")
