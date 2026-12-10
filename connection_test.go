@@ -7422,9 +7422,10 @@ func newCapturingProbeRawConn(writes *atomic.Int32, localAddr net.Addr) (*record
 	}, packets
 }
 
-// newProbeTargetTransport returns an initialized Transport around conn for
-// AddPath probe tests. connIDLen is explicit because some tests deliberately
-// use a length that does not match the connection's.
+// newProbeTargetTransport returns a stub Transport around conn for AddPath
+// probe tests. It marks initOnce done without running Transport.init, so only
+// conn, connIDLen, handlers and logger are set. connIDLen is explicit because
+// some tests deliberately use a length that does not match the connection's.
 func newProbeTargetTransport(conn *recordingProbeRawConn, connIDLen int) *Transport {
 	tr := &Transport{
 		conn:      conn,
