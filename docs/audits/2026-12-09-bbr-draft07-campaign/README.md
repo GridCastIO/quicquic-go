@@ -162,3 +162,5 @@ git cat-file -e 4dd74d92c36a69fe4c5da8826cdcb01f4acd1468^{commit}
 QUIC1809_AFTER=4dd74d92c36a69fe4c5da8826cdcb01f4acd1468 python3 build.py after
 shasum -a 256 ../../../.local/bbr-1809-campaign/bin/after-fixture   # expect be493334786c2210bc6fbceb1682c934755895802376284bdeeb36ccef75d80a
 ```
+
+On the original build host (macOS arm64, Go 1.27.0 cross-compiling `linux/amd64`, `-trimpath -buildvcs=false`), this rebuild reproduced `be493334…` exactly on December 10, 2026. An independent Linux amd64 build by the PR #1816 verifier, with the same Go version, produced different digests for both arms (`after` `b7137612…`), so the digests are host-specific; the cause was not diagnosed. The revision in `binaries.json` and the record ref identify the measured source either way.
