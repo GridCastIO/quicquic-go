@@ -1,0 +1,18 @@
+[
+  {
+    "id": "main-c2-random-stream-p2-after-bbrv3",
+    "goodput_mbps": 85.09832320000001
+  },
+  {
+    "id": "main-c2-random-stream-p2-before-bbrv3",
+    "goodput_mbps": 84.68148479999999
+  },
+  {
+    "id": "main-c2-random-stream-p4-after-bbrv3",
+    "goodput_mbps": 86.0389376
+  },
+  {
+    "id": "main-c2-random-stream-p4-before-bbrv3",
+    "goodput_mbps": 85.3820352
+  }
+]

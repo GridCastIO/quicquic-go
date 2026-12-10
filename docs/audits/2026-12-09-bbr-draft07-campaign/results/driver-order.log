@@ -1,0 +1,174 @@
+ORDER-START 2026-12-10T07:15:10Z
+STAGE-START order-c1-taildrop 2026-12-10T07:15:10Z
+quiet: mean 0.002 peak 0.06 after 60 s
+{"id": "main-c1-taildrop-stream-p2-after-bbrv3", "goodput_mbps": 92.3, "sender_cpu_per_gib": 7.83, "rss": [23.59, 23.15], "control_p95_ms": 124.949282}
+{"id": "main-c1-taildrop-stream-p2-before-bbrv3", "goodput_mbps": 91.4, "sender_cpu_per_gib": 8.55, "rss": [23.38, 23.32], "control_p95_ms": 125.262701}
+busy: mean 1.538 peak 4.42; waiting
+busy: mean 0.702 peak 2.99; waiting
+busy: mean 1.580 peak 3.12; waiting
+busy: mean 2.365 peak 4.47; waiting
+busy: mean 2.747 peak 4.74; waiting
+busy: mean 3.751 peak 4.96; waiting
+busy: mean 7.802 peak 10.70; waiting
+busy: mean 6.490 peak 8.28; waiting
+busy: mean 6.201 peak 6.71; waiting
+busy: mean 5.617 peak 7.33; waiting
+busy: mean 2.965 peak 4.39; waiting
+busy: mean 2.118 peak 2.40; waiting
+busy: mean 1.686 peak 2.61; waiting
+busy: mean 2.140 peak 3.47; waiting
+busy: mean 2.921 peak 5.37; waiting
+busy: mean 3.049 peak 4.39; waiting
+busy: mean 2.519 peak 5.07; waiting
+busy: mean 1.197 peak 1.91; waiting
+busy: mean 0.911 peak 1.74; waiting
+busy: mean 0.561 peak 2.72; waiting
+busy: mean 0.249 peak 1.72; waiting
+busy: mean 0.616 peak 1.69; waiting
+busy: mean 3.504 peak 7.88; waiting
+busy: mean 2.936 peak 8.54; waiting
+busy: mean 4.083 peak 8.03; waiting
+busy: mean 5.103 peak 8.95; waiting
+busy: mean 5.155 peak 7.96; waiting
+busy: mean 4.588 peak 6.89; waiting
+busy: mean 3.422 peak 6.90; waiting
+busy: mean 2.853 peak 4.96; waiting
+busy: mean 2.894 peak 4.33; waiting
+busy: mean 2.954 peak 4.18; waiting
+busy: mean 3.140 peak 4.56; waiting
+busy: mean 3.050 peak 5.22; waiting
+busy: mean 1.710 peak 3.42; waiting
+busy: mean 0.610 peak 1.38; waiting
+busy: mean 0.342 peak 0.85; waiting
+busy: mean 1.399 peak 2.47; waiting
+busy: mean 2.020 peak 4.99; waiting
+busy: mean 1.741 peak 3.51; waiting
+busy: mean 1.560 peak 4.66; waiting
+busy: mean 2.661 peak 5.58; waiting
+busy: mean 3.427 peak 7.47; waiting
+busy: mean 1.809 peak 3.76; waiting
+busy: mean 1.534 peak 4.11; waiting
+busy: mean 0.525 peak 0.94; waiting
+busy: mean 0.595 peak 0.84; waiting
+busy: mean 0.594 peak 0.99; waiting
+busy: mean 0.575 peak 0.89; waiting
+busy: mean 0.652 peak 1.03; waiting
+busy: mean 0.588 peak 1.08; waiting
+busy: mean 0.447 peak 0.98; waiting
+busy: mean 0.417 peak 1.12; waiting
+quiet: mean 0.006 peak 0.14 after 3242 s
+{"id": "main-c1-taildrop-stream-p4-after-bbrv3", "goodput_mbps": 92.1, "sender_cpu_per_gib": 7.84, "rss": [23.07, 23.42], "control_p95_ms": 126.780761}
+{"id": "main-c1-taildrop-stream-p4-before-bbrv3", "goodput_mbps": 90.5, "sender_cpu_per_gib": 7.83, "rss": [23.88, 22.77], "control_p95_ms": 126.547874}
+STAGE-END order-c1-taildrop 2026-12-10T08:12:23Z
+STAGE-START order-c2-random 2026-12-10T08:12:23Z
+quiet: mean 0.005 peak 0.11 after 60 s
+{"id": "main-c2-random-stream-p2-after-bbrv3", "goodput_mbps": 85.1, "sender_cpu_per_gib": 7.82, "rss": [23.62, 28.34], "control_p95_ms": 179.321494}
+{"id": "main-c2-random-stream-p2-before-bbrv3", "goodput_mbps": 84.7, "sender_cpu_per_gib": 7.8, "rss": [25.13, 27.66], "control_p95_ms": 189.46166}
+quiet: mean 0.005 peak 0.13 after 60 s
+{"id": "main-c2-random-stream-p4-after-bbrv3", "goodput_mbps": 86.0, "sender_cpu_per_gib": 7.81, "rss": [24.37, 27.18], "control_p95_ms": 191.509502}
+{"id": "main-c2-random-stream-p4-before-bbrv3", "goodput_mbps": 85.4, "sender_cpu_per_gib": 7.81, "rss": [24.38, 27.48], "control_p95_ms": 175.261356}
+STAGE-END order-c2-random 2026-12-10T08:18:35Z
+STAGE-START order-c3-steady 2026-12-10T08:18:35Z
+quiet: mean 0.007 peak 0.09 after 60 s
+{"id": "main-c3-steady-stream-p2-after-bbrv3", "goodput_mbps": 93.9, "sender_cpu_per_gib": 7.55, "rss": [24.37, 20.62], "control_p95_ms": 176.977466}
+{"id": "main-c3-steady-stream-p2-before-bbrv3", "goodput_mbps": 92.9, "sender_cpu_per_gib": 7.63, "rss": [24.88, 26.38], "control_p95_ms": 183.328611}
+busy: mean 0.170 peak 1.39; waiting
+busy: mean 0.132 peak 1.34; waiting
+busy: mean 0.053 peak 0.56; waiting
+busy: mean 0.019 peak 0.39; waiting
+busy: mean 0.257 peak 1.36; waiting
+quiet: mean 0.003 peak 0.13 after 360 s
+{"id": "main-c3-steady-stream-p4-after-bbrv3", "goodput_mbps": 93.6, "sender_cpu_per_gib": 7.53, "rss": [24.62, 21.12], "control_p95_ms": 176.134246}
+{"id": "main-c3-steady-stream-p4-before-bbrv3", "goodput_mbps": 92.6, "sender_cpu_per_gib": 7.54, "rss": [23.88, 26.13], "control_p95_ms": 180.495943}
+STAGE-END order-c3-steady 2026-12-10T08:33:47Z
+STAGE-START order-c4-burst 2026-12-10T08:33:47Z
+quiet: mean 0.002 peak 0.04 after 60 s
+{"id": "main-c4-burst-stream-p2-after-bbrv3", "goodput_mbps": 86.5, "sender_cpu_per_gib": 7.9, "rss": [24.37, 17.09], "control_p95_ms": 170.328507}
+{"id": "main-c4-burst-stream-p2-before-bbrv3", "goodput_mbps": 91.1, "sender_cpu_per_gib": 7.68, "rss": [23.88, 16.82], "control_p95_ms": 177.175099}
+quiet: mean 0.002 peak 0.08 after 60 s
+{"id": "main-c4-burst-stream-p4-after-bbrv3", "goodput_mbps": 85.6, "sender_cpu_per_gib": 7.86, "rss": [24.87, 16.85], "control_p95_ms": 190.570946}
+{"id": "main-c4-burst-stream-p4-before-bbrv3", "goodput_mbps": 91.6, "sender_cpu_per_gib": 7.67, "rss": [23.38, 16.5], "control_p95_ms": 181.360526}
+STAGE-END order-c4-burst 2026-12-10T08:37:59Z
+c1-taildrop p1 before exit loss     @    1078 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [7.0, 24.6] s pauses [254, 260] ms  goodput 91.6  t90 843 ms  contaminated False
+c1-taildrop p1 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [11.9] s pauses [253] ms  goodput 92.3  t90 842 ms  contaminated False
+c1-taildrop p2 before exit loss     @    1082 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 3 at [8.7, 14.0, 24.8] s pauses [255, 255, 254] ms  goodput 91.4  t90 854 ms  contaminated False
+c1-taildrop p2 after  exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 0 at [] s pauses [] ms  goodput 92.7  t90 842 ms  contaminated False
+c1-taildrop p3 before exit loss     @    1076 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 3 at [8.5, 17.7, 26.7] s pauses [254, 268, 268] ms  goodput 91.4  t90 844 ms  contaminated False
+c1-taildrop p3 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [20.2] s pauses [254] ms  goodput 92.2  t90 851 ms  contaminated False
+c1-taildrop p4 after  exit loss     @    1074 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 1 at [19.0] s pauses [255] ms  goodput 92.1  t90 843 ms  contaminated False
+c1-taildrop p4 before exit loss     @    1088 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 5 at [6.5, 12.1, 17.4, 22.6, 28.0] s pauses [277, 254, 255, 254, 255] ms  goodput 90.5  t90 852 ms  contaminated False
+c1-taildrop p5 before exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [7.3, 18.9] s pauses [254, 253] ms  goodput 91.8  t90 844 ms  contaminated False
+c1-taildrop p5 after  exit loss     @    1081 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 1 at [23.6] s pauses [254] ms  goodput 92.4  t90 852 ms  contaminated False
+c2-random p1 before exit plateau  @    1545 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [8.5, 16.4, 27.4, 37.3, 44.1, 50.7, 56.7] s pauses [253, 256, 255, 253, 330, 326, 336] ms  goodput 86.8  t90 844 ms  contaminated False
+c2-random p1 after  exit plateau  @    1543 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 2 at [15.4, 47.1] s pauses [254, 310] ms  goodput 86.8  t90 842 ms  contaminated False
+c2-random p2 after  exit loss     @    1543 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 4 at [16.2, 27.7, 40.3, 52.0] s pauses [297, 254, 254, 255] ms  goodput 85.1  t90 844 ms  contaminated False
+c2-random p2 before exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 5 at [8.1, 21.0, 36.5, 44.1, 56.9] s pauses [337, 254, 336, 255, 331] ms  goodput 84.7  t90 852 ms  contaminated False
+c2-random p3 before exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [5.7, 12.1, 19.3, 25.4, 31.6, 39.4, 46.4, 54.1] s pauses [255, 341, 255, 321, 254, 255, 293, 255] ms  goodput 85.9  t90 843 ms  contaminated False
+c2-random p3 after  exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [21.3, 38.5, 53.0] s pauses [253, 254, 255] ms  goodput 86.2  t90 852 ms  contaminated False
+c2-random p4 after  exit loss     @    1304 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 2 at [24.5, 39.1] s pauses [253, 323] ms  goodput 86.0  t90 843 ms  contaminated False
+c2-random p4 before exit loss     @    1306 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 5 at [5.8, 15.3, 23.0, 28.9, 39.3] s pauses [254, 331, 255, 306, 282] ms  goodput 85.4  t90 843 ms  contaminated False
+c2-random p5 before exit loss     @    1326 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [8.2, 27.0, 35.0, 41.3, 47.7, 58.0] s pauses [255, 315, 253, 290, 270, 281] ms  goodput 86.6  t90 844 ms  contaminated False
+c2-random p5 after  exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 4 at [15.9, 28.5, 40.0, 51.1] s pauses [254, 343, 254, 253] ms  goodput 85.4  t90 842 ms  contaminated False
+c3-steady p1 before exit loss     @    1332 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [11.1, 18.5, 23.8, 29.2, 37.4, 42.6, 48.0, 57.5, 69.7, 75.2, 80.6, 91.0, 104.1, 113.0, 119.4] s pauses [256, 255, 253, 254, 255, 254, 254, 336, 339, 299, 254, 287, 254, 313, 317] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p1 after  exit loss     @    1536 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [10.7, 26.6, 50.0, 65.3, 92.5, 112.8] s pauses [294, 312, 263, 331, 334, 307] ms  goodput 93.9  t90 853 ms  contaminated False
+c3-steady p2 before exit loss     @    1327 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 16 at [9.4, 14.6, 25.5, 30.8, 36.4, 41.9, 51.3, 56.7, 62.1, 71.3, 81.3, 87.7, 97.6, 103.1, 113.2, 120.0] s pauses [254, 254, 271, 255, 254, 254, 322, 256, 255, 342, 327, 305, 330, 254, 253, None] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p2 after  exit loss     @    1338 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [13.1, 28.9, 42.7, 53.2, 65.8, 76.8, 97.9, 119.8] s pauses [254, 255, 344, 254, 291, 255, 254, 254] ms  goodput 93.7  t90 851 ms  contaminated False
+c3-steady p3 before exit loss     @    1329 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [5.6, 10.9, 18.1, 24.4, 34.8, 40.1, 48.0, 53.8, 63.6, 69.9, 76.5, 86.3, 94.1, 107.5, 113.9] s pauses [253, 253, 253, 337, 253, 254, 255, 253, 337, 288, 282, 255, 256, 261, 338] ms  goodput 92.7  t90 844 ms  contaminated False
+c3-steady p3 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [12.2, 22.6, 38.4, 48.6, 64.2, 74.5, 84.8, 110.9] s pauses [280, 291, 254, 255, 258, 296, 258, 253] ms  goodput 93.6  t90 853 ms  contaminated False
+c3-steady p4 after  exit loss     @    1330 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [12.0, 27.7, 38.1, 54.4, 65.6, 76.0, 102.9, 113.4] s pauses [254, 305, 316, 277, 337, 254, 327, 255] ms  goodput 93.6  t90 843 ms  contaminated False
+c3-steady p4 before exit plateau  @    1539 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 16 at [5.8, 11.1, 20.8, 31.8, 38.1, 49.0, 54.6, 59.9, 65.1, 72.9, 78.2, 85.8, 91.4, 98.2, 106.6, 116.6] s pauses [259, 254, 253, 254, 341, 254, 255, 254, 254, 254, 254, 255, 260, 254, 254, 278] ms  goodput 92.6  t90 832 ms  contaminated False
+c3-steady p5 before exit loss     @    1334 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 14 at [8.9, 14.3, 19.6, 30.3, 35.7, 45.9, 58.5, 66.0, 71.4, 79.2, 86.1, 96.5, 109.7, 119.9] s pauses [254, 254, 254, 255, 255, 255, 265, 261, 254, 255, 331, 255, 253, 255] ms  goodput 92.9  t90 843 ms  contaminated False
+c3-steady p5 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [22.5, 34.2, 44.6, 55.0, 85.3, 101.4, 119.7] s pauses [253, 254, 254, 253, 304, 255, 326] ms  goodput 93.8  t90 852 ms  contaminated False
+c4-burst p1 before exit plateau  @    1547 ms  startup wait  103.4 ms (to drain end  103.4)  ProbeRTT 4 at [9.4, 14.7, 20.0, 25.3] s pauses [255, 253, 255, 253] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p1 after  exit loss     @     667 ms  startup wait    0.3 ms (to drain end    0.3)  ProbeRTT 2 at [12.8, 23.0] s pauses [253, 255] ms  goodput 85.7  t90 4211 ms  contaminated False
+c4-burst p2 after  exit loss     @     666 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 1 at [23.3] s pauses [286] ms  goodput 86.5  t90 4014 ms  contaminated False
+c4-burst p2 before exit plateau  @    1553 ms  startup wait  105.3 ms (to drain end  105.3)  ProbeRTT 4 at [7.6, 12.9, 18.2, 27.7] s pauses [315, 254, 253, 278] ms  goodput 91.1  t90 853 ms  contaminated False
+c4-burst p3 before exit plateau  @    1553 ms  startup wait  105.1 ms (to drain end  105.1)  ProbeRTT 4 at [9.6, 15.0, 21.9, 27.3] s pauses [254, 254, 325, 254] ms  goodput 91.1  t90 853 ms  contaminated False
+c4-burst p3 after  exit loss     @     665 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 2 at [12.8, 29.5] s pauses [256, 334] ms  goodput 84.7  t90 4683 ms  contaminated False
+c4-burst p4 after  exit loss     @     668 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 2 at [12.3, 25.1] s pauses [254, 263] ms  goodput 85.6  t90 4243 ms  contaminated False
+c4-burst p4 before exit plateau  @    1546 ms  startup wait  105.0 ms (to drain end  105.0)  ProbeRTT 3 at [5.7, 14.0, 24.1] s pauses [256, 254, 254] ms  goodput 91.6  t90 862 ms  contaminated False
+c4-burst p5 before exit plateau  @    1553 ms  startup wait  103.9 ms (to drain end  103.9)  ProbeRTT 4 at [8.6, 13.8, 19.9, 25.2] s pauses [265, 255, 254, 254] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p5 after  exit loss     @     669 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 2 at [14.1, 24.4] s pauses [254, 254] ms  goodput 85.9  t90 4092 ms  contaminated False
+wrote /home/josh/agents/quic-1809/.local/bbr-1809-campaign/summary.json
+c1-taildrop p1 before exit loss     @    1078 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [7.0, 24.6] s pauses [254, 260] ms  goodput 91.6  t90 843 ms  contaminated False
+c1-taildrop p1 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [11.9] s pauses [253] ms  goodput 92.3  t90 842 ms  contaminated False
+c1-taildrop p2 before exit loss     @    1082 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 3 at [8.7, 14.0, 24.8] s pauses [255, 255, 254] ms  goodput 91.4  t90 854 ms  contaminated False
+c1-taildrop p2 after  exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 0 at [] s pauses [] ms  goodput 92.7  t90 842 ms  contaminated False
+c1-taildrop p3 before exit loss     @    1076 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 3 at [8.5, 17.7, 26.7] s pauses [254, 268, 268] ms  goodput 91.4  t90 844 ms  contaminated False
+c1-taildrop p3 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [20.2] s pauses [254] ms  goodput 92.2  t90 851 ms  contaminated False
+c1-taildrop p4 before exit loss     @    1076 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 4 at [11.2, 16.5, 21.8, 27.1] s pauses [254, 253, 253, 255] ms  goodput 90.9  t90 844 ms  contaminated False
+c1-taildrop p4 after  exit loss     @    1078 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [10.7, 23.8] s pauses [254, 267] ms  goodput 91.7  t90 842 ms  contaminated False
+c1-taildrop p5 before exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [7.3, 18.9] s pauses [254, 253] ms  goodput 91.8  t90 844 ms  contaminated False
+c1-taildrop p5 after  exit loss     @    1081 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 1 at [23.6] s pauses [254] ms  goodput 92.4  t90 852 ms  contaminated False
+c2-random p1 before exit plateau  @    1545 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [8.5, 16.4, 27.4, 37.3, 44.1, 50.7, 56.7] s pauses [253, 256, 255, 253, 330, 326, 336] ms  goodput 86.8  t90 844 ms  contaminated False
+c2-random p1 after  exit plateau  @    1543 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 2 at [15.4, 47.1] s pauses [254, 310] ms  goodput 86.8  t90 842 ms  contaminated False
+c2-random p2 before exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [7.4, 14.9, 23.1, 29.8, 36.7, 43.8, 50.7, 56.0] s pauses [254, 254, 255, 281, 254, 253, 254, 255] ms  goodput 85.1  t90 843 ms  contaminated False
+c2-random p2 after  exit loss     @    1340 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [21.7, 41.9, 54.7] s pauses [254, 306, 313] ms  goodput 86.4  t90 842 ms  contaminated False
+c2-random p3 before exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [5.7, 12.1, 19.3, 25.4, 31.6, 39.4, 46.4, 54.1] s pauses [255, 341, 255, 321, 254, 255, 293, 255] ms  goodput 85.9  t90 843 ms  contaminated False
+c2-random p3 after  exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [21.3, 38.5, 53.0] s pauses [253, 254, 255] ms  goodput 86.2  t90 852 ms  contaminated False
+c2-random p4 before exit plateau  @    1548 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [6.8, 14.7, 24.9, 34.4, 40.8, 48.6, 56.0] s pauses [255, 254, 297, 278, 258, 255, 255] ms  goodput 86.2  t90 843 ms  contaminated False
+c2-random p4 after  exit loss     @    1300 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [23.6, 34.6, 49.2] s pauses [304, 271, 254] ms  goodput 85.3  t90 842 ms  contaminated False
+c2-random p5 before exit loss     @    1326 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [8.2, 27.0, 35.0, 41.3, 47.7, 58.0] s pauses [255, 315, 253, 290, 270, 281] ms  goodput 86.6  t90 844 ms  contaminated False
+c2-random p5 after  exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 4 at [15.9, 28.5, 40.0, 51.1] s pauses [254, 343, 254, 253] ms  goodput 85.4  t90 842 ms  contaminated False
+c3-steady p1 before exit loss     @    1332 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [11.1, 18.5, 23.8, 29.2, 37.4, 42.6, 48.0, 57.5, 69.7, 75.2, 80.6, 91.0, 104.1, 113.0, 119.4] s pauses [256, 255, 253, 254, 255, 254, 254, 336, 339, 299, 254, 287, 254, 313, 317] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p1 after  exit loss     @    1536 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [10.7, 26.6, 50.0, 65.3, 92.5, 112.8] s pauses [294, 312, 263, 331, 334, 307] ms  goodput 93.9  t90 853 ms  contaminated False
+c3-steady p2 before exit loss     @    1327 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 16 at [9.4, 14.6, 25.5, 30.8, 36.4, 41.9, 51.3, 56.7, 62.1, 71.3, 81.3, 87.7, 97.6, 103.1, 113.2, 120.0] s pauses [254, 254, 271, 255, 254, 254, 322, 256, 255, 342, 327, 305, 330, 254, 253, None] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p2 after  exit loss     @    1338 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [13.1, 28.9, 42.7, 53.2, 65.8, 76.8, 97.9, 119.8] s pauses [254, 255, 344, 254, 291, 255, 254, 254] ms  goodput 93.7  t90 851 ms  contaminated False
+c3-steady p3 before exit loss     @    1329 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [5.6, 10.9, 18.1, 24.4, 34.8, 40.1, 48.0, 53.8, 63.6, 69.9, 76.5, 86.3, 94.1, 107.5, 113.9] s pauses [253, 253, 253, 337, 253, 254, 255, 253, 337, 288, 282, 255, 256, 261, 338] ms  goodput 92.7  t90 844 ms  contaminated False
+c3-steady p3 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [12.2, 22.6, 38.4, 48.6, 64.2, 74.5, 84.8, 110.9] s pauses [280, 291, 254, 255, 258, 296, 258, 253] ms  goodput 93.6  t90 853 ms  contaminated False
+c3-steady p4 before exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [9.5, 18.7, 24.5, 29.7, 37.2, 47.5, 52.9, 67.2, 72.5, 77.9, 83.2, 88.5, 98.6, 104.1, 113.6] s pauses [255, 342, 255, 255, 254, 255, 254, 254, 254, 255, 254, 254, 277, 253, 255] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p4 after  exit loss     @    1335 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [20.3, 43.4, 54.1, 80.9, 92.1, 112.7] s pauses [255, 254, 254, 288, 255, 327] ms  goodput 93.9  t90 853 ms  contaminated False
+c3-steady p5 before exit loss     @    1334 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 14 at [8.9, 14.3, 19.6, 30.3, 35.7, 45.9, 58.5, 66.0, 71.4, 79.2, 86.1, 96.5, 109.7, 119.9] s pauses [254, 254, 254, 255, 255, 255, 265, 261, 254, 255, 331, 255, 253, 255] ms  goodput 92.9  t90 843 ms  contaminated False
+c3-steady p5 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [22.5, 34.2, 44.6, 55.0, 85.3, 101.4, 119.7] s pauses [253, 254, 254, 253, 304, 255, 326] ms  goodput 93.8  t90 852 ms  contaminated False
+c4-burst p1 before exit plateau  @    1547 ms  startup wait  103.4 ms (to drain end  103.4)  ProbeRTT 4 at [9.4, 14.7, 20.0, 25.3] s pauses [255, 253, 255, 253] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p1 after  exit loss     @     667 ms  startup wait    0.3 ms (to drain end    0.3)  ProbeRTT 2 at [12.8, 23.0] s pauses [253, 255] ms  goodput 85.7  t90 4211 ms  contaminated False
+c4-burst p2 before exit plateau  @    1548 ms  startup wait  105.7 ms (to drain end  105.7)  ProbeRTT 5 at [5.7, 11.5, 19.0, 24.4, 29.8] s pauses [254, 254, 254, 253, 255] ms  goodput 90.9  t90 853 ms  contaminated False
+c4-burst p2 after  exit loss     @     664 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 2 at [11.9, 28.1] s pauses [254, 254] ms  goodput 84.9  t90 4552 ms  contaminated False
+c4-burst p3 before exit plateau  @    1553 ms  startup wait  105.1 ms (to drain end  105.1)  ProbeRTT 4 at [9.6, 15.0, 21.9, 27.3] s pauses [254, 254, 325, 254] ms  goodput 91.1  t90 853 ms  contaminated False
+c4-burst p3 after  exit loss     @     665 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 2 at [12.8, 29.5] s pauses [256, 334] ms  goodput 84.7  t90 4683 ms  contaminated False
+c4-burst p4 before exit plateau  @    1550 ms  startup wait  104.7 ms (to drain end  104.7)  ProbeRTT 4 at [6.9, 12.2, 17.6, 25.5] s pauses [254, 254, 319, 255] ms  goodput 91.1  t90 853 ms  contaminated False
+c4-burst p4 after  exit loss     @     669 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 1 at [14.2] s pauses [255] ms  goodput 84.7  t90 4952 ms  contaminated False
+c4-burst p5 before exit plateau  @    1553 ms  startup wait  103.9 ms (to drain end  103.9)  ProbeRTT 4 at [8.6, 13.8, 19.9, 25.2] s pauses [265, 255, 254, 254] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p5 after  exit loss     @     669 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 2 at [14.1, 24.4] s pauses [254, 254] ms  goodput 85.9  t90 4092 ms  contaminated False
+wrote /home/josh/agents/quic-1809/.local/bbr-1809-campaign/summary-before-first.json
+ORDER-DONE 2026-12-10T08:38:00Z

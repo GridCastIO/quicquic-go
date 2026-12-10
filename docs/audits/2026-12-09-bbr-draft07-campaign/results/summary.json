@@ -57,19 +57,16 @@
             "drain_end_ms": 1155.325872,
             "probe_rtt_entries_ms": [
               7026.171851,
-              24649.043343,
-              30042.53803
+              24649.043343
             ],
-            "probe_rtt_entries": 3,
-            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
             "probe_rtt_intervals_s": [
-              17.622871492,
-              5.393494687
+              17.622871492
             ],
             "probe_rtt_pauses_ms": [
               254.452895,
-              259.539904,
-              null
+              259.539904
             ],
             "probe_rtt_pause_median_ms": 256.9963995,
             "phase_changes": 42,
@@ -77,7 +74,7 @@
             "startup_drain_peak_wait_ms": 24.995781,
             "peak_wait_ms": 24.995781,
             "peak_wait_at_ms": 1001,
-            "time_to_90pct_ms": 854,
+            "time_to_90pct_ms": 843,
             "capacity_bytes": [
               313900,
               313900
@@ -147,7 +144,7 @@
             "startup_drain_peak_wait_ms": 24.947712,
             "peak_wait_ms": 24.947712,
             "peak_wait_at_ms": 977,
-            "time_to_90pct_ms": 853,
+            "time_to_90pct_ms": 842,
             "capacity_bytes": [
               313900,
               313900
@@ -174,7 +171,7 @@
             "startup_exit_ms": 1.5316540000001169,
             "startup_peak_wait_ms": -0.048069000000001694,
             "startup_drain_peak_wait_ms": -0.048069000000001694,
-            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_per_minute": -2.0,
             "probe_rtt_pause_median_ms": -3.8036405,
             "goodput_mbps": 0.6809087999999974,
             "goodput_after_10s_mbps": 0.6481727999999976,
@@ -185,131 +182,62 @@
           "pair": 2,
           "seed": 18102,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order-rerun",
           "contaminated": [],
           "before": {
             "id": "main-c1-taildrop-stream-p2-before-bbrv3",
             "variant": "before",
             "pair": 2,
             "seed": 18102,
-            "goodput_mbps": 91.4338304,
-            "goodput_after_10s_mbps": 93.6380544,
+            "goodput_mbps": 91.7830144,
+            "goodput_after_10s_mbps": 93.6053184,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1082.463388,
+                "ms": 1076.585626,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1082.463388,
+            "startup_exit_ms": 1076.585626,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 1082.45883,
-                "count": 101,
-                "packets": 690,
-                "loss_bytes": 962015,
-                "loss_flight": 2495997,
+                "ms": 1076.580557,
+                "count": 102,
+                "packets": 700,
+                "loss_bytes": 975874,
+                "loss_flight": 2511300,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1160.285049,
+            "drain_end_ms": 1153.780457,
             "probe_rtt_entries_ms": [
-              8739.781053,
-              13994.861628,
-              24768.173467
+              13880.002216,
+              26568.202366
             ],
-            "probe_rtt_entries": 3,
-            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
             "probe_rtt_intervals_s": [
-              5.255080575,
-              10.773311839
+              12.68820015
             ],
             "probe_rtt_pauses_ms": [
-              254.556019,
-              254.661196,
-              254.091838
+              255.152554,
+              253.573841
             ],
-            "probe_rtt_pause_median_ms": 254.556019,
-            "phase_changes": 37,
-            "startup_peak_wait_ms": 24.952353,
-            "startup_drain_peak_wait_ms": 24.952353,
-            "peak_wait_ms": 24.952353,
-            "peak_wait_at_ms": 1008,
-            "time_to_90pct_ms": 854,
-            "capacity_bytes": [
-              313900,
-              313900
-            ],
-            "deterministic_drops": 0,
-            "deterministic_drop_ms": [
-              0,
-              0
-            ],
-            "forward_before_zero": 6,
-            "overflow": 1732,
-            "random_drop": 0,
-            "forward_received": 253586,
-            "contamination": {
-              "foreign_mean_cores": 0.0003448413405486051,
-              "foreign_max_cores": 0.010000398875909547,
-              "sibling_mean_cores": 0.0,
-              "samples": 29,
-              "contaminated": false
-            },
-            "started_unix_ns": 1796879423110595003
-          },
-          "after": {
-            "id": "main-c1-taildrop-stream-p2-after-bbrv3",
-            "variant": "after",
-            "pair": 2,
-            "seed": 18102,
-            "goodput_mbps": 92.730176,
-            "goodput_after_10s_mbps": 94.8100032,
-            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
-            "trace_overflow": 0,
-            "trace_foreign": 0,
-            "identity_arm": "after",
-            "startup_exits": [
-              {
-                "ms": 1077.451531,
-                "to": "drain",
-                "cause": "loss"
-              }
-            ],
-            "startup_exit_ms": 1077.451531,
-            "startup_exit_cause": "loss",
-            "startup_loss_rounds": [
-              {
-                "ms": 1077.449598,
-                "count": 700,
-                "packets": 700,
-                "loss_bytes": 975605,
-                "loss_flight": 2509926,
-                "recovery_eligible": true,
-                "overflow": false
-              }
-            ],
-            "drain_end_ms": 1156.129279,
-            "probe_rtt_entries_ms": [],
-            "probe_rtt_entries": 0,
-            "probe_rtt_per_minute": 0.0,
-            "probe_rtt_intervals_s": [],
-            "probe_rtt_pauses_ms": [],
-            "probe_rtt_pause_median_ms": null,
-            "phase_changes": 42,
-            "startup_peak_wait_ms": 24.996409,
-            "startup_drain_peak_wait_ms": 24.996409,
-            "peak_wait_ms": 24.996409,
-            "peak_wait_at_ms": 979,
+            "probe_rtt_pause_median_ms": 254.3631975,
+            "phase_changes": 41,
+            "startup_peak_wait_ms": 24.94951,
+            "startup_drain_peak_wait_ms": 24.94951,
+            "peak_wait_ms": 24.94951,
+            "peak_wait_at_ms": 958,
             "time_to_90pct_ms": 842,
             "capacity_bytes": [
               313900,
@@ -321,9 +249,9 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 1864,
+            "overflow": 1810,
             "random_drop": 0,
-            "forward_received": 257274,
+            "forward_received": 254871,
             "contamination": {
               "foreign_mean_cores": 0.0,
               "foreign_max_cores": 0.0,
@@ -331,17 +259,91 @@
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796879456027684183
+            "started_unix_ns": 1796892056031994118
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18102,
+            "goodput_mbps": 91.7873792,
+            "goodput_after_10s_mbps": 93.5529408,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1078.06684,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1078.06684,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1078.064716,
+                "count": 691,
+                "packets": 691,
+                "loss_bytes": 963916,
+                "loss_flight": 2500188,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1156.038108,
+            "probe_rtt_entries_ms": [
+              18436.915034,
+              28878.438527
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              10.441523493
+            ],
+            "probe_rtt_pauses_ms": [
+              253.74869,
+              254.452119
+            ],
+            "probe_rtt_pause_median_ms": 254.10040450000002,
+            "phase_changes": 38,
+            "startup_peak_wait_ms": 25.010328,
+            "startup_drain_peak_wait_ms": 25.010328,
+            "peak_wait_ms": 25.010328,
+            "peak_wait_at_ms": 975,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1788,
+            "random_drop": 0,
+            "forward_received": 254616,
+            "contamination": {
+              "foreign_mean_cores": 0.003792967534870184,
+              "foreign_max_cores": 0.10999605851123534,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796892023384667896
           },
           "after_minus_before": {
-            "startup_exit_ms": -5.011856999999964,
-            "startup_peak_wait_ms": 0.044056000000001205,
-            "startup_drain_peak_wait_ms": 0.044056000000001205,
-            "probe_rtt_per_minute": -6.0,
-            "probe_rtt_pause_median_ms": null,
-            "goodput_mbps": 1.296345599999995,
-            "goodput_after_10s_mbps": 1.1719487999999956,
-            "time_to_90pct_ms": -12
+            "startup_exit_ms": 1.481213999999909,
+            "startup_peak_wait_ms": 0.06081800000000115,
+            "startup_drain_peak_wait_ms": 0.06081800000000115,
+            "probe_rtt_per_minute": 0.0,
+            "probe_rtt_pause_median_ms": -0.26279299999998784,
+            "goodput_mbps": 0.0043648000000047205,
+            "goodput_after_10s_mbps": -0.0523775999999998,
+            "time_to_90pct_ms": 1
           }
         },
         {
@@ -515,69 +517,72 @@
           "pair": 4,
           "seed": 18104,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c1-taildrop-stream-p4-before-bbrv3",
             "variant": "before",
             "pair": 4,
             "seed": 18104,
-            "goodput_mbps": 90.9318784,
-            "goodput_after_10s_mbps": 92.15838719999999,
+            "goodput_mbps": 90.504128,
+            "goodput_after_10s_mbps": 92.20421759999999,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1076.1586,
+                "ms": 1087.875736,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1076.1586,
+            "startup_exit_ms": 1087.875736,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 1076.154493,
-                "count": 109,
-                "packets": 691,
-                "loss_bytes": 963432,
-                "loss_flight": 2505716,
+                "ms": 1087.871268,
+                "count": 95,
+                "packets": 682,
+                "loss_bytes": 950674,
+                "loss_flight": 2483466,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1154.058374,
+            "drain_end_ms": 1161.247044,
             "probe_rtt_entries_ms": [
-              11242.477715,
-              16496.881793,
-              21798.176915,
-              27064.615158
+              6526.250716,
+              12104.330578,
+              17359.167683,
+              22615.015324,
+              28004.718861
             ],
-            "probe_rtt_entries": 4,
-            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_entries": 5,
+            "probe_rtt_per_minute": 10.0,
             "probe_rtt_intervals_s": [
-              5.254404078,
-              5.301295122,
-              5.266438243
+              5.578079862,
+              5.254837105,
+              5.255847641,
+              5.389703537
             ],
             "probe_rtt_pauses_ms": [
-              253.937165,
-              253.258572,
-              253.160779,
-              254.890904
+              277.036639,
+              254.238893,
+              254.895595,
+              253.710391,
+              255.457129
             ],
-            "probe_rtt_pause_median_ms": 253.5978685,
-            "phase_changes": 42,
-            "startup_peak_wait_ms": 24.997218,
-            "startup_drain_peak_wait_ms": 24.997218,
-            "peak_wait_ms": 24.997218,
-            "peak_wait_at_ms": 970,
-            "time_to_90pct_ms": 844,
+            "probe_rtt_pause_median_ms": 254.895595,
+            "phase_changes": 36,
+            "startup_peak_wait_ms": 24.953929,
+            "startup_drain_peak_wait_ms": 24.953929,
+            "peak_wait_ms": 24.953929,
+            "peak_wait_at_ms": 920,
+            "time_to_90pct_ms": 852,
             "capacity_bytes": [
               313900,
               313900
@@ -588,70 +593,66 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 1744,
+            "overflow": 1655,
             "random_drop": 0,
-            "forward_received": 252621,
+            "forward_received": 250961,
             "contamination": {
-              "foreign_mean_cores": 0.004482670025199276,
-              "foreign_max_cores": 0.12999743073077902,
-              "sibling_mean_cores": 0.0003448207711691752,
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796879675106535059
+            "started_unix_ns": 1796890310030306076
           },
           "after": {
             "id": "main-c1-taildrop-stream-p4-after-bbrv3",
             "variant": "after",
             "pair": 4,
             "seed": 18104,
-            "goodput_mbps": 91.7131776,
-            "goodput_after_10s_mbps": 93.3041472,
+            "goodput_mbps": 92.1496576,
+            "goodput_after_10s_mbps": 94.0243392,
             "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "after",
             "startup_exits": [
               {
-                "ms": 1077.823473,
+                "ms": 1074.172763,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1077.823473,
+            "startup_exit_ms": 1074.172763,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 1077.821459,
-                "count": 701,
-                "packets": 701,
-                "loss_bytes": 977619,
-                "loss_flight": 2511357,
+                "ms": 1074.170669,
+                "count": 700,
+                "packets": 700,
+                "loss_bytes": 975900,
+                "loss_flight": 2516931,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1154.782902,
+            "drain_end_ms": 1153.959218,
             "probe_rtt_entries_ms": [
-              10720.028774,
-              23787.984078
+              19049.702111
             ],
-            "probe_rtt_entries": 2,
-            "probe_rtt_per_minute": 4.0,
-            "probe_rtt_intervals_s": [
-              13.067955304
-            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
             "probe_rtt_pauses_ms": [
-              254.438956,
-              267.342783
+              254.624356
             ],
-            "probe_rtt_pause_median_ms": 260.8908695,
+            "probe_rtt_pause_median_ms": 254.624356,
             "phase_changes": 41,
-            "startup_peak_wait_ms": 24.954925,
-            "startup_drain_peak_wait_ms": 24.954925,
-            "peak_wait_ms": 24.954925,
-            "peak_wait_at_ms": 1012,
-            "time_to_90pct_ms": 842,
+            "startup_peak_wait_ms": 25.000946,
+            "startup_drain_peak_wait_ms": 25.000946,
+            "peak_wait_ms": 25.000946,
+            "peak_wait_at_ms": 1010,
+            "time_to_90pct_ms": 843,
             "capacity_bytes": [
               313900,
               313900
@@ -662,27 +663,27 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 1821,
+            "overflow": 1837,
             "random_drop": 0,
-            "forward_received": 254445,
+            "forward_received": 255659,
             "contamination": {
-              "foreign_mean_cores": 0.00034482657517537847,
-              "foreign_max_cores": 0.009999970680085976,
-              "sibling_mean_cores": 0.0,
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.000344817682353424,
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796879708027755931
+            "started_unix_ns": 1796890277738380159
           },
           "after_minus_before": {
-            "startup_exit_ms": 1.6648729999999432,
-            "startup_peak_wait_ms": -0.0422930000000008,
-            "startup_drain_peak_wait_ms": -0.0422930000000008,
-            "probe_rtt_per_minute": -4.0,
-            "probe_rtt_pause_median_ms": 7.293001000000004,
-            "goodput_mbps": 0.7812991999999923,
-            "goodput_after_10s_mbps": 1.1457600000000099,
-            "time_to_90pct_ms": -2
+            "startup_exit_ms": -13.702972999999929,
+            "startup_peak_wait_ms": 0.04701700000000031,
+            "startup_drain_peak_wait_ms": 0.04701700000000031,
+            "probe_rtt_per_minute": -8.0,
+            "probe_rtt_pause_median_ms": -0.27123899999998,
+            "goodput_mbps": 1.6455296000000033,
+            "goodput_after_10s_mbps": 1.8201216000000073,
+            "time_to_90pct_ms": -9
           }
         },
         {
@@ -855,149 +856,149 @@
           "startup_exit_ms": {
             "median": 1077.005779,
             "minimum": 1076.067553,
-            "maximum": 1082.463388,
+            "maximum": 1087.875736,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 24.995781,
+            "median": 24.953929,
             "minimum": 24.938543,
             "maximum": 25.005149,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 24.995781,
+            "median": 24.953929,
             "minimum": 24.938543,
             "maximum": 25.005149,
             "n": 5
           },
           "probe_rtt_per_minute": {
-            "median": 6.0,
+            "median": 4.0,
             "minimum": 4.0,
-            "maximum": 8.0,
+            "maximum": 10.0,
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 254.556019,
+            "median": 254.895595,
             "minimum": 253.421448,
             "maximum": 267.610435,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 91.4338304,
-            "minimum": 90.9318784,
-            "maximum": 91.7524608,
+            "median": 91.6215168,
+            "minimum": 90.504128,
+            "maximum": 91.7830144,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 93.6380544,
-            "minimum": 92.15838719999999,
+            "median": 93.6053184,
+            "minimum": 92.20421759999999,
             "maximum": 94.2600384,
             "n": 5
           },
           "time_to_90pct_ms": {
             "median": 844,
-            "minimum": 844,
-            "maximum": 854,
+            "minimum": 842,
+            "maximum": 852,
             "n": 5
           }
         },
         "after": {
           "startup_exit_ms": {
             "median": 1079.839504,
-            "minimum": 1077.451531,
+            "minimum": 1074.172763,
             "maximum": 1080.902178,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 24.954925,
+            "median": 25.000946,
             "minimum": 24.947712,
             "maximum": 25.010918,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 24.954925,
+            "median": 25.000946,
             "minimum": 24.947712,
             "maximum": 25.010918,
             "n": 5
           },
           "probe_rtt_per_minute": {
             "median": 2.0,
-            "minimum": 0.0,
+            "minimum": 2.0,
             "maximum": 4.0,
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 254.176244,
+            "median": 254.12092,
             "minimum": 253.192759,
-            "maximum": 260.8908695,
-            "n": 4
+            "maximum": 254.624356,
+            "n": 5
           },
           "goodput_mbps": {
-            "median": 92.30242559999999,
-            "minimum": 91.7131776,
-            "maximum": 92.730176,
+            "median": 92.1802112,
+            "minimum": 91.7873792,
+            "maximum": 92.359168,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 94.2600384,
-            "minimum": 93.3041472,
-            "maximum": 94.8100032,
+            "median": 94.0243392,
+            "minimum": 93.5529408,
+            "maximum": 94.5808512,
             "n": 5
           },
           "time_to_90pct_ms": {
-            "median": 851,
+            "median": 843,
             "minimum": 842,
-            "maximum": 853,
+            "maximum": 852,
             "n": 5
           }
         }
       },
       "median_after_minus_before": {
         "startup_exit_ms": {
-          "median": 1.6648729999999432,
-          "minimum": -5.011856999999964,
+          "median": 1.5316540000001169,
+          "minimum": -13.702972999999929,
           "maximum": 4.10025799999994,
           "n": 5
         },
         "startup_peak_wait_ms": {
-          "median": 0.005769000000000801,
+          "median": 0.010512000000002075,
           "minimum": -0.048069000000001694,
-          "maximum": 0.044056000000001205,
+          "maximum": 0.06081800000000115,
           "n": 5
         },
         "startup_drain_peak_wait_ms": {
-          "median": 0.005769000000000801,
+          "median": 0.010512000000002075,
           "minimum": -0.048069000000001694,
-          "maximum": 0.044056000000001205,
+          "maximum": 0.06081800000000115,
           "n": 5
         },
         "probe_rtt_per_minute": {
-          "median": -4.0,
-          "minimum": -6.0,
-          "maximum": -2.0,
+          "median": -2.0,
+          "minimum": -8.0,
+          "maximum": 0.0,
           "n": 5
         },
         "probe_rtt_pause_median_ms": {
-          "median": -1.552084249999993,
+          "median": -0.27123899999998,
           "minimum": -13.378866999999985,
-          "maximum": 7.293001000000004,
-          "n": 4
+          "maximum": 0.6994720000000143,
+          "n": 5
         },
         "goodput_mbps": {
-          "median": 0.7638400000000019,
-          "minimum": 0.6067072000000024,
-          "maximum": 1.296345599999995,
+          "median": 0.6809087999999974,
+          "minimum": 0.0043648000000047205,
+          "maximum": 1.6455296000000033,
           "n": 5
         },
         "goodput_after_10s_mbps": {
-          "median": 0.6481727999999976,
-          "minimum": 0.0,
-          "maximum": 1.1719487999999956,
+          "median": 0.37973759999999857,
+          "minimum": -0.0523775999999998,
+          "maximum": 1.8201216000000073,
           "n": 5
         },
         "time_to_90pct_ms": {
-          "median": -1,
-          "minimum": -12,
+          "median": 1,
+          "minimum": -9,
           "maximum": 8,
           "n": 5
         }
@@ -1270,99 +1271,81 @@
           "pair": 2,
           "seed": 18202,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c2-random-stream-p2-before-bbrv3",
             "variant": "before",
             "pair": 2,
             "seed": 18202,
-            "goodput_mbps": 85.0503104,
-            "goodput_after_10s_mbps": 85.55619071999999,
+            "goodput_mbps": 84.68148479999999,
+            "goodput_after_10s_mbps": 84.95384831999999,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1545.702709,
+                "ms": 1545.778295,
                 "to": "drain",
                 "cause": "plateau"
               }
             ],
-            "startup_exit_ms": 1545.702709,
+            "startup_exit_ms": 1545.778295,
             "startup_exit_cause": "plateau",
             "startup_loss_rounds": [
               {
-                "ms": 1143.618295,
-                "count": 6,
+                "ms": 1141.177445,
+                "count": 5,
                 "packets": 27,
-                "loss_bytes": 37664,
-                "loss_flight": 2490407,
+                "loss_bytes": 37732,
+                "loss_flight": 2490458,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1344.78453,
-                "count": 7,
-                "packets": 31,
-                "loss_bytes": 43264,
-                "loss_flight": 2503105,
-                "recovery_eligible": true,
-                "overflow": false
-              },
-              {
-                "ms": 1545.701496,
-                "count": 14,
-                "packets": 35,
-                "loss_bytes": 49000,
-                "loss_flight": 2503226,
+                "ms": 1347.270401,
+                "count": 8,
+                "packets": 34,
+                "loss_bytes": 47328,
+                "loss_flight": 2501746,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1744.723138,
+            "drain_end_ms": 1741.918005,
             "probe_rtt_entries_ms": [
-              7401.422255,
-              14884.483238,
-              23106.171716,
-              29754.819044,
-              36732.99093,
-              43810.932227,
-              50655.802548,
-              55954.011839
+              8113.112201,
+              21004.781892,
+              36489.897272,
+              44116.108699,
+              56933.240112
             ],
-            "probe_rtt_entries": 8,
-            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_entries": 5,
+            "probe_rtt_per_minute": 5.0,
             "probe_rtt_intervals_s": [
-              7.483060983,
-              8.221688478,
-              6.648647328,
-              6.978171886,
-              7.077941297,
-              6.844870321,
-              5.298209291
+              12.891669691,
+              15.48511538,
+              7.626211427,
+              12.817131413
             ],
             "probe_rtt_pauses_ms": [
-              254.208502,
-              253.774828,
-              255.317772,
-              280.943117,
-              254.08984,
-              253.293175,
-              254.068319,
-              254.999847
+              337.05882,
+              253.590617,
+              336.0413,
+              255.070563,
+              331.273074
             ],
-            "probe_rtt_pause_median_ms": 254.14917100000002,
-            "phase_changes": 77,
-            "startup_peak_wait_ms": 99.915965,
-            "startup_drain_peak_wait_ms": 99.915965,
-            "peak_wait_ms": 99.93274,
-            "peak_wait_at_ms": 40092,
-            "time_to_90pct_ms": 853,
+            "probe_rtt_pause_median_ms": 331.273074,
+            "phase_changes": 76,
+            "startup_peak_wait_ms": 99.921225,
+            "startup_drain_peak_wait_ms": 99.921225,
+            "peak_wait_ms": 99.932239,
+            "peak_wait_at_ms": 47424,
+            "time_to_90pct_ms": 852,
             "capacity_bytes": [
               1251220,
               1251220
@@ -1373,82 +1356,94 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 507,
+            "overflow": 514,
             "random_drop": 471,
-            "forward_received": 469247,
+            "forward_received": 469144,
             "contamination": {
-              "foreign_mean_cores": 0.0033897200438244473,
-              "foreign_max_cores": 0.1699930982802098,
-              "sibling_mean_cores": 0.00016948464434716833,
+              "foreign_mean_cores": 0.005084683340897264,
+              "foreign_max_cores": 0.17000024055034038,
+              "sibling_mean_cores": 0.00016949538737613017,
               "samples": 59,
               "contaminated": false
             },
-            "started_unix_ns": 1796881433818695135
+            "started_unix_ns": 1796890466033974941
           },
           "after": {
             "id": "main-c2-random-stream-p2-after-bbrv3",
             "variant": "after",
             "pair": 2,
             "seed": 18202,
-            "goodput_mbps": 86.4404992,
-            "goodput_after_10s_mbps": 87.05680896,
+            "goodput_mbps": 85.09832320000001,
+            "goodput_after_10s_mbps": 85.61380607999999,
             "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "after",
             "startup_exits": [
               {
-                "ms": 1340.279379,
+                "ms": 1542.612505,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1340.279379,
+            "startup_exit_ms": 1542.612505,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 1139.703732,
-                "count": 13,
-                "packets": 13,
-                "loss_bytes": 18132,
-                "loss_flight": 2470862,
+                "ms": 1140.653732,
+                "count": 18,
+                "packets": 18,
+                "loss_bytes": 25064,
+                "loss_flight": 2486190,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1340.277415,
-                "count": 42,
-                "packets": 42,
-                "loss_bytes": 58664,
-                "loss_flight": 2510104,
+                "ms": 1341.305549,
+                "count": 35,
+                "packets": 35,
+                "loss_bytes": 48728,
+                "loss_flight": 2511446,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1542.611643,
+                "count": 39,
+                "packets": 39,
+                "loss_bytes": 54464,
+                "loss_flight": 2511446,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1535.047572,
+            "drain_end_ms": 1737.535312,
             "probe_rtt_entries_ms": [
-              21719.71514,
-              41919.693117,
-              54735.110088
+              16227.983309,
+              27730.898425,
+              40327.42318,
+              51984.885936
             ],
-            "probe_rtt_entries": 3,
-            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 4.0,
             "probe_rtt_intervals_s": [
-              20.199977977,
-              12.815416971
+              11.502915116,
+              12.596524755,
+              11.657462756
             ],
             "probe_rtt_pauses_ms": [
-              253.915923,
-              306.254401,
-              312.876522
+              297.162191,
+              254.074705,
+              254.400165,
+              254.894002
             ],
-            "probe_rtt_pause_median_ms": 306.254401,
-            "phase_changes": 79,
-            "startup_peak_wait_ms": 99.917843,
-            "startup_drain_peak_wait_ms": 99.917843,
-            "peak_wait_ms": 99.917843,
-            "peak_wait_at_ms": 1252,
-            "time_to_90pct_ms": 842,
+            "probe_rtt_pause_median_ms": 254.6470835,
+            "phase_changes": 72,
+            "startup_peak_wait_ms": 99.920429,
+            "startup_drain_peak_wait_ms": 99.920429,
+            "peak_wait_ms": 99.927469,
+            "peak_wait_at_ms": 31697,
+            "time_to_90pct_ms": 844,
             "capacity_bytes": [
               1251220,
               1251220
@@ -1459,27 +1454,27 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 91,
-            "random_drop": 483,
-            "forward_received": 476714,
+            "overflow": 253,
+            "random_drop": 471,
+            "forward_received": 469143,
             "contamination": {
-              "foreign_mean_cores": 0.0006779383258837656,
-              "foreign_max_cores": 0.03999836122714217,
-              "sibling_mean_cores": 0.0,
+              "foreign_mean_cores": 0.002203313879406604,
+              "foreign_max_cores": 0.08999693902410993,
+              "sibling_mean_cores": 0.00033897152174805994,
               "samples": 59,
               "contaminated": false
             },
-            "started_unix_ns": 1796881497029606281
+            "started_unix_ns": 1796890403198168374
           },
           "after_minus_before": {
-            "startup_exit_ms": -205.42332999999985,
-            "startup_peak_wait_ms": 0.0018780000000049313,
-            "startup_drain_peak_wait_ms": 0.0018780000000049313,
-            "probe_rtt_per_minute": -5.0,
-            "probe_rtt_pause_median_ms": 52.10522999999995,
-            "goodput_mbps": 1.3901888000000042,
-            "goodput_after_10s_mbps": 1.5006182400000085,
-            "time_to_90pct_ms": -11
+            "startup_exit_ms": -3.1657900000000154,
+            "startup_peak_wait_ms": -0.0007960000000082346,
+            "startup_drain_peak_wait_ms": -0.0007960000000082346,
+            "probe_rtt_per_minute": -1.0,
+            "probe_rtt_pause_median_ms": -76.6259905,
+            "goodput_mbps": 0.4168384000000174,
+            "goodput_after_10s_mbps": 0.6599577599999975,
+            "time_to_90pct_ms": -8
           }
         },
         {
@@ -1711,104 +1706,89 @@
           "pair": 4,
           "seed": 18204,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c2-random-stream-p4-before-bbrv3",
             "variant": "before",
             "pair": 4,
             "seed": 18204,
-            "goodput_mbps": 86.2222592,
-            "goodput_after_10s_mbps": 88.30339584,
+            "goodput_mbps": 85.3820352,
+            "goodput_after_10s_mbps": 85.65570815999999,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1547.687034,
+                "ms": 1305.608182,
                 "to": "drain",
-                "cause": "plateau"
+                "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1547.687034,
-            "startup_exit_cause": "plateau",
+            "startup_exit_ms": 1305.608182,
+            "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 754.476435,
+                "ms": 754.470212,
                 "count": 1,
                 "packets": 1,
                 "loss_bytes": 1400,
-                "loss_flight": 241259,
+                "loss_flight": 241258,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1095.360728,
+                "ms": 1096.509446,
                 "count": 1,
                 "packets": 1,
                 "loss_bytes": 1400,
-                "loss_flight": 1234038,
+                "loss_flight": 1238226,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1303.819125,
-                "count": 10,
-                "packets": 34,
-                "loss_bytes": 47407,
-                "loss_flight": 2498822,
-                "recovery_eligible": true,
-                "overflow": false
-              },
-              {
-                "ms": 1540.561087,
-                "count": 13,
-                "packets": 35,
-                "loss_bytes": 48796,
-                "loss_flight": 2498938,
+                "ms": 1305.607009,
+                "count": 9,
+                "packets": 36,
+                "loss_bytes": 50209,
+                "loss_flight": 2501597,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1745.968479,
+            "drain_end_ms": 1501.212938,
             "probe_rtt_entries_ms": [
-              6848.819178,
-              14680.911519,
-              24922.272939,
-              34355.365795,
-              40819.327031,
-              48565.5837,
-              55957.84546
+              5820.151991,
+              15295.409116,
+              22957.117847,
+              28862.546028,
+              39340.545225
             ],
-            "probe_rtt_entries": 7,
-            "probe_rtt_per_minute": 7.0,
+            "probe_rtt_entries": 5,
+            "probe_rtt_per_minute": 5.0,
             "probe_rtt_intervals_s": [
-              7.832092341,
-              10.24136142,
-              9.433092856,
-              6.463961236,
-              7.746256669,
-              7.39226176
+              9.475257125,
+              7.661708731,
+              5.905428181,
+              10.477999197
             ],
             "probe_rtt_pauses_ms": [
-              254.859807,
-              254.04939,
-              297.363878,
-              277.839469,
-              258.047047,
-              254.519881,
-              254.86107
+              253.644638,
+              330.743209,
+              255.477156,
+              305.580426,
+              282.289525
             ],
-            "probe_rtt_pause_median_ms": 254.86107,
-            "phase_changes": 78,
-            "startup_peak_wait_ms": 99.915155,
-            "startup_drain_peak_wait_ms": 99.916936,
-            "peak_wait_ms": 99.928409,
-            "peak_wait_at_ms": 10165,
+            "probe_rtt_pause_median_ms": 282.289525,
+            "phase_changes": 77,
+            "startup_peak_wait_ms": 99.913064,
+            "startup_drain_peak_wait_ms": 99.913064,
+            "peak_wait_ms": 99.926705,
+            "peak_wait_at_ms": 43226,
             "time_to_90pct_ms": 843,
             "capacity_bytes": [
               1251220,
@@ -1820,91 +1800,88 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 427,
-            "random_drop": 482,
-            "forward_received": 476194,
+            "overflow": 136,
+            "random_drop": 478,
+            "forward_received": 470536,
             "contamination": {
-              "foreign_mean_cores": 0.0025424330200665888,
-              "foreign_max_cores": 0.15000354818392875,
-              "sibling_mean_cores": 0.0006779821386844238,
+              "foreign_mean_cores": 0.0013559211184314551,
+              "foreign_max_cores": 0.04999870268366149,
+              "sibling_mean_cores": 0.0001694848541608993,
               "samples": 59,
               "contaminated": false
             },
-            "started_unix_ns": 1796881806103985415
+            "started_unix_ns": 1796890652030594363
           },
           "after": {
             "id": "main-c2-random-stream-p4-after-bbrv3",
             "variant": "after",
             "pair": 4,
             "seed": 18204,
-            "goodput_mbps": 85.3121984,
-            "goodput_after_10s_mbps": 85.8468864,
+            "goodput_mbps": 86.0389376,
+            "goodput_after_10s_mbps": 86.72159232,
             "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "after",
             "startup_exits": [
               {
-                "ms": 1300.008332,
+                "ms": 1304.258325,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1300.008332,
+            "startup_exit_ms": 1304.258325,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 749.09444,
+                "ms": 754.470058,
                 "count": 1,
                 "packets": 1,
                 "loss_bytes": 1400,
-                "loss_flight": 242660,
+                "loss_flight": 237069,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1088.99526,
+                "ms": 1095.806834,
                 "count": 1,
                 "packets": 1,
                 "loss_bytes": 1400,
-                "loss_flight": 1236826,
+                "loss_flight": 1235427,
                 "recovery_eligible": true,
                 "overflow": false
               },
               {
-                "ms": 1300.007531,
-                "count": 41,
-                "packets": 41,
-                "loss_bytes": 57196,
-                "loss_flight": 2510030,
+                "ms": 1304.257423,
+                "count": 53,
+                "packets": 53,
+                "loss_bytes": 73792,
+                "loss_flight": 2525272,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1494.934372,
+            "drain_end_ms": 1500.857478,
             "probe_rtt_entries_ms": [
-              23615.300258,
-              34605.800079,
-              49234.913713
+              24484.373571,
+              39099.004535
             ],
-            "probe_rtt_entries": 3,
-            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 2.0,
             "probe_rtt_intervals_s": [
-              10.990499821,
-              14.629113634
+              14.614630964
             ],
             "probe_rtt_pauses_ms": [
-              303.912645,
-              270.802077,
-              254.366884
+              253.486612,
+              322.821977
             ],
-            "probe_rtt_pause_median_ms": 270.802077,
-            "phase_changes": 73,
-            "startup_peak_wait_ms": 99.911496,
-            "startup_drain_peak_wait_ms": 99.911496,
-            "peak_wait_ms": 99.911708,
-            "peak_wait_at_ms": 27411,
-            "time_to_90pct_ms": 842,
+            "probe_rtt_pause_median_ms": 288.1542945,
+            "phase_changes": 77,
+            "startup_peak_wait_ms": 99.916703,
+            "startup_drain_peak_wait_ms": 99.916703,
+            "peak_wait_ms": 99.925742,
+            "peak_wait_at_ms": 43196,
+            "time_to_90pct_ms": 843,
             "capacity_bytes": [
               1251220,
               1251220
@@ -1915,27 +1892,27 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 147,
-            "random_drop": 478,
-            "forward_received": 470165,
+            "overflow": 301,
+            "random_drop": 480,
+            "forward_received": 474520,
             "contamination": {
-              "foreign_mean_cores": 0.003220213772184547,
-              "foreign_max_cores": 0.16999293373373053,
-              "sibling_mean_cores": 0.0003389776072060635,
+              "foreign_mean_cores": 0.0011864136305894427,
+              "foreign_max_cores": 0.05999836390461471,
+              "sibling_mean_cores": 0.00033897083603338116,
               "samples": 59,
               "contaminated": false
             },
-            "started_unix_ns": 1796881869029678361
+            "started_unix_ns": 1796890589119423590
           },
           "after_minus_before": {
-            "startup_exit_ms": -247.67870199999993,
-            "startup_peak_wait_ms": -0.0036589999999989686,
-            "startup_drain_peak_wait_ms": -0.005440000000007217,
-            "probe_rtt_per_minute": -4.0,
-            "probe_rtt_pause_median_ms": 15.941006999999985,
-            "goodput_mbps": -0.9100607999999966,
-            "goodput_after_10s_mbps": -2.4565094399999907,
-            "time_to_90pct_ms": -1
+            "startup_exit_ms": -1.349856999999929,
+            "startup_peak_wait_ms": 0.0036389999999926204,
+            "startup_drain_peak_wait_ms": 0.0036389999999926204,
+            "probe_rtt_per_minute": -3.0,
+            "probe_rtt_pause_median_ms": 5.864769499999966,
+            "goodput_mbps": 0.6569023999999928,
+            "goodput_after_10s_mbps": 1.0658841600000102,
+            "time_to_90pct_ms": 0
           }
         },
         {
@@ -2155,69 +2132,69 @@
       "medians": {
         "before": {
           "startup_exit_ms": {
-            "median": 1545.186162,
+            "median": 1325.837024,
             "minimum": 1287.796206,
-            "maximum": 1547.687034,
+            "maximum": 1545.778295,
             "n": 5
           },
           "startup_peak_wait_ms": {
             "median": 99.925934,
-            "minimum": 99.915155,
+            "minimum": 99.913064,
             "maximum": 99.927671,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
             "median": 99.925934,
-            "minimum": 99.915965,
+            "minimum": 99.913064,
             "maximum": 99.927671,
             "n": 5
           },
           "probe_rtt_per_minute": {
-            "median": 7.0,
-            "minimum": 6.0,
+            "median": 6.0,
+            "minimum": 5.0,
             "maximum": 8.0,
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 255.05548349999998,
-            "minimum": 254.14917100000002,
-            "maximum": 275.6793475,
+            "median": 275.6793475,
+            "minimum": 255.05548349999998,
+            "maximum": 331.273074,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 86.2222592,
-            "minimum": 85.0503104,
+            "median": 85.8927168,
+            "minimum": 84.68148479999999,
             "maximum": 86.7875008,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 87.35798016000001,
-            "minimum": 85.55619071999999,
-            "maximum": 88.30339584,
+            "median": 86.07472895999999,
+            "minimum": 84.95384831999999,
+            "maximum": 87.38416896000001,
             "n": 5
           },
           "time_to_90pct_ms": {
             "median": 844,
             "minimum": 843,
-            "maximum": 853,
+            "maximum": 852,
             "n": 5
           }
         },
         "after": {
           "startup_exit_ms": {
-            "median": 1340.279379,
+            "median": 1542.612505,
             "minimum": 1287.859325,
             "maximum": 1545.951758,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 99.917843,
+            "median": 99.920429,
             "minimum": 99.908608,
             "maximum": 99.93119,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 99.917843,
+            "median": 99.920429,
             "minimum": 99.908608,
             "maximum": 99.93119,
             "n": 5
@@ -2229,25 +2206,25 @@
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 270.802077,
+            "median": 254.6470835,
             "minimum": 254.283778,
-            "maximum": 306.254401,
+            "maximum": 288.1542945,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 86.182976,
-            "minimum": 85.3121984,
+            "median": 86.0389376,
+            "minimum": 85.09832320000001,
             "maximum": 86.848608,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 87.04371456000001,
-            "minimum": 85.8468864,
+            "median": 86.72159232,
+            "minimum": 85.61380607999999,
             "maximum": 87.61724928,
             "n": 5
           },
           "time_to_90pct_ms": {
-            "median": 842,
+            "median": 843,
             "minimum": 842,
             "maximum": 852,
             "n": 5
@@ -2256,50 +2233,50 @@
       },
       "median_after_minus_before": {
         "startup_exit_ms": {
-          "median": -2.397950999999921,
-          "minimum": -247.67870199999993,
+          "median": -1.349856999999929,
+          "minimum": -3.1657900000000154,
           "maximum": 220.114734,
           "n": 5
         },
         "startup_peak_wait_ms": {
-          "median": -0.0035160000000047376,
+          "median": -0.0007960000000082346,
           "minimum": -0.018635000000003288,
-          "maximum": 0.0035189999999971633,
+          "maximum": 0.0036389999999926204,
           "n": 5
         },
         "startup_drain_peak_wait_ms": {
-          "median": -0.0035160000000047376,
+          "median": -0.0007960000000082346,
           "minimum": -0.018635000000003288,
-          "maximum": 0.0035189999999971633,
+          "maximum": 0.0036389999999926204,
           "n": 5
         },
         "probe_rtt_per_minute": {
-          "median": -5.0,
+          "median": -3.0,
           "minimum": -5.0,
-          "maximum": -2.0,
+          "maximum": -1.0,
           "n": 5
         },
         "probe_rtt_pause_median_ms": {
-          "median": 15.941006999999985,
-          "minimum": -21.35741250000001,
-          "maximum": 52.10522999999995,
+          "median": -0.7717054999999675,
+          "minimum": -76.6259905,
+          "maximum": 25.641516499999966,
           "n": 5
         },
         "goodput_mbps": {
-          "median": 0.06110719999999503,
+          "median": 0.29025919999999417,
           "minimum": -1.1632192000000003,
-          "maximum": 1.3901888000000042,
+          "maximum": 0.6569023999999928,
           "n": 5
         },
         "goodput_after_10s_mbps": {
-          "median": 0.2592691199999848,
-          "minimum": -2.4565094399999907,
-          "maximum": 1.5006182400000085,
+          "median": 0.6599577599999975,
+          "minimum": -1.3932441600000232,
+          "maximum": 1.0658841600000102,
           "n": 5
         },
         "time_to_90pct_ms": {
           "median": -2,
-          "minimum": -11,
+          "minimum": -8,
           "maximum": 9,
           "n": 5
         }
@@ -2309,7 +2286,7 @@
           "plateau",
           "plateau",
           "loss",
-          "plateau",
+          "loss",
           "loss"
         ],
         "after": [
@@ -2430,7 +2407,7 @@
             "startup_drain_peak_wait_ms": 99.915441,
             "peak_wait_ms": 99.915441,
             "peak_wait_at_ms": 1222,
-            "time_to_90pct_ms": 854,
+            "time_to_90pct_ms": 843,
             "capacity_bytes": [
               1251220,
               1251220
@@ -2556,7 +2533,7 @@
             "probe_rtt_pause_median_ms": 55.19644399999996,
             "goodput_mbps": 1.1435775999999862,
             "goodput_after_10s_mbps": 1.2451584000000082,
-            "time_to_90pct_ms": -1
+            "time_to_90pct_ms": 10
           }
         },
         {
@@ -3016,102 +2993,114 @@
           "pair": 4,
           "seed": 18304,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c3-steady-stream-p4-before-bbrv3",
             "variant": "before",
             "pair": 4,
             "seed": 18304,
-            "goodput_mbps": 92.71599040000001,
-            "goodput_after_10s_mbps": 93.1857024,
+            "goodput_mbps": 92.5763168,
+            "goodput_after_10s_mbps": 93.03571199999999,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1333.275835,
+                "ms": 1538.975712,
                 "to": "drain",
-                "cause": "loss"
+                "cause": "plateau"
               }
             ],
-            "startup_exit_ms": 1333.275835,
-            "startup_exit_cause": "loss",
+            "startup_exit_ms": 1538.975712,
+            "startup_exit_cause": "plateau",
             "startup_loss_rounds": [
               {
-                "ms": 1333.272849,
-                "count": 13,
-                "packets": 38,
-                "loss_bytes": 53132,
-                "loss_flight": 2504481,
+                "ms": 1327.545349,
+                "count": 12,
+                "packets": 30,
+                "loss_bytes": 41796,
+                "loss_flight": 2496094,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1528.449492,
+                "count": 17,
+                "packets": 30,
+                "loss_bytes": 41878,
+                "loss_flight": 2496161,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1528.446913,
+            "drain_end_ms": 1735.805136,
             "probe_rtt_entries_ms": [
-              9465.861052,
-              18719.977332,
-              24487.847916,
-              29743.501832,
-              37176.61254,
-              47510.45291,
-              52886.950817,
-              67240.354836,
-              72515.941119,
-              77894.622862,
-              83150.050263,
-              88450.453337,
-              98554.905874,
-              104076.870487,
-              113594.843238
+              5833.328363,
+              11122.003927,
+              20830.951044,
+              31781.9627,
+              38058.006081,
+              49031.557287,
+              54612.283693,
+              59867.142376,
+              65121.230653,
+              72934.074745,
+              78188.524621,
+              85838.52216,
+              91380.499257,
+              98216.993985,
+              106563.20407,
+              116638.642147
             ],
-            "probe_rtt_entries": 15,
-            "probe_rtt_per_minute": 7.5,
+            "probe_rtt_entries": 16,
+            "probe_rtt_per_minute": 8.0,
             "probe_rtt_intervals_s": [
-              9.25411628,
-              5.767870584,
-              5.255653916,
-              7.433110708,
-              10.33384037,
-              5.376497907,
-              14.353404019,
-              5.275586283,
-              5.378681743,
-              5.255427401,
-              5.300403074,
-              10.104452537,
-              5.521964613,
-              9.517972751
+              5.288675564,
+              9.708947117,
+              10.951011656,
+              6.276043381,
+              10.973551206,
+              5.580726406,
+              5.254858683,
+              5.254088277,
+              7.812844092,
+              5.254449876,
+              7.649997539,
+              5.541977097,
+              6.836494728,
+              8.346210085,
+              10.075438077
             ],
             "probe_rtt_pauses_ms": [
-              255.067987,
-              342.279833,
-              254.88347,
-              254.583316,
-              254.343505,
-              254.794253,
-              253.551065,
-              254.33575,
-              254.211036,
-              254.985142,
-              254.031939,
-              254.192641,
-              276.682196,
-              253.202479,
-              255.200196
+              259.398418,
+              254.088379,
+              252.955263,
+              254.416075,
+              341.05957,
+              254.195611,
+              254.598657,
+              253.752128,
+              254.083831,
+              253.994223,
+              253.785551,
+              254.624887,
+              260.127095,
+              253.966601,
+              254.251075,
+              278.120673
             ],
-            "probe_rtt_pause_median_ms": 254.583316,
-            "phase_changes": 152,
-            "startup_peak_wait_ms": 99.913551,
-            "startup_drain_peak_wait_ms": 99.913551,
-            "peak_wait_ms": 99.913551,
-            "peak_wait_at_ms": 1139,
-            "time_to_90pct_ms": 843,
+            "probe_rtt_pause_median_ms": 254.223343,
+            "phase_changes": 153,
+            "startup_peak_wait_ms": 99.912493,
+            "startup_drain_peak_wait_ms": 99.912493,
+            "peak_wait_ms": 99.912493,
+            "peak_wait_at_ms": 1006,
+            "time_to_90pct_ms": 832,
             "capacity_bytes": [
               1251220,
               1251220
@@ -3122,81 +3111,87 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 76,
+            "overflow": 97,
             "random_drop": 0,
-            "forward_received": 1020845,
+            "forward_received": 1019013,
             "contamination": {
-              "foreign_mean_cores": 0.0015126081846328083,
-              "foreign_max_cores": 0.1100026776851802,
+              "foreign_mean_cores": 0.0006722425334717096,
+              "foreign_max_cores": 0.07999686148313344,
               "sibling_mean_cores": 0.0,
               "samples": 119,
               "contaminated": false
             },
-            "started_unix_ns": 1796884663115058083
+            "started_unix_ns": 1796891504041790543
           },
           "after": {
             "id": "main-c3-steady-stream-p4-after-bbrv3",
             "variant": "after",
             "pair": 4,
             "seed": 18304,
-            "goodput_mbps": 93.86611520000001,
-            "goodput_after_10s_mbps": 94.3189632,
+            "goodput_mbps": 93.6260512,
+            "goodput_after_10s_mbps": 94.0368384,
             "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "after",
             "startup_exits": [
               {
-                "ms": 1334.848219,
+                "ms": 1330.112038,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 1334.848219,
+            "startup_exit_ms": 1330.112038,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 1334.845865,
-                "count": 38,
-                "packets": 38,
-                "loss_bytes": 52942,
-                "loss_flight": 2504495,
+                "ms": 1330.110004,
+                "count": 40,
+                "packets": 40,
+                "loss_bytes": 55728,
+                "loss_flight": 2507228,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1528.779087,
+            "drain_end_ms": 1524.338315,
             "probe_rtt_entries_ms": [
-              20325.655153,
-              43403.516149,
-              54059.686613,
-              80923.437425,
-              92087.584423,
-              112734.260221
+              11967.830065,
+              27656.609662,
+              38086.199385,
+              54362.492641,
+              65605.308004,
+              75959.235646,
+              102913.184468,
+              113410.195994
             ],
-            "probe_rtt_entries": 6,
-            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_entries": 8,
+            "probe_rtt_per_minute": 4.0,
             "probe_rtt_intervals_s": [
-              23.077860996,
-              10.656170464,
-              26.863750812,
-              11.164146998,
-              20.646675798
+              15.688779597,
+              10.429589723,
+              16.276293256,
+              11.242815363,
+              10.353927642,
+              26.953948822,
+              10.497011526
             ],
             "probe_rtt_pauses_ms": [
-              254.849366,
-              253.916142,
-              254.467027,
-              288.250547,
-              255.104777,
-              326.962352
+              253.875119,
+              305.062106,
+              315.962037,
+              277.105186,
+              336.722238,
+              253.751948,
+              327.286256,
+              254.717441
             ],
-            "probe_rtt_pause_median_ms": 254.97707150000002,
-            "phase_changes": 160,
-            "startup_peak_wait_ms": 99.915597,
-            "startup_drain_peak_wait_ms": 99.915597,
-            "peak_wait_ms": 99.915597,
-            "peak_wait_at_ms": 1136,
+            "probe_rtt_pause_median_ms": 291.08364600000004,
+            "phase_changes": 161,
+            "startup_peak_wait_ms": 99.923981,
+            "startup_drain_peak_wait_ms": 99.923981,
+            "peak_wait_ms": 99.923981,
+            "peak_wait_at_ms": 1141,
             "time_to_90pct_ms": 843,
             "capacity_bytes": [
               1251220,
@@ -3208,27 +3203,27 @@
               0
             ],
             "forward_before_zero": 6,
-            "overflow": 76,
+            "overflow": 80,
             "random_drop": 0,
-            "forward_received": 1032876,
+            "forward_received": 1030582,
             "contamination": {
-              "foreign_mean_cores": 0.003865392317430927,
-              "foreign_max_cores": 0.1599937317655769,
-              "sibling_mean_cores": 0.0005041831590842802,
+              "foreign_mean_cores": 0.00126045408403406,
+              "foreign_max_cores": 0.1099953339979318,
+              "sibling_mean_cores": 8.403904841871748e-05,
               "samples": 119,
               "contaminated": false
             },
-            "started_unix_ns": 1796884786041902783
+            "started_unix_ns": 1796891381268988505
           },
           "after_minus_before": {
-            "startup_exit_ms": 1.5723840000000564,
-            "startup_peak_wait_ms": 0.0020460000000070977,
-            "startup_drain_peak_wait_ms": 0.0020460000000070977,
-            "probe_rtt_per_minute": -4.5,
-            "probe_rtt_pause_median_ms": 0.3937555000000259,
-            "goodput_mbps": 1.1501248000000004,
-            "goodput_after_10s_mbps": 1.1332608000000022,
-            "time_to_90pct_ms": 0
+            "startup_exit_ms": -208.86367399999995,
+            "startup_peak_wait_ms": 0.011487999999999943,
+            "startup_drain_peak_wait_ms": 0.011487999999999943,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": 36.860303000000044,
+            "goodput_mbps": 1.0497344000000055,
+            "goodput_after_10s_mbps": 1.001126400000004,
+            "time_to_90pct_ms": 11
           }
         },
         {
@@ -3327,7 +3322,7 @@
             "startup_drain_peak_wait_ms": 99.913127,
             "peak_wait_ms": 99.913127,
             "peak_wait_at_ms": 1219,
-            "time_to_90pct_ms": 854,
+            "time_to_90pct_ms": 843,
             "capacity_bytes": [
               1251220,
               1251220
@@ -3416,7 +3411,7 @@
             "startup_drain_peak_wait_ms": 99.911211,
             "peak_wait_ms": 99.911211,
             "peak_wait_at_ms": 942,
-            "time_to_90pct_ms": 843,
+            "time_to_90pct_ms": 852,
             "capacity_bytes": [
               1251220,
               1251220
@@ -3447,7 +3442,7 @@
             "probe_rtt_pause_median_ms": -0.6295034999999984,
             "goodput_mbps": 0.8838719999999967,
             "goodput_after_10s_mbps": 0.8237567999999982,
-            "time_to_90pct_ms": -11
+            "time_to_90pct_ms": 9
           }
         }
       ],
@@ -3456,17 +3451,17 @@
           "startup_exit_ms": {
             "median": 1331.607109,
             "minimum": 1327.248657,
-            "maximum": 1334.359894,
+            "maximum": 1538.975712,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 99.913551,
+            "median": 99.913127,
             "minimum": 99.906249,
             "maximum": 99.916234,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 99.913551,
+            "median": 99.913127,
             "minimum": 99.906249,
             "maximum": 99.916234,
             "n": 5
@@ -3479,74 +3474,74 @@
           },
           "probe_rtt_pause_median_ms": {
             "median": 254.716212,
-            "minimum": 254.583316,
+            "minimum": 254.223343,
             "maximum": 255.022808,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 92.71599040000001,
-            "minimum": 92.7050784,
+            "median": 92.7148992,
+            "minimum": 92.5763168,
             "maximum": 92.9091328,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 93.1857024,
-            "minimum": 93.06428159999999,
+            "median": 93.1749888,
+            "minimum": 93.03571199999999,
             "maximum": 93.4094976,
             "n": 5
           },
           "time_to_90pct_ms": {
-            "median": 844,
-            "minimum": 843,
-            "maximum": 854,
+            "median": 843,
+            "minimum": 832,
+            "maximum": 844,
             "n": 5
           }
         },
         "after": {
           "startup_exit_ms": {
-            "median": 1334.848219,
-            "minimum": 1332.988685,
+            "median": 1333.108151,
+            "minimum": 1330.112038,
             "maximum": 1536.215816,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 99.915597,
+            "median": 99.91693,
             "minimum": 99.908815,
-            "maximum": 99.918876,
+            "maximum": 99.923981,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 99.915597,
+            "median": 99.91693,
             "minimum": 99.908815,
-            "maximum": 99.918876,
+            "maximum": 99.923981,
             "n": 5
           },
           "probe_rtt_per_minute": {
-            "median": 3.5,
+            "median": 4.0,
             "minimum": 3.0,
             "maximum": 4.0,
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 254.97707150000002,
+            "median": 258.071937,
             "minimum": 254.029164,
             "maximum": 309.91265599999997,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 93.79300479999999,
+            "median": 93.65224,
             "minimum": 93.5987712,
-            "maximum": 93.86611520000001,
+            "maximum": 93.85847679999999,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 94.23325439999999,
+            "median": 94.0844544,
             "minimum": 94.02136320000001,
-            "maximum": 94.3189632,
+            "maximum": 94.30944,
             "n": 5
           },
           "time_to_90pct_ms": {
-            "median": 851,
+            "median": 852,
             "minimum": 843,
             "maximum": 853,
             "n": 5
@@ -3556,7 +3551,7 @@
       "median_after_minus_before": {
         "startup_exit_ms": {
           "median": 4.443592999999964,
-          "minimum": -1.2517430000000331,
+          "minimum": -208.86367399999995,
           "maximum": 204.60870699999987,
           "n": 5
         },
@@ -3579,7 +3574,7 @@
           "n": 5
         },
         "probe_rtt_pause_median_ms": {
-          "median": 0.3937555000000259,
+          "median": 3.3124139999999898,
           "minimum": -0.6295034999999984,
           "maximum": 55.19644399999996,
           "n": 5
@@ -3587,7 +3582,7 @@
         "goodput_mbps": {
           "median": 0.9471616000000012,
           "minimum": 0.8773247999999967,
-          "maximum": 1.1501248000000004,
+          "maximum": 1.1435775999999862,
           "n": 5
         },
         "goodput_after_10s_mbps": {
@@ -3597,9 +3592,9 @@
           "n": 5
         },
         "time_to_90pct_ms": {
-          "median": 0,
-          "minimum": -11,
-          "maximum": 9,
+          "median": 9,
+          "minimum": 8,
+          "maximum": 11,
           "n": 5
         }
       },
@@ -3608,7 +3603,7 @@
           "loss",
           "loss",
           "loss",
-          "loss",
+          "plateau",
           "loss"
         ],
         "after": [
@@ -3813,146 +3808,69 @@
           "pair": 2,
           "seed": 18402,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c4-burst-stream-p2-before-bbrv3",
             "variant": "before",
             "pair": 2,
             "seed": 18402,
-            "goodput_mbps": 90.8795008,
-            "goodput_after_10s_mbps": 92.60359679999999,
+            "goodput_mbps": 91.0628224,
+            "goodput_after_10s_mbps": 92.8982208,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1547.916642,
+                "ms": 1552.584839,
                 "to": "drain",
                 "cause": "plateau"
               }
             ],
-            "startup_exit_ms": 1547.916642,
+            "startup_exit_ms": 1552.584839,
             "startup_exit_cause": "plateau",
             "startup_loss_rounds": [
               {
-                "ms": 668.973518,
+                "ms": 664.301392,
                 "count": 1,
                 "packets": 8,
                 "loss_bytes": 11132,
-                "loss_flight": 136664,
+                "loss_flight": 139465,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1753.800593,
+            "drain_end_ms": 1759.845875,
             "probe_rtt_entries_ms": [
-              5738.858303,
-              11462.943301,
-              19039.744524,
-              24406.198768,
-              29838.940424
+              7599.351947,
+              12944.082085,
+              18202.114897,
+              27663.929312
             ],
-            "probe_rtt_entries": 5,
-            "probe_rtt_per_minute": 10.0,
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
             "probe_rtt_intervals_s": [
-              5.724084998,
-              7.576801223,
-              5.366454244,
-              5.432741656
+              5.344730138,
+              5.258032812,
+              9.461814415
             ],
             "probe_rtt_pauses_ms": [
-              254.33514,
-              254.100438,
-              253.514587,
-              253.3834,
-              254.627198
+              314.790258,
+              254.286772,
+              253.160037,
+              277.807124
             ],
-            "probe_rtt_pause_median_ms": 254.100438,
-            "phase_changes": 36,
-            "startup_peak_wait_ms": 105.676508,
-            "startup_drain_peak_wait_ms": 105.676508,
-            "peak_wait_ms": 105.676508,
-            "peak_wait_at_ms": 1102,
+            "probe_rtt_pause_median_ms": 266.046948,
+            "phase_changes": 35,
+            "startup_peak_wait_ms": 105.324936,
+            "startup_drain_peak_wait_ms": 105.324936,
+            "peak_wait_ms": 105.324936,
+            "peak_wait_at_ms": 1280,
             "time_to_90pct_ms": 853,
-            "capacity_bytes": [
-              5004880,
-              5004880
-            ],
-            "deterministic_drops": 8,
-            "deterministic_drop_ms": [
-              460,
-              464
-            ],
-            "forward_before_zero": 6,
-            "overflow": 0,
-            "random_drop": 0,
-            "forward_received": 249950,
-            "contamination": {
-              "foreign_mean_cores": 0.0,
-              "foreign_max_cores": 0.0,
-              "sibling_mean_cores": 0.0,
-              "samples": 29,
-              "contaminated": false
-            },
-            "started_unix_ns": 1796885461103616906
-          },
-          "after": {
-            "id": "main-c4-burst-stream-p2-after-bbrv3",
-            "variant": "after",
-            "pair": 2,
-            "seed": 18402,
-            "goodput_mbps": 84.9477376,
-            "goodput_after_10s_mbps": 93.6838848,
-            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
-            "trace_overflow": 0,
-            "trace_foreign": 0,
-            "identity_arm": "after",
-            "startup_exits": [
-              {
-                "ms": 663.737332,
-                "to": "drain",
-                "cause": "loss"
-              }
-            ],
-            "startup_exit_ms": 663.737332,
-            "startup_exit_cause": "loss",
-            "startup_loss_rounds": [
-              {
-                "ms": 663.734998,
-                "count": 8,
-                "packets": 8,
-                "loss_bytes": 11132,
-                "loss_flight": 138064,
-                "recovery_eligible": true,
-                "overflow": false
-              }
-            ],
-            "drain_end_ms": 717.175456,
-            "probe_rtt_entries_ms": [
-              11867.923732,
-              28095.990309
-            ],
-            "probe_rtt_entries": 2,
-            "probe_rtt_per_minute": 4.0,
-            "probe_rtt_intervals_s": [
-              16.228066577
-            ],
-            "probe_rtt_pauses_ms": [
-              253.7238,
-              254.056786
-            ],
-            "probe_rtt_pause_median_ms": 253.89029299999999,
-            "phase_changes": 36,
-            "startup_peak_wait_ms": 0.418818,
-            "startup_drain_peak_wait_ms": 0.418818,
-            "peak_wait_ms": 129.670757,
-            "peak_wait_at_ms": 8927,
-            "time_to_90pct_ms": 4552,
             "capacity_bytes": [
               5004880,
               5004880
@@ -3965,7 +3883,77 @@
             "forward_before_zero": 6,
             "overflow": 0,
             "random_drop": 0,
-            "forward_received": 234029,
+            "forward_received": 250843,
+            "contamination": {
+              "foreign_mean_cores": 0.0024136819389128966,
+              "foreign_max_cores": 0.069996776228474,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796891720031150873
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18402,
+            "goodput_mbps": 86.49287679999999,
+            "goodput_after_10s_mbps": 94.44336,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 665.595587,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 665.595587,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 665.593413,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 139465,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 717.763846,
+            "probe_rtt_entries_ms": [
+              23319.976308
+            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [
+              286.117224
+            ],
+            "probe_rtt_pause_median_ms": 286.117224,
+            "phase_changes": 40,
+            "startup_peak_wait_ms": 0.423628,
+            "startup_drain_peak_wait_ms": 0.423628,
+            "peak_wait_ms": 130.196825,
+            "peak_wait_at_ms": 4633,
+            "time_to_90pct_ms": 4014,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              458,
+              462
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 238348,
             "contamination": {
               "foreign_mean_cores": 0.0,
               "foreign_max_cores": 0.0,
@@ -3973,17 +3961,17 @@
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796885494027904902
+            "started_unix_ns": 1796891687211786797
           },
           "after_minus_before": {
-            "startup_exit_ms": -884.1793099999999,
-            "startup_peak_wait_ms": -105.25769,
-            "startup_drain_peak_wait_ms": -105.25769,
+            "startup_exit_ms": -886.9892520000001,
+            "startup_peak_wait_ms": -104.901308,
+            "startup_drain_peak_wait_ms": -104.901308,
             "probe_rtt_per_minute": -6.0,
-            "probe_rtt_pause_median_ms": -0.21014500000001135,
-            "goodput_mbps": -5.931763200000006,
-            "goodput_after_10s_mbps": 1.0802880000000101,
-            "time_to_90pct_ms": 3699
+            "probe_rtt_pause_median_ms": 20.070276000000035,
+            "goodput_mbps": -4.569945600000011,
+            "goodput_after_10s_mbps": 1.5451391999999942,
+            "time_to_90pct_ms": 3161
           }
         },
         {
@@ -4164,139 +4152,140 @@
           "pair": 4,
           "seed": 18404,
           "order": [
-            "before",
-            "after"
+            "after",
+            "before"
           ],
-          "source": "observations",
+          "source": "observations-order",
           "contaminated": [],
           "before": {
             "id": "main-c4-burst-stream-p4-before-bbrv3",
             "variant": "before",
             "pair": 4,
             "seed": 18404,
-            "goodput_mbps": 91.0671872,
-            "goodput_after_10s_mbps": 92.91786239999999,
+            "goodput_mbps": 91.57786879999999,
+            "goodput_after_10s_mbps": 93.6642432,
             "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "before",
             "startup_exits": [
               {
-                "ms": 1549.78757,
+                "ms": 1545.821814,
                 "to": "drain",
                 "cause": "plateau"
               }
             ],
-            "startup_exit_ms": 1549.78757,
+            "startup_exit_ms": 1545.821814,
             "startup_exit_cause": "plateau",
             "startup_loss_rounds": [
               {
-                "ms": 670.320601,
+                "ms": 669.125137,
                 "count": 1,
                 "packets": 8,
                 "loss_bytes": 11132,
-                "loss_flight": 138064,
+                "loss_flight": 136664,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 1753.870812,
+            "drain_end_ms": 1752.172221,
             "probe_rtt_entries_ms": [
-              6923.05343,
-              12176.585389,
-              17566.106771,
-              25541.899961
+              5702.847488,
+              14037.866876,
+              24124.421691
             ],
-            "probe_rtt_entries": 4,
-            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 6.0,
             "probe_rtt_intervals_s": [
-              5.253531959,
-              5.389521382,
-              7.97579319
+              8.335019388,
+              10.086554815
             ],
             "probe_rtt_pauses_ms": [
-              253.531772,
-              253.945809,
-              319.284878,
-              254.83044
+              255.625495,
+              253.606595,
+              253.594843
             ],
-            "probe_rtt_pause_median_ms": 254.3881245,
-            "phase_changes": 36,
-            "startup_peak_wait_ms": 104.651391,
-            "startup_drain_peak_wait_ms": 104.651391,
-            "peak_wait_ms": 104.651391,
-            "peak_wait_at_ms": 1308,
-            "time_to_90pct_ms": 864,
+            "probe_rtt_pause_median_ms": 253.606595,
+            "phase_changes": 35,
+            "startup_peak_wait_ms": 105.009667,
+            "startup_drain_peak_wait_ms": 105.009667,
+            "peak_wait_ms": 105.009667,
+            "peak_wait_at_ms": 1418,
+            "time_to_90pct_ms": 862,
             "capacity_bytes": [
               5004880,
               5004880
             ],
             "deterministic_drops": 8,
             "deterministic_drop_ms": [
-              462,
-              466
+              461,
+              467
             ],
             "forward_before_zero": 6,
             "overflow": 0,
             "random_drop": 0,
-            "forward_received": 250856,
+            "forward_received": 252254,
             "contamination": {
-              "foreign_mean_cores": 0.0,
-              "foreign_max_cores": 0.0,
+              "foreign_mean_cores": 0.0013792241750388017,
+              "foreign_max_cores": 0.03999750107612525,
               "sibling_mean_cores": 0.0,
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796885713102138069
+            "started_unix_ns": 1796891846029084082
           },
           "after": {
             "id": "main-c4-burst-stream-p4-after-bbrv3",
             "variant": "after",
             "pair": 4,
             "seed": 18404,
-            "goodput_mbps": 84.6902144,
-            "goodput_after_10s_mbps": 94.410624,
+            "goodput_mbps": 85.593728,
+            "goodput_after_10s_mbps": 93.6969792,
             "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
             "trace_overflow": 0,
             "trace_foreign": 0,
             "identity_arm": "after",
             "startup_exits": [
               {
-                "ms": 669.377444,
+                "ms": 668.092895,
                 "to": "drain",
                 "cause": "loss"
               }
             ],
-            "startup_exit_ms": 669.377444,
+            "startup_exit_ms": 668.092895,
             "startup_exit_cause": "loss",
             "startup_loss_rounds": [
               {
-                "ms": 669.37542,
+                "ms": 668.090621,
                 "count": 8,
                 "packets": 8,
                 "loss_bytes": 11132,
-                "loss_flight": 138064,
+                "loss_flight": 136664,
                 "recovery_eligible": true,
                 "overflow": false
               }
             ],
-            "drain_end_ms": 723.604772,
+            "drain_end_ms": 720.33877,
             "probe_rtt_entries_ms": [
-              14231.662322
+              12333.912854,
+              25101.016471
             ],
-            "probe_rtt_entries": 1,
-            "probe_rtt_per_minute": 2.0,
-            "probe_rtt_intervals_s": [],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              12.767103617
+            ],
             "probe_rtt_pauses_ms": [
-              254.651583
+              253.560359,
+              263.108872
             ],
-            "probe_rtt_pause_median_ms": 254.651583,
-            "phase_changes": 37,
-            "startup_peak_wait_ms": 0.339103,
-            "startup_drain_peak_wait_ms": 0.415041,
-            "peak_wait_ms": 130.668275,
-            "peak_wait_at_ms": 5572,
-            "time_to_90pct_ms": 4942,
+            "probe_rtt_pause_median_ms": 258.33461550000004,
+            "phase_changes": 38,
+            "startup_peak_wait_ms": 0.338913,
+            "startup_drain_peak_wait_ms": 0.361972,
+            "peak_wait_ms": 130.508424,
+            "peak_wait_at_ms": 4950,
+            "time_to_90pct_ms": 4243,
             "capacity_bytes": [
               5004880,
               5004880
@@ -4309,7 +4298,7 @@
             "forward_before_zero": 6,
             "overflow": 0,
             "random_drop": 0,
-            "forward_received": 233315,
+            "forward_received": 235800,
             "contamination": {
               "foreign_mean_cores": 0.0,
               "foreign_max_cores": 0.0,
@@ -4317,17 +4306,17 @@
               "samples": 29,
               "contaminated": false
             },
-            "started_unix_ns": 1796885746028182885
+            "started_unix_ns": 1796891813107040658
           },
           "after_minus_before": {
-            "startup_exit_ms": -880.410126,
-            "startup_peak_wait_ms": -104.31228800000001,
-            "startup_drain_peak_wait_ms": -104.23635,
-            "probe_rtt_per_minute": -6.0,
-            "probe_rtt_pause_median_ms": 0.2634584999999845,
-            "goodput_mbps": -6.376972800000004,
-            "goodput_after_10s_mbps": 1.4927616000000086,
-            "time_to_90pct_ms": 4078
+            "startup_exit_ms": -877.7289189999999,
+            "startup_peak_wait_ms": -104.67075399999999,
+            "startup_drain_peak_wait_ms": -104.647695,
+            "probe_rtt_per_minute": -2.0,
+            "probe_rtt_pause_median_ms": 4.728020500000042,
+            "goodput_mbps": -5.984140799999992,
+            "goodput_after_10s_mbps": 0.032735999999999876,
+            "time_to_90pct_ms": 3381
           }
         },
         {
@@ -4508,71 +4497,71 @@
       "medians": {
         "before": {
           "startup_exit_ms": {
-            "median": 1549.78757,
-            "minimum": 1546.509215,
+            "median": 1552.584839,
+            "minimum": 1545.821814,
             "maximum": 1553.475053,
             "n": 5
           },
           "startup_peak_wait_ms": {
-            "median": 104.651391,
+            "median": 105.009667,
             "minimum": 103.392611,
-            "maximum": 105.676508,
+            "maximum": 105.324936,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 104.651391,
+            "median": 105.009667,
             "minimum": 103.392611,
-            "maximum": 105.676508,
+            "maximum": 105.324936,
             "n": 5
           },
           "probe_rtt_per_minute": {
             "median": 8.0,
-            "minimum": 8.0,
-            "maximum": 10.0,
+            "minimum": 6.0,
+            "maximum": 8.0,
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
             "median": 254.2885565,
-            "minimum": 254.02223650000002,
-            "maximum": 254.5040615,
+            "minimum": 253.606595,
+            "maximum": 266.046948,
             "n": 5
           },
           "goodput_mbps": {
             "median": 91.071552,
-            "minimum": 90.8795008,
-            "maximum": 91.08464640000001,
+            "minimum": 91.0628224,
+            "maximum": 91.57786879999999,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 92.87857919999999,
-            "minimum": 92.60359679999999,
-            "maximum": 92.91786239999999,
+            "median": 92.89167359999999,
+            "minimum": 92.872032,
+            "maximum": 93.6642432,
             "n": 5
           },
           "time_to_90pct_ms": {
             "median": 854,
             "minimum": 853,
-            "maximum": 864,
+            "maximum": 862,
             "n": 5
           }
         },
         "after": {
           "startup_exit_ms": {
             "median": 667.035414,
-            "minimum": 663.737332,
-            "maximum": 669.377444,
+            "minimum": 664.973983,
+            "maximum": 668.598532,
             "n": 5
           },
           "startup_peak_wait_ms": {
             "median": 0.339244,
-            "minimum": 0.339103,
-            "maximum": 0.418818,
+            "minimum": 0.338913,
+            "maximum": 0.423628,
             "n": 5
           },
           "startup_drain_peak_wait_ms": {
-            "median": 0.418818,
+            "median": 0.420501,
             "minimum": 0.339304,
-            "maximum": 0.423497,
+            "maximum": 0.423628,
             "n": 5
           },
           "probe_rtt_per_minute": {
@@ -4582,78 +4571,78 @@
             "n": 5
           },
           "probe_rtt_pause_median_ms": {
-            "median": 254.16520450000002,
-            "minimum": 253.89029299999999,
+            "median": 258.33461550000004,
+            "minimum": 254.07055300000002,
             "maximum": 294.739234,
             "n": 5
           },
           "goodput_mbps": {
-            "median": 84.9477376,
-            "minimum": 84.6902144,
-            "maximum": 85.8905344,
+            "median": 85.69411840000001,
+            "minimum": 84.698944,
+            "maximum": 86.49287679999999,
             "n": 5
           },
           "goodput_after_10s_mbps": {
-            "median": 93.6838848,
+            "median": 93.6969792,
             "minimum": 93.6380544,
-            "maximum": 94.410624,
+            "maximum": 94.44336,
             "n": 5
           },
           "time_to_90pct_ms": {
-            "median": 4552,
-            "minimum": 4092,
-            "maximum": 4942,
+            "median": 4211,
+            "minimum": 4014,
+            "maximum": 4683,
             "n": 5
           }
         }
       },
       "median_after_minus_before": {
         "startup_exit_ms": {
-          "median": -884.1793099999999,
+          "median": -884.8765209999999,
           "minimum": -887.884731,
-          "maximum": -879.4738010000001,
+          "maximum": -877.7289189999999,
           "n": 5
         },
         "startup_peak_wait_ms": {
-          "median": -104.31228800000001,
-          "minimum": -105.25769,
+          "median": -104.67075399999999,
+          "minimum": -104.901308,
           "maximum": -103.05336700000001,
           "n": 5
         },
         "startup_drain_peak_wait_ms": {
-          "median": -104.23635,
-          "minimum": -105.25769,
+          "median": -104.647695,
+          "minimum": -104.901308,
           "maximum": -103.053307,
           "n": 5
         },
         "probe_rtt_per_minute": {
           "median": -4.0,
           "minimum": -6.0,
-          "maximum": -4.0,
+          "maximum": -2.0,
           "n": 5
         },
         "probe_rtt_pause_median_ms": {
-          "median": 0.1429679999999962,
+          "median": 4.728020500000042,
           "minimum": -0.43350849999998786,
           "maximum": 40.45067750000001,
           "n": 5
         },
         "goodput_mbps": {
-          "median": -5.931763200000006,
+          "median": -5.377433599999989,
           "minimum": -6.385702400000014,
-          "maximum": -5.18101759999999,
+          "maximum": -4.569945600000011,
           "n": 5
         },
         "goodput_after_10s_mbps": {
-          "median": 0.8314944000000111,
-          "minimum": 0.7660223999999971,
-          "maximum": 1.4927616000000086,
+          "median": 0.7856640000000112,
+          "minimum": 0.032735999999999876,
+          "maximum": 1.5451391999999942,
           "n": 5
         },
         "time_to_90pct_ms": {
-          "median": 3699,
-          "minimum": 3238,
-          "maximum": 4078,
+          "median": 3357,
+          "minimum": 3161,
+          "maximum": 3830,
           "n": 5
         }
       },
@@ -4689,6 +4678,50 @@
           "contaminated: {'foreign_mean_cores': 0.6810173108542045, 'foreign_max_cores': 5.189983376483246, 'sibling_mean_cores': 0.24711868376369917, 'samples': 59, 'contaminated': True}"
         ]
       }
+    }
+  ],
+  "order_substitutions": [
+    {
+      "path": "c1-taildrop",
+      "pair": 2,
+      "replaced": "observations",
+      "root": "observations-order-rerun"
+    },
+    {
+      "path": "c1-taildrop",
+      "pair": 4,
+      "replaced": "observations",
+      "root": "observations-order"
+    },
+    {
+      "path": "c2-random",
+      "pair": 2,
+      "replaced": "observations",
+      "root": "observations-order"
+    },
+    {
+      "path": "c2-random",
+      "pair": 4,
+      "replaced": "observations",
+      "root": "observations-order"
+    },
+    {
+      "path": "c3-steady",
+      "pair": 4,
+      "replaced": "observations",
+      "root": "observations-order"
+    },
+    {
+      "path": "c4-burst",
+      "pair": 2,
+      "replaced": "observations",
+      "root": "observations-order"
+    },
+    {
+      "path": "c4-burst",
+      "pair": 4,
+      "replaced": "observations",
+      "root": "observations-order"
     }
   ],
   "unusable": []

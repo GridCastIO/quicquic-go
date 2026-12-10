@@ -81,31 +81,45 @@ Every pause lasted 237–283 ms. No trace overflowed. The relay dropped forward 
 
 ## Campaign (`minimax`, December 10, 2026)
 
-`driver.sh` ran unattended from 05:05:32 to 06:58:25 UTC on an idle host. The `after` arm was built with `QUIC1809_AFTER=4dd74d92c36a69fe4c5da8826cdcb01f4acd1468`, PR #1813's head at launch, not the registration's default. Its fixture is `be493334786c…`; it differs from the registered `8490f542b741…` only in line numbers. PR #1813's later commits, through `909e87a29`, and the merge of `main` at `5bcec59dc` change only tests, comments and documents, with no non-test Go line, so the measured code is the merged code. `before` is `e905c1eb4c98…`, as registered; the relay and `launch` match the registered hashes ([binaries.json](results/binaries.json)).
+`driver.sh` ran unattended from 05:05:32 to 06:58:25 UTC on an idle host. The `after` arm was built with `QUIC1809_AFTER=4dd74d92c36a69fe4c5da8826cdcb01f4acd1468`, PR #1813's head at launch, not the registration's default. Its fixture is `be493334786c…`; it differs from the registered `8490f542b741…` only in line numbers. PR #1813's later commits, through `909e87a29`, and the merge of `main` at `5bcec59dc` change only tests, comments and documents, with no non-test Go line, so the measured code is the merged code (`dfe1e4be1`). `before` is `e905c1eb4c98…`, as registered; the relay and `launch` match the registered hashes ([binaries.json](results/binaries.json)).
 
-One block was contaminated: `c2-random` pair 1, where both arms saw foreign load (mean 0.11 and 0.68 cores). `follow` reran the pair once with the same seed; the rerun was clean and replaces it ([follow-decisions.json](results/follow-decisions.json)). No observation was unusable, and no trace overflowed.
+### Executed order and the order rerun
 
-Medians of five seed-paired runs; the difference is the median of the per-pair differences, with its range:
+The registration says even pairs run `after` first. They did not: the copied `rotated()` also reversed even blocks, which over two arms cancels the rotation, so `driver.sh` ran `before` first in all 20 pairs (PR #1816 review, C-004; visible in `driver.log` and each run's `started_unix_ns`). The reversal is now removed. [driver-order.sh](driver-order.sh) then reran pairs 2 and 4 of every condition in the registered `after`-first order, with the same seeds and the quiet-host gate before each pair, under `observations-order` (07:15–08:38 UTC). Two of those eight blocks were contaminated (`c1` pair 2 and `c3` pair 2, foreign load on the `before` run) and were rerun once under `observations-order-rerun` (08:39–08:46 UTC). The `c1` rerun was clean; the `c3` rerun was contaminated again, so under the one-rerun rule `c3` pair 2 keeps its clean before-first original.
 
-| Condition | Startup exit, before → after | Goodput (after − before) | Goodput after 10 s | ProbeRTT per minute | Time to 90% of link rate |
+The accepted pairs are: odd pairs before first (main run, or for `c2` pair 1 its contamination rerun); even pairs after first, except `c3` pair 2. So nine of the ten even pairs run in the registered order. [summary.json](results/summary.json) holds the accepted pairs and records each pair's source and executed order; [summary-before-first.json](results/summary-before-first.json) is the same analysis over the original before-first pairs only, for comparison. No accepted observation is contaminated or unusable, and no trace overflowed.
+
+### Results
+
+Medians of five seed-paired runs; the difference is the median of the per-pair after − before differences, with its range:
+
+| Condition | Startup exit, before → after | Goodput (after − before) | Goodput after 10 s | ProbeRTT entries per minute | Time to 90% of link rate |
 | --- | --- | --- | --- | --- | --- |
-| `c1-taildrop` | loss 1,077 ms → loss 1,080 ms (5/5 loss in both) | +0.76 Mbit/s (+0.61 to +1.30) | +0.65 (0.00 to +1.17) | 6 → 2 | 844 → 851 ms (paired −1) |
-| `c2-random` | 3 plateau, 2 loss → 2 plateau, 3 loss; difference −2 ms (−248 to +220) | +0.06 Mbit/s (−1.16 to +1.39) | +0.26 (−2.46 to +1.50) | 7 → 3 | 844 → 842 ms (paired −2) |
-| `c3-steady` | loss 1,332 ms → loss 1,335 ms (5/5 loss in both) | +0.95 Mbit/s (+0.88 to +1.15) | +0.91 (+0.82 to +1.25) | 7.5 → 3.5 | 844 → 851 ms (paired 0) |
-| `c4-burst` | plateau 1,550 ms → loss 667 ms (5/5 each) | −5.93 Mbit/s (−6.39 to −5.18) | +0.83 (+0.77 to +1.49) | 8 → 4 | 854 → 4,552 ms (paired +3,699; +3,238 to +4,078) |
+| `c1-taildrop` | loss 1,077 ms → loss 1,080 ms (5/5 loss in both) | +0.68 Mbit/s (0.00 to +1.65) | +0.38 (−0.05 to +1.82) | 4 → 2 | 844 → 843 ms (paired +1) |
+| `c2-random` | 2 plateau, 3 loss → 2 plateau, 3 loss; paired −1 ms (−3 to +220) | +0.29 Mbit/s (−1.16 to +0.66) | +0.66 (−1.39 to +1.07) | 6 → 3 | 844 → 843 ms (paired −2) |
+| `c3-steady` | 4 loss, 1 plateau → 5 loss; median 1,332 → 1,333 ms | +0.95 Mbit/s (+0.88 to +1.14) | +0.91 (+0.82 to +1.25) | 7.5 → 4 | 843 → 852 ms (paired +9) |
+| `c4-burst` | plateau 1,553 ms → loss 667 ms (5/5 each) | −5.38 Mbit/s (−6.39 to −4.57) | +0.79 (+0.03 to +1.55) | 8 → 4 | 854 → 4,211 ms (paired +3,357; +3,161 to +3,830) |
 
-Every ProbeRTT pause lasted 253–344 ms in both arms. Startup's peak forward wait was the same in both arms (25 ms in `c1`, 100 ms in `c2` and `c3`), except in `c4`, where `after` left Startup before any queue formed (0.3 ms against 104 ms).
+Completed ProbeRTT pauses lasted 253–344 ms in both arms; one `c3` pause entered in the window and had not exited when the run ended. The peak forward FIFO wait before the first Startup exit was the same in both arms (25 ms in `c1`, 100 ms in `c2` and `c3`), except in `c4`, where `after` left Startup before any queue formed (0.3 ms against 105 ms).
+
+Against the before-first pairs alone, the `c2` goodput difference was +0.06 Mbit/s (−1.16 to +1.39) the `c1` goodput difference after 10 s +0.65 (0.00 to +1.17), and the `c4` delay to 90% of link rate +3,699 ms. No conclusion below depends on the order.
 
 ### Reading
 
-- **Random loss (`c2`): no regression.** Every Startup round above 2% loss, in every condition but `c4`, had at least six discontiguous ranges in the `before` arm too. So the count unit decided no exit in `c1`–`c3`, and the plateau/loss flips in `c2` come from the seeded trajectories diverging, not from the count. Goodput is unchanged within the pair spread.
-- **ProbeRTT:** the single 10 s filter roughly halves pause frequency in every condition. That accounts for about +0.8 to +1.0 Mbit/s of steady goodput in `c1` and `c3`, and every `c3` pair gained.
-- **Burst (`c4`): the per-packet count's cost.** The eight consecutive drops were one range to `before` and eight loss events to `after`, at 8.1% of the round's flight. In every `after` run, Startup exits on that round at about 667 ms, with a bandwidth estimate far below the link rate. ProbeBW then needs 3.2–4.1 s more to reach 90% of the link rate, costing 6.5% of 30 s goodput; after 10 s it is ahead. This is the behavior draft-07 specifies (one event per `HandleLostPacket`, upstream #128). The plan made this condition a report, not a gate.
+- **Random loss (`c2`): no regression.** In both arms two runs exit Startup by plateau and three by loss. Paired goodput differences are −1.16 to +0.66 Mbit/s, and both after-first pairs are positive (+0.42 and +0.66). The count unit's part in the exit flips is open. In pair 2, `before` had no Startup round above 2% loss and exited by plateau; `after` exited by loss on a round with 39 lost packets at 2.17%. In pair 5, `before` exited by loss at 2.39% with 16 ranges; `after` had no round above 2% and exited by plateau. The `after` trace records lost packets but not ranges, so whether `after`'s 39 packets formed six ranges is not known; the trajectories also differ before that round.
+- **ProbeRTT and goodput.** With the single 10 s filter, ProbeRTT entries fall by about half in every condition. Goodput rose in tail drop (+0.68 Mbit/s over the run, +0.38 after 10 s) and steady bulk (+0.95 and +0.91, every pair positive). Fewer pauses are a plausible contributor, but this design does not separate them from the cap change, so no share of the gain is assigned to either.
+- **Burst (`c4`): the per-packet count's cost.** The eight consecutive drops were one range to `before` and eight loss events to `after`, at 8.1% of the round's flight. In every `after` run Startup exits on that round at about 667 ms, before any queue forms. ProbeBW then needs 3.2–3.8 s more to reach 90% of the link rate, costing 5.9% of 30 s goodput; after 10 s it is ahead. This is the behavior draft-07 specifies (one event per `HandleLostPacket`, upstream #128). The plan made this condition a report, not a gate.
+
+### Metric limits
+
+- **Peak forward FIFO wait** is the relay's forward queue only, a proxy for queue-induced RTT inflation. The reverse FIFO also carries the fixture's 32-byte control replies, which are not measured. The Startup and Drain windows use the relay's nominal 10 ms buckets that end before the cutoff, so a larger wait inside the bucket spanning the cutoff is not counted (review C-008, deferred).
+- **Time to 90% of link rate** uses ten consecutive buckets and their real elapsed time, from the previous bucket's timestamp, because the relay stamps buckets when its sampler runs. Values are resolved to about 10 ms.
+- **ProbeRTT entries** count entries inside the measured window only; a pause that ends after the window keeps its observed exit.
 
 ### Owner decision
 
-Given these results, the owner chose to merge PR #1813 as draft-07 specifies, accepting the `c4` cost and recording it here and on #1809.
+Given the original before-first results, the owner chose to merge PR #1813 as draft-07 specifies, accepting the `c4` cost (follow-up #1817). PR #1813 was then held until the `c2` order rerun confirmed no random-loss regression, and was merged as `dfe1e4be1`.
 
 ### Results files
 
-[results/](results/) holds `summary.json` (every run, the per-arm medians and the paired differences), the per-stage summaries, `driver.log`, `binaries.json` and `follow-decisions.json`. The raw observations (52 MB) and host facts stay in `.local/bbr-1809-campaign` on the Mac and on `minimax`, with every file's SHA-256 in [results/raw-SHA256SUMS](results/raw-SHA256SUMS), relative to that directory.
+[results/](results/) holds `summary.json` (accepted pairs, per-arm medians and paired differences), `summary-before-first.json`, `driver.log` and `driver-order.log`, `binaries.json` and `follow-decisions.json`. The per-stage files (`c1-taildrop-summary.json` and the like, and the `order-*` files) list each stage's own observations as first run, with their goodput only; `c2-random-summary.json` holds the contaminated original of pair 1, which `summary.json` replaces with its rerun. The raw observations (`observations`, `observations-rerun`, `observations-order`, `observations-order-rerun`) and host facts stay in `.local/bbr-1809-campaign` on the Mac and on `minimax`, with every file's SHA-256 in [results/raw-SHA256SUMS](results/raw-SHA256SUMS), relative to that directory.

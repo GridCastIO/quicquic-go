@@ -1,0 +1,10 @@
+[
+  {
+    "id": "main-c3-steady-stream-p2-after-bbrv3",
+    "goodput_mbps": 93.85629440000001
+  },
+  {
+    "id": "main-c3-steady-stream-p2-before-bbrv3",
+    "goodput_mbps": 92.7618208
+  }
+]

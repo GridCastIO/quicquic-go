@@ -1,0 +1,18 @@
+[
+  {
+    "id": "main-c1-taildrop-stream-p2-after-bbrv3",
+    "goodput_mbps": 92.30679040000001
+  },
+  {
+    "id": "main-c1-taildrop-stream-p2-before-bbrv3",
+    "goodput_mbps": 91.3639936
+  },
+  {
+    "id": "main-c1-taildrop-stream-p4-after-bbrv3",
+    "goodput_mbps": 92.1496576
+  },
+  {
+    "id": "main-c1-taildrop-stream-p4-before-bbrv3",
+    "goodput_mbps": 90.504128
+  }
+]
