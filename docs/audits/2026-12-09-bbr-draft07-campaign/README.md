@@ -87,7 +87,7 @@ Every pause lasted 237–283 ms. No trace overflowed. The relay dropped forward 
 
 The registration says even pairs run `after` first. They did not: the copied `rotated()` also reversed even blocks, which over two arms cancels the rotation, so `driver.sh` ran `before` first in all 20 pairs (PR #1816 review, C-004; visible in `driver.log` and each run's `started_unix_ns`). The reversal is now removed. [driver-order.sh](driver-order.sh) then reran pairs 2 and 4 of every condition in the registered `after`-first order, with the same seeds and the quiet-host gate before each pair, under `observations-order` (07:15–08:38 UTC). Two of those eight blocks were contaminated (`c1` pair 2 and `c3` pair 2, foreign load on the `before` run) and were rerun once under `observations-order-rerun` (08:39–08:46 UTC). The `c1` rerun was clean; the `c3` rerun was contaminated again, so under the one-rerun rule `c3` pair 2 keeps its clean before-first original.
 
-The accepted pairs are: odd pairs before first (main run, or for `c2` pair 1 its contamination rerun); even pairs after first, except `c3` pair 2. So nine of the ten even pairs run in the registered order. [summary.json](results/summary.json) holds the accepted pairs and records each pair's source and executed order; [summary-before-first.json](results/summary-before-first.json) is the same analysis over the original before-first pairs only, for comparison. No accepted observation is contaminated or unusable, and no trace overflowed.
+The accepted pairs are: odd pairs before first (main run, or for `c2` pair 1 its contamination rerun); even pairs after first, except `c3` pair 2. So seven of the eight even pairs run in the registered order. [summary.json](results/summary.json) holds the accepted pairs and records each pair's source and executed order; [summary-before-first.json](results/summary-before-first.json) is the same analysis over the original before-first pairs only, for comparison. No accepted observation is contaminated or unusable, and no trace overflowed.
 
 ### Results
 
@@ -102,7 +102,7 @@ Medians of five seed-paired runs; the difference is the median of the per-pair a
 
 Completed ProbeRTT pauses lasted 253–344 ms in both arms; one `c3` pause entered in the window and had not exited when the run ended. The peak forward FIFO wait before the first Startup exit was the same in both arms (25 ms in `c1`, 100 ms in `c2` and `c3`), except in `c4`, where `after` left Startup before any queue formed (0.3 ms against 105 ms).
 
-Against the before-first pairs alone, the `c2` goodput difference was +0.06 Mbit/s (−1.16 to +1.39) the `c1` goodput difference after 10 s +0.65 (0.00 to +1.17), and the `c4` delay to 90% of link rate +3,699 ms. No conclusion below depends on the order.
+Against the before-first pairs alone, the `c2` goodput difference was +0.06 Mbit/s (−1.16 to +1.39), the `c1` goodput difference after 10 s +0.65 (0.00 to +1.17), and the `c4` delay to 90% of link rate +3,699 ms. Every median kept its direction: goodput higher in `c1`, `c2` and `c3`, lower over 30 s in `c4`, and the `c4` delay to 90% of link rate positive. Individual pairs did move: `c2` pair 4 went from −0.91 to +0.66 Mbit/s, and its `before` run exited by loss instead of plateau. The after-first runs also came from a later block, so the comparison changes run time as well as order, and the size and direction of any order effect remain open.
 
 ### Reading
 
