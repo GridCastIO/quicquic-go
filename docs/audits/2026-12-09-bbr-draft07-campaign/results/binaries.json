@@ -1,0 +1,25 @@
+{
+  "before": {
+    "revision": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2",
+    "identity": "bbrv3-draft06-classic-ecn-v1",
+    "sha256": {
+      "fixture": "e905c1eb4c98324acc8c59605f68bd884a72dce08aae20d7dce9886b1c68771b"
+    }
+  },
+  "after": {
+    "revision": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468",
+    "identity": "bbrv3-draft07-classic-ecn-v1",
+    "sha256": {
+      "fixture": "be493334786c2210bc6fbceb1682c934755895802376284bdeeb36ccef75d80a"
+    }
+  },
+  "relay": {
+    "revision": "e4f322cbbfd4225a4b714e08ec19c958cccadcb0",
+    "identity": null,
+    "sha256": {
+      "relay-linux": "47602cfe4e6c2ac804ab12e64f708a947f1b3103a038bf8da9dddb3cd87c6f21",
+      "launch": "a6146d62e16339f247a7e5fdac29ff47a66be7d8b6fc8d5e647d0479a58d5917"
+    }
+  },
+  "checked_unix_ns": 1796879132836202484
+}

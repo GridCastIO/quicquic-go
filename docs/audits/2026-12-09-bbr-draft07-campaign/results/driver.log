@@ -1,0 +1,200 @@
+DRIVER-START 2026-12-10T05:05:32Z
+PRESTART-EMPTY 2026-12-10T05:05:32Z
+{
+ "before": {
+  "revision": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2",
+  "identity": "bbrv3-draft06-classic-ecn-v1",
+  "sha256": {
+   "fixture": "e905c1eb4c98324acc8c59605f68bd884a72dce08aae20d7dce9886b1c68771b"
+  }
+ },
+ "after": {
+  "revision": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468",
+  "identity": "bbrv3-draft07-classic-ecn-v1",
+  "sha256": {
+   "fixture": "be493334786c2210bc6fbceb1682c934755895802376284bdeeb36ccef75d80a"
+  }
+ },
+ "relay": {
+  "revision": "e4f322cbbfd4225a4b714e08ec19c958cccadcb0",
+  "identity": null,
+  "sha256": {
+   "relay-linux": "47602cfe4e6c2ac804ab12e64f708a947f1b3103a038bf8da9dddb3cd87c6f21",
+   "launch": "a6146d62e16339f247a7e5fdac29ff47a66be7d8b6fc8d5e647d0479a58d5917"
+  }
+ },
+ "checked_unix_ns": 1796879132836202484
+}
+campaign.pem campaign-key.pem
+{"id": "smoke-c1-taildrop@10000-stream-p1-before-bbrv3", "goodput_mbps": 88.6, "sender_cpu_per_gib": 8.27, "rss": [23.38, 23.13], "control_p95_ms": 125.951459}
+{"id": "smoke-c1-taildrop@10000-stream-p1-after-bbrv3", "goodput_mbps": 88.5, "sender_cpu_per_gib": 8.46, "rss": [23.62, 22.62], "control_p95_ms": 295.730293}
+{"id": "smoke-c2-random@10000-stream-p1-before-bbrv3", "goodput_mbps": 83.0, "sender_cpu_per_gib": 8.17, "rss": [23.13, 21.38], "control_p95_ms": 199.673785}
+{"id": "smoke-c2-random@10000-stream-p1-after-bbrv3", "goodput_mbps": 83.0, "sender_cpu_per_gib": 8.28, "rss": [23.87, 26.62], "control_p95_ms": 200.205183}
+{"id": "smoke-c3-steady@10000-stream-p1-before-bbrv3", "goodput_mbps": 87.3, "sender_cpu_per_gib": 8.16, "rss": [22.88, 21.13], "control_p95_ms": 199.211448}
+{"id": "smoke-c3-steady@10000-stream-p1-after-bbrv3", "goodput_mbps": 89.0, "sender_cpu_per_gib": 7.99, "rss": [23.12, 20.62], "control_p95_ms": 199.936969}
+{"id": "smoke-c4-burst@10000-stream-p1-before-bbrv3", "goodput_mbps": 87.5, "sender_cpu_per_gib": 8.13, "rss": [23.13, 16.13], "control_p95_ms": 203.746379}
+{"id": "smoke-c4-burst@10000-stream-p1-after-bbrv3", "goodput_mbps": 68.7, "sender_cpu_per_gib": 9.16, "rss": [21.62, 16.09], "control_p95_ms": 230.513341}
+PREREQ-DONE 2026-12-10T05:07:17Z
+STAGE-START c1-taildrop 2026-12-10T05:07:17Z
+quiet: mean 0.004 peak 0.13 after 60 s
+{"id": "main-c1-taildrop-stream-p1-before-bbrv3", "goodput_mbps": 91.6, "sender_cpu_per_gib": 7.89, "rss": [23.27, 23.24], "control_p95_ms": 125.109138}
+{"id": "main-c1-taildrop-stream-p1-after-bbrv3", "goodput_mbps": 92.3, "sender_cpu_per_gib": 7.83, "rss": [23.87, 23.32], "control_p95_ms": 148.405736}
+quiet: mean 0.003 peak 0.07 after 60 s
+{"id": "main-c1-taildrop-stream-p2-before-bbrv3", "goodput_mbps": 91.4, "sender_cpu_per_gib": 7.78, "rss": [23.63, 22.88], "control_p95_ms": 146.558078}
+{"id": "main-c1-taildrop-stream-p2-after-bbrv3", "goodput_mbps": 92.7, "sender_cpu_per_gib": 7.82, "rss": [23.35, 22.79], "control_p95_ms": 125.197921}
+quiet: mean 0.004 peak 0.10 after 60 s
+{"id": "main-c1-taildrop-stream-p3-before-bbrv3", "goodput_mbps": 91.4, "sender_cpu_per_gib": 7.82, "rss": [23.62, 23.15], "control_p95_ms": 110.975481}
+{"id": "main-c1-taildrop-stream-p3-after-bbrv3", "goodput_mbps": 92.2, "sender_cpu_per_gib": 7.87, "rss": [23.37, 23.32], "control_p95_ms": 125.414597}
+quiet: mean 0.003 peak 0.11 after 60 s
+{"id": "main-c1-taildrop-stream-p4-before-bbrv3", "goodput_mbps": 90.9, "sender_cpu_per_gib": 7.86, "rss": [23.63, 22.79], "control_p95_ms": 126.305869}
+{"id": "main-c1-taildrop-stream-p4-after-bbrv3", "goodput_mbps": 91.7, "sender_cpu_per_gib": 7.88, "rss": [23.87, 23.27], "control_p95_ms": 124.678206}
+quiet: mean 0.003 peak 0.08 after 60 s
+{"id": "main-c1-taildrop-stream-p5-before-bbrv3", "goodput_mbps": 91.8, "sender_cpu_per_gib": 7.82, "rss": [23.63, 23.7], "control_p95_ms": 125.68749}
+{"id": "main-c1-taildrop-stream-p5-after-bbrv3", "goodput_mbps": 92.4, "sender_cpu_per_gib": 7.81, "rss": [23.37, 23.64], "control_p95_ms": 124.822937}
+STAGE-END c1-taildrop 2026-12-10T05:17:47Z
+FOLLOW-END c1-taildrop 2026-12-10T05:17:47Z
+STAGE-START c2-random 2026-12-10T05:17:47Z
+quiet: mean 0.002 peak 0.06 after 60 s
+{"id": "main-c2-random-stream-p1-before-bbrv3", "goodput_mbps": 85.8, "sender_cpu_per_gib": 7.95, "rss": [25.38, 26.62], "control_p95_ms": 191.273102}
+{"id": "main-c2-random-stream-p1-after-bbrv3", "goodput_mbps": 87.0, "sender_cpu_per_gib": 8.47, "rss": [25.37, 26.72], "control_p95_ms": 185.486778}
+busy: mean 1.616 peak 4.36; waiting
+busy: mean 2.186 peak 3.97; waiting
+busy: mean 2.562 peak 4.64; waiting
+busy: mean 1.927 peak 3.50; waiting
+busy: mean 1.562 peak 3.77; waiting
+busy: mean 4.899 peak 9.70; waiting
+busy: mean 7.997 peak 9.38; waiting
+busy: mean 6.209 peak 6.62; waiting
+busy: mean 6.245 peak 6.63; waiting
+busy: mean 4.430 peak 6.97; waiting
+busy: mean 2.137 peak 2.56; waiting
+busy: mean 1.787 peak 2.36; waiting
+busy: mean 1.194 peak 1.50; waiting
+busy: mean 1.232 peak 1.79; waiting
+busy: mean 1.101 peak 1.30; waiting
+busy: mean 1.074 peak 1.34; waiting
+busy: mean 1.069 peak 1.27; waiting
+busy: mean 0.809 peak 1.22; waiting
+busy: mean 0.090 peak 0.40; waiting
+busy: mean 0.069 peak 0.34; waiting
+busy: mean 0.053 peak 0.32; waiting
+busy: mean 0.043 peak 0.40; waiting
+quiet: mean 0.002 peak 0.07 after 1381 s
+{"id": "main-c2-random-stream-p2-before-bbrv3", "goodput_mbps": 85.1, "sender_cpu_per_gib": 7.76, "rss": [24.88, 26.88], "control_p95_ms": 187.405093}
+{"id": "main-c2-random-stream-p2-after-bbrv3", "goodput_mbps": 86.4, "sender_cpu_per_gib": 7.69, "rss": [23.62, 26.58], "control_p95_ms": 173.094882}
+quiet: mean 0.003 peak 0.09 after 60 s
+{"id": "main-c2-random-stream-p3-before-bbrv3", "goodput_mbps": 85.9, "sender_cpu_per_gib": 7.74, "rss": [24.38, 27.03], "control_p95_ms": 181.713343}
+{"id": "main-c2-random-stream-p3-after-bbrv3", "goodput_mbps": 86.2, "sender_cpu_per_gib": 7.73, "rss": [24.12, 27.61], "control_p95_ms": 189.563396}
+quiet: mean 0.003 peak 0.17 after 60 s
+{"id": "main-c2-random-stream-p4-before-bbrv3", "goodput_mbps": 86.2, "sender_cpu_per_gib": 7.75, "rss": [25.13, 24.79], "control_p95_ms": 186.30873}
+{"id": "main-c2-random-stream-p4-after-bbrv3", "goodput_mbps": 85.3, "sender_cpu_per_gib": 7.77, "rss": [24.12, 27.25], "control_p95_ms": 180.343487}
+quiet: mean 0.004 peak 0.17 after 60 s
+{"id": "main-c2-random-stream-p5-before-bbrv3", "goodput_mbps": 86.6, "sender_cpu_per_gib": 7.69, "rss": [23.88, 23.2], "control_p95_ms": 184.929777}
+{"id": "main-c2-random-stream-p5-after-bbrv3", "goodput_mbps": 85.4, "sender_cpu_per_gib": 7.81, "rss": [25.12, 24.85], "control_p95_ms": 185.901658}
+STAGE-END c2-random 2026-12-10T05:55:18Z
+busy: mean 0.313 peak 1.10; waiting
+busy: mean 2.106 peak 5.76; waiting
+busy: mean 1.543 peak 4.54; waiting
+busy: mean 2.654 peak 4.70; waiting
+busy: mean 2.883 peak 5.95; waiting
+busy: mean 3.969 peak 5.46; waiting
+busy: mean 1.516 peak 8.68; waiting
+busy: mean 7.903 peak 10.11; waiting
+busy: mean 8.509 peak 10.05; waiting
+busy: mean 7.963 peak 9.58; waiting
+busy: mean 6.059 peak 7.60; waiting
+busy: mean 4.068 peak 7.38; waiting
+busy: mean 2.097 peak 2.50; waiting
+busy: mean 1.498 peak 2.23; waiting
+busy: mean 1.195 peak 1.48; waiting
+busy: mean 1.185 peak 1.76; waiting
+busy: mean 1.224 peak 2.10; waiting
+busy: mean 1.062 peak 1.43; waiting
+busy: mean 1.051 peak 1.23; waiting
+busy: mean 0.220 peak 1.24; waiting
+busy: mean 0.082 peak 0.43; waiting
+busy: mean 0.077 peak 0.39; waiting
+busy: mean 0.061 peak 0.31; waiting
+quiet: mean 0.003 peak 0.06 after 1441 s
+{"id": "main-c2-random-stream-p1-before-bbrv3", "goodput_mbps": 86.8, "sender_cpu_per_gib": 7.71, "rss": [24.13, 22.73], "control_p95_ms": 180.60576}
+{"id": "main-c2-random-stream-p1-after-bbrv3", "goodput_mbps": 86.8, "sender_cpu_per_gib": 7.71, "rss": [24.37, 22.81], "control_p95_ms": 170.683533}
+FOLLOW-END c2-random 2026-12-10T06:21:25Z
+STAGE-START c3-steady 2026-12-10T06:21:25Z
+quiet: mean 0.002 peak 0.05 after 60 s
+{"id": "main-c3-steady-stream-p1-before-bbrv3", "goodput_mbps": 92.7, "sender_cpu_per_gib": 7.53, "rss": [24.09, 20.88], "control_p95_ms": 173.153711}
+{"id": "main-c3-steady-stream-p1-after-bbrv3", "goodput_mbps": 93.9, "sender_cpu_per_gib": 7.58, "rss": [24.12, 20.62], "control_p95_ms": 168.085035}
+quiet: mean 0.003 peak 0.08 after 60 s
+{"id": "main-c3-steady-stream-p2-before-bbrv3", "goodput_mbps": 92.7, "sender_cpu_per_gib": 7.57, "rss": [24.11, 26.38], "control_p95_ms": 176.656798}
+{"id": "main-c3-steady-stream-p2-after-bbrv3", "goodput_mbps": 93.7, "sender_cpu_per_gib": 7.53, "rss": [24.12, 21.11], "control_p95_ms": 179.021297}
+quiet: mean 0.002 peak 0.09 after 60 s
+{"id": "main-c3-steady-stream-p3-before-bbrv3", "goodput_mbps": 92.7, "sender_cpu_per_gib": 7.52, "rss": [24.63, 20.38], "control_p95_ms": 173.210718}
+{"id": "main-c3-steady-stream-p3-after-bbrv3", "goodput_mbps": 93.6, "sender_cpu_per_gib": 7.54, "rss": [24.12, 26.12], "control_p95_ms": 181.950697}
+quiet: mean 0.003 peak 0.12 after 60 s
+{"id": "main-c3-steady-stream-p4-before-bbrv3", "goodput_mbps": 92.7, "sender_cpu_per_gib": 7.54, "rss": [24.13, 21.38], "control_p95_ms": 165.825252}
+{"id": "main-c3-steady-stream-p4-after-bbrv3", "goodput_mbps": 93.9, "sender_cpu_per_gib": 7.53, "rss": [24.37, 20.62], "control_p95_ms": 182.4438}
+busy: mean 0.024 peak 0.43; waiting
+quiet: mean 0.010 peak 0.19 after 120 s
+{"id": "main-c3-steady-stream-p5-before-bbrv3", "goodput_mbps": 92.9, "sender_cpu_per_gib": 7.54, "rss": [23.88, 20.88], "control_p95_ms": 179.83245}
+{"id": "main-c3-steady-stream-p5-after-bbrv3", "goodput_mbps": 93.8, "sender_cpu_per_gib": 7.52, "rss": [24.09, 26.87], "control_p95_ms": 183.4228}
+STAGE-END c3-steady 2026-12-10T06:47:55Z
+FOLLOW-END c3-steady 2026-12-10T06:47:55Z
+STAGE-START c4-burst 2026-12-10T06:47:55Z
+quiet: mean 0.002 peak 0.06 after 60 s
+{"id": "main-c4-burst-stream-p1-before-bbrv3", "goodput_mbps": 91.1, "sender_cpu_per_gib": 7.75, "rss": [23.88, 17.01], "control_p95_ms": 180.879348}
+{"id": "main-c4-burst-stream-p1-after-bbrv3", "goodput_mbps": 85.7, "sender_cpu_per_gib": 7.92, "rss": [23.37, 16.97], "control_p95_ms": 169.541992}
+quiet: mean 0.003 peak 0.13 after 60 s
+{"id": "main-c4-burst-stream-p2-before-bbrv3", "goodput_mbps": 90.9, "sender_cpu_per_gib": 7.77, "rss": [24.13, 16.63], "control_p95_ms": 191.082331}
+{"id": "main-c4-burst-stream-p2-after-bbrv3", "goodput_mbps": 84.9, "sender_cpu_per_gib": 7.97, "rss": [24.12, 17.05], "control_p95_ms": 187.471773}
+quiet: mean 0.005 peak 0.20 after 60 s
+{"id": "main-c4-burst-stream-p3-before-bbrv3", "goodput_mbps": 91.1, "sender_cpu_per_gib": 7.63, "rss": [23.38, 16.6], "control_p95_ms": 184.476507}
+{"id": "main-c4-burst-stream-p3-after-bbrv3", "goodput_mbps": 84.7, "sender_cpu_per_gib": 7.96, "rss": [24.62, 17.0], "control_p95_ms": 177.157723}
+quiet: mean 0.003 peak 0.13 after 60 s
+{"id": "main-c4-burst-stream-p4-before-bbrv3", "goodput_mbps": 91.1, "sender_cpu_per_gib": 7.71, "rss": [23.88, 17.02], "control_p95_ms": 190.677546}
+{"id": "main-c4-burst-stream-p4-after-bbrv3", "goodput_mbps": 84.7, "sender_cpu_per_gib": 7.95, "rss": [24.87, 16.83], "control_p95_ms": 188.956156}
+quiet: mean 0.003 peak 0.09 after 60 s
+{"id": "main-c4-burst-stream-p5-before-bbrv3", "goodput_mbps": 91.1, "sender_cpu_per_gib": 7.68, "rss": [23.38, 16.88], "control_p95_ms": 179.474804}
+{"id": "main-c4-burst-stream-p5-after-bbrv3", "goodput_mbps": 85.9, "sender_cpu_per_gib": 7.86, "rss": [24.12, 16.87], "control_p95_ms": 171.797358}
+STAGE-END c4-burst 2026-12-10T06:58:25Z
+FOLLOW-END c4-burst 2026-12-10T06:58:25Z
+c1-taildrop p1 before exit loss     @    1078 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 3 at [7.0, 24.6, 30.0] s pauses [254, 260, None] ms  goodput 91.6  t90 854 ms  contaminated False
+c1-taildrop p1 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [11.9] s pauses [253] ms  goodput 92.3  t90 853 ms  contaminated False
+c1-taildrop p2 before exit loss     @    1082 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 3 at [8.7, 14.0, 24.8] s pauses [255, 255, 254] ms  goodput 91.4  t90 854 ms  contaminated False
+c1-taildrop p2 after  exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 0 at [] s pauses [] ms  goodput 92.7  t90 842 ms  contaminated False
+c1-taildrop p3 before exit loss     @    1076 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 3 at [8.5, 17.7, 26.7] s pauses [254, 268, 268] ms  goodput 91.4  t90 844 ms  contaminated False
+c1-taildrop p3 after  exit loss     @    1080 ms  startup wait   24.9 ms (to drain end   24.9)  ProbeRTT 1 at [20.2] s pauses [254] ms  goodput 92.2  t90 851 ms  contaminated False
+c1-taildrop p4 before exit loss     @    1076 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 4 at [11.2, 16.5, 21.8, 27.1] s pauses [254, 253, 253, 255] ms  goodput 90.9  t90 844 ms  contaminated False
+c1-taildrop p4 after  exit loss     @    1078 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [10.7, 23.8] s pauses [254, 267] ms  goodput 91.7  t90 842 ms  contaminated False
+c1-taildrop p5 before exit loss     @    1077 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 2 at [7.3, 18.9] s pauses [254, 253] ms  goodput 91.8  t90 844 ms  contaminated False
+c1-taildrop p5 after  exit loss     @    1081 ms  startup wait   25.0 ms (to drain end   25.0)  ProbeRTT 1 at [23.6] s pauses [254] ms  goodput 92.4  t90 852 ms  contaminated False
+c2-random p1 before exit plateau  @    1545 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [8.5, 16.4, 27.4, 37.3, 44.1, 50.7, 56.7] s pauses [253, 256, 255, 253, 330, 326, 336] ms  goodput 86.8  t90 844 ms  contaminated False
+c2-random p1 after  exit plateau  @    1543 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 2 at [15.4, 47.1] s pauses [254, 310] ms  goodput 86.8  t90 842 ms  contaminated False
+c2-random p2 before exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [7.4, 14.9, 23.1, 29.8, 36.7, 43.8, 50.7, 56.0] s pauses [254, 254, 255, 281, 254, 253, 254, 255] ms  goodput 85.1  t90 853 ms  contaminated False
+c2-random p2 after  exit loss     @    1340 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [21.7, 41.9, 54.7] s pauses [254, 306, 313] ms  goodput 86.4  t90 842 ms  contaminated False
+c2-random p3 before exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [5.7, 12.1, 19.3, 25.4, 31.6, 39.4, 46.4, 54.1] s pauses [255, 341, 255, 321, 254, 255, 293, 255] ms  goodput 85.9  t90 843 ms  contaminated False
+c2-random p3 after  exit loss     @    1288 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [21.3, 38.5, 53.0] s pauses [253, 254, 255] ms  goodput 86.2  t90 852 ms  contaminated False
+c2-random p4 before exit plateau  @    1548 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [6.8, 14.7, 24.9, 34.4, 40.8, 48.6, 56.0] s pauses [255, 254, 297, 278, 258, 255, 255] ms  goodput 86.2  t90 843 ms  contaminated False
+c2-random p4 after  exit loss     @    1300 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 3 at [23.6, 34.6, 49.2] s pauses [304, 271, 254] ms  goodput 85.3  t90 842 ms  contaminated False
+c2-random p5 before exit loss     @    1326 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [8.2, 27.0, 35.0, 41.3, 47.7, 58.0] s pauses [255, 315, 253, 290, 270, 281] ms  goodput 86.6  t90 844 ms  contaminated False
+c2-random p5 after  exit plateau  @    1546 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 4 at [15.9, 28.5, 40.0, 51.1] s pauses [254, 343, 254, 253] ms  goodput 85.4  t90 842 ms  contaminated False
+c3-steady p1 before exit loss     @    1332 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [11.1, 18.5, 23.8, 29.2, 37.4, 42.6, 48.0, 57.5, 69.7, 75.2, 80.6, 91.0, 104.1, 113.0, 119.4] s pauses [256, 255, 253, 254, 255, 254, 254, 336, 339, 299, 254, 287, 254, 313, 317] ms  goodput 92.7  t90 854 ms  contaminated False
+c3-steady p1 after  exit loss     @    1536 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [10.7, 26.6, 50.0, 65.3, 92.5, 112.8] s pauses [294, 312, 263, 331, 334, 307] ms  goodput 93.9  t90 853 ms  contaminated False
+c3-steady p2 before exit loss     @    1327 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 16 at [9.4, 14.6, 25.5, 30.8, 36.4, 41.9, 51.3, 56.7, 62.1, 71.3, 81.3, 87.7, 97.6, 103.1, 113.2, 120.0] s pauses [254, 254, 271, 255, 254, 254, 322, 256, 255, 342, 327, 305, 330, 254, 253, None] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p2 after  exit loss     @    1338 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [13.1, 28.9, 42.7, 53.2, 65.8, 76.8, 97.9, 119.8] s pauses [254, 255, 344, 254, 291, 255, 254, 254] ms  goodput 93.7  t90 851 ms  contaminated False
+c3-steady p3 before exit loss     @    1329 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [5.6, 10.9, 18.1, 24.4, 34.8, 40.1, 48.0, 53.8, 63.6, 69.9, 76.5, 86.3, 94.1, 107.5, 113.9] s pauses [253, 253, 253, 337, 253, 254, 255, 253, 337, 288, 282, 255, 256, 261, 338] ms  goodput 92.7  t90 844 ms  contaminated False
+c3-steady p3 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 8 at [12.2, 22.6, 38.4, 48.6, 64.2, 74.5, 84.8, 110.9] s pauses [280, 291, 254, 255, 258, 296, 258, 253] ms  goodput 93.6  t90 853 ms  contaminated False
+c3-steady p4 before exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 15 at [9.5, 18.7, 24.5, 29.7, 37.2, 47.5, 52.9, 67.2, 72.5, 77.9, 83.2, 88.5, 98.6, 104.1, 113.6] s pauses [255, 342, 255, 255, 254, 255, 254, 254, 254, 255, 254, 254, 277, 253, 255] ms  goodput 92.7  t90 843 ms  contaminated False
+c3-steady p4 after  exit loss     @    1335 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 6 at [20.3, 43.4, 54.1, 80.9, 92.1, 112.7] s pauses [255, 254, 254, 288, 255, 327] ms  goodput 93.9  t90 843 ms  contaminated False
+c3-steady p5 before exit loss     @    1334 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 14 at [8.9, 14.3, 19.6, 30.3, 35.7, 45.9, 58.5, 66.0, 71.4, 79.2, 86.1, 96.5, 109.7, 119.9] s pauses [254, 254, 254, 255, 255, 255, 265, 261, 254, 255, 331, 255, 253, 255] ms  goodput 92.9  t90 854 ms  contaminated False
+c3-steady p5 after  exit loss     @    1333 ms  startup wait   99.9 ms (to drain end   99.9)  ProbeRTT 7 at [22.5, 34.2, 44.6, 55.0, 85.3, 101.4, 119.7] s pauses [253, 254, 254, 253, 304, 255, 326] ms  goodput 93.8  t90 843 ms  contaminated False
+c4-burst p1 before exit plateau  @    1547 ms  startup wait  103.4 ms (to drain end  103.4)  ProbeRTT 4 at [9.4, 14.7, 20.0, 25.3] s pauses [255, 253, 255, 253] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p1 after  exit loss     @     667 ms  startup wait    0.3 ms (to drain end    0.3)  ProbeRTT 2 at [12.8, 23.0] s pauses [253, 255] ms  goodput 85.7  t90 4211 ms  contaminated False
+c4-burst p2 before exit plateau  @    1548 ms  startup wait  105.7 ms (to drain end  105.7)  ProbeRTT 5 at [5.7, 11.5, 19.0, 24.4, 29.8] s pauses [254, 254, 254, 253, 255] ms  goodput 90.9  t90 853 ms  contaminated False
+c4-burst p2 after  exit loss     @     664 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 2 at [11.9, 28.1] s pauses [254, 254] ms  goodput 84.9  t90 4552 ms  contaminated False
+c4-burst p3 before exit plateau  @    1553 ms  startup wait  105.1 ms (to drain end  105.1)  ProbeRTT 4 at [9.6, 15.0, 21.9, 27.3] s pauses [254, 254, 325, 254] ms  goodput 91.1  t90 853 ms  contaminated False
+c4-burst p3 after  exit loss     @     665 ms  startup wait    0.4 ms (to drain end    0.4)  ProbeRTT 2 at [12.8, 29.5] s pauses [256, 334] ms  goodput 84.7  t90 4683 ms  contaminated False
+c4-burst p4 before exit plateau  @    1550 ms  startup wait  104.7 ms (to drain end  104.7)  ProbeRTT 4 at [6.9, 12.2, 17.6, 25.5] s pauses [254, 254, 319, 255] ms  goodput 91.1  t90 864 ms  contaminated False
+c4-burst p4 after  exit loss     @     669 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 1 at [14.2] s pauses [255] ms  goodput 84.7  t90 4942 ms  contaminated False
+c4-burst p5 before exit plateau  @    1553 ms  startup wait  103.9 ms (to drain end  103.9)  ProbeRTT 4 at [8.6, 13.8, 19.9, 25.2] s pauses [265, 255, 254, 254] ms  goodput 91.1  t90 854 ms  contaminated False
+c4-burst p5 after  exit loss     @     669 ms  startup wait    0.3 ms (to drain end    0.4)  ProbeRTT 2 at [14.1, 24.4] s pauses [254, 254] ms  goodput 85.9  t90 4092 ms  contaminated False
+wrote /home/josh/agents/quic-1809/.local/bbr-1809-campaign/summary.json
+DRIVER-DONE 2026-12-10T06:58:25Z

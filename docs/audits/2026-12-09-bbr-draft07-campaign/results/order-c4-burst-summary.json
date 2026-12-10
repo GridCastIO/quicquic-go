@@ -1,0 +1,18 @@
+[
+  {
+    "id": "main-c4-burst-stream-p2-after-bbrv3",
+    "goodput_mbps": 86.49287679999999
+  },
+  {
+    "id": "main-c4-burst-stream-p2-before-bbrv3",
+    "goodput_mbps": 91.0628224
+  },
+  {
+    "id": "main-c4-burst-stream-p4-after-bbrv3",
+    "goodput_mbps": 85.593728
+  },
+  {
+    "id": "main-c4-burst-stream-p4-before-bbrv3",
+    "goodput_mbps": 91.57786879999999
+  }
+]
