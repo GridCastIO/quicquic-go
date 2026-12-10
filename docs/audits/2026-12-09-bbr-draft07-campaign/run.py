@@ -10,18 +10,32 @@ second; effective socket buffers, UDP error counters, thread affinity and
 credentials are captured; and attribution stages attach `sudo perf` to the
 endpoint PIDs for the measured window only. The relay is #711's v3 plus the
 Linux ECN adapter. This is an experiment receipt, not a benchmark framework.
+
+#1809 copy of #808's readiness run.py (byte-identical there to #712's), with
+recorded changes only:
+- ART is this record's (.local/bbr-1809-campaign; QUIC1809_ART overrides it
+  for development runs), so no art.py redirect is needed.
+- PATHS holds the four #1809 conditions (CONDITIONS gives each one's frozen
+  scenario and relay options): warmup 0, so the measured window starts at the
+  bulk start and includes Startup.
+- The relay command takes the condition's scenario and options; every arm's
+  sender writes the transition trace (BBR_TRACE_OUTPUT=send.bbr-trace.json).
+- The fixture binaries are bin/before-fixture and bin/after-fixture;
+  credentials come from the before fixture.
+- socket_facts tolerates a host without `ss` (the Docker development image).
 """
 import hashlib
 import json
 import math
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-ART = ROOT / '.local/bbr-linux-diagnostic'
+ART = ROOT / os.environ.get('QUIC1809_ART', '.local/bbr-1809-campaign')
 OBS = ART / 'observations'
 RECEIVER, SENDER, FRONT, BACK = '127.0.0.1:24761', '127.0.0.1:24762', '127.0.0.1:24771', '127.0.0.1:24772'
 # Physical cores; SMT sibling of CPU n is n + 16 and is never in any affinity set.
@@ -33,8 +47,15 @@ PERF_STAT_EVENTS = ['instructions:u', 'instructions:k', 'cycles:u', 'cycles:k', 
                     'page-faults', 'sched:sched_wakeup', 'syscalls:sys_enter_sendmsg', 'syscalls:sys_enter_sendmmsg',
                     'syscalls:sys_enter_recvmsg', 'syscalls:sys_enter_recvmmsg', 'syscalls:sys_enter_futex',
                     'syscalls:sys_enter_epoll_pwait', 'syscalls:sys_enter_nanosleep', 'net:net_dev_xmit']
-PATHS = {'loopback': dict(warmup_ms=5000, measure_ms=20000), 'S6': dict(warmup_ms=10000, measure_ms=30000),
-         'S5': dict(warmup_ms=10000, measure_ms=30000)}
+# #1809 conditions: (frozen scenario, relay options) and timing. The bulk starts at model time zero.
+CONDITIONS = {
+    'c1-taildrop': ('S5', ['-capacity-bdp', '0.25']),               # 100/100 Mbit/s, 100 ms, FIFO 1/4 BDP, no random loss
+    'c2-random': ('S6', []),                                          # README S6: 1-BDP FIFO, 0.1% forward loss
+    'c3-steady': ('S5', []),                                          # S5: 1-BDP FIFO, no loss
+    'c4-burst': ('S7', ['-drop-after', '200', '-drop-count', '8']),  # S7: 4-BDP FIFO, 8 forward drops after packet 200
+}
+PATHS = {'c1-taildrop': dict(warmup_ms=0, measure_ms=30000), 'c2-random': dict(warmup_ms=0, measure_ms=60000),
+         'c3-steady': dict(warmup_ms=0, measure_ms=120000), 'c4-burst': dict(warmup_ms=0, measure_ms=30000)}
 
 
 def perf_counters(path):
@@ -126,6 +147,8 @@ def process_facts(pid):
 
 def socket_facts():
     """Effective socket buffers (skmem rb/tb) and drops for this user's UDP sockets."""
+    if shutil.which('ss') is None:
+        return ['ss unavailable']
     return subprocess.run(['ss', '-uampnH'], capture_output=True, text=True).stdout.splitlines()
 
 
@@ -226,7 +249,7 @@ def stop_perf(proc):
     return proc.returncode, err
 
 
-def run_case(phase, variant, workload, pair, controller, path='loopback', seed=None, profile=False, heap=False, heap_series=False,
+def run_case(phase, variant, workload, pair, controller, path='c3-steady', seed=None, profile=False, heap=False, heap_series=False,
              perf=None, tag=''):
     """Run one matched observation; refuse to replace any prior attempt."""
     name = f'{phase}-{path}-{workload}-p{pair}-{variant}-{controller}' + (f'-{tag}' if tag else '')
@@ -237,7 +260,7 @@ def run_case(phase, variant, workload, pair, controller, path='loopback', seed=N
         return summarize(directory)
     directory.mkdir(parents=True)
     binary = ART / 'bin' / f'{variant}-fixture'
-    timing = PATHS[path]
+    timing = PATHS[path] if path in PATHS else PATHS[path.split('@')[0]] | dict(measure_ms=int(path.split('@')[1]))
     cfg = dict(id=name, controller=controller, workload=workload, start_unix_ns=time.time_ns() + 2_000_000_000,
                payload_bytes=16384 if workload == 'stream' else 1200, **timing)
     write(directory / 'config.json', cfg)
@@ -253,9 +276,10 @@ def run_case(phase, variant, workload, pair, controller, path='loopback', seed=N
         if path != 'loopback':
             # v1 model plus forward-delivery observability and the Linux ECN adapter, for every arm.
             relay_bin = ART / 'bin' / 'relay-linux'
-            cmd = [str(relay_bin), '-scenario', path, '-seed', str(seed), '-front', FRONT, '-back', BACK,
+            scenario, options = CONDITIONS[path.split('@')[0]]
+            cmd = [str(relay_bin), '-scenario', scenario, '-seed', str(seed), '-front', FRONT, '-back', BACK,
                    '-sender', SENDER, '-target', RECEIVER, '-start-unix-ns', str(cfg['start_unix_ns']),
-                   '-until', f'{limit_ns // 1_000_000}ms', '-output', str(directory / 'relay.json')]
+                   '-until', f'{limit_ns // 1_000_000}ms', '-output', str(directory / 'relay.json')] + options
             commands['relay'] = cmd
             err = (directory / 'relay.stderr').open('w')
             streams.append(err)
@@ -277,6 +301,8 @@ def run_case(phase, variant, workload, pair, controller, path='loopback', seed=N
             env = None
             if variant.endswith('-counted'):
                 env = {**os.environ, 'BBR_WORK_OUTPUT': str(directory / f'{role}.work.json')}
+            if role == 'send':
+                env = {**os.environ, 'BBR_TRACE_OUTPUT': str(directory / 'send.bbr-trace.json')}
             commands[role] = cmd
             out = (directory / f'{role}.stdout').open('w')
             err = (directory / f'{role}.stderr').open('w')
@@ -353,4 +379,4 @@ def run_case(phase, variant, workload, pair, controller, path='loopback', seed=N
 
 def ensure_credentials():
     if not (ART / 'campaign-key.pem').exists():
-        subprocess.run([str(ART / 'bin/reno-fixture'), '-role', 'cert'], cwd=ART, check=True)
+        subprocess.run([str(ART / 'bin/before-fixture'), '-role', 'cert'], cwd=ART, check=True)

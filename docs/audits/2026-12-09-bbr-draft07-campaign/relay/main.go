@@ -1,6 +1,13 @@
 // Local-only impairment relay for one Wayfinder demonstration. It applies the
 // frozen Q1 packet-path model between two loopback endpoints and never changes
 // host network state. It is a finite experiment aid, not a maintained emulator.
+//
+// #1809 changes (the #808 readiness relay otherwise): -capacity-bdp sets both
+// directions' FIFO to a fraction of the path BDP; -drop-after/-drop-count drop
+// N consecutive forward packets after forward packet K, counted from model time
+// zero (the bulk start), before the model sees them; and the report adds the
+// forward FIFO wait of every admitted packet (peak, and the per-10 ms maximum)
+// plus forward delivered IP bytes per 10 ms.
 package main
 
 import (
@@ -8,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -59,7 +67,21 @@ type report struct {
 	ForwardDelivery [][5]int64
 	// Forward packets written per relay wakeup: index = batch size (last bucket = 64+).
 	ForwardBatchHistogram [65]uint64
-	Error                 string `json:",omitempty"`
+	// #1809: path changes and the forward FIFO wait.
+	CapacityBDP          float64
+	CapacityBytes        [2]int // forward, reverse
+	DropAfter, DropCount int
+	// Forward datagrams before model time zero (handshake and control setup).
+	ForwardBeforeZero uint64
+	// Forward datagrams counted from model time zero, and those dropped by -drop-*.
+	ForwardFromZero, DeterministicDrops uint64
+	DeterministicDropMS                 [2]int64 // model ms of the first and last deterministic drop
+	// The largest wait of an admitted forward packet, and its model time.
+	PeakForwardWaitNS, PeakForwardWaitAtMS int64
+	// Per 10 ms sample interval: [ms, max forward wait ns of packets admitted in
+	// the interval, forward IP bytes delivered in the interval].
+	ForwardWait [][3]int64
+	Error       string `json:",omitempty"`
 }
 
 func main() {
@@ -127,6 +149,9 @@ func run() error {
 	startNS := flag.Int64("start-unix-ns", 0, "model time zero (measured start)")
 	until := flag.Duration("until", 0, "stop after this long since launch")
 	output := flag.String("output", "", "report JSON path")
+	capacityBDP := flag.Float64("capacity-bdp", 0, "#1809: FIFO capacity as a fraction of the path BDP, both directions (0: the scenario's)")
+	dropAfter := flag.Int("drop-after", 0, "#1809: forward packets admitted (from model time zero) before the deterministic drop")
+	dropCount := flag.Int("drop-count", 0, "#1809: consecutive forward packets to drop after -drop-after")
 	flag.Parse()
 	fwd, err := model.Scenario(*scenario, true, 0, *seed, 1460)
 	if err != nil {
@@ -135,6 +160,16 @@ func run() error {
 	rev, err := model.Scenario(*scenario, false, 0, *seed^0x9e3779b97f4a7c15, 1460)
 	if err != nil {
 		return err
+	}
+	if *capacityBDP > 0 {
+		// The frozen scenarios' basis: whole 1460-byte packets of rate x RTT, at least two.
+		for _, q := range []*model.Queue{fwd, rev} {
+			bdp := float64(q.Direction.Rate) * (2 * q.Direction.Delay).Seconds() / 8 / 1460
+			q.Direction.Capacity = max(2, int(math.Ceil(math.Ceil(bdp)**capacityBDP))) * 1460
+		}
+	}
+	if *dropCount < 0 || *dropAfter < 0 {
+		return fmt.Errorf("negative -drop-after or -drop-count")
 	}
 	a, err := listen(*front)
 	if err != nil {
@@ -149,7 +184,8 @@ func run() error {
 	senderAddr, _ := net.ResolveUDPAddr("udp4", *sender)
 	targetAddr, _ := net.ResolveUDPAddr("udp4", *target)
 	zero := time.Unix(0, *startNS)
-	rep := report{Scenario: *scenario, Seed: *seed, Front: *front, Back: *back, Sender: *sender, Target: *target, StartUnixNS: *startNS}
+	rep := report{Scenario: *scenario, Seed: *seed, Front: *front, Back: *back, Sender: *sender, Target: *target, StartUnixNS: *startNS,
+		CapacityBDP: *capacityBDP, CapacityBytes: [2]int{fwd.Direction.Capacity, rev.Direction.Capacity}, DropAfter: *dropAfter, DropCount: *dropCount}
 	arrivals := make(chan arrival, 1<<16)
 	var truncated [2]atomic.Uint64
 	reader := func(c *net.UDPConn, forward bool, index int) {
@@ -175,7 +211,7 @@ func run() error {
 	timer := time.NewTimer(time.Hour)
 	sampler := time.NewTicker(10 * time.Millisecond)
 	defer sampler.Stop()
-	var intervalPackets, intervalBatch, intervalLate int64
+	var intervalPackets, intervalBatch, intervalLate, intervalWait, intervalBytes int64
 	send := func(q *model.Queue, r *directionReport, conn *net.UDPConn, to *net.UDPAddr, out []model.Packet) {
 		now := time.Since(zero)
 		if r == &rep.Forward && len(out) > 0 {
@@ -184,6 +220,7 @@ func run() error {
 			intervalBatch = max(intervalBatch, int64(len(out)))
 			for _, p := range out {
 				intervalLate = max(intervalLate, int64(now-p.ScheduledAt))
+				intervalBytes += int64(len(p.Bytes))
 			}
 		}
 		for _, p := range out {
@@ -235,6 +272,29 @@ func run() error {
 			}
 			r.ECNIn[p.ecn]++
 			r.MaxPayload = max(r.MaxPayload, len(p.bytes)-ipUDPHeader)
+			if p.forward {
+				if p.at < 0 {
+					rep.ForwardBeforeZero++
+				} else {
+					rep.ForwardFromZero++
+					if n := rep.ForwardFromZero; n > uint64(*dropAfter) && n <= uint64(*dropAfter+*dropCount) {
+						if rep.DeterministicDrops == 0 {
+							rep.DeterministicDropMS[0] = p.at.Milliseconds()
+						}
+						rep.DeterministicDrops++
+						rep.DeterministicDropMS[1] = p.at.Milliseconds()
+						continue
+					}
+				}
+				wait := int64(model.QueueWait(q, p.at))
+				if q.Admit(p.at, model.Packet{Bytes: p.bytes, ECN: p.ecn}) {
+					intervalWait = max(intervalWait, wait)
+					if wait > rep.PeakForwardWaitNS {
+						rep.PeakForwardWaitNS, rep.PeakForwardWaitAtMS = wait, p.at.Milliseconds()
+					}
+				}
+				continue
+			}
 			q.Admit(p.at, model.Packet{Bytes: p.bytes, ECN: p.ecn})
 		case <-timer.C:
 			advance(time.Since(zero))
@@ -243,7 +303,8 @@ func run() error {
 			advance(now)
 			rep.QueueSamples = append(rep.QueueSamples, [3]int64{now.Milliseconds(), int64(model.QueueBytes(fwd)), int64(model.QueueBytes(rev))})
 			rep.ForwardDelivery = append(rep.ForwardDelivery, [5]int64{now.Milliseconds(), intervalPackets, intervalBatch, intervalLate, int64(fwd.Stats.Overflow)})
-			intervalPackets, intervalBatch, intervalLate = 0, 0, 0
+			rep.ForwardWait = append(rep.ForwardWait, [3]int64{now.Milliseconds(), intervalWait, intervalBytes})
+			intervalPackets, intervalBatch, intervalLate, intervalWait, intervalBytes = 0, 0, 0, 0, 0
 		case <-deadline:
 			return finish(nil)
 		case <-stop:

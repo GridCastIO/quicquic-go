@@ -1,45 +1,58 @@
 #!/usr/bin/env python3
-"""Finite #739 order on minimax; observations run sequentially, never concurrently.
+"""Finite #1809 order on minimax; observations run sequentially, never concurrently.
 
-Adapted from #736's matrix (3bf2245e). Readiness stages (`loopback`, `s5`,
-`s6`) are #712's, #715's and #736's: the same arms, paths, seeds and rotation,
-through run.py's unchanged run_case, with `cand` now the surviving revision r9
-(81e9dc8c). The other stages are the ones D5 of the #737 decision lists:
-`s5timeline` and the conditional `presrss` and `preslat`, unchanged from #736.
-Recorded changes from #736: the memory stages (`timeline-*`, `heapsites-*`)
-belong to #740 under D6 and are removed with their `DIAG` arms, and the
-conditional `recvharness` stage, which D5 does not list, is removed with
-#735's receiver instruments and the `rsmoke` check that served only it.
-Before every counted block the runner waits for a quiet host (`wait_quiet`,
-verbatim from #738's matrix, 070e1597): it triggers on host state only, never
-on an outcome, and the registered contamination test still judges every
-observation. A rerun of a
-contaminated or unusable block (the operator's #714 rule) runs the whole block
-again with the same seed under a separate observation root,
-`observations-rerun`, so no original is replaced. Launch under
-`taskset -c 1-3` (run.HARNESS_CPUS).
+Adapted from #808's readiness matrix.py (itself #739's, which kept #736's
+arms, rotation and #738's quiet-host gate). Kept verbatim: host_facts,
+wait_quiet (#738's gate: 60 s with the fixture cores and their SMT siblings
+under 0.05 cores mean and 0.30 peak, giving up after six hours), rotated, and
+the rerun rule (one same-seed rerun of a contaminated or unusable block under a
+separate observation root, `observations-rerun`, so no original is replaced).
+Recorded changes:
+- Arms are `before` and `after`, both BBRv3 (run.py's fixture binaries).
+- Stages are the four #1809 conditions (run.CONDITIONS), five pairs each, one
+  pair per block, stream only. rotated() over two arms alternates the order:
+  odd pairs run before then after, even pairs after then before. Each
+  condition has fixed seeds (base + pair), shared by both arms of a pair.
+- A failed observation no longer stops a stage: block() records it in
+  failures.json and goes on (#739's CLAUDEFABLE-F-001 behavior, without
+  resume.py); `follow` treats it as unusable.
+- `follow <stage>` replaces follow.py: it reruns, once, every pair with a
+  contaminated or unusable observation (contamination: #712's registered rule
+  from localize.py, copied verbatim below), and logs each decision in
+  follow-decisions.json.
+- `smoke` is a short development pair of each condition (QUIC1809_SMOKE_MS
+  long, default 10 s), excluded from every statistic and run without the
+  quiet-host gate.
+- `binaries` checks every binary against its build receipt (SHA-256) and
+  records both arms' revisions and policy identities in binaries.json.
+Launch under `taskset -c 1-3` (run.HARNESS_CPUS).
 
-Usage: matrix.py <stage> [attempt]
+Usage: matrix.py <stage>                   (c1-taildrop, c2-random, c3-steady, c4-burst)
+       matrix.py binaries
        matrix.py hostfacts LABEL
-       matrix.py rerun <stage> <workload> <block>
-       matrix.py escalate <stage> <workload> <block>
+       matrix.py smoke [attempt]
+       matrix.py follow <stage>
+       matrix.py rerun <stage> <pair>
 """
+import hashlib
+import json
+import os
 import pathlib
+import statistics
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import art  # noqa: F401,E402  (redirects run.ART/OBS)
 import run  # noqa: E402
-from stage_run import run_case_x  # noqa: E402
 
-# (variant, controller, tag); tag 'aa' is the second frozen-Reno run of a block.
-FOUR = [('reno', 'reno', ''), ('reno', 'reno', 'aa'), ('cand', 'bbrv3', ''), ('cand', 'reno', '')]
-S6_ARMS = [('reno', 'reno', ''), ('reno', 'reno', 'aa'), ('cand', 'bbrv3', '')]
-PRESRSS = [('reno-diag', 'reno', ''), ('cand-diag', 'reno', '')]
-PRESLAT = [('reno', 'reno', ''), ('cand', 'reno', '')]
-TIMELINE = [('cand-timeline', 'bbrv3', '')]
+ARMS = [('before', 'bbrv3', ''), ('after', 'bbrv3', '')]
+WORKLOAD = 'stream'
+PAIRS = 5
+SEEDS = {'c1-taildrop': 18100, 'c2-random': 18200, 'c3-steady': 18300, 'c4-burst': 18400}
+USER_HZ = 100
+
 
 def host_facts():
     """Read-only record of host settings (verbatim from #735's matrix.py)."""
@@ -94,90 +107,140 @@ def rotated(arms, block):
     return list(reversed(order)) if block % 2 == 0 else order
 
 
-def block(stage, path, arms, b, seed=None, runner=None, only=None, **kw):
-    wait_quiet()
-    rows = []
-    for workload in (['stream', 'datagram'] if b % 2 else ['datagram', 'stream']):
-        if only and workload != only:
-            continue
-        for variant, controller, tag in rotated(arms, b):
-            if runner is None:
-                rows.append(run.run_case(stage, variant, workload, b, controller, path=path, seed=seed, tag=tag, **kw))
-            else:
-                rows.append(runner(stage, variant, workload, b, controller, path=path, seed=seed, tag=tag, **kw))
-    return rows
+# ---- #712's registered contamination rule (verbatim from localize.py) ----
+FIXTURE_CPUS, SIBLING_CPUS = run.FIXTURE_CPUS, run.SIBLING_CPUS
 
 
-# stage -> (phase, path, arms, blocks, seed base or None, runner, options, workloads)
-STAGES = {
-    # Readiness, #712's registration unchanged.
-    'loopback': ('main', 'loopback', FOUR, 5, None, None, {}, None),
-    's5': ('main', 'S5', FOUR, 5, 9000, None, {}, None),
-    's6': ('main', 'S6', S6_ARMS, 5, 9100, None, {}, None),
-    # Attribution (README.md, "Registration: attribution stages").
-    's5timeline': ('s5timeline', 'S5', TIMELINE, 4, 9600, run_case_x, {}, None),
-}
-# Conditional preservation stages, one per raised cell: presrss-<path>-<workload>, preslat-<workload>.
-for path, base in [('loopback', None), ('S5', 9800), ('S6', 9900)]:
-    for workload in ['stream', 'datagram']:
-        STAGES[f'presrss-{path}-{workload}'] = ('presrss', path, PRESRSS, 6, base, None, dict(heap_series=True), workload)
-for workload in ['stream', 'datagram']:
-    STAGES[f'preslat-{workload}'] = ('preslat', 'loopback-long', PRESLAT, 6, None, run_case_x, {}, workload)
+def contamination(samples, window):
+    """Foreign CPU on fixture cores and their SMT siblings during the measured window.
+
+    samples: host-cpu.json rows (1 s); window: [start_ns, end_ns]. Foreign CPU is the busy
+    time on those CPUs minus the fixture processes' own CPU time, in cores.
+    """
+    sel = [s for s in samples if window[0] <= s['unix_ns'] <= window[1]]
+    cpus = FIXTURE_CPUS + SIBLING_CPUS
+    per, sib = [], []
+    for a, b in zip(sel, sel[1:]):
+        dt = (b['unix_ns'] - a['unix_ns']) / 1e9
+        busy = sum(b['cpus'][str(c)]['busy'] - a['cpus'][str(c)]['busy'] for c in cpus) / USER_HZ
+        own = sum((b['fixture_ticks'][r] or a['fixture_ticks'][r]) - a['fixture_ticks'][r]
+                  for r in a['fixture_ticks'] if a['fixture_ticks'][r] is not None) / USER_HZ
+        per.append(max(0.0, (busy - own) / dt))
+        sib.append(sum(b['cpus'][str(c)]['busy'] - a['cpus'][str(c)]['busy'] for c in SIBLING_CPUS) / USER_HZ / dt)
+    if not per:
+        return dict(contaminated=None, reason='no samples in window')
+    mean, peak = statistics.fmean(per), max(per)
+    return dict(foreign_mean_cores=mean, foreign_max_cores=peak, sibling_mean_cores=statistics.fmean(sib), samples=len(per),
+                contaminated=mean > 0.10 or peak > 0.50)
 
 
-def run_stage(name, blocks=None, phase_suffix=''):
-    phase, path, arms, n, base, runner, opts, workload = STAGES[name]
-    rows = []
-    for b in blocks or range(1, n + 1):
-        rows += block(phase + phase_suffix, path, arms, b, seed=base + b if base else None, runner=runner, only=workload, **opts)
-    return rows
+def record(name, key, value):
+    path = run.ART / name
+    out = json.loads(path.read_text()) if path.exists() else {}
+    out.setdefault(key, []).append(value)
+    run.write(path, out)
+
+
+def observe(phase, variant, controller, pair, path, seed, tag=''):
+    try:
+        return run.run_case(phase, variant, WORKLOAD, pair, controller, path=path, seed=seed, tag=tag)
+    except Exception as e:  # noqa: BLE001 - the attempt is retained; follow decides on a rerun
+        name = f'{phase}-{path}-{WORKLOAD}-p{pair}-{variant}-{controller}' + (f'-{tag}' if tag else '')
+        print(f'OBSERVATION-FAILED {name}: {e!r}', flush=True)
+        record('failures.json', name, dict(unix_ns=time.time_ns(), error=repr(e), traceback=traceback.format_exc(),
+                                          root=str(run.OBS)))
+        return None
+
+
+def block(phase, path, pair, quiet=True):
+    if quiet:
+        wait_quiet()
+    seed = SEEDS[path.split('@')[0]] + pair
+    return [observe(phase, variant, controller, pair, path, seed, tag) for variant, controller, tag in rotated(ARMS, pair)]
+
+
+def observation_dirs(root, phase, path, pair):
+    return [root / (f'{phase}-{path}-{WORKLOAD}-p{pair}-{v}-{c}' + (f'-{t}' if t else '')) for v, c, t in ARMS]
+
+
+def judge(d):
+    """Usable and uncontaminated? Returns (ok, reason)."""
+    try:
+        receipt = json.loads((d / 'receipt.json').read_text())
+        if receipt['exit_codes'] != [0, 0] or receipt.get('relay_exit') not in (None, 0):
+            return False, f'exit codes {receipt["exit_codes"]} relay {receipt.get("relay_exit")}'
+        run.summarize(d)
+        if not (d / 'send.bbr-trace.json').exists():
+            return False, 'no transition trace'
+        facts = json.loads((d / 'host-facts.json').read_text())
+        c = contamination(json.loads((d / 'host-cpu.json').read_text()), facts['measure_window_unix_ns'])
+    except Exception as e:  # noqa: BLE001
+        return False, f'unusable: {e!r}'
+    if c['contaminated'] is not False:
+        return False, f'contaminated: {c}'
+    return True, 'clean'
+
+
+def follow(stage):
+    for pair in range(1, PAIRS + 1):
+        verdicts = {d.name: judge(d) for d in observation_dirs(run.OBS, 'main', stage, pair)}
+        bad = {k: v[1] for k, v in verdicts.items() if not v[0]}
+        rerun_root = run.ART / 'observations-rerun'
+        done = any(d.exists() for d in observation_dirs(rerun_root, 'main', stage, pair))
+        record('follow-decisions.json', stage, dict(pair=pair, bad=bad, rerun=bool(bad) and not done, already=done))
+        if bad and not done:
+            run.OBS = rerun_root
+            block('main', stage, pair)
+            run.OBS = run.ART / 'observations'
 
 
 def main(argv):
     stage = argv[1]
     run.ART.mkdir(parents=True, exist_ok=True)
     if stage == 'hostfacts':
-        out = run.ART / f'hostfacts-{argv[2]}.json'
+        (run.ART / 'hostfacts').mkdir(exist_ok=True)
+        out = run.ART / 'hostfacts' / f'{argv[2]}.json'
         assert not out.exists(), out
         run.write(out, host_facts())
+        return
+    if stage == 'binaries':
+        out = {}
+        for name in ['before', 'after', 'relay']:
+            receipt = json.loads((run.ART / 'bin' / f'{name}-build.json').read_text())
+            for key, b in receipt['builds'].items():
+                got = hashlib.sha256((run.ART / b['binary']).read_bytes()).hexdigest()
+                assert got == b['sha256'], (name, key, got)
+            out[name] = dict(revision=receipt['revision'], identity=receipt.get('identity'),
+                             sha256={k: b['sha256'] for k, b in receipt['builds'].items()})
+        out['checked_unix_ns'] = time.time_ns()
+        path = run.ART / 'binaries.json'
+        assert not path.exists(), path
+        run.write(path, out)
+        print(json.dumps(out, indent=1))
         return
     run.ensure_credentials()
     if stage == 'smoke':
         # Harness check only; excluded from every statistic.
         attempt = argv[2] if len(argv) > 2 else ''
-        rows = [run.run_case('smoke' + attempt, 'cand', 'stream', 1, 'bbrv3'),
-                run.run_case('smoke' + attempt, 'cand', 'datagram', 1, 'bbrv3', path='S6', seed=9999)]
-    elif stage == 'perfsmoke':
-        # Instrument and native I/O check only; excluded from every statistic.
-        attempt = argv[2] if len(argv) > 2 else ''
-        rows = [run.run_case('perfsmoke' + attempt, 'cand', 'stream', 1, 'bbrv3', path='S5', seed=9998, perf='stat'),
-                run.run_case('perfsmoke' + attempt, 'cand', 'stream', 1, 'bbrv3', path='S5', seed=9998, perf='record', tag='record')]
-    elif stage == 'ecnsmoke':
-        # Endpoint ECN engagement on loopback and S6 (BBR ECN tracker frames in the sender's samples); excluded.
-        attempt = argv[2] if len(argv) > 2 else ''
-        rows = [run.run_case('ecnsmoke' + attempt, 'cand', 'stream', 1, 'bbrv3', perf='record'),
-                run.run_case('ecnsmoke' + attempt, 'cand', 'datagram', 1, 'bbrv3', path='S6', seed=9996, perf='record')]
-    elif stage == 'xsmoke':
-        # Attribution-runner instrument check (timeline overlay); excluded.
-        attempt = argv[2] if len(argv) > 2 else ''
-        rows = [run_case_x('xsmoke' + attempt, 'cand-timeline', 'datagram', 1, 'bbrv3', path='S5', seed=9995)]
-    elif stage == 'escalate':
-        # A registered escalation: one more block of one workload (s5timeline blocks 5-6).
-        name, workload, b = argv[2], argv[3], int(argv[4])
-        assert (name, b) in {('s5timeline', 5), ('s5timeline', 6)}, (name, b)
-        phase, path, arms, n, base, runner, opts, _ = STAGES[name]
-        rows = block(phase, path, arms, b, seed=base + b if base else None, runner=runner, only=workload, **opts)
-        stage = f'escalate-{name}-{workload}-p{b}'
+        ms = int(os.environ.get('QUIC1809_SMOKE_MS', '10000'))
+        rows = []
+        for path in run.CONDITIONS:
+            rows += block('smoke' + attempt, f'{path}@{ms}', 1, quiet=False)
+    elif stage == 'follow':
+        follow(argv[2])
+        return
     elif stage == 'rerun':
         # One same-seed rerun of a contaminated or unusable block, under a separate root.
-        name, workload, b = argv[2], argv[3], int(argv[4])
+        name, pair = argv[2], int(argv[3])
         run.OBS = run.ART / 'observations-rerun'
-        phase, path, arms, n, base, runner, opts, _ = STAGES[name]
-        rows = block(phase, path, arms, b, seed=base + b if base else None, runner=runner, only=workload, **opts)
-        stage = f'rerun-{name}-{workload}-p{b}'
+        rows = block('main', name, pair)
+        stage = f'rerun-{name}-p{pair}'
     else:
-        rows = run_stage(stage)
-    run.write(run.ART / f'{stage}-summary.json', [dict(id=r['id'], goodput_mbps=r['goodput_mbps']) for r in rows])
+        assert stage in run.CONDITIONS, stage
+        rows = []
+        for pair in range(1, PAIRS + 1):
+            rows += block('main', stage, pair)
+    run.write(run.ART / f'{stage}-summary.json', [dict(id=r['id'], goodput_mbps=r['goodput_mbps']) for r in rows if r])
 
 
 if __name__ == '__main__':
