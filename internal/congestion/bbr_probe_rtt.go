@@ -8,25 +8,34 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 )
 
-// The five-second scheduling filter and ten-second model filter are distinct.
-// A saved pre-update cap prevents an expired, queued observation from making
-// the very probe intended to drain that queue more permissive.
+// Draft-07's single ten-second BBR.min_rtt filter both models the path and
+// schedules ProbeRTT. On expiry the current sample replaces the minimum, even
+// if queued; the cap saved from the pre-expiration model keeps that sample from
+// making the very probe intended to drain the queue more permissive. Only the
+// first sample, a sample on an expired filter, a strictly lower sample or a
+// probe's exit restamps it; an equal sample does not.
 func (b *BBRSender) updateRTT(now monotime.Time, raw time.Duration) bool {
-	expired := b.probeRTTMinimum > 0 && now.Sub(b.probeRTTStamp) > 5*time.Second
-	if raw > 0 && (b.probeRTTMinimum == 0 || raw < b.probeRTTMinimum || expired) {
-		b.probeRTTMinimum, b.probeRTTStamp = raw, now
-	}
-	if b.probeRTTMinimum > 0 && (b.minimumRTT == 0 || b.probeRTTMinimum < b.minimumRTT || now.Sub(b.minimumStamp) > 10*time.Second) {
-		b.minimumRTT, b.minimumStamp = b.probeRTTMinimum, b.probeRTTStamp
+	expired := b.minimumRTT > 0 && now.Sub(b.minimumStamp) > 10*time.Second
+	if raw > 0 && (b.minimumRTT == 0 || raw < b.minimumRTT || expired) {
+		b.minimumRTT, b.minimumStamp = raw, now
 	}
 	return expired
 }
 
+// probeRTTTarget is draft-07's BDPMultiple(BBR.ProbeRTTCwndGain). boundWindow
+// applies the four-M floor after taking the minimum with the saved cap.
 func (b *BBRSender) probeRTTTarget() protocol.ByteCount {
-	return max(4*b.size, b.bdpRatio(1, 2))
+	return b.bdpRatio(1, 2)
 }
 
 func (b *BBRSender) checkProbeRTT(e FeedbackEvent, expired bool, oldCap protocol.ByteCount) {
+	// Draft-07's UpdateMinRTT() saves BBR.probe_rtt_cwnd on every expiry ACK.
+	// An ACK without an RTT sample leaves the filter expired, so during a probe
+	// each such ACK re-saves the cap from the still-old minimum. Outside
+	// ProbeRTT the saved value is unused until entry sets it.
+	if b.phase == bbrProbeRTT && expired {
+		b.probeRTTCap = oldCap
+	}
 	if b.phase != bbrProbeRTT && expired && !b.idleRestart {
 		b.probeRTTReturnStartup = b.phase == bbrStartup
 		b.phase = bbrProbeRTT
@@ -81,7 +90,7 @@ func (b *BBRSender) finishProbeRTT(now monotime.Time, delivered uint64) {
 	if b.phase != bbrProbeRTT || b.probeRTTHoldUntil == 0 || !b.probeRTTRoundDone || now <= b.probeRTTHoldUntil {
 		return
 	}
-	b.probeRTTStamp = now
+	b.minimumStamp = now
 	// Exit discards the short-term model, including bounds learned while the
 	// probe deliberately constrained flight. Restore through surviving caps.
 	b.inflightShort, b.bandwidthShort = protocol.MaxByteCount, math.MaxUint64

@@ -39,9 +39,8 @@ func (b *BBRSender) updateMaxBandwidth(s DeliverySample) {
 
 func (b *BBRSender) startProbeDown(now monotime.Time, delivered uint64) {
 	b.phase = bbrDown
-	b.lossRanges = b.lossRanges[:0]
-	b.lossPending, b.lossOverflow = false, false
-	b.lossBytes, b.lossFlight = 0, 0
+	b.lossPending = false
+	b.lossEvents, b.lossBytes, b.lossFlight = 0, 0, 0
 	b.latestRate, b.latestVolume = 0, 0
 	b.ackPhase = bbrAcksStopping
 	b.cycleStamp = max(now, b.lastEvent)

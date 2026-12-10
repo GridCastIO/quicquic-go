@@ -38,9 +38,8 @@ func (b *BBRSender) finishRecovery(e FeedbackEvent) {
 		b.inflightShort = max(b.inflightShort, b.undo.inflightShort)
 		b.bandwidthShort = max(b.bandwidthShort, b.undo.bandwidthShort)
 		b.fullBandwidth, b.plateau = 0, 0
-		b.lossRanges = b.lossRanges[:0]
-		b.lossBytes, b.lossFlight = 0, 0
-		b.lossPending, b.lossOverflow = false, false
+		b.lossEvents, b.lossBytes, b.lossFlight = 0, 0, 0
+		b.lossPending = false
 		// A probe ended by spurious loss resumes. An active CE response owns
 		// the exit and forbids a new probe; ProbeRTT finishes its measurement.
 		if b.undo.exited && !b.ce.active {
