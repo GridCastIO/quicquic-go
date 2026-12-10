@@ -293,8 +293,10 @@ func TestBBRStartupLossEvents(t *testing.T) {
 			lost := lose(2, 2100*time.Millisecond, RecoveryEpisode{ID: 1, Entered: true, Active: true, Boundary: 4})
 			// The recovery adapter publishes undo on an ACK that carries a receipt
 			// for every lost member and one beyond the episode boundary, sent after
-			// the loss opened the episode. Delivered counts every receipt; the rate
-			// sample is rejected, so the ACK cannot also end the loss round.
+			// the loss opened the episode. Delivered counts every receipt. The
+			// fixture withholds the rate sample so this ACK cannot also end the
+			// loss round, isolating the undo reset; a valid sample would end the
+			// round, which clears the count by itself.
 			beyond := PacketInfo{PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Ordinal: 5, Length: 1200, AckEliciting: true, RegistrationValid: true, SendTime: monotime.Time(2120 * time.Millisecond), Delivery: DeliverySnapshot{Delivered: 1200, Valid: true}}
 			b.Sent(SendEvent{Packet: beyond})
 			receipts := append([]PacketInfo{beyond}, lost...)

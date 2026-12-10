@@ -27,7 +27,8 @@ func TestBBRProbeRTTExpiredQueuedSample(t *testing.T) {
 	x := newBBRProbeTrace()
 	x.cruise()
 	// The old model has 100kB/s and 100ms: half BDP is 5000 bytes.
-	// Both filters expire on an ACK with an inflated RTT and bandwidth.
+	// The single ten-second minimum-RTT filter expires on an ACK carrying
+	// inflated RTT and bandwidth samples.
 	probeRTTAck(x, 11*time.Second, time.Second, 200000, 9000)
 	require.EqualValues(t, 5000, x.b.GetCongestionWindow(), "entry uses the pre-update model, not the queued sample")
 	require.EqualValues(t, 200000, x.b.PacingRate(), "ProbeRTT pacing gain is one")
