@@ -5027,6 +5027,38 @@ func activeSrcConnIDSeqs(g *connIDGenerator) map[uint64]bool {
 	return seqs
 }
 
+// newTestConnIDGenerator builds a connection-ID generator for tc that is
+// registered on route with tc.conn's runner callbacks and a fixed stateless
+// reset key. Callers assign the result to tc.conn.connIDGenerator.
+func newTestConnIDGenerator(
+	tc *testConnection,
+	route connRunner,
+	initialClientDestConnID *protocol.ConnectionID,
+	queueControlFrame func(wire.Frame),
+	generator ConnectionIDGenerator,
+) *connIDGenerator {
+	return newConnIDGenerator(
+		route,
+		tc.srcConnID,
+		initialClientDestConnID,
+		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+		connectionRunnerCallbacks(route, tc.conn),
+		queueControlFrame,
+		generator,
+	)
+}
+
+// recordNewConnectionIDFrames returns a control-frame queue that appends every
+// NEW_CONNECTION_ID frame to *dst and then forwards each frame to forward.
+func recordNewConnectionIDFrames(dst *[]*wire.NewConnectionIDFrame, forward func(wire.Frame)) func(wire.Frame) {
+	return func(f wire.Frame) {
+		if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
+			*dst = append(*dst, ncid)
+		}
+		forward(f)
+	}
+}
+
 // Client-side coverage for #1787. The stock server always advertises a limit
 // of 4, so the measured wire case was 4 → 4 (see
 // Test0RTTConnectionIDsReachServer); a server lowering the limit after
@@ -5036,20 +5068,8 @@ func TestClientConnIDIssuanceFollowsNegotiatedLimitAfter0RTTRejection(t *testing
 	route := newTestPacketHandlerMap(tc.srcConnID.Len())
 	require.True(t, route.Add(tc.srcConnID, tc.conn))
 	var advertised []*wire.NewConnectionIDFrame
-	tc.conn.connIDGenerator = newConnIDGenerator(
-		route,
-		tc.srcConnID,
-		nil,
-		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-		connectionRunnerCallbacks(route, tc.conn),
-		func(f wire.Frame) {
-			if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
-				advertised = append(advertised, ncid)
-			}
-			tc.conn.queueControlFrame(f)
-		},
-		&protocol.DefaultConnectionIDGenerator{ConnLen: tc.srcConnID.Len()},
-	)
+	queueFrame := recordNewConnectionIDFrames(&advertised, tc.conn.queueControlFrame)
+	tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, queueFrame, &protocol.DefaultConnectionIDGenerator{ConnLen: tc.srcConnID.Len()})
 
 	tc.conn.restoreTransportParameters(&wire.TransportParameters{ActiveConnectionIDLimit: 4})
 	require.Equal(t, map[uint64]bool{0: true}, activeSrcConnIDSeqs(tc.conn.connIDGenerator))
@@ -5090,23 +5110,15 @@ func TestConnIDIssuanceFailureClientHandshakeCompletePartialRegistration(t *test
 		require.True(t, route.Add(tc.srcConnID, tc.conn))
 		require.True(t, route.Add(colliding, incumbent))
 
-		tc.conn.connIDGenerator = newConnIDGenerator(
-			route,
-			tc.srcConnID,
-			nil,
-			newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-			connectionRunnerCallbacks(route, tc.conn),
-			tc.conn.queueControlFrame,
-			&scriptedConnIDGenerator{
-				connLen: tc.srcConnID.Len(),
-				next: func(call int) (protocol.ConnectionID, error) {
-					if call == 1 {
-						return firstIssued, nil
-					}
-					return colliding, nil
-				},
+		tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, tc.conn.queueControlFrame, &scriptedConnIDGenerator{
+			connLen: tc.srcConnID.Len(),
+			next: func(call int) (protocol.ConnectionID, error) {
+				if call == 1 {
+					return firstIssued, nil
+				}
+				return colliding, nil
 			},
-		)
+		})
 
 		serverSrcConnID := protocol.ParseConnectionID([]byte{7, 7, 7, 7, 7, 7})
 		hdr := &wire.ExtendedHeader{
@@ -5309,20 +5321,8 @@ func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
 				}
 
 				var advertised []*wire.NewConnectionIDFrame
-				tc.conn.connIDGenerator = newConnIDGenerator(
-					route,
-					tc.srcConnID,
-					nil,
-					newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-					connectionRunnerCallbacks(route, tc.conn),
-					func(f wire.Frame) {
-						if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
-							advertised = append(advertised, ncid)
-						}
-						tc.conn.queueControlFrame(f)
-					},
-					gen,
-				)
+				queueFrame := recordNewConnectionIDFrames(&advertised, tc.conn.queueControlFrame)
+				tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, queueFrame, gen)
 				require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
 				require.Len(t, advertised, 1)
 				require.Equal(t, firstIssued, advertised[0].ConnectionID)
@@ -5441,20 +5441,8 @@ func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
 				},
 			}
 			var advertised []*wire.NewConnectionIDFrame
-			tc.conn.connIDGenerator = newConnIDGenerator(
-				route,
-				tc.srcConnID,
-				nil,
-				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-				connectionRunnerCallbacks(route, tc.conn),
-				func(f wire.Frame) {
-					if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
-						advertised = append(advertised, ncid)
-					}
-					tc.conn.queueControlFrame(f)
-				},
-				gen,
-			)
+			queueFrame := recordNewConnectionIDFrames(&advertised, tc.conn.queueControlFrame)
+			tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, queueFrame, gen)
 			require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
 			advertised = advertised[:0]
 			callsBeforeRetire := gen.calls
@@ -5560,20 +5548,8 @@ func TestConnIDRetireReplenishmentDuringListenerShutdown(t *testing.T) {
 			}
 
 			var advertised []*wire.NewConnectionIDFrame
-			tc.conn.connIDGenerator = newConnIDGenerator(
-				route,
-				tc.srcConnID,
-				nil,
-				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-				connectionRunnerCallbacks(route, tc.conn),
-				func(f wire.Frame) {
-					if ncid, ok := f.(*wire.NewConnectionIDFrame); ok {
-						advertised = append(advertised, ncid)
-					}
-					tc.conn.queueControlFrame(f)
-				},
-				gen,
-			)
+			queueFrame := recordNewConnectionIDFrames(&advertised, tc.conn.queueControlFrame)
+			tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, queueFrame, gen)
 			require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
 			require.NoError(t, tc.conn.connIDGenerator.AddConnRunner(openRoute, connectionRunnerCallbacks(openRoute, tc.conn)))
 			advertised = advertised[:0]
@@ -5879,12 +5855,7 @@ func TestCryptoClosePreservedWhenCallbackWrapsRecreateError(t *testing.T) {
 		}
 		require.True(t, sentCryptoClose, "client must send transport CONNECTION_CLOSE for TLS alert")
 
-		select {
-		case transferred := <-budget.settled:
-			require.False(t, transferred)
-		case <-time.After(scaleDuration(5 * time.Second)):
-			t.Fatal("timed out waiting for dial setup reservation teardown")
-		}
+		budget.requireSettlement(t, false)
 		st := budget.state(t)
 		require.Zero(t, st.held, "dial setup reservation must be torn down, not detached")
 		require.Equal(t, []bool{false}, st.settlements)
@@ -5983,12 +5954,7 @@ func TestCryptoClosePreservedWhenCallbackWrapsRecreateError(t *testing.T) {
 			serverRecorder.Events(qlog.ConnectionClosed{}),
 		)
 
-		select {
-		case transferred := <-budget.settled:
-			require.False(t, transferred)
-		case <-time.After(scaleDuration(5 * time.Second)):
-			t.Fatal("timed out waiting for server setup reservation teardown")
-		}
+		budget.requireSettlement(t, false)
 		st := budget.state(t)
 		require.Zero(t, st.held, "server setup reservation must be torn down, not detached/leaked")
 		require.Equal(t, []bool{false}, st.settlements)
@@ -6104,12 +6070,7 @@ func TestCryptoClosePreservedWhenWrapSessionFails(t *testing.T) {
 			}
 			require.True(t, sentCryptoClose, "server must send transport CONNECTION_CLOSE with TLS alert 0x150")
 
-			select {
-			case transferred := <-budget.settled:
-				require.False(t, transferred)
-			case <-time.After(scaleDuration(5 * time.Second)):
-				t.Fatal("timed out waiting for server setup reservation teardown")
-			}
+			budget.requireSettlement(t, false)
 			st := budget.state(t)
 			require.Zero(t, st.held, "server setup reservation must be torn down, not leaked")
 			require.Equal(t, []bool{false}, st.settlements)
@@ -6239,12 +6200,7 @@ func TestForeignRecreateErrorClosesWithoutRecreation(t *testing.T) {
 			}
 			require.True(t, sentInternalClose, "client must send transport CONNECTION_CLOSE with INTERNAL_ERROR")
 
-			select {
-			case transferred := <-budget.settled:
-				require.False(t, transferred)
-			case <-time.After(scaleDuration(5 * time.Second)):
-				t.Fatal("timed out waiting for dial setup reservation teardown")
-			}
+			budget.requireSettlement(t, false)
 			st := budget.state(t)
 			require.Zero(t, st.held)
 			require.Equal(t, []bool{false}, st.settlements)
@@ -6304,12 +6260,7 @@ func TestForeignRecreateErrorClosesWithoutRecreation(t *testing.T) {
 			require.NotNil(t, cc.ConnectionError)
 			require.Equal(t, wantCode, *cc.ConnectionError)
 
-			select {
-			case transferred := <-budget.settled:
-				require.False(t, transferred)
-			case <-time.After(scaleDuration(5 * time.Second)):
-				t.Fatal("timed out waiting for server setup reservation teardown")
-			}
+			budget.requireSettlement(t, false)
 			st := budget.state(t)
 			require.Zero(t, st.held, "server setup reservation must be torn down, not leaked")
 			require.Equal(t, []bool{false}, st.settlements)
@@ -6368,12 +6319,7 @@ func TestForeignRecreateErrorClosesWithoutRecreation(t *testing.T) {
 				}
 			}
 
-			select {
-			case transferred := <-budget.settled:
-				require.False(t, transferred)
-			case <-time.After(scaleDuration(5 * time.Second)):
-				t.Fatal("timed out waiting for dial setup reservation teardown")
-			}
+			budget.requireSettlement(t, false)
 			st := budget.state(t)
 			require.Zero(t, st.held)
 			require.Equal(t, []bool{false}, st.settlements)
@@ -6442,12 +6388,7 @@ func TestVersionNegotiationRecreationPreservesQlogAndSetupHandoff(t *testing.T) 
 	case <-time.After(scaleDuration(5 * time.Second)):
 		t.Fatal("timed out waiting for recreated connection qlog recorder to close")
 	}
-	select {
-	case transferred := <-budget.settled:
-		require.False(t, transferred)
-	case <-time.After(scaleDuration(5 * time.Second)):
-		t.Fatal("timed out waiting for recreated dial setup reservation teardown")
-	}
+	budget.requireSettlement(t, false)
 	require.Zero(t, budget.state(t).held)
 }
 
@@ -6645,15 +6586,7 @@ func TestConnIDShutdownPreservedAcrossTrailingFrameParsing(t *testing.T) {
 							return replacement, nil
 						},
 					}
-					tc.conn.connIDGenerator = newConnIDGenerator(
-						route,
-						tc.srcConnID,
-						nil,
-						newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-						connectionRunnerCallbacks(route, tc.conn),
-						tc.conn.queueControlFrame,
-						gen,
-					)
+					tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, tc.conn.queueControlFrame, gen)
 					require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
 					initialSendWindow := tc.conn.connFlowController.SendWindowSize()
 
@@ -6769,15 +6702,7 @@ func TestConnIDShutdownPreservedAcrossTrailingFrameParsing(t *testing.T) {
 						connLen: tc.srcConnID.Len(),
 						next:    func(int) (protocol.ConnectionID, error) { return candidate, nil },
 					}
-					tc.conn.connIDGenerator = newConnIDGenerator(
-						route,
-						tc.srcConnID,
-						nil,
-						newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-						connectionRunnerCallbacks(route, tc.conn),
-						tc.conn.queueControlFrame,
-						gen,
-					)
+					tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, tc.conn.queueControlFrame, gen)
 
 					var cryptoHandled int
 					cs.EXPECT().StartHandshake(gomock.Any()).Return(nil)
@@ -7011,15 +6936,7 @@ func TestConnIDGeneratorErrTransportClosedDistinctFromRunnerShutdown(t *testing.
 						return replacement, nil
 					},
 				}
-				tc.conn.connIDGenerator = newConnIDGenerator(
-					route,
-					tc.srcConnID,
-					nil,
-					newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-					connectionRunnerCallbacks(route, tc.conn),
-					tc.conn.queueControlFrame,
-					gen,
-				)
+				tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, nil, tc.conn.queueControlFrame, gen)
 				require.NoError(t, tc.conn.connIDGenerator.SetMaxActiveConnIDs(2))
 
 				var writes int
@@ -9299,12 +9216,7 @@ func TestStartHandshakeFailureImmediateTeardown(t *testing.T) {
 			}
 		}
 
-		select {
-		case transferred := <-budget.settled:
-			require.False(t, transferred)
-		case <-time.After(scaleDuration(5 * time.Second)):
-			t.Fatal("timed out waiting for dial setup reservation teardown")
-		}
+		budget.requireSettlement(t, false)
 		st := budget.state(t)
 		require.Zero(t, st.held, "dial setup reservation must be torn down, not leaked or detached")
 		require.Equal(t, []bool{false}, st.settlements)
@@ -9327,15 +9239,7 @@ func TestStartHandshakeFailureImmediateTeardown(t *testing.T) {
 			clientDestCID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
 			route := newTestPacketHandlerMap(tc.srcConnID.Len())
 			require.True(t, route.AddWithConnID(clientDestCID, tc.srcConnID, tc.conn))
-			tc.conn.connIDGenerator = newConnIDGenerator(
-				route,
-				tc.srcConnID,
-				&clientDestCID,
-				newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
-				connectionRunnerCallbacks(route, tc.conn),
-				tc.conn.queueControlFrame,
-				&protocol.DefaultConnectionIDGenerator{},
-			)
+			tc.conn.connIDGenerator = newTestConnIDGenerator(tc, route, &clientDestCID, tc.conn.queueControlFrame, &protocol.DefaultConnectionIDGenerator{})
 
 			wantErr := &qerr.TransportError{
 				ErrorCode:    qerr.InternalError,
