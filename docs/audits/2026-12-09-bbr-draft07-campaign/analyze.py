@@ -32,7 +32,11 @@ main observation and the rerun's are both usable; the substitution is
 recorded. An even pair uses its registered-order run (observations-order)
 when both of its observations are usable, or else its order rerun
 (observations-order-rerun) when both of those are, recorded in order_substitutions;
-QUIC1809_BEFORE_FIRST=1 ignores them and writes summary-before-first.json. Medians are per arm and of the per-pair after - before difference.
+QUIC1809_BEFORE_FIRST=1 ignores them and writes summary-before-first.json.
+A pair enters the statistics only if both observations of its selected
+attempt pass matrix.judge; otherwise it is listed in `unusable` with each
+rejection reason (PR #1816 RAS round 2 C-003), and a condition with fewer
+than five accepted pairs is marked incomplete. Medians are per arm and of the per-pair after - before difference.
 
 Usage: analyze.py [phase]   (default main; `smoke` for the development pairs)
 """
@@ -156,6 +160,11 @@ def main(argv):
                         summary['order_substitutions'].append(dict(path=path, pair=pair, replaced=source, root=root))
                         dirs, source = ordered, root
                         break
+            final = {a: matrix.judge(d) for a, d in dirs.items()} if phase == 'main' else {}
+            if not all(v[0] for v in final.values()):
+                summary['unusable'].append(dict(path=path, pair=pair, source=source,
+                                                rejected={a: v[1] for a, v in final.items() if not v[0]}))
+                continue
             ok = {}
             for arm, d in dirs.items():
                 try:
@@ -174,7 +183,8 @@ def main(argv):
             scenario=run.CONDITIONS[cond], timing=run.PATHS.get(path) or path, pairs=pairs,
             medians={arm: {m: stats([p[arm][m] for p in pairs]) for m in METRICS} for arm in ['before', 'after']},
             median_after_minus_before={m: stats([p['after_minus_before'][m] for p in pairs]) for m in METRICS},
-            startup_exit_causes={arm: [p[arm]['startup_exit_cause'] for p in pairs] for arm in ['before', 'after']})
+            startup_exit_causes={arm: [p[arm]['startup_exit_cause'] for p in pairs] for arm in ['before', 'after']},
+            complete=len(pairs) == matrix.PAIRS)
     out = run.ART / (('summary-before-first.json' if before_first else 'summary.json') if phase == 'main' else f'summary-{phase}.json')
     run.write(out, summary)
     for path, c in summary['conditions'].items():

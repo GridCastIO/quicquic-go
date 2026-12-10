@@ -23,7 +23,9 @@ Recorded changes:
   condition has fixed seeds (base + pair), shared by both arms of a pair.
 - A failed observation no longer stops a stage: block() records it in
   failures.json and goes on (#739's CLAUDEFABLE-F-001 behavior, without
-  resume.py); `follow` treats it as unusable.
+  resume.py); `follow` treats it as unusable. The stage still writes its
+  summary, then exits nonzero if any observation failed (PR #1816 RAS round 2
+  C-001), so a driver sees the failure.
 - `follow <stage>` replaces follow.py: it reruns, once, every pair with a
   contaminated or unusable observation (contamination: #712's registered rule
   from localize.py, copied verbatim below), and logs each decision in
@@ -263,6 +265,9 @@ def main(argv):
         for pair in range(1, PAIRS + 1):
             rows += block('main', stage, pair)
     run.write(run.ART / f'{stage}-summary.json', [dict(id=r['id'], goodput_mbps=r['goodput_mbps']) for r in rows if r])
+    failed = sum(1 for r in rows if r is None)
+    if failed:
+        raise SystemExit(f'{stage}: {failed} observation(s) failed; see failures.json')
 
 
 if __name__ == '__main__':

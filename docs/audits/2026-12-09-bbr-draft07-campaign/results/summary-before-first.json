@@ -1014,7 +1014,8 @@
           "loss",
           "loss"
         ]
-      }
+      },
+      "complete": true
     },
     "c2-random": {
       "scenario": [
@@ -2316,7 +2317,8 @@
           "loss",
           "plateau"
         ]
-      }
+      },
+      "complete": true
     },
     "c3-steady": {
       "scenario": [
@@ -3615,7 +3617,8 @@
           "loss",
           "loss"
         ]
-      }
+      },
+      "complete": true
     },
     "c4-burst": {
       "scenario": [
@@ -4669,7 +4672,8 @@
           "loss",
           "loss"
         ]
-      }
+      },
+      "complete": true
     }
   },
   "substitutions": [

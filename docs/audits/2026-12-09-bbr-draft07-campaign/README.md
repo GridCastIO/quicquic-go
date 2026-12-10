@@ -102,7 +102,7 @@ Medians of five seed-paired runs; the difference is the median of the per-pair a
 
 Completed ProbeRTT pauses lasted 253–344 ms in both arms; one `c3` pause entered in the window and had not exited when the run ended. The peak forward FIFO wait before the first Startup exit was the same in both arms (25 ms in `c1`, 100 ms in `c2` and `c3`), except in `c4`, where `after` left Startup before any queue formed (0.3 ms against 105 ms).
 
-Against the before-first pairs alone, the `c2` goodput difference was +0.06 Mbit/s (−1.16 to +1.39), the `c1` goodput difference after 10 s +0.65 (0.00 to +1.17), and the `c4` delay to 90% of link rate +3,699 ms. Every median kept its direction: goodput higher in `c1`, `c2` and `c3`, lower over 30 s in `c4`, and the `c4` delay to 90% of link rate positive. Individual pairs did move: `c2` pair 4 went from −0.91 to +0.66 Mbit/s, and its `before` run exited by loss instead of plateau. The after-first runs also came from a later block, so the comparison changes run time as well as order, and the size and direction of any order effect remain open.
+Against the before-first pairs alone, the `c2` goodput difference was +0.06 Mbit/s (−1.16 to +1.39), the `c1` goodput difference after 10 s +0.65 (0.00 to +1.17), and the `c4` delay to 90% of link rate +3,699 ms. Whole-run goodput kept its direction in all four conditions (higher in `c1`, `c2` and `c3`, lower in `c4`), and so did the `c4` delay to 90% of link rate. Not every median did: the `c1` paired time to 90% went from −1 to +1 ms and the `c2` paired median pause from +15.9 to −0.8 ms. Individual pairs did move: `c2` pair 4 went from −0.91 to +0.66 Mbit/s, and its `before` run exited by loss instead of plateau. The after-first runs also came from a later block, so the comparison changes run time as well as order, and the size and direction of any order effect remain open.
 
 ### Reading
 
@@ -122,4 +122,43 @@ Given the original before-first results, the owner chose to merge PR #1813 as dr
 
 ### Results files
 
-[results/](results/) holds `summary.json` (accepted pairs, per-arm medians and paired differences), `summary-before-first.json`, `driver.log` and `driver-order.log`, `binaries.json` and `follow-decisions.json`. The per-stage files (`c1-taildrop-summary.json` and the like, and the `order-*` files) list each stage's own observations as first run, with their goodput only; `c2-random-summary.json` holds the contaminated original of pair 1, which `summary.json` replaces with its rerun. The raw observations (`observations`, `observations-rerun`, `observations-order`, `observations-order-rerun`) and host facts stay in `.local/bbr-1809-campaign` on the Mac and on `minimax`, with every file's SHA-256 in [results/raw-SHA256SUMS](results/raw-SHA256SUMS), relative to that directory.
+[results/](results/) holds `summary.json` (accepted pairs, per-arm medians and paired differences; `complete` is true for every condition, and `unusable` is empty), `summary-before-first.json`, `driver.log` and `driver-order.log`, `binaries.json` and `follow-decisions.json`. The per-stage files (`c1-taildrop-summary.json` and the like, and the `order-*` files) list each stage's own observations as first run, with their goodput only; `c2-random-summary.json` holds the contaminated original of pair 1, which `summary.json` replaces with its rerun.
+
+### Raw evidence
+
+The raw observations and host facts (1,208 files: `observations`, `observations-rerun`, `observations-order`, `observations-order-rerun` and `hostfacts` from `.local/bbr-1809-campaign`) are archived as `docs/audits/2026-12-09-bbr-draft07-campaign/raw.tar.gz` (9,378,104 bytes, SHA-256 `995f73d2101ba327bbb2218107f3c5c6b5b78c79a2625b22f92e6a5b60da3ca1`) in a record commit outside every ordinary branch:
+
+- Ref `refs/records/claude/bbr-1809-raw`, commit [`4a7a778c69330bb48f1b52bbbfbae59c33601dc2`](https://github.com/GridCastIO/quicquic-go/commit/4a7a778c69330bb48f1b52bbbfbae59c33601dc2). Its parent is the measured `after` revision `4dd74d92c36a69fe4c5da8826cdcb01f4acd1468`, so the same ref also keeps that revision fetchable after PR #1813's squash merge.
+- Bundle `/Volumes/data/archive/github/GridCastIO/quicquic-go/bbr-1809-raw/bbr-1809-raw.bundle` (93,459,903 bytes, SHA-256 `4cdd249aba294ceccfe7195ac9aafa93a1e3cfc7b383fc9e03cbc4d13efded81`), restored and checked with `git fsck` before the ref was published.
+
+Retrieve and check it:
+
+```sh
+(
+  set -eu
+  ref=refs/records/claude/bbr-1809-raw
+  tip=4a7a778c69330bb48f1b52bbbfbae59c33601dc2
+  artifact=docs/audits/2026-12-09-bbr-draft07-campaign/raw.tar.gz
+  d=$(mktemp -d)
+  git init --bare "$d/repo"
+  git -C "$d/repo" fetch --no-tags https://github.com/GridCastIO/quicquic-go.git "$ref"
+  test "$(git -C "$d/repo" rev-parse 'FETCH_HEAD^{commit}')" = "$tip"
+  git -C "$d/repo" show "FETCH_HEAD:$artifact" > "$d/raw.tar.gz"
+  shasum -a 256 "$d/raw.tar.gz"   # 995f73d2…
+  mkdir "$d/raw" && tar -xzf "$d/raw.tar.gz" -C "$d/raw"
+  (cd "$d/raw" && shasum -a 256 -c "$OLDPWD/docs/audits/2026-12-09-bbr-draft07-campaign/results/raw-SHA256SUMS")  # run from a checkout of this record
+)
+```
+
+To reanalyze, extract the archive into `.local/bbr-1809-campaign` (or set `QUIC1809_ART`) and run `python3 analyze.py` and `QUIC1809_BEFORE_FIRST=1 python3 analyze.py` in this directory; both reproduce the committed summaries.
+
+### Rebuilding the measured `after` fixture
+
+`build.py` still defaults to the registration's `ac2deb613`, which only the smoke used. The measured `after` revision `4dd74d92c` is not an ancestor of `main` after PR #1813's squash merge; fetch it through the record ref, then build with the recorded settings (Go 1.27.0, `linux/amd64`, as for the campaign):
+
+```sh
+git fetch --no-tags origin refs/records/claude/bbr-1809-raw
+git cat-file -e 4dd74d92c36a69fe4c5da8826cdcb01f4acd1468^{commit}
+QUIC1809_AFTER=4dd74d92c36a69fe4c5da8826cdcb01f4acd1468 python3 build.py after
+shasum -a 256 ../../../.local/bbr-1809-campaign/bin/after-fixture   # expect be493334786c2210bc6fbceb1682c934755895802376284bdeeb36ccef75d80a
+```
