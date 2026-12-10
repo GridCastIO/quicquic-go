@@ -88,7 +88,7 @@ func TestBBRUndoKeepsCEAndProbeCaps(t *testing.T) {
 			}
 			ceWindow := x.b.GetCongestionWindow()
 			if mode != "CE" {
-				probeRTTAck(x, 6*time.Second, 100*time.Millisecond, 100000, 20000)
+				probeRTTAck(x, 11*time.Second, 100*time.Millisecond, 100000, 20000)
 			}
 			window, rate := x.b.GetCongestionWindow(), x.b.PacingRate()
 			x.b.Feedback(FeedbackEvent{Time: x.now, RecoveryEpisode: RecoveryEpisode{ID: 1, Exited: true, UndoEligible: true}})

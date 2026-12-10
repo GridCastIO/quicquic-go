@@ -23,3 +23,7 @@ Adding private per-Config selection changes the struct field count and makes ext
 ## Consumer release evidence amendment — 2026-10-30
 
 The [qualification-plan amendment](2026-09-24-bbrv3-qualification-plan.md#owner-amendment--gridcast-application-default-prerequisite) defers full Q2 and removes it as the GridCast app-default prerequisite in favor of the bounded application release gate. General controller qualification remains incomplete. This changes consumer adoption sequencing only; Reno remains the fork default, explicit selection remains local, and algorithm, managed ECN, protocol and ownership obligations are unchanged. Historical adverse coexistence findings remain evidence for the application decision.
+
+## Draft-07 authority amendment — 2026-12-09
+
+The owner moved the behavior authority from draft-06 to [BBR draft-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html) after the [pinned comparison](../audits/2026-12-09-bbr-draft07-comparison.md) ([#1806](https://github.com/GridCastIO/quicquic-go/issues/1806), implemented under [#1809](https://github.com/GridCastIO/quicquic-go/issues/1809)). Draft-07 now contains the saved ProbeRTT cap this decision added, so the design follows its single ten-second filter and `min(current, saved)` cap, and counts Startup loss events per lost packet; the remaining deviations stay recorded in the design. The controller identity becomes `bbrv3-draft07-classic-ecn-v1`. Reno remains the default and selection remains explicit; ownership, ECN, protocol and API obligations are unchanged.

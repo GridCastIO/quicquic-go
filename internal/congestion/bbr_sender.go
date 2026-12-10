@@ -1,10 +1,8 @@
 package congestion
 
 import (
-	"cmp"
 	"math"
 	"math/bits"
-	"slices"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -40,8 +38,7 @@ type BBRSender struct {
 	probeRTTHoldUntil monotime.Time
 	probeRTTRoundDone bool
 
-	minimumStamp, probeRTTStamp      monotime.Time
-	probeRTTMinimum                  time.Duration
+	minimumStamp                     monotime.Time
 	probeRTTCap, probeRTTSavedWindow protocol.ByteCount
 	probeRTTReturnStartup            bool
 
@@ -66,10 +63,10 @@ type BBRSender struct {
 	plateau                                               uint8
 	minimumRTT                                            time.Duration
 	lastEvent                                             monotime.Time
-	lossRanges                                            []bbrLossRange
+	lossEvents                                            uint32
 	lossBytes, lossFlight                                 protocol.ByteCount
 	lossRoundDelivered                                    uint64
-	lossPending, lossOverflow, recoveryStarted            bool
+	lossPending, recoveryStarted                          bool
 	recoveryDelivered                                     uint64
 	inflightLong, inflightShort                           protocol.ByteCount
 	bandwidthShort                                        uint64
@@ -239,7 +236,7 @@ func (b *BBRSender) Feedback(e FeedbackEvent) {
 	}
 	lossRoundStart := anchor.Delivery.Delivered >= b.lossRoundDelivered
 	if lossRoundStart {
-		if b.lossPending && b.phase == bbrStartup && b.recoveryEligible && !b.lossOverflow && b.discontiguousLosses() >= 6 && uint64(b.lossBytes) > uint64(b.lossFlight)/50 {
+		if b.lossPending && b.phase == bbrStartup && b.recoveryEligible && b.lossEvents >= bbrStartupFullLossCount && uint64(b.lossBytes) > uint64(b.lossFlight)/50 {
 			// Learned capacity is the model BDP; output quantization is not loss evidence.
 			b.inflightLong = max(b.bdp(1), bbrBytes(b.latestVolume))
 			b.noteLossExit()
@@ -255,9 +252,8 @@ func (b *BBRSender) Feedback(e FeedbackEvent) {
 			b.bandwidthShort = max(b.latestRate, bbrScale(b.bandwidthShort, 7, 10))
 			b.inflightShort = max(bbrBytes(b.latestVolume), bbrBytes(bbrScale(uint64(b.inflightShort), 7, 10)))
 		}
-		b.lossRanges = b.lossRanges[:0]
-		b.lossBytes, b.lossFlight = 0, 0
-		b.lossPending, b.lossOverflow = false, false
+		b.lossEvents, b.lossBytes, b.lossFlight = 0, 0, 0
+		b.lossPending = false
 		if !b.recoveryStarted {
 			b.recoveryEligible = false
 		}
@@ -354,10 +350,11 @@ func (b *BBRSender) boundWindow() {
 		cap = min(cap, b.headroom())
 	}
 	if b.phase == bbrProbeRTT {
-		// The current packet-size floor belongs to output, not historical cap
-		// evidence. A temporary floor increase must not enlarge that evidence.
-		b.probeRTTCap = min(b.probeRTTCap, b.probeRTTTarget())
-		cap = min(cap, b.probeRTTCap)
+		// Draft-07's ProbeRTTCwnd(): the current half-BDP, never above the
+		// latest saved pre-update cap (saved at entry, and again on each ACK
+		// while the filter stays expired). It is recomputed on every bound, so
+		// it can rise back toward that cap; the four-M floor applies after it.
+		cap = min(cap, b.probeRTTCap, b.probeRTTTarget())
 	}
 	if b.ce.active {
 		cap = min(cap, b.ce.flight)
@@ -434,10 +431,10 @@ func (b *BBRSender) quantum() protocol.ByteCount {
 	return max(2*b.size, protocol.ByteCount(min(uint64(65536), rate/1000)))
 }
 
-type bbrLossRange struct {
-	space       protocol.EncryptionLevel
-	first, last protocol.PacketNumber
-}
+// bbrStartupFullLossCount is draft-07's BBR.StartupFullLossCnt. One loss event
+// is one lost QUIC packet, the transport's HandleLostPacket unit; a lost send
+// batch of N packets is N events, whatever their packet-number contiguity.
+const bbrStartupFullLossCount = 6
 
 func (b *BBRSender) noteLoss(e FeedbackEvent) {
 	if e.RecoveryEpisode.Exited {
@@ -471,34 +468,10 @@ func (b *BBRSender) noteLoss(e FeedbackEvent) {
 		b.lossBytes = bbrBytes(min(uint64(protocol.MaxByteCount), uint64(b.lossBytes)+uint64(p.Length)))
 		b.lossFlight = max(b.lossFlight, p.Delivery.PostInFlight)
 		b.probeLoss(e, p, remaining)
-		if len(b.lossRanges) < 25000 {
-			b.lossRanges = append(b.lossRanges, bbrLossRange{p.Space, p.PacketNumber, p.PacketNumber})
-		} else {
-			b.lossOverflow = true
+		if b.lossEvents < math.MaxUint32 {
+			b.lossEvents++
 		}
 	}
-}
-
-// Merge after the complete round so later losses filling a gap do not create
-// a false six-range signal. Overflow conservatively disables this signal.
-func (b *BBRSender) discontiguousLosses() int {
-	slices.SortFunc(b.lossRanges, func(a, c bbrLossRange) int {
-		if n := cmp.Compare(a.space, c.space); n != 0 {
-			return n
-		}
-		return cmp.Compare(a.first, c.first)
-	})
-	count := 0
-	var previous bbrLossRange
-	for _, r := range b.lossRanges {
-		if count == 0 || r.space != previous.space || r.first > previous.last+1 {
-			count++
-			previous = r
-		} else {
-			previous.last = max(previous.last, r.last)
-		}
-	}
-	return count
 }
 
 type bbrAggregation struct {

@@ -190,7 +190,9 @@ func TestBBRDrainFlightAndRoundExit(t *testing.T) {
 	}
 }
 
-func TestBBRStartupLossRanges(t *testing.T) {
+// Draft-07 counts one Startup loss event per lost QUIC packet, whatever its
+// packet-number contiguity, space or send batch (#1809).
+func TestBBRStartupLossEvents(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		count       int
@@ -198,9 +200,12 @@ func TestBBRStartupLossRanges(t *testing.T) {
 		length      protocol.ByteCount
 		wantStartup bool
 	}{
-		{"six ranges", 6, 2, 1200, false},
-		{"five ranges", 5, 2, 1200, true},
-		{"contiguous burst", 6, 1, 1200, true},
+		{"six scattered packets", 6, 2, 1200, false},
+		{"five scattered packets", 5, 2, 1200, true},
+		{"five adjacent packets", 5, 1, 1200, true},
+		{"six adjacent packets", 6, 1, 1200, false},
+		{"lost GSO batch", 8, 1, 1200, false},
+		{"across spaces", 6, 1, 1200, false},
 		{"exact two percent", 6, 2, 200, true},
 		{"originless", 6, 2, 1200, false},
 		{"backdated", 6, 2, 1200, false},
@@ -215,6 +220,19 @@ func TestBBRStartupLossRanges(t *testing.T) {
 			var lost []PacketInfo
 			for i := 0; i < tc.count; i++ {
 				lost = append(lost, PacketInfo{Space: protocol.Encryption1RTT, PacketNumber: protocol.PacketNumber(i) * tc.step, Ordinal: uint64(i + 2), Length: tc.length, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Valid: true, PostInFlight: 60000}})
+			}
+			if tc.name == "across spaces" {
+				// Recovery reports one space at a time. Equal numbers in two
+				// spaces are distinct packets: Handshake 0-2, then 1-RTT 0-2.
+				for i := range lost {
+					lost[i].PacketNumber = protocol.PacketNumber(i % 3)
+				}
+				for i := range lost[:3] {
+					lost[i].Space = protocol.EncryptionHandshake
+				}
+				b.Feedback(FeedbackEvent{Space: protocol.EncryptionHandshake, SampleGeneration: b.sampleGeneration, Time: monotime.Time(2050 * time.Millisecond), Lost: lost[:3], PriorInFlight: 60000, PostInFlight: 56400, Delivery: DeliverySample{Delivered: 1200}, RecoveryEpisode: RecoveryEpisode{ID: 1, Entered: true, Active: true, Boundary: 7}})
+				require.True(t, b.InSlowStart())
+				lost = lost[3:]
 			}
 			if tc.name == "originless" {
 				for i := range lost {
@@ -236,7 +254,7 @@ func TestBBRStartupLossRanges(t *testing.T) {
 			if tc.name == "before recovery boundary" {
 				boundary = 20
 			}
-			b.Feedback(FeedbackEvent{SampleGeneration: b.sampleGeneration, HasAck: tc.name == "backdated", Time: monotime.Time(2100 * time.Millisecond), Lost: lost, PriorInFlight: 60000, PostInFlight: 50000, Delivery: DeliverySample{Delivered: 1200, Lost: uint64(tc.length) * uint64(tc.count)}, RecoveryEpisode: RecoveryEpisode{ID: 1, Entered: tc.name != "backdated" && tc.name != "registration fence", Active: true, Boundary: boundary}})
+			b.Feedback(FeedbackEvent{Space: protocol.Encryption1RTT, SampleGeneration: b.sampleGeneration, HasAck: tc.name == "backdated", Time: monotime.Time(2100 * time.Millisecond), Lost: lost, PriorInFlight: 60000, PostInFlight: 50000, Delivery: DeliverySample{Delivered: 1200, Lost: uint64(tc.length) * uint64(tc.count)}, RecoveryEpisode: RecoveryEpisode{ID: 1, Entered: tc.name != "backdated" && tc.name != "registration fence" && tc.name != "across spaces", Active: true, Boundary: boundary}})
 			require.Equal(t, before, b.GetCongestionWindow(), "loss facts do not perform an extra immediate window cut")
 			require.True(t, b.InSlowStart(), "loss alone cannot complete a recovery round")
 			if tc.name == "invalid sample exit" || tc.name == "completed recovery across fence" {
@@ -251,7 +269,7 @@ func TestBBRStartupLossRanges(t *testing.T) {
 			if !tc.wantStartup {
 				require.EqualValues(t, 50000, b.PacingRate())
 			}
-			if tc.name == "six ranges" {
+			if tc.name == "six scattered packets" {
 				p := PacketInfo{Ordinal: 21, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Delivered: 2400, Lost: 7200, PostInFlight: 18000, Valid: true}}
 				b.Sent(SendEvent{Packet: p})
 				b.Feedback(FeedbackEvent{Time: monotime.Time(4 * time.Second), HasAck: true, Acked: []PacketInfo{p}, PostInFlight: 20000, Delivery: DeliverySample{Delivered: 3600, Lost: 7200, Ordinal: 21, BytesPerSecond: 100000, Interval: 100 * time.Millisecond, Valid: true}})
@@ -260,6 +278,65 @@ func TestBBRStartupLossRanges(t *testing.T) {
 			}
 		})
 	}
+	for _, undo := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control: recovery exits with a receipt missing", true: "spurious-loss undo resets the count"}[undo], func(t *testing.T) {
+			b := NewBBRSender(1200)
+			feedbackRound(b, 1, 1200, 100000, SendApplicationLimited, 60000)
+			lose := func(ordinal uint64, at time.Duration, episode RecoveryEpisode) []PacketInfo {
+				var lost []PacketInfo
+				for i := range uint64(3) {
+					lost = append(lost, PacketInfo{Space: protocol.Encryption1RTT, PacketNumber: protocol.PacketNumber(10 * (ordinal + i)), Ordinal: ordinal + i, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Delivered: 1200, Valid: true, PostInFlight: 60000}})
+				}
+				b.Feedback(FeedbackEvent{SampleGeneration: b.sampleGeneration, Time: monotime.Time(at), Lost: lost, PriorInFlight: 60000, PostInFlight: 56400, Delivery: DeliverySample{Delivered: 1200}, RecoveryEpisode: episode})
+				return lost
+			}
+			lost := lose(2, 2100*time.Millisecond, RecoveryEpisode{ID: 1, Entered: true, Active: true, Boundary: 4})
+			// The recovery adapter publishes undo on an ACK that carries a receipt
+			// for every lost member and one beyond the episode boundary, sent after
+			// the loss opened the episode. Delivered counts every receipt. The
+			// fixture withholds the rate sample so this ACK cannot also end the
+			// loss round, isolating the undo reset; a valid sample would end the
+			// round, which clears the count by itself.
+			beyond := PacketInfo{PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Ordinal: 5, Length: 1200, AckEliciting: true, RegistrationValid: true, SendTime: monotime.Time(2120 * time.Millisecond), Delivery: DeliverySnapshot{Delivered: 1200, Valid: true}}
+			b.Sent(SendEvent{Packet: beyond})
+			receipts := append([]PacketInfo{beyond}, lost...)
+			if !undo {
+				receipts = receipts[:3]
+			}
+			delivered := 1200 + 1200*uint64(len(receipts))
+			b.Feedback(FeedbackEvent{Space: protocol.Encryption1RTT, PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Time: monotime.Time(2150 * time.Millisecond), HasAck: true, RawRTT: 30 * time.Millisecond, PostInFlight: 52800, Acked: receipts, Delivery: DeliverySample{Delivered: delivered, Ordinal: 5}, RecoveryEpisode: RecoveryEpisode{ID: 1, Exited: true, UndoEligible: undo}})
+			require.True(t, b.InSlowStart())
+			lose(6, 2160*time.Millisecond, RecoveryEpisode{ID: 2, Entered: true, Active: true, Boundary: 8})
+			feedbackRound(b, 20, 7200, 100000, SendApplicationLimited, 20000)
+			require.Equal(t, undo, b.InSlowStart(), "undone losses no longer count toward the six events")
+		})
+	}
+	t.Run("count resets at each loss-round boundary", func(t *testing.T) {
+		b := NewBBRSender(1200)
+		feedbackRound(b, 1, 1200, 100000, SendApplicationLimited, 60000)
+		lose := func(ordinal uint64, at time.Duration, delivered uint64, episode RecoveryEpisode) {
+			var lost []PacketInfo
+			for i := range uint64(3) {
+				lost = append(lost, PacketInfo{Space: protocol.Encryption1RTT, PacketNumber: protocol.PacketNumber(10 * (ordinal + i)), Ordinal: ordinal + i, Length: 1200, AckEliciting: true, RegistrationValid: true, Delivery: DeliverySnapshot{Delivered: delivered, Valid: true, PostInFlight: 60000}})
+			}
+			b.Feedback(FeedbackEvent{Space: protocol.Encryption1RTT, SampleGeneration: b.sampleGeneration, Time: monotime.Time(at), Lost: lost, PriorInFlight: 60000, PostInFlight: 56400, Delivery: DeliverySample{Delivered: delivered}, RecoveryEpisode: episode})
+		}
+		// Like feedbackRound, but the boundary-crossing receipt also ends the
+		// active episode, as the recovery adapter reports it.
+		exitRound := func(ordinal, delivered uint64, id uint64) {
+			now := monotime.Time(1900*time.Millisecond) + monotime.Time(ordinal)*monotime.Time(100*time.Millisecond)
+			p := PacketInfo{PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Ordinal: ordinal, Length: 1200, AckEliciting: true, RegistrationValid: true, SendTime: now.Add(-100 * time.Millisecond), Delivery: DeliverySnapshot{Delivered: delivered - 1200, Valid: true}}
+			b.Sent(SendEvent{Packet: p})
+			b.Feedback(FeedbackEvent{Space: protocol.Encryption1RTT, PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Time: now, HasAck: true, RawRTT: 100 * time.Millisecond, PostInFlight: 20000, Acked: []PacketInfo{p}, Delivery: DeliverySample{Delivered: delivered, Ordinal: ordinal, BytesPerSecond: 100000, Interval: 100 * time.Millisecond, Limited: SendApplicationLimited, Valid: true}, RecoveryEpisode: RecoveryEpisode{ID: id, Exited: true}})
+		}
+		lose(2, 2100*time.Millisecond, 1200, RecoveryEpisode{ID: 1, Entered: true, Active: true, Boundary: 4})
+		exitRound(20, 2400, 1)
+		require.False(t, b.InRecovery())
+		require.True(t, b.InSlowStart(), "three losses in the first round")
+		lose(21, 4000*time.Millisecond, 2400, RecoveryEpisode{ID: 2, Entered: true, Active: true, Boundary: 23})
+		exitRound(40, 3600, 2)
+		require.True(t, b.InSlowStart(), "three more in the next round are not six")
+	})
 	t.Run("model floor differs from sampling high-water mark", func(t *testing.T) {
 		b := NewBBRSender(1200)
 		b.Reset(0, 3, 1200)
@@ -282,8 +359,8 @@ func feedbackRound(b *BBRSender, ordinal, delivered, rate uint64, limited SendLi
 }
 
 func feedbackRoundRTT(b *BBRSender, ordinal, delivered, rate uint64, limited SendLimitation, flight protocol.ByteCount, rtt time.Duration) {
-	// Keep round/loss tests below the independent five-second ProbeRTT
-	// schedule, while retaining ordinal 1 at 2s for explicit ordering cases.
+	// Keep round/loss tests below the ten-second ProbeRTT filter, while
+	// retaining ordinal 1 at 2s for explicit ordering cases.
 	now := monotime.Time(1900*time.Millisecond) + monotime.Time(ordinal)*monotime.Time(100*time.Millisecond)
 	p := PacketInfo{PathGeneration: b.pathGeneration, SampleGeneration: b.sampleGeneration, Ordinal: ordinal, Length: 1200, AckEliciting: true, RegistrationValid: true, SendTime: now.Add(-rtt), Delivery: DeliverySnapshot{Delivered: delivered - 1200, Valid: true}}
 	b.Sent(SendEvent{Packet: p})
