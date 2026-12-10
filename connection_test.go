@@ -5027,9 +5027,10 @@ func activeSrcConnIDSeqs(g *connIDGenerator) map[uint64]bool {
 	return seqs
 }
 
-// newTestConnIDGenerator builds a connection-ID generator for tc that is
-// registered on route with tc.conn's runner callbacks and a fixed stateless
-// reset key. Callers assign the result to tc.conn.connIDGenerator.
+// newTestConnIDGenerator builds a connection-ID generator for tc that uses
+// route as its runner, with tc.conn's runner callbacks and a fixed stateless
+// reset key. It does not add any connection ID to route; callers register
+// tc's IDs themselves and assign the result to tc.conn.connIDGenerator.
 func newTestConnIDGenerator(
 	tc *testConnection,
 	route connRunner,
