@@ -1,0 +1,42 @@
+[
+  {
+    "id": "main-c4-burst-stream-p1-before-bbrv3",
+    "goodput_mbps": 91.071552
+  },
+  {
+    "id": "main-c4-burst-stream-p1-after-bbrv3",
+    "goodput_mbps": 85.69411840000001
+  },
+  {
+    "id": "main-c4-burst-stream-p2-before-bbrv3",
+    "goodput_mbps": 90.8795008
+  },
+  {
+    "id": "main-c4-burst-stream-p2-after-bbrv3",
+    "goodput_mbps": 84.9477376
+  },
+  {
+    "id": "main-c4-burst-stream-p3-before-bbrv3",
+    "goodput_mbps": 91.08464640000001
+  },
+  {
+    "id": "main-c4-burst-stream-p3-after-bbrv3",
+    "goodput_mbps": 84.698944
+  },
+  {
+    "id": "main-c4-burst-stream-p4-before-bbrv3",
+    "goodput_mbps": 91.0671872
+  },
+  {
+    "id": "main-c4-burst-stream-p4-after-bbrv3",
+    "goodput_mbps": 84.6902144
+  },
+  {
+    "id": "main-c4-burst-stream-p5-before-bbrv3",
+    "goodput_mbps": 91.071552
+  },
+  {
+    "id": "main-c4-burst-stream-p5-after-bbrv3",
+    "goodput_mbps": 85.8905344
+  }
+]

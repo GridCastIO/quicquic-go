@@ -2,7 +2,7 @@
 
 **Date:** December 9, 2026, America/New_York. **Scope:** the measurement harness for [Move BBRv3 to draft-07: Startup loss-event count and ProbeRTT (#1809)](https://github.com/GridCastIO/quicquic-go/issues/1809), comparing BBRv3 before and after [PR #1813](https://github.com/GridCastIO/quicquic-go/pull/1813) on Linux loopback through the frozen Q1 packet-model relay. Measurement only: no product code change, no gate, no default change. The results are reported to the owner; there is no pass/fail rule.
 
-**Status: harness built and smoke-tested on the Mac (Docker Linux); the campaign has not run.** This README is the registration. Results, when the campaign runs on `minimax`, go in a section added after the data, without changing the sections above it.
+**Status: the campaign ran on `minimax` on December 10, 2026, and the owner decided to merge PR #1813 as draft-07 specifies; see [Campaign](#campaign-minimax-december-10-2026) and [Owner decision](#owner-decision).** The sections from Arms to Development smoke are the registration, unchanged apart from this line.
 
 ## Arms
 
@@ -78,3 +78,34 @@ On the Mac, in Docker Linux (`golang:1.27.1`, `linux/arm64`, 16 vCPUs, the Mac o
 | c4 | after | loss at 675 ms (8 packets) | 0.3 ms | 12.2 | 68.4 Mbit/s | 10,636 ms |
 
 Every pause lasted 237–283 ms. No trace overflowed. The relay dropped forward packets 201–208 at 465–479 ms of model time in both `c4` runs, after 6 forward datagrams before model time zero.
+
+## Campaign (`minimax`, December 10, 2026)
+
+`driver.sh` ran unattended from 05:05:32 to 06:58:25 UTC on an idle host. The `after` arm was built with `QUIC1809_AFTER=4dd74d92c36a69fe4c5da8826cdcb01f4acd1468`, PR #1813's head at launch, not the registration's default. Its fixture is `be493334786c…`; it differs from the registered `8490f542b741…` only in line numbers. PR #1813's later commits, through `909e87a29`, and the merge of `main` at `5bcec59dc` change only tests, comments and documents, with no non-test Go line, so the measured code is the merged code. `before` is `e905c1eb4c98…`, as registered; the relay and `launch` match the registered hashes ([binaries.json](results/binaries.json)).
+
+One block was contaminated: `c2-random` pair 1, where both arms saw foreign load (mean 0.11 and 0.68 cores). `follow` reran the pair once with the same seed; the rerun was clean and replaces it ([follow-decisions.json](results/follow-decisions.json)). No observation was unusable, and no trace overflowed.
+
+Medians of five seed-paired runs; the difference is the median of the per-pair differences, with its range:
+
+| Condition | Startup exit, before → after | Goodput (after − before) | Goodput after 10 s | ProbeRTT per minute | Time to 90% of link rate |
+| --- | --- | --- | --- | --- | --- |
+| `c1-taildrop` | loss 1,077 ms → loss 1,080 ms (5/5 loss in both) | +0.76 Mbit/s (+0.61 to +1.30) | +0.65 (0.00 to +1.17) | 6 → 2 | 844 → 851 ms (paired −1) |
+| `c2-random` | 3 plateau, 2 loss → 2 plateau, 3 loss; difference −2 ms (−248 to +220) | +0.06 Mbit/s (−1.16 to +1.39) | +0.26 (−2.46 to +1.50) | 7 → 3 | 844 → 842 ms (paired −2) |
+| `c3-steady` | loss 1,332 ms → loss 1,335 ms (5/5 loss in both) | +0.95 Mbit/s (+0.88 to +1.15) | +0.91 (+0.82 to +1.25) | 7.5 → 3.5 | 844 → 851 ms (paired 0) |
+| `c4-burst` | plateau 1,550 ms → loss 667 ms (5/5 each) | −5.93 Mbit/s (−6.39 to −5.18) | +0.83 (+0.77 to +1.49) | 8 → 4 | 854 → 4,552 ms (paired +3,699; +3,238 to +4,078) |
+
+Every ProbeRTT pause lasted 253–344 ms in both arms. Startup's peak forward wait was the same in both arms (25 ms in `c1`, 100 ms in `c2` and `c3`), except in `c4`, where `after` left Startup before any queue formed (0.3 ms against 104 ms).
+
+### Reading
+
+- **Random loss (`c2`): no regression.** Every Startup round above 2% loss, in every condition but `c4`, had at least six discontiguous ranges in the `before` arm too. So the count unit decided no exit in `c1`–`c3`, and the plateau/loss flips in `c2` come from the seeded trajectories diverging, not from the count. Goodput is unchanged within the pair spread.
+- **ProbeRTT:** the single 10 s filter roughly halves pause frequency in every condition. That accounts for about +0.8 to +1.0 Mbit/s of steady goodput in `c1` and `c3`, and every `c3` pair gained.
+- **Burst (`c4`): the per-packet count's cost.** The eight consecutive drops were one range to `before` and eight loss events to `after`, at 8.1% of the round's flight. In every `after` run, Startup exits on that round at about 667 ms, with a bandwidth estimate far below the link rate. ProbeBW then needs 3.2–4.1 s more to reach 90% of the link rate, costing 6.5% of 30 s goodput; after 10 s it is ahead. This is the behavior draft-07 specifies (one event per `HandleLostPacket`, upstream #128). The plan made this condition a report, not a gate.
+
+### Owner decision
+
+Given these results, the owner chose to merge PR #1813 as draft-07 specifies, accepting the `c4` cost and recording it here and on #1809.
+
+### Results files
+
+[results/](results/) holds `summary.json` (every run, the per-arm medians and the paired differences), the per-stage summaries, `driver.log`, `binaries.json` and `follow-decisions.json`. The raw observations (52 MB) and host facts stay in `.local/bbr-1809-campaign` on the Mac and on `minimax`, with every file's SHA-256 in [results/raw-SHA256SUMS](results/raw-SHA256SUMS), relative to that directory.

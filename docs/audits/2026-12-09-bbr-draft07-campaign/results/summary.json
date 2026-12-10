@@ -1,0 +1,4695 @@
+{
+  "phase": "main",
+  "conditions": {
+    "c1-taildrop": {
+      "scenario": [
+        "S5",
+        [
+          "-capacity-bdp",
+          "0.25"
+        ]
+      ],
+      "timing": {
+        "warmup_ms": 0,
+        "measure_ms": 30000
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "seed": 18101,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c1-taildrop-stream-p1-before-bbrv3",
+            "variant": "before",
+            "pair": 1,
+            "seed": 18101,
+            "goodput_mbps": 91.6215168,
+            "goodput_after_10s_mbps": 93.9326784,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1078.30785,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1078.30785,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1078.303322,
+                "count": 102,
+                "packets": 689,
+                "loss_bytes": 960542,
+                "loss_flight": 2497310,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1155.325872,
+            "probe_rtt_entries_ms": [
+              7026.171851,
+              24649.043343,
+              30042.53803
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_intervals_s": [
+              17.622871492,
+              5.393494687
+            ],
+            "probe_rtt_pauses_ms": [
+              254.452895,
+              259.539904,
+              null
+            ],
+            "probe_rtt_pause_median_ms": 256.9963995,
+            "phase_changes": 42,
+            "startup_peak_wait_ms": 24.995781,
+            "startup_drain_peak_wait_ms": 24.995781,
+            "peak_wait_ms": 24.995781,
+            "peak_wait_at_ms": 1001,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1802,
+            "random_drop": 0,
+            "forward_received": 255100,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879297203787399
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p1-after-bbrv3",
+            "variant": "after",
+            "pair": 1,
+            "seed": 18101,
+            "goodput_mbps": 92.30242559999999,
+            "goodput_after_10s_mbps": 94.5808512,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1079.839504,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1079.839504,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1079.837229,
+                "count": 693,
+                "packets": 693,
+                "loss_bytes": 966419,
+                "loss_flight": 2501517,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1158.318297,
+            "probe_rtt_entries_ms": [
+              11896.514686
+            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [
+              253.192759
+            ],
+            "probe_rtt_pause_median_ms": 253.192759,
+            "phase_changes": 36,
+            "startup_peak_wait_ms": 24.947712,
+            "startup_drain_peak_wait_ms": 24.947712,
+            "peak_wait_ms": 24.947712,
+            "peak_wait_at_ms": 977,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1772,
+            "random_drop": 0,
+            "forward_received": 256015,
+            "contamination": {
+              "foreign_mean_cores": 0.0010345092420572873,
+              "foreign_max_cores": 0.03000076801966133,
+              "sibling_mean_cores": 0.00034483641401909543,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879330031939896
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 1.5316540000001169,
+            "startup_peak_wait_ms": -0.048069000000001694,
+            "startup_drain_peak_wait_ms": -0.048069000000001694,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": -3.8036405,
+            "goodput_mbps": 0.6809087999999974,
+            "goodput_after_10s_mbps": 0.6481727999999976,
+            "time_to_90pct_ms": -1
+          }
+        },
+        {
+          "pair": 2,
+          "seed": 18102,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c1-taildrop-stream-p2-before-bbrv3",
+            "variant": "before",
+            "pair": 2,
+            "seed": 18102,
+            "goodput_mbps": 91.4338304,
+            "goodput_after_10s_mbps": 93.6380544,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1082.463388,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1082.463388,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1082.45883,
+                "count": 101,
+                "packets": 690,
+                "loss_bytes": 962015,
+                "loss_flight": 2495997,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1160.285049,
+            "probe_rtt_entries_ms": [
+              8739.781053,
+              13994.861628,
+              24768.173467
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_intervals_s": [
+              5.255080575,
+              10.773311839
+            ],
+            "probe_rtt_pauses_ms": [
+              254.556019,
+              254.661196,
+              254.091838
+            ],
+            "probe_rtt_pause_median_ms": 254.556019,
+            "phase_changes": 37,
+            "startup_peak_wait_ms": 24.952353,
+            "startup_drain_peak_wait_ms": 24.952353,
+            "peak_wait_ms": 24.952353,
+            "peak_wait_at_ms": 1008,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1732,
+            "random_drop": 0,
+            "forward_received": 253586,
+            "contamination": {
+              "foreign_mean_cores": 0.0003448413405486051,
+              "foreign_max_cores": 0.010000398875909547,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879423110595003
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18102,
+            "goodput_mbps": 92.730176,
+            "goodput_after_10s_mbps": 94.8100032,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1077.451531,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1077.451531,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1077.449598,
+                "count": 700,
+                "packets": 700,
+                "loss_bytes": 975605,
+                "loss_flight": 2509926,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1156.129279,
+            "probe_rtt_entries_ms": [],
+            "probe_rtt_entries": 0,
+            "probe_rtt_per_minute": 0.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [],
+            "probe_rtt_pause_median_ms": null,
+            "phase_changes": 42,
+            "startup_peak_wait_ms": 24.996409,
+            "startup_drain_peak_wait_ms": 24.996409,
+            "peak_wait_ms": 24.996409,
+            "peak_wait_at_ms": 979,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1864,
+            "random_drop": 0,
+            "forward_received": 257274,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879456027684183
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -5.011856999999964,
+            "startup_peak_wait_ms": 0.044056000000001205,
+            "startup_drain_peak_wait_ms": 0.044056000000001205,
+            "probe_rtt_per_minute": -6.0,
+            "probe_rtt_pause_median_ms": null,
+            "goodput_mbps": 1.296345599999995,
+            "goodput_after_10s_mbps": 1.1719487999999956,
+            "time_to_90pct_ms": -12
+          }
+        },
+        {
+          "pair": 3,
+          "seed": 18103,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c1-taildrop-stream-p3-before-bbrv3",
+            "variant": "before",
+            "pair": 3,
+            "seed": 18103,
+            "goodput_mbps": 91.4163712,
+            "goodput_after_10s_mbps": 93.592224,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1076.067553,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1076.067553,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1076.062814,
+                "count": 96,
+                "packets": 693,
+                "loss_bytes": 966235,
+                "loss_flight": 2501574,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1151.936627,
+            "probe_rtt_entries_ms": [
+              8491.634824,
+              17727.033559,
+              26675.623445
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_intervals_s": [
+              9.235398735,
+              8.948589886
+            ],
+            "probe_rtt_pauses_ms": [
+              253.928479,
+              268.404645,
+              267.610435
+            ],
+            "probe_rtt_pause_median_ms": 267.610435,
+            "phase_changes": 41,
+            "startup_peak_wait_ms": 24.938543,
+            "startup_drain_peak_wait_ms": 24.938543,
+            "peak_wait_ms": 24.938543,
+            "peak_wait_at_ms": 1024,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1764,
+            "random_drop": 0,
+            "forward_received": 253575,
+            "contamination": {
+              "foreign_mean_cores": 0.0017240853659763575,
+              "foreign_max_cores": 0.03999854661281026,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879549104180258
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p3-after-bbrv3",
+            "variant": "after",
+            "pair": 3,
+            "seed": 18103,
+            "goodput_mbps": 92.1802112,
+            "goodput_after_10s_mbps": 93.9719616,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1080.167811,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1080.167811,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1080.165758,
+                "count": 700,
+                "packets": 700,
+                "loss_bytes": 976041,
+                "loss_flight": 2509939,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1157.1052,
+            "probe_rtt_entries_ms": [
+              20215.637141
+            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [
+              254.231568
+            ],
+            "probe_rtt_pause_median_ms": 254.231568,
+            "phase_changes": 40,
+            "startup_peak_wait_ms": 24.949055,
+            "startup_drain_peak_wait_ms": 24.949055,
+            "peak_wait_ms": 24.949055,
+            "peak_wait_at_ms": 873,
+            "time_to_90pct_ms": 851,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1827,
+            "random_drop": 0,
+            "forward_received": 255730,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879582027669508
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 4.10025799999994,
+            "startup_peak_wait_ms": 0.010512000000002075,
+            "startup_drain_peak_wait_ms": 0.010512000000002075,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": -13.378866999999985,
+            "goodput_mbps": 0.7638400000000019,
+            "goodput_after_10s_mbps": 0.37973759999999857,
+            "time_to_90pct_ms": 7
+          }
+        },
+        {
+          "pair": 4,
+          "seed": 18104,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c1-taildrop-stream-p4-before-bbrv3",
+            "variant": "before",
+            "pair": 4,
+            "seed": 18104,
+            "goodput_mbps": 90.9318784,
+            "goodput_after_10s_mbps": 92.15838719999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1076.1586,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1076.1586,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1076.154493,
+                "count": 109,
+                "packets": 691,
+                "loss_bytes": 963432,
+                "loss_flight": 2505716,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1154.058374,
+            "probe_rtt_entries_ms": [
+              11242.477715,
+              16496.881793,
+              21798.176915,
+              27064.615158
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.254404078,
+              5.301295122,
+              5.266438243
+            ],
+            "probe_rtt_pauses_ms": [
+              253.937165,
+              253.258572,
+              253.160779,
+              254.890904
+            ],
+            "probe_rtt_pause_median_ms": 253.5978685,
+            "phase_changes": 42,
+            "startup_peak_wait_ms": 24.997218,
+            "startup_drain_peak_wait_ms": 24.997218,
+            "peak_wait_ms": 24.997218,
+            "peak_wait_at_ms": 970,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1744,
+            "random_drop": 0,
+            "forward_received": 252621,
+            "contamination": {
+              "foreign_mean_cores": 0.004482670025199276,
+              "foreign_max_cores": 0.12999743073077902,
+              "sibling_mean_cores": 0.0003448207711691752,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879675106535059
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p4-after-bbrv3",
+            "variant": "after",
+            "pair": 4,
+            "seed": 18104,
+            "goodput_mbps": 91.7131776,
+            "goodput_after_10s_mbps": 93.3041472,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1077.823473,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1077.823473,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1077.821459,
+                "count": 701,
+                "packets": 701,
+                "loss_bytes": 977619,
+                "loss_flight": 2511357,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1154.782902,
+            "probe_rtt_entries_ms": [
+              10720.028774,
+              23787.984078
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              13.067955304
+            ],
+            "probe_rtt_pauses_ms": [
+              254.438956,
+              267.342783
+            ],
+            "probe_rtt_pause_median_ms": 260.8908695,
+            "phase_changes": 41,
+            "startup_peak_wait_ms": 24.954925,
+            "startup_drain_peak_wait_ms": 24.954925,
+            "peak_wait_ms": 24.954925,
+            "peak_wait_at_ms": 1012,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1821,
+            "random_drop": 0,
+            "forward_received": 254445,
+            "contamination": {
+              "foreign_mean_cores": 0.00034482657517537847,
+              "foreign_max_cores": 0.009999970680085976,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879708027755931
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 1.6648729999999432,
+            "startup_peak_wait_ms": -0.0422930000000008,
+            "startup_drain_peak_wait_ms": -0.0422930000000008,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": 7.293001000000004,
+            "goodput_mbps": 0.7812991999999923,
+            "goodput_after_10s_mbps": 1.1457600000000099,
+            "time_to_90pct_ms": -2
+          }
+        },
+        {
+          "pair": 5,
+          "seed": 18105,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c1-taildrop-stream-p5-before-bbrv3",
+            "variant": "before",
+            "pair": 5,
+            "seed": 18105,
+            "goodput_mbps": 91.7524608,
+            "goodput_after_10s_mbps": 94.2600384,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1077.005779,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1077.005779,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1076.920619,
+                "count": 110,
+                "packets": 682,
+                "loss_bytes": 950884,
+                "loss_flight": 2486296,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1153.933218,
+            "probe_rtt_entries_ms": [
+              7329.996633,
+              18947.555263
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              11.61755863
+            ],
+            "probe_rtt_pauses_ms": [
+              253.505726,
+              253.33717
+            ],
+            "probe_rtt_pause_median_ms": 253.421448,
+            "phase_changes": 43,
+            "startup_peak_wait_ms": 25.005149,
+            "startup_drain_peak_wait_ms": 25.005149,
+            "peak_wait_ms": 25.005149,
+            "peak_wait_at_ms": 959,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1812,
+            "random_drop": 0,
+            "forward_received": 254546,
+            "contamination": {
+              "foreign_mean_cores": 0.005172366802151051,
+              "foreign_max_cores": 0.14999863726238047,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879801105634043
+          },
+          "after": {
+            "id": "main-c1-taildrop-stream-p5-after-bbrv3",
+            "variant": "after",
+            "pair": 5,
+            "seed": 18105,
+            "goodput_mbps": 92.359168,
+            "goodput_after_10s_mbps": 94.2600384,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1080.902178,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1080.902178,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1080.900134,
+                "count": 669,
+                "packets": 669,
+                "loss_bytes": 932871,
+                "loss_flight": 2472316,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1157.230574,
+            "probe_rtt_entries_ms": [
+              23612.978812
+            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [
+              254.12092
+            ],
+            "probe_rtt_pause_median_ms": 254.12092,
+            "phase_changes": 44,
+            "startup_peak_wait_ms": 25.010918,
+            "startup_drain_peak_wait_ms": 25.010918,
+            "peak_wait_ms": 25.010918,
+            "peak_wait_at_ms": 986,
+            "time_to_90pct_ms": 852,
+            "capacity_bytes": [
+              313900,
+              313900
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 1832,
+            "random_drop": 0,
+            "forward_received": 256234,
+            "contamination": {
+              "foreign_mean_cores": 0.0006896565213822884,
+              "foreign_max_cores": 0.010000026570070606,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796879834028581483
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 3.896398999999974,
+            "startup_peak_wait_ms": 0.005769000000000801,
+            "startup_drain_peak_wait_ms": 0.005769000000000801,
+            "probe_rtt_per_minute": -2.0,
+            "probe_rtt_pause_median_ms": 0.6994720000000143,
+            "goodput_mbps": 0.6067072000000024,
+            "goodput_after_10s_mbps": 0.0,
+            "time_to_90pct_ms": 8
+          }
+        }
+      ],
+      "medians": {
+        "before": {
+          "startup_exit_ms": {
+            "median": 1077.005779,
+            "minimum": 1076.067553,
+            "maximum": 1082.463388,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 24.995781,
+            "minimum": 24.938543,
+            "maximum": 25.005149,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 24.995781,
+            "minimum": 24.938543,
+            "maximum": 25.005149,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 6.0,
+            "minimum": 4.0,
+            "maximum": 8.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.556019,
+            "minimum": 253.421448,
+            "maximum": 267.610435,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 91.4338304,
+            "minimum": 90.9318784,
+            "maximum": 91.7524608,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 93.6380544,
+            "minimum": 92.15838719999999,
+            "maximum": 94.2600384,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 844,
+            "minimum": 844,
+            "maximum": 854,
+            "n": 5
+          }
+        },
+        "after": {
+          "startup_exit_ms": {
+            "median": 1079.839504,
+            "minimum": 1077.451531,
+            "maximum": 1080.902178,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 24.954925,
+            "minimum": 24.947712,
+            "maximum": 25.010918,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 24.954925,
+            "minimum": 24.947712,
+            "maximum": 25.010918,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 2.0,
+            "minimum": 0.0,
+            "maximum": 4.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.176244,
+            "minimum": 253.192759,
+            "maximum": 260.8908695,
+            "n": 4
+          },
+          "goodput_mbps": {
+            "median": 92.30242559999999,
+            "minimum": 91.7131776,
+            "maximum": 92.730176,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 94.2600384,
+            "minimum": 93.3041472,
+            "maximum": 94.8100032,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 851,
+            "minimum": 842,
+            "maximum": 853,
+            "n": 5
+          }
+        }
+      },
+      "median_after_minus_before": {
+        "startup_exit_ms": {
+          "median": 1.6648729999999432,
+          "minimum": -5.011856999999964,
+          "maximum": 4.10025799999994,
+          "n": 5
+        },
+        "startup_peak_wait_ms": {
+          "median": 0.005769000000000801,
+          "minimum": -0.048069000000001694,
+          "maximum": 0.044056000000001205,
+          "n": 5
+        },
+        "startup_drain_peak_wait_ms": {
+          "median": 0.005769000000000801,
+          "minimum": -0.048069000000001694,
+          "maximum": 0.044056000000001205,
+          "n": 5
+        },
+        "probe_rtt_per_minute": {
+          "median": -4.0,
+          "minimum": -6.0,
+          "maximum": -2.0,
+          "n": 5
+        },
+        "probe_rtt_pause_median_ms": {
+          "median": -1.552084249999993,
+          "minimum": -13.378866999999985,
+          "maximum": 7.293001000000004,
+          "n": 4
+        },
+        "goodput_mbps": {
+          "median": 0.7638400000000019,
+          "minimum": 0.6067072000000024,
+          "maximum": 1.296345599999995,
+          "n": 5
+        },
+        "goodput_after_10s_mbps": {
+          "median": 0.6481727999999976,
+          "minimum": 0.0,
+          "maximum": 1.1719487999999956,
+          "n": 5
+        },
+        "time_to_90pct_ms": {
+          "median": -1,
+          "minimum": -12,
+          "maximum": 8,
+          "n": 5
+        }
+      },
+      "startup_exit_causes": {
+        "before": [
+          "loss",
+          "loss",
+          "loss",
+          "loss",
+          "loss"
+        ],
+        "after": [
+          "loss",
+          "loss",
+          "loss",
+          "loss",
+          "loss"
+        ]
+      }
+    },
+    "c2-random": {
+      "scenario": [
+        "S6",
+        []
+      ],
+      "timing": {
+        "warmup_ms": 0,
+        "measure_ms": 60000
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "seed": 18201,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations-rerun",
+          "contaminated": [],
+          "before": {
+            "id": "main-c2-random-stream-p1-before-bbrv3",
+            "variant": "before",
+            "pair": 1,
+            "seed": 18201,
+            "goodput_mbps": 86.7875008,
+            "goodput_after_10s_mbps": 87.35798016000001,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1545.186162,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1545.186162,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 799.534061,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 322140,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 947.538411,
+                "count": 2,
+                "packets": 2,
+                "loss_bytes": 2800,
+                "loss_flight": 1487814,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1168.798526,
+                "count": 9,
+                "packets": 33,
+                "loss_bytes": 45996,
+                "loss_flight": 2502945,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1384.855812,
+                "count": 13,
+                "packets": 34,
+                "loss_bytes": 47464,
+                "loss_flight": 2503092,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1742.177858,
+            "probe_rtt_entries_ms": [
+              8517.568156,
+              16361.242254,
+              27371.129484,
+              37286.174901,
+              44138.039451,
+              50699.570814,
+              56671.236094
+            ],
+            "probe_rtt_entries": 7,
+            "probe_rtt_per_minute": 7.0,
+            "probe_rtt_intervals_s": [
+              7.843674098,
+              11.00988723,
+              9.915045417,
+              6.85186455,
+              6.561531363,
+              5.97166528
+            ],
+            "probe_rtt_pauses_ms": [
+              253.483917,
+              256.116305,
+              255.035828,
+              253.386104,
+              330.213278,
+              325.72028,
+              335.675273
+            ],
+            "probe_rtt_pause_median_ms": 256.116305,
+            "phase_changes": 78,
+            "startup_peak_wait_ms": 99.927671,
+            "startup_drain_peak_wait_ms": 99.927671,
+            "peak_wait_ms": 99.927671,
+            "peak_wait_at_ms": 1449,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 114,
+            "random_drop": 501,
+            "forward_received": 478335,
+            "contamination": {
+              "foreign_mean_cores": 0.0006779703852843656,
+              "foreign_max_cores": 0.030000152730777552,
+              "sibling_mean_cores": 0.00016949336290127603,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796883558898141322
+          },
+          "after": {
+            "id": "main-c2-random-stream-p1-after-bbrv3",
+            "variant": "after",
+            "pair": 1,
+            "seed": 18201,
+            "goodput_mbps": 86.848608,
+            "goodput_after_10s_mbps": 87.61724928,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1542.788211,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1542.788211,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 801.72696,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 320740,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 948.872629,
+                "count": 2,
+                "packets": 2,
+                "loss_bytes": 2800,
+                "loss_flight": 1483684,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1171.341873,
+                "count": 27,
+                "packets": 27,
+                "loss_bytes": 37460,
+                "loss_flight": 2494580,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1371.712826,
+                "count": 35,
+                "packets": 35,
+                "loss_bytes": 48750,
+                "loss_flight": 2500256,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1739.060216,
+            "probe_rtt_entries_ms": [
+              15361.003442,
+              47122.436835
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [
+              31.761433393
+            ],
+            "probe_rtt_pauses_ms": [
+              253.514676,
+              310.000967
+            ],
+            "probe_rtt_pause_median_ms": 281.7578215,
+            "phase_changes": 81,
+            "startup_peak_wait_ms": 99.93119,
+            "startup_drain_peak_wait_ms": 99.93119,
+            "peak_wait_ms": 99.93119,
+            "peak_wait_at_ms": 1009,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 103,
+            "random_drop": 501,
+            "forward_received": 479070,
+            "contamination": {
+              "foreign_mean_cores": 0.0003389879244768476,
+              "foreign_max_cores": 0.02000028754413401,
+              "sibling_mean_cores": 0.0005084818867152717,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796883622032478859
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -2.397950999999921,
+            "startup_peak_wait_ms": 0.0035189999999971633,
+            "startup_drain_peak_wait_ms": 0.0035189999999971633,
+            "probe_rtt_per_minute": -5.0,
+            "probe_rtt_pause_median_ms": 25.641516499999966,
+            "goodput_mbps": 0.06110719999999503,
+            "goodput_after_10s_mbps": 0.2592691199999848,
+            "time_to_90pct_ms": -2
+          }
+        },
+        {
+          "pair": 2,
+          "seed": 18202,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c2-random-stream-p2-before-bbrv3",
+            "variant": "before",
+            "pair": 2,
+            "seed": 18202,
+            "goodput_mbps": 85.0503104,
+            "goodput_after_10s_mbps": 85.55619071999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1545.702709,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1545.702709,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 1143.618295,
+                "count": 6,
+                "packets": 27,
+                "loss_bytes": 37664,
+                "loss_flight": 2490407,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1344.78453,
+                "count": 7,
+                "packets": 31,
+                "loss_bytes": 43264,
+                "loss_flight": 2503105,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1545.701496,
+                "count": 14,
+                "packets": 35,
+                "loss_bytes": 49000,
+                "loss_flight": 2503226,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1744.723138,
+            "probe_rtt_entries_ms": [
+              7401.422255,
+              14884.483238,
+              23106.171716,
+              29754.819044,
+              36732.99093,
+              43810.932227,
+              50655.802548,
+              55954.011839
+            ],
+            "probe_rtt_entries": 8,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              7.483060983,
+              8.221688478,
+              6.648647328,
+              6.978171886,
+              7.077941297,
+              6.844870321,
+              5.298209291
+            ],
+            "probe_rtt_pauses_ms": [
+              254.208502,
+              253.774828,
+              255.317772,
+              280.943117,
+              254.08984,
+              253.293175,
+              254.068319,
+              254.999847
+            ],
+            "probe_rtt_pause_median_ms": 254.14917100000002,
+            "phase_changes": 77,
+            "startup_peak_wait_ms": 99.915965,
+            "startup_drain_peak_wait_ms": 99.915965,
+            "peak_wait_ms": 99.93274,
+            "peak_wait_at_ms": 40092,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 507,
+            "random_drop": 471,
+            "forward_received": 469247,
+            "contamination": {
+              "foreign_mean_cores": 0.0033897200438244473,
+              "foreign_max_cores": 0.1699930982802098,
+              "sibling_mean_cores": 0.00016948464434716833,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881433818695135
+          },
+          "after": {
+            "id": "main-c2-random-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18202,
+            "goodput_mbps": 86.4404992,
+            "goodput_after_10s_mbps": 87.05680896,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1340.279379,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1340.279379,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1139.703732,
+                "count": 13,
+                "packets": 13,
+                "loss_bytes": 18132,
+                "loss_flight": 2470862,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1340.277415,
+                "count": 42,
+                "packets": 42,
+                "loss_bytes": 58664,
+                "loss_flight": 2510104,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1535.047572,
+            "probe_rtt_entries_ms": [
+              21719.71514,
+              41919.693117,
+              54735.110088
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_intervals_s": [
+              20.199977977,
+              12.815416971
+            ],
+            "probe_rtt_pauses_ms": [
+              253.915923,
+              306.254401,
+              312.876522
+            ],
+            "probe_rtt_pause_median_ms": 306.254401,
+            "phase_changes": 79,
+            "startup_peak_wait_ms": 99.917843,
+            "startup_drain_peak_wait_ms": 99.917843,
+            "peak_wait_ms": 99.917843,
+            "peak_wait_at_ms": 1252,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 91,
+            "random_drop": 483,
+            "forward_received": 476714,
+            "contamination": {
+              "foreign_mean_cores": 0.0006779383258837656,
+              "foreign_max_cores": 0.03999836122714217,
+              "sibling_mean_cores": 0.0,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881497029606281
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -205.42332999999985,
+            "startup_peak_wait_ms": 0.0018780000000049313,
+            "startup_drain_peak_wait_ms": 0.0018780000000049313,
+            "probe_rtt_per_minute": -5.0,
+            "probe_rtt_pause_median_ms": 52.10522999999995,
+            "goodput_mbps": 1.3901888000000042,
+            "goodput_after_10s_mbps": 1.5006182400000085,
+            "time_to_90pct_ms": -11
+          }
+        },
+        {
+          "pair": 3,
+          "seed": 18203,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c2-random-stream-p3-before-bbrv3",
+            "variant": "before",
+            "pair": 3,
+            "seed": 18203,
+            "goodput_mbps": 85.8927168,
+            "goodput_after_10s_mbps": 86.07472895999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1287.796206,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1287.796206,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 741.475316,
+                "count": 2,
+                "packets": 2,
+                "loss_bytes": 2800,
+                "loss_flight": 251001,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 967.047337,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 803208,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1287.795074,
+                "count": 10,
+                "packets": 39,
+                "loss_bytes": 54396,
+                "loss_flight": 2505902,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1483.214228,
+            "probe_rtt_entries_ms": [
+              5665.075666,
+              12096.118424,
+              19267.204738,
+              25404.123486,
+              31635.974385,
+              39425.232066,
+              46385.223816,
+              54078.811535
+            ],
+            "probe_rtt_entries": 8,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              6.431042758,
+              7.171086314,
+              6.136918748,
+              6.231850899,
+              7.789257681,
+              6.95999175,
+              7.693587719
+            ],
+            "probe_rtt_pauses_ms": [
+              254.91476,
+              340.937392,
+              254.932313,
+              320.701961,
+              254.446533,
+              255.178654,
+              292.77855,
+              254.777924
+            ],
+            "probe_rtt_pause_median_ms": 255.05548349999998,
+            "phase_changes": 79,
+            "startup_peak_wait_ms": 99.927243,
+            "startup_drain_peak_wait_ms": 99.927243,
+            "peak_wait_ms": 99.927243,
+            "peak_wait_at_ms": 1260,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 135,
+            "random_drop": 408,
+            "forward_received": 474130,
+            "contamination": {
+              "foreign_mean_cores": 0.0011864161220801663,
+              "foreign_max_cores": 0.049999911850155426,
+              "sibling_mean_cores": 0.0010169239888663411,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881620104187092
+          },
+          "after": {
+            "id": "main-c2-random-stream-p3-after-bbrv3",
+            "variant": "after",
+            "pair": 3,
+            "seed": 18203,
+            "goodput_mbps": 86.182976,
+            "goodput_after_10s_mbps": 87.04371456000001,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1287.859325,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1287.859325,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 742.593011,
+                "count": 2,
+                "packets": 2,
+                "loss_bytes": 2800,
+                "loss_flight": 248201,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 966.854066,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 806005,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1287.858374,
+                "count": 42,
+                "packets": 42,
+                "loss_bytes": 58528,
+                "loss_flight": 2510010,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1484.26129,
+            "probe_rtt_entries_ms": [
+              21346.566695,
+              38528.7345,
+              53036.865537
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_intervals_s": [
+              17.182167805,
+              14.508131037
+            ],
+            "probe_rtt_pauses_ms": [
+              253.161677,
+              254.283778,
+              254.791299
+            ],
+            "probe_rtt_pause_median_ms": 254.283778,
+            "phase_changes": 76,
+            "startup_peak_wait_ms": 99.908608,
+            "startup_drain_peak_wait_ms": 99.908608,
+            "peak_wait_ms": 99.934954,
+            "peak_wait_at_ms": 5036,
+            "time_to_90pct_ms": 852,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 214,
+            "random_drop": 409,
+            "forward_received": 474947,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881683029870732
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 0.0631189999999151,
+            "startup_peak_wait_ms": -0.018635000000003288,
+            "startup_drain_peak_wait_ms": -0.018635000000003288,
+            "probe_rtt_per_minute": -5.0,
+            "probe_rtt_pause_median_ms": -0.7717054999999675,
+            "goodput_mbps": 0.29025919999999417,
+            "goodput_after_10s_mbps": 0.9689856000000248,
+            "time_to_90pct_ms": 9
+          }
+        },
+        {
+          "pair": 4,
+          "seed": 18204,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c2-random-stream-p4-before-bbrv3",
+            "variant": "before",
+            "pair": 4,
+            "seed": 18204,
+            "goodput_mbps": 86.2222592,
+            "goodput_after_10s_mbps": 88.30339584,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1547.687034,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1547.687034,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 754.476435,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 241259,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1095.360728,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 1234038,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1303.819125,
+                "count": 10,
+                "packets": 34,
+                "loss_bytes": 47407,
+                "loss_flight": 2498822,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1540.561087,
+                "count": 13,
+                "packets": 35,
+                "loss_bytes": 48796,
+                "loss_flight": 2498938,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1745.968479,
+            "probe_rtt_entries_ms": [
+              6848.819178,
+              14680.911519,
+              24922.272939,
+              34355.365795,
+              40819.327031,
+              48565.5837,
+              55957.84546
+            ],
+            "probe_rtt_entries": 7,
+            "probe_rtt_per_minute": 7.0,
+            "probe_rtt_intervals_s": [
+              7.832092341,
+              10.24136142,
+              9.433092856,
+              6.463961236,
+              7.746256669,
+              7.39226176
+            ],
+            "probe_rtt_pauses_ms": [
+              254.859807,
+              254.04939,
+              297.363878,
+              277.839469,
+              258.047047,
+              254.519881,
+              254.86107
+            ],
+            "probe_rtt_pause_median_ms": 254.86107,
+            "phase_changes": 78,
+            "startup_peak_wait_ms": 99.915155,
+            "startup_drain_peak_wait_ms": 99.916936,
+            "peak_wait_ms": 99.928409,
+            "peak_wait_at_ms": 10165,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 427,
+            "random_drop": 482,
+            "forward_received": 476194,
+            "contamination": {
+              "foreign_mean_cores": 0.0025424330200665888,
+              "foreign_max_cores": 0.15000354818392875,
+              "sibling_mean_cores": 0.0006779821386844238,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881806103985415
+          },
+          "after": {
+            "id": "main-c2-random-stream-p4-after-bbrv3",
+            "variant": "after",
+            "pair": 4,
+            "seed": 18204,
+            "goodput_mbps": 85.3121984,
+            "goodput_after_10s_mbps": 85.8468864,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1300.008332,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1300.008332,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 749.09444,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 242660,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1088.99526,
+                "count": 1,
+                "packets": 1,
+                "loss_bytes": 1400,
+                "loss_flight": 1236826,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1300.007531,
+                "count": 41,
+                "packets": 41,
+                "loss_bytes": 57196,
+                "loss_flight": 2510030,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1494.934372,
+            "probe_rtt_entries_ms": [
+              23615.300258,
+              34605.800079,
+              49234.913713
+            ],
+            "probe_rtt_entries": 3,
+            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_intervals_s": [
+              10.990499821,
+              14.629113634
+            ],
+            "probe_rtt_pauses_ms": [
+              303.912645,
+              270.802077,
+              254.366884
+            ],
+            "probe_rtt_pause_median_ms": 270.802077,
+            "phase_changes": 73,
+            "startup_peak_wait_ms": 99.911496,
+            "startup_drain_peak_wait_ms": 99.911496,
+            "peak_wait_ms": 99.911708,
+            "peak_wait_at_ms": 27411,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 147,
+            "random_drop": 478,
+            "forward_received": 470165,
+            "contamination": {
+              "foreign_mean_cores": 0.003220213772184547,
+              "foreign_max_cores": 0.16999293373373053,
+              "sibling_mean_cores": 0.0003389776072060635,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881869029678361
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -247.67870199999993,
+            "startup_peak_wait_ms": -0.0036589999999989686,
+            "startup_drain_peak_wait_ms": -0.005440000000007217,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": 15.941006999999985,
+            "goodput_mbps": -0.9100607999999966,
+            "goodput_after_10s_mbps": -2.4565094399999907,
+            "time_to_90pct_ms": -1
+          }
+        },
+        {
+          "pair": 5,
+          "seed": 18205,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c2-random-stream-p5-before-bbrv3",
+            "variant": "before",
+            "pair": 5,
+            "seed": 18205,
+            "goodput_mbps": 86.59108479999999,
+            "goodput_after_10s_mbps": 87.38416896000001,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1325.837024,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1325.837024,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1088.568074,
+                "count": 3,
+                "packets": 3,
+                "loss_bytes": 4200,
+                "loss_flight": 1524084,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1325.835871,
+                "count": 16,
+                "packets": 43,
+                "loss_bytes": 60075,
+                "loss_flight": 2511411,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1520.068032,
+            "probe_rtt_entries_ms": [
+              8167.979139,
+              26957.18654,
+              34980.104782,
+              41276.777142,
+              47736.032844,
+              57966.032022
+            ],
+            "probe_rtt_entries": 6,
+            "probe_rtt_per_minute": 6.0,
+            "probe_rtt_intervals_s": [
+              18.789207401,
+              8.022918242,
+              6.29667236,
+              6.459255702,
+              10.229999178
+            ],
+            "probe_rtt_pauses_ms": [
+              254.591926,
+              314.899463,
+              253.385967,
+              290.363146,
+              270.282434,
+              281.076261
+            ],
+            "probe_rtt_pause_median_ms": 275.6793475,
+            "phase_changes": 76,
+            "startup_peak_wait_ms": 99.925934,
+            "startup_drain_peak_wait_ms": 99.925934,
+            "peak_wait_ms": 99.925934,
+            "peak_wait_at_ms": 1156,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 86,
+            "random_drop": 456,
+            "forward_received": 477162,
+            "contamination": {
+              "foreign_mean_cores": 0.001016951002425623,
+              "foreign_max_cores": 0.030000263612316388,
+              "sibling_mean_cores": 0.0,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796881992106021386
+          },
+          "after": {
+            "id": "main-c2-random-stream-p5-after-bbrv3",
+            "variant": "after",
+            "pair": 5,
+            "seed": 18205,
+            "goodput_mbps": 85.42786559999999,
+            "goodput_after_10s_mbps": 85.99092479999999,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1545.951758,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1545.951758,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 1086.857195,
+                "count": 3,
+                "packets": 3,
+                "loss_bytes": 4200,
+                "loss_flight": 1532416,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1333.873471,
+                "count": 32,
+                "packets": 32,
+                "loss_bytes": 44732,
+                "loss_flight": 2497474,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1541.191061,
+                "count": 33,
+                "packets": 33,
+                "loss_bytes": 45974,
+                "loss_flight": 2497663,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1742.954177,
+            "probe_rtt_entries_ms": [
+              15880.750996,
+              28501.095387,
+              39991.421611,
+              51145.416932
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              12.620344391,
+              11.490326224,
+              11.153995321
+            ],
+            "probe_rtt_pauses_ms": [
+              254.275493,
+              343.152271,
+              254.368377,
+              252.894606
+            ],
+            "probe_rtt_pause_median_ms": 254.321935,
+            "phase_changes": 75,
+            "startup_peak_wait_ms": 99.922418,
+            "startup_drain_peak_wait_ms": 99.922418,
+            "peak_wait_ms": 100.008829,
+            "peak_wait_at_ms": 18936,
+            "time_to_90pct_ms": 842,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 407,
+            "random_drop": 451,
+            "forward_received": 471613,
+            "contamination": {
+              "foreign_mean_cores": 0.0008474373360790692,
+              "foreign_max_cores": 0.04999880282866508,
+              "sibling_mean_cores": 0.0001694874672158138,
+              "samples": 59,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796882055029345672
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 220.114734,
+            "startup_peak_wait_ms": -0.0035160000000047376,
+            "startup_drain_peak_wait_ms": -0.0035160000000047376,
+            "probe_rtt_per_minute": -2.0,
+            "probe_rtt_pause_median_ms": -21.35741250000001,
+            "goodput_mbps": -1.1632192000000003,
+            "goodput_after_10s_mbps": -1.3932441600000232,
+            "time_to_90pct_ms": -2
+          }
+        }
+      ],
+      "medians": {
+        "before": {
+          "startup_exit_ms": {
+            "median": 1545.186162,
+            "minimum": 1287.796206,
+            "maximum": 1547.687034,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 99.925934,
+            "minimum": 99.915155,
+            "maximum": 99.927671,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 99.925934,
+            "minimum": 99.915965,
+            "maximum": 99.927671,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 7.0,
+            "minimum": 6.0,
+            "maximum": 8.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 255.05548349999998,
+            "minimum": 254.14917100000002,
+            "maximum": 275.6793475,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 86.2222592,
+            "minimum": 85.0503104,
+            "maximum": 86.7875008,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 87.35798016000001,
+            "minimum": 85.55619071999999,
+            "maximum": 88.30339584,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 844,
+            "minimum": 843,
+            "maximum": 853,
+            "n": 5
+          }
+        },
+        "after": {
+          "startup_exit_ms": {
+            "median": 1340.279379,
+            "minimum": 1287.859325,
+            "maximum": 1545.951758,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 99.917843,
+            "minimum": 99.908608,
+            "maximum": 99.93119,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 99.917843,
+            "minimum": 99.908608,
+            "maximum": 99.93119,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 3.0,
+            "minimum": 2.0,
+            "maximum": 4.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 270.802077,
+            "minimum": 254.283778,
+            "maximum": 306.254401,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 86.182976,
+            "minimum": 85.3121984,
+            "maximum": 86.848608,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 87.04371456000001,
+            "minimum": 85.8468864,
+            "maximum": 87.61724928,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 842,
+            "minimum": 842,
+            "maximum": 852,
+            "n": 5
+          }
+        }
+      },
+      "median_after_minus_before": {
+        "startup_exit_ms": {
+          "median": -2.397950999999921,
+          "minimum": -247.67870199999993,
+          "maximum": 220.114734,
+          "n": 5
+        },
+        "startup_peak_wait_ms": {
+          "median": -0.0035160000000047376,
+          "minimum": -0.018635000000003288,
+          "maximum": 0.0035189999999971633,
+          "n": 5
+        },
+        "startup_drain_peak_wait_ms": {
+          "median": -0.0035160000000047376,
+          "minimum": -0.018635000000003288,
+          "maximum": 0.0035189999999971633,
+          "n": 5
+        },
+        "probe_rtt_per_minute": {
+          "median": -5.0,
+          "minimum": -5.0,
+          "maximum": -2.0,
+          "n": 5
+        },
+        "probe_rtt_pause_median_ms": {
+          "median": 15.941006999999985,
+          "minimum": -21.35741250000001,
+          "maximum": 52.10522999999995,
+          "n": 5
+        },
+        "goodput_mbps": {
+          "median": 0.06110719999999503,
+          "minimum": -1.1632192000000003,
+          "maximum": 1.3901888000000042,
+          "n": 5
+        },
+        "goodput_after_10s_mbps": {
+          "median": 0.2592691199999848,
+          "minimum": -2.4565094399999907,
+          "maximum": 1.5006182400000085,
+          "n": 5
+        },
+        "time_to_90pct_ms": {
+          "median": -2,
+          "minimum": -11,
+          "maximum": 9,
+          "n": 5
+        }
+      },
+      "startup_exit_causes": {
+        "before": [
+          "plateau",
+          "plateau",
+          "loss",
+          "plateau",
+          "loss"
+        ],
+        "after": [
+          "plateau",
+          "loss",
+          "loss",
+          "loss",
+          "plateau"
+        ]
+      }
+    },
+    "c3-steady": {
+      "scenario": [
+        "S5",
+        []
+      ],
+      "timing": {
+        "warmup_ms": 0,
+        "measure_ms": 120000
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "seed": 18301,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c3-steady-stream-p1-before-bbrv3",
+            "variant": "before",
+            "pair": 1,
+            "seed": 18301,
+            "goodput_mbps": 92.7148992,
+            "goodput_after_10s_mbps": 93.06428159999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1331.607109,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1331.607109,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1331.604454,
+                "count": 14,
+                "packets": 37,
+                "loss_bytes": 51528,
+                "loss_flight": 2507240,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1526.88656,
+            "probe_rtt_entries_ms": [
+              11070.925692,
+              18535.792021,
+              23790.968986,
+              29183.034364,
+              37357.799356,
+              42640.174855,
+              48016.588969,
+              57538.707456,
+              69655.543667,
+              75183.179143,
+              80633.506596,
+              91003.261234,
+              104102.868567,
+              113043.963771,
+              119369.387942
+            ],
+            "probe_rtt_entries": 15,
+            "probe_rtt_per_minute": 7.5,
+            "probe_rtt_intervals_s": [
+              7.464866329,
+              5.255176965,
+              5.392065378,
+              8.174764992,
+              5.282375499,
+              5.376414114,
+              9.522118487,
+              12.116836211,
+              5.527635476,
+              5.450327453,
+              10.369754638,
+              13.099607333,
+              8.941095204,
+              6.325424171
+            ],
+            "probe_rtt_pauses_ms": [
+              256.205589,
+              254.716212,
+              253.284504,
+              254.081531,
+              254.639268,
+              254.050462,
+              253.84715,
+              335.82968,
+              338.999942,
+              298.856203,
+              254.239336,
+              286.648484,
+              254.417642,
+              312.508425,
+              317.440495
+            ],
+            "probe_rtt_pause_median_ms": 254.716212,
+            "phase_changes": 156,
+            "startup_peak_wait_ms": 99.915441,
+            "startup_drain_peak_wait_ms": 99.915441,
+            "peak_wait_ms": 99.915441,
+            "peak_wait_at_ms": 1222,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 76,
+            "random_drop": 0,
+            "forward_received": 1020245,
+            "contamination": {
+              "foreign_mean_cores": 0.002436919347951235,
+              "foreign_max_cores": 0.13999642771115406,
+              "sibling_mean_cores": 0.0004201554559537852,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796883745198295956
+          },
+          "after": {
+            "id": "main-c3-steady-stream-p1-after-bbrv3",
+            "variant": "after",
+            "pair": 1,
+            "seed": 18301,
+            "goodput_mbps": 93.85847679999999,
+            "goodput_after_10s_mbps": 94.30944,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1536.215816,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1536.215816,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1333.240947,
+                "count": 30,
+                "packets": 30,
+                "loss_bytes": 41864,
+                "loss_flight": 2493288,
+                "recovery_eligible": true,
+                "overflow": false
+              },
+              {
+                "ms": 1536.214844,
+                "count": 37,
+                "packets": 37,
+                "loss_bytes": 51528,
+                "loss_flight": 2504513,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1731.001781,
+            "probe_rtt_entries_ms": [
+              10693.510888,
+              26585.117816,
+              49968.638102,
+              65259.81065,
+              92500.883263,
+              112757.283648
+            ],
+            "probe_rtt_entries": 6,
+            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_intervals_s": [
+              15.891606928,
+              23.383520286,
+              15.291172548,
+              27.241072613,
+              20.256400385
+            ],
+            "probe_rtt_pauses_ms": [
+              294.429182,
+              312.466506,
+              262.897332,
+              331.266753,
+              333.772248,
+              307.358806
+            ],
+            "probe_rtt_pause_median_ms": 309.91265599999997,
+            "phase_changes": 163,
+            "startup_peak_wait_ms": 99.91693,
+            "startup_drain_peak_wait_ms": 99.91693,
+            "peak_wait_ms": 99.91693,
+            "peak_wait_at_ms": 1190,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 104,
+            "random_drop": 0,
+            "forward_received": 1033130,
+            "contamination": {
+              "foreign_mean_cores": 0.0016806098083321046,
+              "foreign_max_cores": 0.08999629332266691,
+              "sibling_mean_cores": 8.40298216837045e-05,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796883868044089745
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 204.60870699999987,
+            "startup_peak_wait_ms": 0.001488999999992302,
+            "startup_drain_peak_wait_ms": 0.001488999999992302,
+            "probe_rtt_per_minute": -4.5,
+            "probe_rtt_pause_median_ms": 55.19644399999996,
+            "goodput_mbps": 1.1435775999999862,
+            "goodput_after_10s_mbps": 1.2451584000000082,
+            "time_to_90pct_ms": -1
+          }
+        },
+        {
+          "pair": 2,
+          "seed": 18302,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c3-steady-stream-p2-before-bbrv3",
+            "variant": "before",
+            "pair": 2,
+            "seed": 18302,
+            "goodput_mbps": 92.7050784,
+            "goodput_after_10s_mbps": 93.1749888,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1327.248657,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1327.248657,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1327.246163,
+                "count": 11,
+                "packets": 40,
+                "loss_bytes": 55592,
+                "loss_flight": 2507144,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1523.215199,
+            "probe_rtt_entries_ms": [
+              9390.274733,
+              14644.545125,
+              25522.052975,
+              30793.28925,
+              36394.987588,
+              41871.39185,
+              51276.292184,
+              56731.75563,
+              62113.191932,
+              71271.76293,
+              81295.91997,
+              87651.041655,
+              97607.824411,
+              103122.878026,
+              113227.793577,
+              119994.729302
+            ],
+            "probe_rtt_entries": 16,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.254270392,
+              10.87750785,
+              5.271236275,
+              5.601698338,
+              5.476404262,
+              9.404900334,
+              5.455463446,
+              5.381436302,
+              9.158570998,
+              10.02415704,
+              6.355121685,
+              9.956782756,
+              5.515053615,
+              10.104915551,
+              6.766935725
+            ],
+            "probe_rtt_pauses_ms": [
+              254.27299,
+              254.409036,
+              270.791292,
+              255.022808,
+              254.251489,
+              253.793069,
+              322.434771,
+              256.184148,
+              254.707666,
+              341.989545,
+              327.288314,
+              304.588997,
+              330.136151,
+              254.318646,
+              253.465894,
+              null
+            ],
+            "probe_rtt_pause_median_ms": 255.022808,
+            "phase_changes": 152,
+            "startup_peak_wait_ms": 99.916234,
+            "startup_drain_peak_wait_ms": 99.916234,
+            "peak_wait_ms": 99.916234,
+            "peak_wait_at_ms": 935,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 80,
+            "random_drop": 0,
+            "forward_received": 1020719,
+            "contamination": {
+              "foreign_mean_cores": 0.0013444919322856586,
+              "foreign_max_cores": 0.12999488548122562,
+              "sibling_mean_cores": 0.00016806032515738307,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884051121005649
+          },
+          "after": {
+            "id": "main-c3-steady-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18302,
+            "goodput_mbps": 93.65224,
+            "goodput_after_10s_mbps": 94.0844544,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1337.9619,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1337.9619,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1337.955228,
+                "count": 42,
+                "packets": 42,
+                "loss_bytes": 58528,
+                "loss_flight": 2509991,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1533.766989,
+            "probe_rtt_entries_ms": [
+              13061.722163,
+              28907.087523,
+              42739.15585,
+              53218.803429,
+              65755.660265,
+              76815.283019,
+              97873.663736,
+              119795.444131
+            ],
+            "probe_rtt_entries": 8,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              15.84536536,
+              13.832068327,
+              10.479647579,
+              12.536856836,
+              11.059622754,
+              21.058380717,
+              21.921780395
+            ],
+            "probe_rtt_pauses_ms": [
+              254.470651,
+              255.487871,
+              343.513235,
+              254.329455,
+              291.089813,
+              255.317701,
+              253.999928,
+              253.93763
+            ],
+            "probe_rtt_pause_median_ms": 254.89417600000002,
+            "phase_changes": 159,
+            "startup_peak_wait_ms": 99.908815,
+            "startup_drain_peak_wait_ms": 99.908815,
+            "peak_wait_ms": 99.908815,
+            "peak_wait_at_ms": 942,
+            "time_to_90pct_ms": 851,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 84,
+            "random_drop": 0,
+            "forward_received": 1030514,
+            "contamination": {
+              "foreign_mean_cores": 0.00025209663956257856,
+              "foreign_max_cores": 0.019999413537197426,
+              "sibling_mean_cores": 0.00025209155279138035,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884174042133617
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 10.71324299999992,
+            "startup_peak_wait_ms": -0.007418999999998732,
+            "startup_drain_peak_wait_ms": -0.007418999999998732,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": -0.12863199999998187,
+            "goodput_mbps": 0.9471616000000012,
+            "goodput_after_10s_mbps": 0.9094656000000043,
+            "time_to_90pct_ms": 8
+          }
+        },
+        {
+          "pair": 3,
+          "seed": 18303,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c3-steady-stream-p3-before-bbrv3",
+            "variant": "before",
+            "pair": 3,
+            "seed": 18303,
+            "goodput_mbps": 92.7214464,
+            "goodput_after_10s_mbps": 93.18927359999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1328.545092,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1328.545092,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1328.542066,
+                "count": 9,
+                "packets": 36,
+                "loss_bytes": 50264,
+                "loss_flight": 2503075,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1525.096131,
+            "probe_rtt_entries_ms": [
+              5649.382763,
+              10903.572965,
+              18142.969902,
+              24445.176793,
+              34759.310966,
+              40149.450048,
+              47984.243554,
+              53834.378984,
+              63571.049777,
+              69916.300462,
+              76506.63284,
+              86324.845996,
+              94080.288092,
+              107505.581477,
+              113886.460983
+            ],
+            "probe_rtt_entries": 15,
+            "probe_rtt_per_minute": 7.5,
+            "probe_rtt_intervals_s": [
+              5.254190202,
+              7.239396937,
+              6.302206891,
+              10.314134173,
+              5.390139082,
+              7.834793506,
+              5.85013543,
+              9.736670793,
+              6.345250685,
+              6.590332378,
+              9.818213156,
+              7.755442096,
+              13.425293385,
+              6.380879506
+            ],
+            "probe_rtt_pauses_ms": [
+              253.359916,
+              252.919038,
+              253.256882,
+              336.907854,
+              253.188283,
+              254.306622,
+              254.759523,
+              253.211086,
+              337.130332,
+              288.189998,
+              281.812133,
+              254.714428,
+              255.910664,
+              261.152455,
+              337.825938
+            ],
+            "probe_rtt_pause_median_ms": 254.759523,
+            "phase_changes": 154,
+            "startup_peak_wait_ms": 99.906249,
+            "startup_drain_peak_wait_ms": 99.906249,
+            "peak_wait_ms": 99.906249,
+            "peak_wait_at_ms": 1143,
+            "time_to_90pct_ms": 844,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 73,
+            "random_drop": 0,
+            "forward_received": 1020715,
+            "contamination": {
+              "foreign_mean_cores": 0.0009243434683006471,
+              "foreign_max_cores": 0.07999711314417796,
+              "sibling_mean_cores": 0.0003361332207179963,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884357118112015
+          },
+          "after": {
+            "id": "main-c3-steady-stream-p3-after-bbrv3",
+            "variant": "after",
+            "pair": 3,
+            "seed": 18303,
+            "goodput_mbps": 93.5987712,
+            "goodput_after_10s_mbps": 94.02136320000001,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1332.988685,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1332.988685,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1332.98621,
+                "count": 43,
+                "packets": 43,
+                "loss_bytes": 59873,
+                "loss_flight": 2512775,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1528.852954,
+            "probe_rtt_entries_ms": [
+              12211.917772,
+              22634.782253,
+              38368.466465,
+              48641.576125,
+              64233.786935,
+              74492.724929,
+              84788.925652,
+              110883.438664
+            ],
+            "probe_rtt_entries": 8,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              10.422864481,
+              15.733684212,
+              10.27310966,
+              15.59221081,
+              10.258937994,
+              10.296200723,
+              26.094513012
+            ],
+            "probe_rtt_pauses_ms": [
+              279.898571,
+              290.977711,
+              254.092591,
+              254.866895,
+              258.46492,
+              296.061617,
+              257.678954,
+              253.202169
+            ],
+            "probe_rtt_pause_median_ms": 258.071937,
+            "phase_changes": 160,
+            "startup_peak_wait_ms": 99.918876,
+            "startup_drain_peak_wait_ms": 99.918876,
+            "peak_wait_ms": 99.918876,
+            "peak_wait_at_ms": 1137,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 88,
+            "random_drop": 0,
+            "forward_received": 1030735,
+            "contamination": {
+              "foreign_mean_cores": 0.00033612146201476313,
+              "foreign_max_cores": 0.039998453979756814,
+              "sibling_mean_cores": 0.00016806433012700703,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884480040446806
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 4.443592999999964,
+            "startup_peak_wait_ms": 0.012626999999994837,
+            "startup_drain_peak_wait_ms": 0.012626999999994837,
+            "probe_rtt_per_minute": -3.5,
+            "probe_rtt_pause_median_ms": 3.3124139999999898,
+            "goodput_mbps": 0.8773247999999967,
+            "goodput_after_10s_mbps": 0.8320896000000175,
+            "time_to_90pct_ms": 9
+          }
+        },
+        {
+          "pair": 4,
+          "seed": 18304,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c3-steady-stream-p4-before-bbrv3",
+            "variant": "before",
+            "pair": 4,
+            "seed": 18304,
+            "goodput_mbps": 92.71599040000001,
+            "goodput_after_10s_mbps": 93.1857024,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1333.275835,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1333.275835,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1333.272849,
+                "count": 13,
+                "packets": 38,
+                "loss_bytes": 53132,
+                "loss_flight": 2504481,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1528.446913,
+            "probe_rtt_entries_ms": [
+              9465.861052,
+              18719.977332,
+              24487.847916,
+              29743.501832,
+              37176.61254,
+              47510.45291,
+              52886.950817,
+              67240.354836,
+              72515.941119,
+              77894.622862,
+              83150.050263,
+              88450.453337,
+              98554.905874,
+              104076.870487,
+              113594.843238
+            ],
+            "probe_rtt_entries": 15,
+            "probe_rtt_per_minute": 7.5,
+            "probe_rtt_intervals_s": [
+              9.25411628,
+              5.767870584,
+              5.255653916,
+              7.433110708,
+              10.33384037,
+              5.376497907,
+              14.353404019,
+              5.275586283,
+              5.378681743,
+              5.255427401,
+              5.300403074,
+              10.104452537,
+              5.521964613,
+              9.517972751
+            ],
+            "probe_rtt_pauses_ms": [
+              255.067987,
+              342.279833,
+              254.88347,
+              254.583316,
+              254.343505,
+              254.794253,
+              253.551065,
+              254.33575,
+              254.211036,
+              254.985142,
+              254.031939,
+              254.192641,
+              276.682196,
+              253.202479,
+              255.200196
+            ],
+            "probe_rtt_pause_median_ms": 254.583316,
+            "phase_changes": 152,
+            "startup_peak_wait_ms": 99.913551,
+            "startup_drain_peak_wait_ms": 99.913551,
+            "peak_wait_ms": 99.913551,
+            "peak_wait_at_ms": 1139,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 76,
+            "random_drop": 0,
+            "forward_received": 1020845,
+            "contamination": {
+              "foreign_mean_cores": 0.0015126081846328083,
+              "foreign_max_cores": 0.1100026776851802,
+              "sibling_mean_cores": 0.0,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884663115058083
+          },
+          "after": {
+            "id": "main-c3-steady-stream-p4-after-bbrv3",
+            "variant": "after",
+            "pair": 4,
+            "seed": 18304,
+            "goodput_mbps": 93.86611520000001,
+            "goodput_after_10s_mbps": 94.3189632,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1334.848219,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1334.848219,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1334.845865,
+                "count": 38,
+                "packets": 38,
+                "loss_bytes": 52942,
+                "loss_flight": 2504495,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1528.779087,
+            "probe_rtt_entries_ms": [
+              20325.655153,
+              43403.516149,
+              54059.686613,
+              80923.437425,
+              92087.584423,
+              112734.260221
+            ],
+            "probe_rtt_entries": 6,
+            "probe_rtt_per_minute": 3.0,
+            "probe_rtt_intervals_s": [
+              23.077860996,
+              10.656170464,
+              26.863750812,
+              11.164146998,
+              20.646675798
+            ],
+            "probe_rtt_pauses_ms": [
+              254.849366,
+              253.916142,
+              254.467027,
+              288.250547,
+              255.104777,
+              326.962352
+            ],
+            "probe_rtt_pause_median_ms": 254.97707150000002,
+            "phase_changes": 160,
+            "startup_peak_wait_ms": 99.915597,
+            "startup_drain_peak_wait_ms": 99.915597,
+            "peak_wait_ms": 99.915597,
+            "peak_wait_at_ms": 1136,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 76,
+            "random_drop": 0,
+            "forward_received": 1032876,
+            "contamination": {
+              "foreign_mean_cores": 0.003865392317430927,
+              "foreign_max_cores": 0.1599937317655769,
+              "sibling_mean_cores": 0.0005041831590842802,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796884786041902783
+          },
+          "after_minus_before": {
+            "startup_exit_ms": 1.5723840000000564,
+            "startup_peak_wait_ms": 0.0020460000000070977,
+            "startup_drain_peak_wait_ms": 0.0020460000000070977,
+            "probe_rtt_per_minute": -4.5,
+            "probe_rtt_pause_median_ms": 0.3937555000000259,
+            "goodput_mbps": 1.1501248000000004,
+            "goodput_after_10s_mbps": 1.1332608000000022,
+            "time_to_90pct_ms": 0
+          }
+        },
+        {
+          "pair": 5,
+          "seed": 18305,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c3-steady-stream-p5-before-bbrv3",
+            "variant": "before",
+            "pair": 5,
+            "seed": 18305,
+            "goodput_mbps": 92.9091328,
+            "goodput_after_10s_mbps": 93.4094976,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1334.359894,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1334.359894,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1334.344545,
+                "count": 14,
+                "packets": 41,
+                "loss_bytes": 57264,
+                "loss_flight": 2508674,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1529.72593,
+            "probe_rtt_entries_ms": [
+              8878.09149,
+              14301.008354,
+              19555.881793,
+              30339.614057,
+              35703.325704,
+              45863.598614,
+              58452.627325,
+              66011.744549,
+              71415.863659,
+              79237.827916,
+              86072.368425,
+              96457.993521,
+              109722.804865,
+              119864.536734
+            ],
+            "probe_rtt_entries": 14,
+            "probe_rtt_per_minute": 7.0,
+            "probe_rtt_intervals_s": [
+              5.422916864,
+              5.254873439,
+              10.783732264,
+              5.363711647,
+              10.16027291,
+              12.589028711,
+              7.559117224,
+              5.40411911,
+              7.821964257,
+              6.834540509,
+              10.385625096,
+              13.264811344,
+              10.141731869
+            ],
+            "probe_rtt_pauses_ms": [
+              254.121197,
+              254.478028,
+              254.059541,
+              254.896315,
+              254.684516,
+              255.021249,
+              264.980495,
+              260.673687,
+              254.210224,
+              254.860858,
+              331.312252,
+              254.551466,
+              253.304321,
+              254.632819
+            ],
+            "probe_rtt_pause_median_ms": 254.6586675,
+            "phase_changes": 156,
+            "startup_peak_wait_ms": 99.913127,
+            "startup_drain_peak_wait_ms": 99.913127,
+            "peak_wait_ms": 99.913127,
+            "peak_wait_at_ms": 1219,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 79,
+            "random_drop": 0,
+            "forward_received": 1022072,
+            "contamination": {
+              "foreign_mean_cores": 0.0029411004429920683,
+              "foreign_max_cores": 0.16999263999865863,
+              "sibling_mean_cores": 0.00016806435629898264,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885029194995860
+          },
+          "after": {
+            "id": "main-c3-steady-stream-p5-after-bbrv3",
+            "variant": "after",
+            "pair": 5,
+            "seed": 18305,
+            "goodput_mbps": 93.79300479999999,
+            "goodput_after_10s_mbps": 94.23325439999999,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 1333.108151,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 1333.108151,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 1333.104664,
+                "count": 38,
+                "packets": 38,
+                "loss_bytes": 52928,
+                "loss_flight": 2504470,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1528.836808,
+            "probe_rtt_entries_ms": [
+              22466.251161,
+              34173.367727,
+              44553.575267,
+              54953.215995,
+              85288.540858,
+              101401.474903,
+              119696.288535
+            ],
+            "probe_rtt_entries": 7,
+            "probe_rtt_per_minute": 3.5,
+            "probe_rtt_intervals_s": [
+              11.707116566,
+              10.38020754,
+              10.399640728,
+              30.335324863,
+              16.112934045,
+              18.294813632
+            ],
+            "probe_rtt_pauses_ms": [
+              253.433033,
+              254.029164,
+              253.87306,
+              253.457489,
+              303.784244,
+              254.740672,
+              325.507397
+            ],
+            "probe_rtt_pause_median_ms": 254.029164,
+            "phase_changes": 161,
+            "startup_peak_wait_ms": 99.911211,
+            "startup_drain_peak_wait_ms": 99.911211,
+            "peak_wait_ms": 99.911211,
+            "peak_wait_at_ms": 942,
+            "time_to_90pct_ms": 843,
+            "capacity_bytes": [
+              1251220,
+              1251220
+            ],
+            "deterministic_drops": 0,
+            "deterministic_drop_ms": [
+              0,
+              0
+            ],
+            "forward_before_zero": 6,
+            "overflow": 74,
+            "random_drop": 0,
+            "forward_received": 1031829,
+            "contamination": {
+              "foreign_mean_cores": 0.0012604987377838298,
+              "foreign_max_cores": 0.09999824643075059,
+              "sibling_mean_cores": 8.40321398577736e-05,
+              "samples": 119,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885152041663601
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -1.2517430000000331,
+            "startup_peak_wait_ms": -0.0019160000000084665,
+            "startup_drain_peak_wait_ms": -0.0019160000000084665,
+            "probe_rtt_per_minute": -3.5,
+            "probe_rtt_pause_median_ms": -0.6295034999999984,
+            "goodput_mbps": 0.8838719999999967,
+            "goodput_after_10s_mbps": 0.8237567999999982,
+            "time_to_90pct_ms": -11
+          }
+        }
+      ],
+      "medians": {
+        "before": {
+          "startup_exit_ms": {
+            "median": 1331.607109,
+            "minimum": 1327.248657,
+            "maximum": 1334.359894,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 99.913551,
+            "minimum": 99.906249,
+            "maximum": 99.916234,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 99.913551,
+            "minimum": 99.906249,
+            "maximum": 99.916234,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 7.5,
+            "minimum": 7.0,
+            "maximum": 8.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.716212,
+            "minimum": 254.583316,
+            "maximum": 255.022808,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 92.71599040000001,
+            "minimum": 92.7050784,
+            "maximum": 92.9091328,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 93.1857024,
+            "minimum": 93.06428159999999,
+            "maximum": 93.4094976,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 844,
+            "minimum": 843,
+            "maximum": 854,
+            "n": 5
+          }
+        },
+        "after": {
+          "startup_exit_ms": {
+            "median": 1334.848219,
+            "minimum": 1332.988685,
+            "maximum": 1536.215816,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 99.915597,
+            "minimum": 99.908815,
+            "maximum": 99.918876,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 99.915597,
+            "minimum": 99.908815,
+            "maximum": 99.918876,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 3.5,
+            "minimum": 3.0,
+            "maximum": 4.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.97707150000002,
+            "minimum": 254.029164,
+            "maximum": 309.91265599999997,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 93.79300479999999,
+            "minimum": 93.5987712,
+            "maximum": 93.86611520000001,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 94.23325439999999,
+            "minimum": 94.02136320000001,
+            "maximum": 94.3189632,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 851,
+            "minimum": 843,
+            "maximum": 853,
+            "n": 5
+          }
+        }
+      },
+      "median_after_minus_before": {
+        "startup_exit_ms": {
+          "median": 4.443592999999964,
+          "minimum": -1.2517430000000331,
+          "maximum": 204.60870699999987,
+          "n": 5
+        },
+        "startup_peak_wait_ms": {
+          "median": 0.001488999999992302,
+          "minimum": -0.007418999999998732,
+          "maximum": 0.012626999999994837,
+          "n": 5
+        },
+        "startup_drain_peak_wait_ms": {
+          "median": 0.001488999999992302,
+          "minimum": -0.007418999999998732,
+          "maximum": 0.012626999999994837,
+          "n": 5
+        },
+        "probe_rtt_per_minute": {
+          "median": -4.0,
+          "minimum": -4.5,
+          "maximum": -3.5,
+          "n": 5
+        },
+        "probe_rtt_pause_median_ms": {
+          "median": 0.3937555000000259,
+          "minimum": -0.6295034999999984,
+          "maximum": 55.19644399999996,
+          "n": 5
+        },
+        "goodput_mbps": {
+          "median": 0.9471616000000012,
+          "minimum": 0.8773247999999967,
+          "maximum": 1.1501248000000004,
+          "n": 5
+        },
+        "goodput_after_10s_mbps": {
+          "median": 0.9094656000000043,
+          "minimum": 0.8237567999999982,
+          "maximum": 1.2451584000000082,
+          "n": 5
+        },
+        "time_to_90pct_ms": {
+          "median": 0,
+          "minimum": -11,
+          "maximum": 9,
+          "n": 5
+        }
+      },
+      "startup_exit_causes": {
+        "before": [
+          "loss",
+          "loss",
+          "loss",
+          "loss",
+          "loss"
+        ],
+        "after": [
+          "loss",
+          "loss",
+          "loss",
+          "loss",
+          "loss"
+        ]
+      }
+    },
+    "c4-burst": {
+      "scenario": [
+        "S7",
+        [
+          "-drop-after",
+          "200",
+          "-drop-count",
+          "8"
+        ]
+      ],
+      "timing": {
+        "warmup_ms": 0,
+        "measure_ms": 30000
+      },
+      "pairs": [
+        {
+          "pair": 1,
+          "seed": 18401,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c4-burst-stream-p1-before-bbrv3",
+            "variant": "before",
+            "pair": 1,
+            "seed": 18401,
+            "goodput_mbps": 91.071552,
+            "goodput_after_10s_mbps": 92.89167359999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1546.509215,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1546.509215,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 669.312836,
+                "count": 1,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138065,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1749.092701,
+            "probe_rtt_entries_ms": [
+              9398.644379,
+              14654.445373,
+              20025.080436,
+              25280.235405
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.255800994,
+              5.370635063,
+              5.255154969
+            ],
+            "probe_rtt_pauses_ms": [
+              254.737797,
+              253.258184,
+              254.755149,
+              253.306676
+            ],
+            "probe_rtt_pause_median_ms": 254.02223650000002,
+            "phase_changes": 35,
+            "startup_peak_wait_ms": 103.392611,
+            "startup_drain_peak_wait_ms": 103.392611,
+            "peak_wait_ms": 103.392611,
+            "peak_wait_at_ms": 1327,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              460,
+              465
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 250867,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885335319148764
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p1-after-bbrv3",
+            "variant": "after",
+            "pair": 1,
+            "seed": 18401,
+            "goodput_mbps": 85.69411840000001,
+            "goodput_after_10s_mbps": 93.723168,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 667.035414,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 667.035414,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 667.031707,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 140796,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 720.447248,
+            "probe_rtt_entries_ms": [
+              12775.170302,
+              23028.376264
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              10.253205962
+            ],
+            "probe_rtt_pauses_ms": [
+              253.207489,
+              255.12292
+            ],
+            "probe_rtt_pause_median_ms": 254.16520450000002,
+            "phase_changes": 39,
+            "startup_peak_wait_ms": 0.339244,
+            "startup_drain_peak_wait_ms": 0.339304,
+            "peak_wait_ms": 102.107041,
+            "peak_wait_at_ms": 4691,
+            "time_to_90pct_ms": 4211,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              459,
+              464
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 236514,
+            "contamination": {
+              "foreign_mean_cores": 0.0017240693538237931,
+              "foreign_max_cores": 0.039998101970067194,
+              "sibling_mean_cores": 0.00137929149077008,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885368031332003
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -879.4738010000001,
+            "startup_peak_wait_ms": -103.05336700000001,
+            "startup_drain_peak_wait_ms": -103.053307,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": 0.1429679999999962,
+            "goodput_mbps": -5.377433599999989,
+            "goodput_after_10s_mbps": 0.8314944000000111,
+            "time_to_90pct_ms": 3357
+          }
+        },
+        {
+          "pair": 2,
+          "seed": 18402,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c4-burst-stream-p2-before-bbrv3",
+            "variant": "before",
+            "pair": 2,
+            "seed": 18402,
+            "goodput_mbps": 90.8795008,
+            "goodput_after_10s_mbps": 92.60359679999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1547.916642,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1547.916642,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 668.973518,
+                "count": 1,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 136664,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1753.800593,
+            "probe_rtt_entries_ms": [
+              5738.858303,
+              11462.943301,
+              19039.744524,
+              24406.198768,
+              29838.940424
+            ],
+            "probe_rtt_entries": 5,
+            "probe_rtt_per_minute": 10.0,
+            "probe_rtt_intervals_s": [
+              5.724084998,
+              7.576801223,
+              5.366454244,
+              5.432741656
+            ],
+            "probe_rtt_pauses_ms": [
+              254.33514,
+              254.100438,
+              253.514587,
+              253.3834,
+              254.627198
+            ],
+            "probe_rtt_pause_median_ms": 254.100438,
+            "phase_changes": 36,
+            "startup_peak_wait_ms": 105.676508,
+            "startup_drain_peak_wait_ms": 105.676508,
+            "peak_wait_ms": 105.676508,
+            "peak_wait_at_ms": 1102,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              460,
+              464
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 249950,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885461103616906
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p2-after-bbrv3",
+            "variant": "after",
+            "pair": 2,
+            "seed": 18402,
+            "goodput_mbps": 84.9477376,
+            "goodput_after_10s_mbps": 93.6838848,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 663.737332,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 663.737332,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 663.734998,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138064,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 717.175456,
+            "probe_rtt_entries_ms": [
+              11867.923732,
+              28095.990309
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              16.228066577
+            ],
+            "probe_rtt_pauses_ms": [
+              253.7238,
+              254.056786
+            ],
+            "probe_rtt_pause_median_ms": 253.89029299999999,
+            "phase_changes": 36,
+            "startup_peak_wait_ms": 0.418818,
+            "startup_drain_peak_wait_ms": 0.418818,
+            "peak_wait_ms": 129.670757,
+            "peak_wait_at_ms": 8927,
+            "time_to_90pct_ms": 4552,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              456,
+              461
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 234029,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885494027904902
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -884.1793099999999,
+            "startup_peak_wait_ms": -105.25769,
+            "startup_drain_peak_wait_ms": -105.25769,
+            "probe_rtt_per_minute": -6.0,
+            "probe_rtt_pause_median_ms": -0.21014500000001135,
+            "goodput_mbps": -5.931763200000006,
+            "goodput_after_10s_mbps": 1.0802880000000101,
+            "time_to_90pct_ms": 3699
+          }
+        },
+        {
+          "pair": 3,
+          "seed": 18403,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c4-burst-stream-p3-before-bbrv3",
+            "variant": "before",
+            "pair": 3,
+            "seed": 18403,
+            "goodput_mbps": 91.08464640000001,
+            "goodput_after_10s_mbps": 92.87857919999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1552.858714,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1552.858714,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 666.815431,
+                "count": 1,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138064,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1758.967985,
+            "probe_rtt_entries_ms": [
+              9597.361432,
+              15029.270982,
+              21928.772453,
+              27296.605331
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.43190955,
+              6.899501471,
+              5.367832878
+            ],
+            "probe_rtt_pauses_ms": [
+              254.300023,
+              254.27709,
+              324.837129,
+              254.155672
+            ],
+            "probe_rtt_pause_median_ms": 254.2885565,
+            "phase_changes": 34,
+            "startup_peak_wait_ms": 105.112104,
+            "startup_drain_peak_wait_ms": 105.112104,
+            "peak_wait_ms": 105.112104,
+            "peak_wait_at_ms": 1238,
+            "time_to_90pct_ms": 853,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              459,
+              463
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 250902,
+            "contamination": {
+              "foreign_mean_cores": 0.0006896309642980538,
+              "foreign_max_cores": 0.019999297964643562,
+              "sibling_mean_cores": 0.0006896336206837455,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885587101961361
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p3-after-bbrv3",
+            "variant": "after",
+            "pair": 3,
+            "seed": 18403,
+            "goodput_mbps": 84.698944,
+            "goodput_after_10s_mbps": 93.6642432,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 664.973983,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 664.973983,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 664.972059,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138056,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 719.000245,
+            "probe_rtt_entries_ms": [
+              12836.667288,
+              29533.919261
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              16.697251973
+            ],
+            "probe_rtt_pauses_ms": [
+              255.541373,
+              333.937095
+            ],
+            "probe_rtt_pause_median_ms": 294.739234,
+            "phase_changes": 38,
+            "startup_peak_wait_ms": 0.418258,
+            "startup_drain_peak_wait_ms": 0.423497,
+            "peak_wait_ms": 130.737737,
+            "peak_wait_at_ms": 5342,
+            "time_to_90pct_ms": 4683,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              457,
+              461
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 233359,
+            "contamination": {
+              "foreign_mean_cores": 0.00034482520311991715,
+              "foreign_max_cores": 0.009999930890477597,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885620027960344
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -887.884731,
+            "startup_peak_wait_ms": -104.69384600000001,
+            "startup_drain_peak_wait_ms": -104.688607,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": 40.45067750000001,
+            "goodput_mbps": -6.385702400000014,
+            "goodput_after_10s_mbps": 0.7856640000000112,
+            "time_to_90pct_ms": 3830
+          }
+        },
+        {
+          "pair": 4,
+          "seed": 18404,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c4-burst-stream-p4-before-bbrv3",
+            "variant": "before",
+            "pair": 4,
+            "seed": 18404,
+            "goodput_mbps": 91.0671872,
+            "goodput_after_10s_mbps": 92.91786239999999,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1549.78757,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1549.78757,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 670.320601,
+                "count": 1,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138064,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1753.870812,
+            "probe_rtt_entries_ms": [
+              6923.05343,
+              12176.585389,
+              17566.106771,
+              25541.899961
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.253531959,
+              5.389521382,
+              7.97579319
+            ],
+            "probe_rtt_pauses_ms": [
+              253.531772,
+              253.945809,
+              319.284878,
+              254.83044
+            ],
+            "probe_rtt_pause_median_ms": 254.3881245,
+            "phase_changes": 36,
+            "startup_peak_wait_ms": 104.651391,
+            "startup_drain_peak_wait_ms": 104.651391,
+            "peak_wait_ms": 104.651391,
+            "peak_wait_at_ms": 1308,
+            "time_to_90pct_ms": 864,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              462,
+              466
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 250856,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885713102138069
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p4-after-bbrv3",
+            "variant": "after",
+            "pair": 4,
+            "seed": 18404,
+            "goodput_mbps": 84.6902144,
+            "goodput_after_10s_mbps": 94.410624,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 669.377444,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 669.377444,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 669.37542,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138064,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 723.604772,
+            "probe_rtt_entries_ms": [
+              14231.662322
+            ],
+            "probe_rtt_entries": 1,
+            "probe_rtt_per_minute": 2.0,
+            "probe_rtt_intervals_s": [],
+            "probe_rtt_pauses_ms": [
+              254.651583
+            ],
+            "probe_rtt_pause_median_ms": 254.651583,
+            "phase_changes": 37,
+            "startup_peak_wait_ms": 0.339103,
+            "startup_drain_peak_wait_ms": 0.415041,
+            "peak_wait_ms": 130.668275,
+            "peak_wait_at_ms": 5572,
+            "time_to_90pct_ms": 4942,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              460,
+              464
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 233315,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885746028182885
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -880.410126,
+            "startup_peak_wait_ms": -104.31228800000001,
+            "startup_drain_peak_wait_ms": -104.23635,
+            "probe_rtt_per_minute": -6.0,
+            "probe_rtt_pause_median_ms": 0.2634584999999845,
+            "goodput_mbps": -6.376972800000004,
+            "goodput_after_10s_mbps": 1.4927616000000086,
+            "time_to_90pct_ms": 4078
+          }
+        },
+        {
+          "pair": 5,
+          "seed": 18405,
+          "order": [
+            "before",
+            "after"
+          ],
+          "source": "observations",
+          "contaminated": [],
+          "before": {
+            "id": "main-c4-burst-stream-p5-before-bbrv3",
+            "variant": "before",
+            "pair": 5,
+            "seed": 18405,
+            "goodput_mbps": 91.071552,
+            "goodput_after_10s_mbps": 92.872032,
+            "source": "a32d6e03b75f5d9f83cfe9fd68a0a7825a5c5af2+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "before",
+            "startup_exits": [
+              {
+                "ms": 1553.475053,
+                "to": "drain",
+                "cause": "plateau"
+              }
+            ],
+            "startup_exit_ms": 1553.475053,
+            "startup_exit_cause": "plateau",
+            "startup_loss_rounds": [
+              {
+                "ms": 668.218059,
+                "count": 1,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 139464,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 1757.700222,
+            "probe_rtt_entries_ms": [
+              8558.888186,
+              13824.227752,
+              19927.91711,
+              25183.169838
+            ],
+            "probe_rtt_entries": 4,
+            "probe_rtt_per_minute": 8.0,
+            "probe_rtt_intervals_s": [
+              5.265339566,
+              6.103689358,
+              5.255252728
+            ],
+            "probe_rtt_pauses_ms": [
+              264.855471,
+              254.690516,
+              254.317607,
+              253.546279
+            ],
+            "probe_rtt_pause_median_ms": 254.5040615,
+            "phase_changes": 33,
+            "startup_peak_wait_ms": 103.857237,
+            "startup_drain_peak_wait_ms": 103.857237,
+            "peak_wait_ms": 103.857237,
+            "peak_wait_at_ms": 1300,
+            "time_to_90pct_ms": 854,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              460,
+              464
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 250861,
+            "contamination": {
+              "foreign_mean_cores": 0.0003448149249476667,
+              "foreign_max_cores": 0.009999632823482336,
+              "sibling_mean_cores": 0.0,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885839104997937
+          },
+          "after": {
+            "id": "main-c4-burst-stream-p5-after-bbrv3",
+            "variant": "after",
+            "pair": 5,
+            "seed": 18405,
+            "goodput_mbps": 85.8905344,
+            "goodput_after_10s_mbps": 93.6380544,
+            "source": "4dd74d92c36a69fe4c5da8826cdcb01f4acd1468+trace1809",
+            "trace_overflow": 0,
+            "trace_foreign": 0,
+            "identity_arm": "after",
+            "startup_exits": [
+              {
+                "ms": 668.598532,
+                "to": "drain",
+                "cause": "loss"
+              }
+            ],
+            "startup_exit_ms": 668.598532,
+            "startup_exit_cause": "loss",
+            "startup_loss_rounds": [
+              {
+                "ms": 668.596549,
+                "count": 8,
+                "packets": 8,
+                "loss_bytes": 11132,
+                "loss_flight": 138065,
+                "recovery_eligible": true,
+                "overflow": false
+              }
+            ],
+            "drain_end_ms": 721.88791,
+            "probe_rtt_entries_ms": [
+              14142.840988,
+              24397.40503
+            ],
+            "probe_rtt_entries": 2,
+            "probe_rtt_per_minute": 4.0,
+            "probe_rtt_intervals_s": [
+              10.254564042
+            ],
+            "probe_rtt_pauses_ms": [
+              253.82372,
+              254.317386
+            ],
+            "probe_rtt_pause_median_ms": 254.07055300000002,
+            "phase_changes": 35,
+            "startup_peak_wait_ms": 0.339194,
+            "startup_drain_peak_wait_ms": 0.420501,
+            "peak_wait_ms": 131.03226,
+            "peak_wait_at_ms": 4724,
+            "time_to_90pct_ms": 4092,
+            "capacity_bytes": [
+              5004880,
+              5004880
+            ],
+            "deterministic_drops": 8,
+            "deterministic_drop_ms": [
+              461,
+              467
+            ],
+            "forward_before_zero": 6,
+            "overflow": 0,
+            "random_drop": 0,
+            "forward_received": 236619,
+            "contamination": {
+              "foreign_mean_cores": 0.0,
+              "foreign_max_cores": 0.0,
+              "sibling_mean_cores": 0.00034482642896940097,
+              "samples": 29,
+              "contaminated": false
+            },
+            "started_unix_ns": 1796885872027827452
+          },
+          "after_minus_before": {
+            "startup_exit_ms": -884.8765209999999,
+            "startup_peak_wait_ms": -103.51804299999999,
+            "startup_drain_peak_wait_ms": -103.436736,
+            "probe_rtt_per_minute": -4.0,
+            "probe_rtt_pause_median_ms": -0.43350849999998786,
+            "goodput_mbps": -5.18101759999999,
+            "goodput_after_10s_mbps": 0.7660223999999971,
+            "time_to_90pct_ms": 3238
+          }
+        }
+      ],
+      "medians": {
+        "before": {
+          "startup_exit_ms": {
+            "median": 1549.78757,
+            "minimum": 1546.509215,
+            "maximum": 1553.475053,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 104.651391,
+            "minimum": 103.392611,
+            "maximum": 105.676508,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 104.651391,
+            "minimum": 103.392611,
+            "maximum": 105.676508,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 8.0,
+            "minimum": 8.0,
+            "maximum": 10.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.2885565,
+            "minimum": 254.02223650000002,
+            "maximum": 254.5040615,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 91.071552,
+            "minimum": 90.8795008,
+            "maximum": 91.08464640000001,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 92.87857919999999,
+            "minimum": 92.60359679999999,
+            "maximum": 92.91786239999999,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 854,
+            "minimum": 853,
+            "maximum": 864,
+            "n": 5
+          }
+        },
+        "after": {
+          "startup_exit_ms": {
+            "median": 667.035414,
+            "minimum": 663.737332,
+            "maximum": 669.377444,
+            "n": 5
+          },
+          "startup_peak_wait_ms": {
+            "median": 0.339244,
+            "minimum": 0.339103,
+            "maximum": 0.418818,
+            "n": 5
+          },
+          "startup_drain_peak_wait_ms": {
+            "median": 0.418818,
+            "minimum": 0.339304,
+            "maximum": 0.423497,
+            "n": 5
+          },
+          "probe_rtt_per_minute": {
+            "median": 4.0,
+            "minimum": 2.0,
+            "maximum": 4.0,
+            "n": 5
+          },
+          "probe_rtt_pause_median_ms": {
+            "median": 254.16520450000002,
+            "minimum": 253.89029299999999,
+            "maximum": 294.739234,
+            "n": 5
+          },
+          "goodput_mbps": {
+            "median": 84.9477376,
+            "minimum": 84.6902144,
+            "maximum": 85.8905344,
+            "n": 5
+          },
+          "goodput_after_10s_mbps": {
+            "median": 93.6838848,
+            "minimum": 93.6380544,
+            "maximum": 94.410624,
+            "n": 5
+          },
+          "time_to_90pct_ms": {
+            "median": 4552,
+            "minimum": 4092,
+            "maximum": 4942,
+            "n": 5
+          }
+        }
+      },
+      "median_after_minus_before": {
+        "startup_exit_ms": {
+          "median": -884.1793099999999,
+          "minimum": -887.884731,
+          "maximum": -879.4738010000001,
+          "n": 5
+        },
+        "startup_peak_wait_ms": {
+          "median": -104.31228800000001,
+          "minimum": -105.25769,
+          "maximum": -103.05336700000001,
+          "n": 5
+        },
+        "startup_drain_peak_wait_ms": {
+          "median": -104.23635,
+          "minimum": -105.25769,
+          "maximum": -103.053307,
+          "n": 5
+        },
+        "probe_rtt_per_minute": {
+          "median": -4.0,
+          "minimum": -6.0,
+          "maximum": -4.0,
+          "n": 5
+        },
+        "probe_rtt_pause_median_ms": {
+          "median": 0.1429679999999962,
+          "minimum": -0.43350849999998786,
+          "maximum": 40.45067750000001,
+          "n": 5
+        },
+        "goodput_mbps": {
+          "median": -5.931763200000006,
+          "minimum": -6.385702400000014,
+          "maximum": -5.18101759999999,
+          "n": 5
+        },
+        "goodput_after_10s_mbps": {
+          "median": 0.8314944000000111,
+          "minimum": 0.7660223999999971,
+          "maximum": 1.4927616000000086,
+          "n": 5
+        },
+        "time_to_90pct_ms": {
+          "median": 3699,
+          "minimum": 3238,
+          "maximum": 4078,
+          "n": 5
+        }
+      },
+      "startup_exit_causes": {
+        "before": [
+          "plateau",
+          "plateau",
+          "plateau",
+          "plateau",
+          "plateau"
+        ],
+        "after": [
+          "loss",
+          "loss",
+          "loss",
+          "loss",
+          "loss"
+        ]
+      }
+    }
+  },
+  "substitutions": [
+    {
+      "path": "c2-random",
+      "pair": 1,
+      "main": {
+        "before": [
+          false,
+          "contaminated: {'foreign_mean_cores': 0.11372833529402399, 'foreign_max_cores': 1.2699819865755024, 'sibling_mean_cores': 0.019999954704148473, 'samples': 59, 'contaminated': True}"
+        ],
+        "after": [
+          false,
+          "contaminated: {'foreign_mean_cores': 0.6810173108542045, 'foreign_max_cores': 5.189983376483246, 'sibling_mean_cores': 0.24711868376369917, 'samples': 59, 'contaminated': True}"
+        ]
+      }
+    }
+  ],
+  "unusable": []
+}

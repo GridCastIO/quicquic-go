@@ -1,0 +1,133 @@
+{
+  "c1-taildrop": [
+    {
+      "pair": 1,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 2,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 3,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 4,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 5,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    }
+  ],
+  "c2-random": [
+    {
+      "pair": 1,
+      "bad": {
+        "main-c2-random-stream-p1-before-bbrv3": "contaminated: {'foreign_mean_cores': 0.11372833529402399, 'foreign_max_cores': 1.2699819865755024, 'sibling_mean_cores': 0.019999954704148473, 'samples': 59, 'contaminated': True}",
+        "main-c2-random-stream-p1-after-bbrv3": "contaminated: {'foreign_mean_cores': 0.6810173108542045, 'foreign_max_cores': 5.189983376483246, 'sibling_mean_cores': 0.24711868376369917, 'samples': 59, 'contaminated': True}"
+      },
+      "rerun": true,
+      "already": false
+    },
+    {
+      "pair": 2,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 3,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 4,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 5,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    }
+  ],
+  "c3-steady": [
+    {
+      "pair": 1,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 2,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 3,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 4,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 5,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    }
+  ],
+  "c4-burst": [
+    {
+      "pair": 1,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 2,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 3,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 4,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    },
+    {
+      "pair": 5,
+      "bad": {},
+      "rerun": false,
+      "already": false
+    }
+  ]
+}
