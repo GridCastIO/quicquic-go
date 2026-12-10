@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Experimental BBRv3 moves to draft-07.** Connections that opt into BBRv3 with `Config.SetCongestionControlV1("bbrv3")` now follow [BBR draft-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html) in two behaviors; Reno stays the default. Startup counts one loss event per lost QUIC packet instead of per discontiguous packet-number range, so six packets lost together in one round, with loss above 2% and a completed recovery round, can now end Startup. ProbeRTT uses draft-07's single ten-second minimum-RTT filter instead of a separate five-second schedule, so on a steady bulk path its pauses come about every ten seconds instead of five, with the same depth and duration; within a pause the window limit can rise back toward the cap saved at entry, never above it. The qlog `congestion_control` diagnostic reports `policy=bbrv3-draft07-classic-ecn-v1` in place of `bbrv3-draft06-classic-ecn-v1`. BBRv3 remains experimental and unqualified. [Design](docs/designs/bbrv3.md) · [Issue #1809](https://github.com/GridCastIO/quicquic-go/issues/1809)
+
 ## v0.65.0 — 2026-12-08
 
 Published release from `369be5b30c041b01345234fc600f8abe3a8fac60`: minor release of module `github.com/GridCastIO/quicquic-go` (root package `quic`) under [ADR 0016](docs/adr/0016-version-aware-compatibility.md) ([release #1802](https://github.com/GridCastIO/quicquic-go/issues/1802)). It adds opt-in features and deliberately changes documented TLS and transport-parameter error behavior. Go 1.26.0 remains the consumer minimum; development uses Go 1.27.4 with Go 1.26.11 compatibility CI, `go.mod` dependencies are unchanged from `v0.64.0`, and `retract [v0.0.0, v0.62.99]` is retained. The [release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.0) and [release record](docs/releases/v0.65.0.md) hold the full scope, upstream provenance, migration summary, refreshed upstream-advisory applicability record, and publication results.
