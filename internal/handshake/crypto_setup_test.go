@@ -266,7 +266,12 @@ func TestHandshakeRejectsInvalidTransportParameters(t *testing.T) {
 
 func TestHelloRetryRequest(t *testing.T) {
 	clientConf, serverConf := getTLSConfigs()
-	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	// Accept only a group the default client never sends a key share for in
+	// its first ClientHello. Go 1.27.5 and 1.26.12 backport Go 1.28's group
+	// order, so default clients send X25519MLKEM768 and P-384 shares (earlier
+	// releases sent X25519MLKEM768 and X25519); a P-384-only server no longer
+	// forces a HelloRetryRequest.
+	serverConf.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	var helloRetryRequest bool
 	serverConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		helloRetryRequest = info.HelloRetryRequest
