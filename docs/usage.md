@@ -157,11 +157,11 @@ To roll back, return to the previous source and dependency state through ordinar
 
 ## Development toolchains
 
-Use Go 1.27.4 for repository maintenance; [`.go-version`](../.go-version) records that choice for version managers that support it. The Go command itself does not read this file. Select the exact maintainer or compatibility toolchain explicitly:
+Use Go 1.27.5 for repository maintenance; [`.go-version`](../.go-version) records that choice for version managers that support it. The Go command itself does not read this file. Select the exact maintainer or compatibility toolchain explicitly:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go test ./...
-GOTOOLCHAIN=go1.26.11 go test ./...
+GOTOOLCHAIN=go1.27.5 go test ./...
+GOTOOLCHAIN=go1.26.12 go test ./...
 ```
 
 These commands may download the named toolchain but do not permit automatic upgrades beyond it. CI installs the exact version for each lane, sets `GOTOOLCHAIN=local` to prevent automatic toolchain switching, and verifies the effective version. Integration CI also verifies the FIPS and vendor fixture modules. The root and nested integration modules retain their `go 1.26.0` language minimum. When reproducing a compatibility lane with a version manager, select Go 1.26.11 explicitly and use `GOTOOLCHAIN=local`.

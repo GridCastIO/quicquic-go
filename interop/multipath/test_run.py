@@ -160,7 +160,7 @@ def write_elf(path, machine):
     return path
 
 
-def go_build_info(goarch, goos="linux", toolchain="go1.27.4", tags="picoquic"):
+def go_build_info(goarch, goos="linux", toolchain="go1.27.5", tags="picoquic"):
     return f"peer.test: {toolchain}\n\tpath\tgithub.com/GridCastIO/quicquic-go.test\n\tbuild\t-tags={tags}\n\tbuild\tGOARCH={goarch}\n\tbuild\tGOOS={goos}\n"
 
 
@@ -174,7 +174,7 @@ def docker_check_output(version_text, build_info):
     return _call
 
 
-GO_BUILD_INFO = """peer-matrix.test: go1.27.4
+GO_BUILD_INFO = """peer-matrix.test: go1.27.5
 \tpath\tgithub.com/GridCastIO/quicquic-go.test
 \tbuild\t-tags=picoquic
 \tbuild\tGOARCH=arm64
@@ -268,10 +268,10 @@ class NativeProfileTests(unittest.TestCase):
                 runner.load_build_identity(Path(temporary) / "absent.json", "Darwin", "arm64", __file__)
 
     def test_test_binary_must_be_a_tagged_native_build(self):
-        settings = runner.check_test_binary_settings(GO_BUILD_INFO, "darwin", "arm64", "go1.27.4")
+        settings = runner.check_test_binary_settings(GO_BUILD_INFO, "darwin", "arm64", "go1.27.5")
         self.assertEqual(settings["GOOS"], "darwin")
-        with self.assertRaisesRegex(ValueError, "built by go1.27.4, not go1.26.11"):
-            runner.check_test_binary_settings(GO_BUILD_INFO, "darwin", "arm64", "go1.26.11")
+        with self.assertRaisesRegex(ValueError, "built by go1.27.5, not go1.26.12"):
+            runner.check_test_binary_settings(GO_BUILD_INFO, "darwin", "arm64", "go1.26.12")
         for wrong in (GO_BUILD_INFO.replace("-tags=picoquic", "-tags=other"),
                       GO_BUILD_INFO.replace("GOOS=darwin", "GOOS=linux"),
                       GO_BUILD_INFO.replace("\tbuild\tGOARCH=arm64\n", "")):
@@ -423,7 +423,7 @@ class NativeProfileTests(unittest.TestCase):
 
     @staticmethod
     def binding(digest, package):
-        return {"method": "rebuild-from-candidate/v1", "package": package, "form": "test", "toolchain": "go1.27.4",
+        return {"method": "rebuild-from-candidate/v1", "package": package, "form": "test", "toolchain": "go1.27.5",
                 "settings": {"-tags": "picoquic", "GOOS": "darwin", "GOARCH": "arm64"}, "sha256": digest,
                 "rebuild": "byte-identical"}
 
@@ -454,7 +454,7 @@ class NativeProfileTests(unittest.TestCase):
 
     def native_root(self, temporary):
         root = Path(temporary)
-        core = {"candidate": "a" * 40, "tree": "b" * 40, "go": "go version go1.27.4 darwin/arm64",
+        core = {"candidate": "a" * 40, "tree": "b" * 40, "go": "go version go1.27.5 darwin/arm64",
                 "build_identity_sha256": "c" * 64,
                 "kernel": {"system": "Darwin", "release": "27.2.0", "version": "Darwin Kernel Version 27.2.0", "machine": "arm64"},
                 "runner_sha256": "1" * 64, "peer_driver_sha256": "2" * 64, "test_binary_sha256": "3" * 64,
@@ -497,7 +497,7 @@ class NativeProfileTests(unittest.TestCase):
             for malformed in (discovery | {"unexpected": 1}, discovery | {"identity": identity | {"unexpected": 1}}, ["list"],
                               discovery | {"identity": identity | {"kernel": linux_kernel}},
                               discovery | {"identity": identity | {"test_binary_sha256": None}},
-                              discovery | {"identity": identity | {"go": "go version go1.27.4 linux/amd64"}},
+                              discovery | {"identity": identity | {"go": "go version go1.27.5 linux/amd64"}},
                               discovery | {"duration_seconds": True}, discovery | {"status": "skip"}):
                 with self.subTest(malformed=malformed):
                     (root / "matrix-discovery" / "result.json").write_text(json.dumps(malformed))
@@ -536,7 +536,7 @@ class NativeProfileTests(unittest.TestCase):
 
     def case_identity(self):
         """A darwin-native identity for the matrix test binary and the recorded peer."""
-        return {"candidate": "a" * 40, "tree": "b" * 40, "go": "go version go1.27.4 darwin/arm64",
+        return {"candidate": "a" * 40, "tree": "b" * 40, "go": "go version go1.27.5 darwin/arm64",
                 "build_identity_sha256": "c" * 64,
                 "kernel": {"system": "Darwin", "release": "27.2.0", "version": "Darwin Kernel Version 27.2.0", "machine": "arm64"},
                 "runner_sha256": "1" * 64, "peer_driver_sha256": "2" * 64, "test_binary_sha256": "4" * 64,
@@ -891,7 +891,7 @@ class NativeBindingTests(unittest.TestCase):
             launches.append(command)
             return 1
 
-        check_output = docker_check_output("go version go1.27.4 linux/amd64\n", go_build_info("amd64"))
+        check_output = docker_check_output("go version go1.27.5 linux/amd64\n", go_build_info("amd64"))
 
         environment = {"QGF_SOURCE_COMMIT": self.repo.head(), "QGF_SOURCE_TREE": self.repo.tree(),
                        "QGF_IMAGE_ID": "sha256:" + "0" * 64}
@@ -950,7 +950,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
                                          ("linux-arm64-docker", "arm64", "aarch64")):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temporary:
                 peer, test_binary, _, packages, artifacts = self.make_docker_inputs(temporary, profile)
-                check_output = docker_check_output(f"go version go1.27.4 linux/{goarch}\n", go_build_info(goarch))
+                check_output = docker_check_output(f"go version go1.27.5 linux/{goarch}\n", go_build_info(goarch))
 
                 with mock.patch.dict(os.environ, self.docker_env()), \
                         mock.patch.object(runner.platform, "system", return_value="Linux"), \
@@ -960,7 +960,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
                         peer, test_binary, profile=profile, build_packages=packages,
                         mode="ordinary-control", artifacts=artifacts,
                     )
-                self.assertEqual(identity["go"], f"go version go1.27.4 linux/{goarch}")
+                self.assertEqual(identity["go"], f"go version go1.27.5 linux/{goarch}")
                 self.assertEqual(identity["base_image"], runner.DOCKER_BASE_IMAGE)
                 self.assertEqual(identity["base_manifest"], runner.DOCKER_BASE_MANIFESTS[profile])
                 self.assertEqual(identity["debian_snapshot"], runner.DEBIAN_SNAPSHOT)
@@ -983,27 +983,27 @@ class LinuxDockerProfileTests(unittest.TestCase):
 
             cases = (
                 ("wrong go arch", self.docker_env(), peer, test_binary, packages,
-                 "go version go1.27.4 linux/amd64\n", arm64_info, "unqualified primary toolchain"),
+                 "go version go1.27.5 linux/amd64\n", arm64_info, "unqualified primary toolchain"),
                 ("wrong go version", self.docker_env(), peer, test_binary, packages,
                  "go version go1.27.3 linux/arm64\n", arm64_info, "unqualified primary toolchain"),
                 ("wrong peer ELF", self.docker_env(), wrong_elf, test_binary, packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
                 ("wrong test ELF", self.docker_env(), peer, wrong_elf, packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "architecture is x86_64, not aarch64"),
                 ("wrong test GOARCH", self.docker_env(), peer, test_binary, packages,
-                 "go version go1.27.4 linux/arm64\n", go_build_info("amd64"), "not a picoquic-tagged linux/arm64"),
+                 "go version go1.27.5 linux/arm64\n", go_build_info("amd64"), "not a picoquic-tagged linux/arm64"),
                 ("wrong test toolchain", self.docker_env(), peer, test_binary, packages,
-                 "go version go1.27.4 linux/arm64\n", go_build_info("arm64", toolchain="go1.26.11"), "built by go1.26.11, not go1.27.4"),
+                 "go version go1.27.5 linux/arm64\n", go_build_info("arm64", toolchain="go1.26.12"), "built by go1.26.12, not go1.27.5"),
                 ("stale peer artifact", self.docker_env(), stale_arm64, test_binary, packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "peer binary does not match image artifact"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "peer binary does not match image artifact"),
                 ("stale test artifact", self.docker_env(), peer, stale_arm64, packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "test binary does not match image artifact"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "test binary does not match image artifact"),
                 ("missing image ID", self.docker_env() | {"QGF_IMAGE_ID": ""}, peer, test_binary, packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "QGF_IMAGE_ID"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "QGF_IMAGE_ID"),
                 ("missing packages", self.docker_env(), peer, test_binary, root / "missing.txt",
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "build-packages"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "build-packages"),
                 ("empty packages", self.docker_env(), peer, test_binary, empty_packages,
-                 "go version go1.27.4 linux/arm64\n", arm64_info, "build-packages"),
+                 "go version go1.27.5 linux/arm64\n", arm64_info, "build-packages"),
             )
             for label, env, p_bin, t_bin, pkg, version_text, build_info, pattern in cases:
                 with self.subTest(case=label), \
@@ -1023,7 +1023,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
             peer, control_bin, matrix_bin, packages, artifacts = self.make_docker_inputs(temporary, "linux-arm64-docker")
             stale_matrix = write_elf(root / "stale-matrix.test", 183)
             stale_matrix.write_bytes(stale_matrix.read_bytes() + b"stale")
-            check_output = docker_check_output("go version go1.27.4 linux/arm64\n", go_build_info("arm64"))
+            check_output = docker_check_output("go version go1.27.5 linux/arm64\n", go_build_info("arm64"))
             launches = []
 
             def run_bounded(command, env, log_path, timeout):
@@ -1121,7 +1121,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
             "base_image": runner.DOCKER_BASE_IMAGE,
             "base_manifest": runner.DOCKER_BASE_MANIFESTS[profile],
             "debian_snapshot": runner.DEBIAN_SNAPSHOT,
-            "go": f"go version go1.27.4 linux/{goarch}",
+            "go": f"go version go1.27.5 linux/{goarch}",
             "go_archive_sha256": go_sha256,
             "kernel": {"system": "Linux", "release": "7.0.14-linuxkit", "version": "#1 SMP", "machine": machine},
             "picoquic": runner.PICOQUIC_PIN,
@@ -1249,7 +1249,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
                 discovery | {"unexpected": 1},
                 discovery | {"mode": "ordinary-control"},
                 discovery | {"executed": runner.MATRIX_EXPECTED},
-                discovery | {"identity": discovery["identity"] | {"go": "go version go1.27.4 linux/amd64"}},
+                discovery | {"identity": discovery["identity"] | {"go": "go version go1.27.5 linux/amd64"}},
                 discovery | {"identity": discovery["identity"] | {"base_manifest": runner.DOCKER_BASE_MANIFESTS["linux-docker"]}},
                 discovery | {"identity": discovery["identity"] | {"kernel": discovery["identity"]["kernel"] | {"machine": "x86_64"}}},
                 discovery | {"identity": discovery["identity"] | {"test_binary_sha256": None}},
@@ -1365,7 +1365,7 @@ class LinuxDockerProfileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             peer, _, matrix_bin, packages, artifacts = self.make_docker_inputs(temporary, "linux-docker")
-            check_output = docker_check_output("go version go1.27.4 linux/amd64\n", go_build_info("amd64"))
+            check_output = docker_check_output("go version go1.27.5 linux/amd64\n", go_build_info("amd64"))
 
             def run_bounded(command, env, log_path, timeout):
                 if "-test.list" in command:

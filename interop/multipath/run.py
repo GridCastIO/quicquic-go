@@ -43,8 +43,8 @@ PROFILES = {
     "darwin-native": ("darwin", ("arm64",)),
 }
 DOCKER_PROFILES = {
-    "linux-docker": ("amd64", 62, "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"),
-    "linux-arm64-docker": ("arm64", 183, "3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92"),
+    "linux-docker": ("amd64", 62, "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"),
+    "linux-arm64-docker": ("arm64", 183, "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"),
 }
 DOCKER_BASE_IMAGE = "golang:1.27.3-bookworm@sha256:d9b6a1beb9474adc2a1ce842573639b44b2a0dd49b6669f51d3821baf9ec37c9"
 DOCKER_BASE_MANIFESTS = {
@@ -257,7 +257,7 @@ def docker_identity_schema(profile, with_peer=True, require_test_binary=True):
         "base_image": exactly(DOCKER_BASE_IMAGE),
         "base_manifest": exactly(DOCKER_BASE_MANIFESTS[profile]),
         "debian_snapshot": exactly(DEBIAN_SNAPSHOT),
-        "go": exactly(f"go version go1.27.4 linux/{goarch}"),
+        "go": exactly(f"go version go1.27.5 linux/{goarch}"),
         "go_archive_sha256": exactly(go_archive_sha256),
         "kernel": {"system": exactly("Linux"), "release": text, "version": text,
                    "machine": lambda value: isinstance(value, str) and value in machines},
@@ -286,14 +286,14 @@ def execution_identity(binary, test_binary, profile="linux-docker", build_packag
     if not packages_path.is_file() or packages_path.stat().st_size == 0:
         raise ValueError(f"missing or empty build-packages record: {packages_path}")
     version = subprocess.check_output(["go", "version"], text=True, timeout=10).strip()
-    if version != f"go version go1.27.4 linux/{goarch}":
+    if version != f"go version go1.27.5 linux/{goarch}":
         raise ValueError(f"unqualified primary toolchain: {version}")
     if binary is not None:
         check_elf_machine(binary, elf_machine, "peer binary")
     if test_binary is not None:
         check_elf_machine(test_binary, elf_machine, "test binary")
         info = subprocess.check_output(["go", "version", "-m", str(test_binary)], text=True, timeout=10)
-        check_test_binary_settings(info, "linux", goarch, "go1.27.4")
+        check_test_binary_settings(info, "linux", goarch, "go1.27.5")
     if mode is not None:
         artifact_map = DOCKER_ARTIFACTS if artifacts is None else artifacts
         if mode not in artifact_map:
@@ -411,7 +411,7 @@ def load_build_identity(path, system, machine, binary=None, peer=None):
 def check_test_binary_settings(build_info, goos, goarch, toolchain=None):
     """Require `go version -m` build settings of a picoquic-tagged test binary.
 
-    When toolchain is given (such as "go1.27.4"), the binary must have been built by it.
+    When toolchain is given (such as "go1.27.5"), the binary must have been built by it.
     """
     lines = build_info.splitlines()
     built_by = lines[0].rpartition(": ")[2].strip() if lines else ""

@@ -13,16 +13,16 @@ RUN arch="$(dpkg --print-architecture)" && \
     if [ -n "${TARGETARCH}" ]; then test "${TARGETARCH}" = "${arch}"; fi && \
     if [ "${arch}" = arm64 ] && [ -n "${BUILDARCH}" ]; then test "${BUILDARCH}" = arm64; fi && \
     case "${arch}" in \
-      amd64) expected_machine=x86_64; go_sha256='7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840' ;; \
-      arm64) expected_machine=aarch64; go_sha256='3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92' ;; \
+      amd64) expected_machine=x86_64; go_sha256='174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91' ;; \
+      arm64) expected_machine=aarch64; go_sha256='6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb' ;; \
       *) echo "unsupported Linux architecture: ${arch}" >&2; exit 1 ;; \
     esac && \
     test "$(uname -m)" = "${expected_machine}" && \
-    curl --fail --silent --show-error --location "https://go.dev/dl/go1.27.4.linux-${arch}.tar.gz" -o /tmp/go1274.tar.gz && \
-    printf '%s  %s\n' "${go_sha256}" /tmp/go1274.tar.gz | sha256sum -c - && \
-    rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go1274.tar.gz && \
-    rm /tmp/go1274.tar.gz && \
-    test "$(GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.4 linux/${arch}"
+    curl --fail --silent --show-error --location "https://go.dev/dl/go1.27.5.linux-${arch}.tar.gz" -o /tmp/go1275.tar.gz && \
+    printf '%s  %s\n' "${go_sha256}" /tmp/go1275.tar.gz | sha256sum -c - && \
+    rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go1275.tar.gz && \
+    rm /tmp/go1275.tar.gz && \
+    test "$(GOTOOLCHAIN=local /usr/local/go/bin/go version)" = "go version go1.27.5 linux/${arch}"
 
 # Freeze package resolution as well as the image and both protocol dependencies.
 RUN rm -f /etc/apt/sources.list.d/debian.sources && \
