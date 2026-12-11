@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "last_checked_at": "2026-12-10T04:34:52Z",
-  "last_changed_at": "2026-12-09T04:34:30Z",
+  "last_checked_at": "2026-12-11T04:33:52Z",
+  "last_changed_at": "2026-12-11T04:33:52Z",
   "upstream_advisories": {
     "GHSA-3q6m-v84f-6p9h": {
       "ghsa_id": "GHSA-3q6m-v84f-6p9h",
@@ -2074,6 +2074,42 @@
       "id": "GO-2026-6859",
       "modified": "2026-11-11T02:51:11Z",
       "fixed": "1.27.4"
+    },
+    "stdlib/GO-2026-7037": {
+      "module": "stdlib",
+      "id": "GO-2026-7037",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
+    },
+    "stdlib/GO-2026-7038": {
+      "module": "stdlib",
+      "id": "GO-2026-7038",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
+    },
+    "stdlib/GO-2026-7039": {
+      "module": "stdlib",
+      "id": "GO-2026-7039",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
+    },
+    "stdlib/GO-2026-7049": {
+      "module": "stdlib",
+      "id": "GO-2026-7049",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
+    },
+    "stdlib/GO-2026-7051": {
+      "module": "stdlib",
+      "id": "GO-2026-7051",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
+    },
+    "stdlib/GO-2026-7052": {
+      "module": "stdlib",
+      "id": "GO-2026-7052",
+      "modified": "2026-12-08T23:02:11Z",
+      "fixed": "1.27.5"
     },
     "toolchain/GO-2021-0068": {
       "module": "toolchain",
