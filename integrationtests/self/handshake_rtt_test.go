@@ -48,7 +48,12 @@ func testHandshakeRTTRetry(t *testing.T, doRetry bool) {
 
 func TestHandshakeRTTHelloRetryRequest(t *testing.T) {
 	tlsConf := getTLSConfig()
-	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	// Accept only a group the default client never sends a key share for in
+	// its first ClientHello. Go 1.27.5 and 1.26.12 backport Go 1.28's group
+	// order, so default clients send X25519MLKEM768 and P-384 shares (earlier
+	// releases sent X25519MLKEM768 and X25519); a P-384-only server no longer
+	// forces a HelloRetryRequest.
+	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP256}
 	var helloRetryRequest bool
 	tlsConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		helloRetryRequest = info.HelloRetryRequest
