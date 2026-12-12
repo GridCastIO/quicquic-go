@@ -2,6 +2,8 @@ package quic
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -45,6 +47,28 @@ func newCreditTestConnection(t *testing.T, cap int, peerMax protocol.PathID) (*t
 	params, err := tc.conn.enableMultipathCredit(cap, peerMax, peerCIDLimit)
 	require.NoError(t, err)
 	return tc, route, params
+}
+
+func TestMultipathCreditLateRunnerInheritsRetirement(t *testing.T) {
+	tc, origin := newCreditTestOwners(t)
+	g := tc.conn.connIDGenerator
+	require.NoError(t, g.SetMaxActiveConnIDs(2))
+	retiring := g.activeSrcConnIDs[1]
+	require.NoError(t, g.Retire(1, tc.srcConnID, monotime.Now().Add(time.Second)))
+
+	_, err := tc.conn.enableMultipathCredit(2, 1, 4)
+	require.NoError(t, err)
+	target := newTestPacketHandlerMap(tc.srcConnID.Len())
+	require.NoError(t, g.addPathRunner(target, connectionRunnerCallbacks(target, tc.conn), nil, tc.conn))
+	require.Same(t, tc.conn, target.handlers[retiring].handler)
+	require.Zero(t, target.handlers[retiring].pathID)
+	require.Equal(t, origin.handlers, target.handlers)
+	// The map alone would hide a second copy of path zero's active IDs.
+	require.ElementsMatch(t, slices.Collect(maps.Keys(origin.handlers)), g.routedCIDs())
+
+	g.RemoveAll()
+	require.Empty(t, target.handlers)
+	require.Empty(t, origin.handlers)
 }
 
 func creditIngress(t *testing.T, tc *testConnection, now monotime.Time, frames ...wire.Frame) error {

@@ -76,6 +76,9 @@ func TestPathCloseSurvivesAbandonedZero(t *testing.T) {
 func TestPathCloseAfterZeroReclaimed(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveClient)
+		zeroCID := f.c.connIDGenerator.activeSrcConnIDs[0]
+		oneCID := f.issuedCID(1)
+		require.Contains(t, f.route.handlers, zeroCID)
 		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.PathAbandonFrame{PathID: 0}))
 		f.pass(t)
 		f.pass(t)
@@ -86,6 +89,9 @@ func TestPathCloseAfterZeroReclaimed(t *testing.T) {
 		f.socket.writes = nil
 
 		f.closeLocally(t, "reclaimed")
+
+		require.NotContains(t, f.route.handlers, zeroCID)
+		require.IsType(t, &closedPathConn{}, f.route.handlers[oneCID].handler)
 
 		require.Len(t, f.closeWrites(t, 1), 1)
 	})
