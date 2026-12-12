@@ -960,7 +960,18 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 
 	t.Run("RESET_STREAM_AT completes on reset and reliable prefix before suffix ACK or loss", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			str := newTestAckBidiStream(protocol.MaxByteCount, true)
+			sender := &countingAckStreamSender{}
+			fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+			str := newStream(context.Background(), 4, sender, fc, true)
+			callbacks := 0
+			streamack.NotifyTerminalAck(str, func(err error) {
+				require.NoError(t, err)
+				require.True(t, str.sendStr.mutex.TryLock(), "terminal callback must run after unlock")
+				str.sendStr.mutex.Unlock()
+				require.Zero(t, sender.completed)
+				callbacks++
+			})
+
 			_, err := str.Write([]byte("prefix"))
 			require.NoError(t, err)
 			fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
@@ -1005,8 +1016,17 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			require.False(t, se.Remote)
 			require.Equal(t, StreamErrorCode(55), se.ErrorCode)
 
-			// Late suffix loss retires cleanly without panicking.
+			// The reset is confirmed, but the suffix still prevents terminal drain.
+			require.Zero(t, callbacks)
+			require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{StreamID: 4, Fin: true}, monotime.Now()))
+			_, err = str.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+			require.Zero(t, sender.completed)
+			require.Zero(t, callbacks)
+
 			fSuffix.Handler.OnLost(fSuffix.Frame)
+			require.Equal(t, 1, callbacks)
+			require.Equal(t, 1, sender.completed)
 		})
 	})
 

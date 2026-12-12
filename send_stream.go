@@ -1019,6 +1019,25 @@ func (s *SendStream) priority() (urgency int8, incremental bool, generation uint
 	return decodeStreamPriority(s.priorityValue.Load())
 }
 
+// finishFeedbackAndUnlock requires s.mutex to be held and releases it before
+// notifying waiters and reporting any completion claimed by this feedback.
+func (s *SendStream) finishFeedbackAndUnlock() {
+	s.updateResetAckedLocked()
+	completed := s.isNewlyCompleted()
+	var notifications []ackWaiterNotification
+	if s.ackState != nil {
+		notifications = s.takeSatisfiedAckWaitersLocked()
+	}
+	s.mutex.Unlock()
+
+	if len(notifications) > 0 {
+		notifyAckWaiters(notifications)
+	}
+	if completed {
+		s.sender.onStreamCompleted(s.streamID)
+	}
+}
+
 type sendStreamAckHandler SendStream
 
 var _ ackhandler.FrameHandler = &sendStreamAckHandler{}
@@ -1047,20 +1066,7 @@ func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 		}
 	}
 	(*SendStream)(s).updateCleanFINAckedLocked()
-	(*SendStream)(s).updateResetAckedLocked()
-	completed := (*SendStream)(s).isNewlyCompleted()
-	var ackNotifications []ackWaiterNotification
-	if s.ackState != nil {
-		ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
-	}
-	s.mutex.Unlock()
-
-	if len(ackNotifications) > 0 {
-		notifyAckWaiters(ackNotifications)
-	}
-	if completed {
-		s.sender.onStreamCompleted(s.streamID)
-	}
+	(*SendStream)(s).finishFeedbackAndUnlock()
 }
 
 func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
@@ -1094,20 +1100,7 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		// it doesn't need to be retransmitted.
 		if sf.Offset >= (*SendStream)(s).reliableOffset() {
 			sf.PutBack()
-			(*SendStream)(s).updateResetAckedLocked()
-			// If this frame was the last one tracked, losing it might cause the stream to be completed.
-			completed := (*SendStream)(s).isNewlyCompleted()
-			var ackNotifications []ackWaiterNotification
-			if s.ackState != nil {
-				ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
-			}
-			s.mutex.Unlock()
-			if len(ackNotifications) > 0 {
-				notifyAckWaiters(ackNotifications)
-			}
-			if completed {
-				s.sender.onStreamCompleted(s.streamID)
-			}
+			(*SendStream)(s).finishFeedbackAndUnlock()
 			return
 		}
 		// If the payload of the frame extends beyond the reliable size,
@@ -1146,20 +1139,7 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 		panic("numOutStandingFrames negative")
 	}
 	(*SendStream)(s).setAckFlag(sendAckFlagResetFrameAcked)
-	(*SendStream)(s).updateResetAckedLocked()
-	completed := (*SendStream)(s).isNewlyCompleted()
-	var ackNotifications []ackWaiterNotification
-	if s.ackState != nil {
-		ackNotifications = (*SendStream)(s).takeSatisfiedAckWaitersLocked()
-	}
-	s.mutex.Unlock()
-
-	if len(ackNotifications) > 0 {
-		notifyAckWaiters(ackNotifications)
-	}
-	if completed {
-		s.sender.onStreamCompleted(s.streamID)
-	}
+	(*SendStream)(s).finishFeedbackAndUnlock()
 }
 
 func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
