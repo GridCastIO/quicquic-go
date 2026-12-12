@@ -681,3 +681,34 @@ func TestTargetECNDelayedTestingReceipt(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetECNAllCEAfterRestart(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late completion=%t", late), func(t *testing.T) {
+			h, _ := newLocalECNTestHandler(t, false)
+			now := monotime.Now()
+			_, old := localECNPacket(t, h, now)
+			if !late {
+				require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now))
+			}
+			h.MigratedPath(now.Add(time.Millisecond), 1200)
+			h.SetPathECN(PathECN{})
+			h.MigratedPath(now.Add(2*time.Millisecond), 1200)
+			h.SetPathECN(PathECN{Capable: true})
+			var current []protocol.PacketNumber
+			for i := range numECNTestingPackets {
+				now = now.Add(3 * time.Millisecond)
+				pn, token := localECNPacket(t, h, now)
+				current = append(current, pn)
+				require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now))
+				if late && i == 7 {
+					require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now.Add(time.Millisecond)))
+				}
+			}
+			ackBBRECNAt(t, h, now.Add(time.Millisecond), ackRanges(current...), 0, numECNTestingPackets)
+			h.MigratedPath(now.Add(2*time.Millisecond), 1200)
+			h.SetPathECN(PathECN{Capable: true, RestartValidation: true})
+			require.Equal(t, protocol.ECNNon, h.ECNMode(true), "all current tests were CE-marked, so failure survives restart")
+		})
+	}
+}

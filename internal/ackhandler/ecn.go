@@ -112,13 +112,7 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 	if e.firstTestingPacket == protocol.InvalidPacketNumber {
 		e.firstTestingPacket = pn
 	}
-	// Late local completions count toward peer feedback, but only this
-	// interval's testing reservations can exhaust its marking budget.
-	tests := e.numSentECT0 + e.numSentECT1 - e.tupleSent
-	if e.local != nil {
-		tests = int64(e.numSentTesting)
-	}
-	if tests >= numECNTestingPackets {
+	if e.testingCount() >= numECNTestingPackets {
 		if e.qlogger != nil {
 			e.qlogger.RecordEvent(qlog.ECNStateUpdated{
 				State: qlog.ECNStateUnknown,
@@ -127,6 +121,16 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 		e.state = ecnStateUnknown
 		e.lastTestingPacket = pn
 	}
+}
+
+// testingCount excludes late old-tuple completions from both the marking
+// budget and the all-CE decision. Local reservations include pending tests,
+// so failIfMangled waits for settlement before using this count.
+func (e *ecnTracker) testingCount() int64 {
+	if e.local != nil {
+		return int64(e.numSentTesting)
+	}
+	return e.numSentECT0 + e.numSentECT1 - e.tupleSent
 }
 
 // releaseTestingPacket returns a local unsubmitted registration's reservation only
@@ -357,7 +361,7 @@ func (e *ecnTracker) failIfMangled() {
 		return
 	}
 	numAckedECNCE := e.numAckedECNCE - e.tupleCE + int64(e.numLostTesting)
-	if e.numSentECT0+e.numSentECT1-e.tupleSent > numAckedECNCE {
+	if e.testingCount() > numAckedECNCE {
 		return
 	}
 	if e.qlogger != nil {
