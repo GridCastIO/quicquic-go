@@ -127,7 +127,7 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 // when it belongs to the current testing interval. Historical local evidence can
 // outlive tuple restart, so it cannot establish current interval membership.
 func (e *ecnTracker) releaseTestingPacket(pn protocol.PacketNumber) {
-	if e.firstTestingPacket == protocol.InvalidPacketNumber || pn < e.firstTestingPacket {
+	if !e.inTestingInterval(pn) {
 		return
 	}
 	e.numSentTesting--
@@ -137,11 +137,22 @@ func (e *ecnTracker) releaseTestingPacket(pn protocol.PacketNumber) {
 	}
 }
 
+// Local records outlive tuple validation. Packet numbers keep increasing,
+// so the first test separates current evidence from earlier tuples.
+func (e *ecnTracker) inTestingInterval(pn protocol.PacketNumber) bool {
+	return e.firstTestingPacket != protocol.InvalidPacketNumber && pn >= e.firstTestingPacket
+}
+
 // restartTuple validates a new tuple from here. A failure stays, so a tuple doesn't
 // mark after one on the path, and marking less is always safe.
 func (e *ecnTracker) restartTuple() {
 	if e.state == ecnStateFailed {
 		return
+	}
+	if e.local != nil {
+		// A deferred counter snapshot still applies, but its testing receipt
+		// cannot establish capability on the new tuple.
+		e.local.testingReceipt = false
 	}
 	e.state = ecnStateInitial
 	e.numSentTesting, e.numLostTesting = 0, 0
@@ -376,7 +387,7 @@ func (e *ecnTracker) ecnMarking(pn protocol.PacketNumber) protocol.ECN {
 func (e *ecnTracker) isTestingPacket(pn protocol.PacketNumber) bool {
 	if e.local != nil {
 		r := e.local.find(pn)
-		return r != nil && r.testing && r.mark != protocol.ECNNon
+		return r != nil && r.testing && r.mark != protocol.ECNNon && e.inTestingInterval(pn)
 	}
 	if e.firstTestingPacket == protocol.InvalidPacketNumber {
 		return false

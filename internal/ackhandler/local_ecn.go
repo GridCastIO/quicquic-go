@@ -492,7 +492,11 @@ func (e *localECNEvidence) feedback(h *sentPacketHandler, ack *wire.AckFrame, pr
 				if part.mark == protocol.ECT1 {
 					newly.ECT1 += n
 				}
-				testing = testing || part.testing
+				// A coalesced range can span a restart. Its last acknowledged
+				// packet determines whether any current test was received.
+				if tracker, ok := h.ecnTracker.(*ecnTracker); ok && part.testing && tracker.inTestingInterval(last) {
+					testing = true
+				}
 			}
 			part.acked = true
 			if !e.appendScratch(h, part) {

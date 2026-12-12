@@ -44,8 +44,9 @@ type SentPacketHandler interface {
 }
 
 // PathECN describes the committed socket and the tuple validation policy.
-// Negotiated migrations restart validation even between capable sockets.
-// Ordinary switches preserve it when the capability is unchanged.
+// Reno restarts validation on negotiated migrations and preserves it on
+// ordinary switches with unchanged capability. BBR uses its generation
+// and drain fence instead.
 type PathECN struct {
 	Capable           bool
 	RestartValidation bool

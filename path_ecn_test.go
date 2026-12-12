@@ -29,6 +29,7 @@ func checkTargetECN(t *testing.T, f *reliableFixture, socket *nativeProbeSocket,
 		require.Equal(t, want, f.recovery(id).ECNMode(true))
 		if want == protocol.ECNUnsupported {
 			require.Empty(t, w.oob)
+			f.ackPath(t, id, id, []reliableWrite{w})
 		} else {
 			require.Equal(t, appendIPv4ECNMsg(nil, want), w.oob)
 			// A receipt without counters must fail validation for this marked packet.
@@ -84,6 +85,13 @@ func TestTargetECNDisabledMigration(t *testing.T) {
 		next, out := migrationTarget(t, a)
 		migrate(t, a, 1, next, out)
 		checkTargetECN(t, f, out, 1, protocol.ECNUnsupported)
+		// A phantom mark on the disabled socket would have failed validation
+		// on the counter-free ACK and would prevent testing on the next socket.
+		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.PathNewConnectionIDFrame{PathID: 1, SequenceNumber: 2, ConnectionID: replacementPeerCID(2), StatelessResetToken: protocol.StatelessResetToken{0xac}}))
+		enabled, enabledSocket := migrationTarget(t, a)
+		enabled.conn.(*migrationRawConn).ecn = true
+		migrate(t, a, 1, enabled, enabledSocket)
+		require.Equal(t, protocol.ECT0, f.recovery(1).ECNMode(true))
 	})
 }
 
