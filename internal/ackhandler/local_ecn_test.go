@@ -683,12 +683,12 @@ func TestTargetECNDelayedTestingReceipt(t *testing.T) {
 }
 
 func TestTargetECNAllCEAfterRestart(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		t.Run(fmt.Sprintf("late completion=%t", late), func(t *testing.T) {
+	for _, settle := range []string{"before cutover", "during testing", "before disable", "after disable"} {
+		t.Run(settle, func(t *testing.T) {
 			h, _ := newLocalECNTestHandler(t, false)
 			now := monotime.Now()
 			_, old := localECNPacket(t, h, now)
-			if !late {
+			if settle == "before cutover" {
 				require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now))
 			}
 			h.MigratedPath(now.Add(time.Millisecond), 1200)
@@ -701,13 +701,24 @@ func TestTargetECNAllCEAfterRestart(t *testing.T) {
 				pn, token := localECNPacket(t, h, now)
 				current = append(current, pn)
 				require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now))
-				if late && i == 7 {
+				if settle == "during testing" && i == 7 {
 					require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now.Add(time.Millisecond)))
 				}
 			}
 			ackBBRECNAt(t, h, now.Add(time.Millisecond), ackRanges(current...), 0, numECNTestingPackets)
-			h.MigratedPath(now.Add(2*time.Millisecond), 1200)
-			h.SetPathECN(PathECN{Capable: true, RestartValidation: true})
+			require.Empty(t, h.local.ecn.constraints)
+			failedAtACK := h.ecnTracker.(*ecnTracker).state == ecnStateFailed
+			if settle == "before disable" {
+				require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now.Add(2*time.Millisecond)))
+			}
+			h.MigratedPath(now.Add(3*time.Millisecond), 1200)
+			h.SetPathECN(PathECN{})
+			if settle == "after disable" {
+				require.NoError(t, h.CompleteLocalPacket(old, LocalPacketAccepted, now.Add(4*time.Millisecond)))
+			}
+			h.MigratedPath(now.Add(5*time.Millisecond), 1200)
+			h.SetPathECN(PathECN{Capable: true})
+			require.True(t, failedAtACK, "fully qualified current feedback decides failure immediately")
 			require.Equal(t, protocol.ECNNon, h.ECNMode(true), "all current tests were CE-marked, so failure survives restart")
 		})
 	}

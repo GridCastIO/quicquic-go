@@ -202,13 +202,25 @@ func (h *sentPacketHandler) registerLocalECN(r *localRegistration, mark protocol
 	}
 }
 
+// A Reno record can outlive the testing interval that reserved it.
+// BBR retains its own generation and drain fence across migrations.
+func (r *localECNRecord) currentTest(h *sentPacketHandler) bool {
+	if !r.testing {
+		return false
+	}
+	if t, ok := h.ecnTracker.(*ecnTracker); ok {
+		return t.inTestingInterval(r.pn)
+	}
+	return h.bbrECN != nil
+}
+
 func (e *localECNEvidence) qualify(h *sentPacketHandler, r *localECNRecord) {
 	if r.registration == nil || !marked(r.mark) {
 		return
 	}
 	r.registration = nil
 	e.unresolved--
-	if r.testing {
+	if r.currentTest(h) {
 		e.testingPending--
 	}
 	defer e.recheckTesting(h)
@@ -269,7 +281,7 @@ func (h *sentPacketHandler) completeLocalECN(reg *localRegistration, now monotim
 			} else {
 				e.possible.ECT1--
 			}
-			if r.testing {
+			if r.currentTest(h) {
 				e.testingPending--
 				e.releaseTest(h, r.pn)
 			}

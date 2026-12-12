@@ -163,6 +163,9 @@ func (e *ecnTracker) restartTuple() {
 		// A deferred counter snapshot still applies, but its testing receipt
 		// cannot establish capability on the new tuple.
 		e.local.testingReceipt = false
+		// The ledger still owns outstanding transmissions. Only reservations
+		// from the new testing interval may delay its mangling verdict.
+		e.local.testingPending = 0
 	}
 	e.state = ecnStateInitial
 	e.numSentTesting, e.numLostTesting = 0, 0
