@@ -385,7 +385,7 @@ func (m *connIDGenerator) releasePathCIDs(id protocol.PathID) {
 	for _, retired := range set.retiring {
 		m.connRunners.RemoveConnectionID(retired.connID)
 	}
-	// Path zero's set aliases the legacy map, which close would otherwise re-register.
+	// For path zero, clearing the set also clears the aliased legacy source ID map.
 	clear(set.active)
 	delete(m.pathCIDs, id)
 }

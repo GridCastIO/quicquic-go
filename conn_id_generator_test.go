@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -752,7 +753,9 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 		name        string
 		connClose   []byte
 		wantHandler packetHandler
+		tuple       bool
 	}{
+		{name: "tuple close with mixed callback support", connClose: []byte("tuple-close"), wantHandler: &closedLocalConn{}, tuple: true},
 		{name: "local close with cached packet", connClose: []byte("connection-close"), wantHandler: &closedLocalConn{}},
 		{name: "remote close with nil packet", connClose: nil, wantHandler: &closedRemoteConn{}},
 	} {
@@ -761,7 +764,24 @@ func TestConnIDGeneratorScopesRetiringCleanupToOwningRunners(t *testing.T) {
 				g, origin, preRunner, postRunner, owner, incumbent, _ := setup(t)
 
 				const drainExpiry = time.Second
-				g.ReplaceWithClosed(tc.connClose, drainExpiry)
+				if tc.tuple {
+					addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443}
+					info := packetInfo{addr: netip.MustParseAddr("192.0.2.2")}
+					called := false
+					cb := g.connRunners[postRunner]
+					cb.ReplaceWithClosedTuple = func(ids []protocol.ConnectionID, packet []byte, remote net.Addr, local packetInfo, expiry time.Duration) {
+						called = true
+						require.Equal(t, addr, remote)
+						require.Equal(t, info, local)
+						require.ElementsMatch(t, []protocol.ConnectionID{initial, replacement}, ids)
+						postRunner.ReplaceWithClosedTuple(ids, packet, remote, local, expiry)
+					}
+					g.connRunners[postRunner] = cb
+					g.ReplaceWithClosedTuple(tc.connClose, addr, info, drainExpiry)
+					require.True(t, called)
+				} else {
+					g.ReplaceWithClosed(tc.connClose, drainExpiry)
+				}
 
 				// Owning runners replace both active and retiring routes with the appropriate closed handler.
 				for _, r := range []*packetHandlerMap{origin, preRunner} {

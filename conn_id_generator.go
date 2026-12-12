@@ -274,14 +274,8 @@ func (m *connIDGenerator) RemoveRetiredConnIDs(now monotime.Time) {
 }
 
 func (m *connIDGenerator) RemoveAll() {
-	for _, cid := range m.extraPathCIDs() {
-		m.connRunners.RemoveConnectionID(cid)
-	}
-	if m.initialClientDestConnID != nil {
-		m.connRunners.RemoveConnectionID(*m.initialClientDestConnID)
-	}
-	for _, connID := range m.activeSrcConnIDs {
-		m.connRunners.RemoveConnectionID(connID)
+	for _, id := range m.routedCIDs() {
+		m.connRunners.RemoveConnectionID(id)
 	}
 	for _, c := range m.connIDsToRetire {
 		m.removeRetiringConnID(c)
@@ -289,98 +283,76 @@ func (m *connIDGenerator) RemoveAll() {
 }
 
 func (m *connIDGenerator) ReplaceWithClosed(connClose []byte, expiry time.Duration) {
-	shared := m.sharedClosingConnIDs()
-	for runner, callbacks := range m.connRunners {
-		ids := make([]protocol.ConnectionID, len(shared), len(shared)+len(m.connIDsToRetire))
-		copy(ids, shared)
-		for _, c := range m.connIDsToRetire {
-			if slices.Contains(c.runners, runner) {
-				ids = append(ids, c.connID)
-			}
-		}
+	m.forEachClosingRunner(func(_ connRunner, callbacks connRunnerCallbacks, ids []protocol.ConnectionID) {
 		callbacks.ReplaceWithClosed(ids, connClose, expiry)
-	}
+	})
 }
 
 func (m *connIDGenerator) ReplaceWithClosedTuple(connClose []byte, addr net.Addr, info packetInfo, expiry time.Duration) {
-	shared := m.sharedClosingConnIDs()
-	for runner, callbacks := range m.connRunners {
-		ids := make([]protocol.ConnectionID, len(shared), len(shared)+len(m.connIDsToRetire))
-		copy(ids, shared)
-		for _, c := range m.connIDsToRetire {
-			if slices.Contains(c.runners, runner) {
-				ids = append(ids, c.connID)
-			}
-		}
+	m.forEachClosingRunner(func(_ connRunner, callbacks connRunnerCallbacks, ids []protocol.ConnectionID) {
 		if callbacks.ReplaceWithClosedTuple != nil {
 			callbacks.ReplaceWithClosedTuple(ids, connClose, addr, info, expiry)
-			continue
+			return
 		}
 		callbacks.ReplaceWithClosed(ids, connClose, expiry)
-	}
+	})
 }
 
 // ReplaceWithClosedPaths installs one cached close on every attached transport.
 func (m *connIDGenerator) ReplaceWithClosedPaths(closed *closedPaths, expiry time.Duration) {
-	connIDs := m.closingConnIDs()
-	for runner, callbacks := range m.connRunners {
+	m.forEachClosingRunner(func(runner connRunner, callbacks connRunnerCallbacks, ids []protocol.ConnectionID) {
 		if callbacks.ReplaceWithClosedPaths == nil {
-			callbacks.ReplaceWithClosed(connIDs, nil, expiry)
-			continue
+			callbacks.ReplaceWithClosed(ids, nil, expiry)
+			return
 		}
-		callbacks.ReplaceWithClosedPaths(connIDs, closed, runner == m.ownRunner, expiry)
-	}
+		callbacks.ReplaceWithClosedPaths(ids, closed, runner == m.ownRunner, expiry)
+	})
 }
 
-func (m *connIDGenerator) sharedClosingConnIDs() []protocol.ConnectionID {
-	connIDs := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
-	if m.initialClientDestConnID != nil {
-		connIDs = append(connIDs, *m.initialClientDestConnID)
+// Close timers retain their ID lists. Only ordinary retirements need a
+// runner-specific copy, since a later runner can hold the ID for another connection.
+func (m *connIDGenerator) forEachClosingRunner(replace func(connRunner, connRunnerCallbacks, []protocol.ConnectionID)) {
+	shared := m.routedCIDs()
+	for runner, callbacks := range m.connRunners {
+		ids := shared
+		if len(m.connIDsToRetire) > 0 {
+			ids = make([]protocol.ConnectionID, len(shared), len(shared)+len(m.connIDsToRetire))
+			copy(ids, shared)
+			for _, c := range m.connIDsToRetire {
+				if slices.Contains(c.runners, runner) {
+					ids = append(ids, c.connID)
+				}
+			}
+		}
+		replace(runner, callbacks, ids)
 	}
-	for _, connID := range m.activeSrcConnIDs {
-		connIDs = append(connIDs, connID)
-	}
-	return append(connIDs, m.extraPathCIDs()...)
-}
-
-func (m *connIDGenerator) closingConnIDs() []protocol.ConnectionID {
-	connIDs := m.sharedClosingConnIDs()
-	for _, c := range m.connIDsToRetire {
-		connIDs = append(connIDs, c.connID)
-	}
-	return connIDs
 }
 
 // addPathRunner attaches a transport under private multipath, retaining each issued
 // CID's path binding. A refusal leaves the transport and this generator untouched.
 func (m *connIDGenerator) addPathRunner(runner *packetHandlerMap, r connRunnerCallbacks, tokens []protocol.StatelessResetToken, handler packetHandler) error {
-	var routes []pathRouteEntry
-	for id, set := range m.pathCIDs {
-		for _, cid := range set.active {
-			routes = append(routes, pathRouteEntry{id: cid, path: id})
-		}
-		for _, entry := range set.retiring {
-			routes = append(routes, pathRouteEntry{id: entry.connID, path: id})
-		}
-	}
-	if err := runner.attachRoutes(routes, tokens, handler); err != nil {
+	if err := runner.attachRoutes(slices.Collect(m.pathRoutes()), tokens, handler); err != nil {
 		return err
 	}
 	m.connRunners[runner] = r
 	return nil
 }
 
-// routedCIDs lists every CID a runner of this connection holds.
+// routedCIDs lists the routes shared by every attached runner. Negotiated
+// runners inherit even retiring routes, regardless of when they attached.
 func (m *connIDGenerator) routedCIDs() []protocol.ConnectionID {
-	ids := m.extraPathCIDs()
-	for _, cid := range m.activeSrcConnIDs {
-		ids = append(ids, cid)
-	}
-	for _, entry := range m.connIDsToRetire {
-		ids = append(ids, entry.connID)
-	}
+	ids := make([]protocol.ConnectionID, 0, len(m.activeSrcConnIDs)+1)
 	if m.initialClientDestConnID != nil {
 		ids = append(ids, *m.initialClientDestConnID)
+	}
+	if m.pathCIDs != nil {
+		for route := range m.pathRoutes() {
+			ids = append(ids, route.id)
+		}
+	} else {
+		for _, cid := range m.activeSrcConnIDs {
+			ids = append(ids, cid)
+		}
 	}
 	return ids
 }

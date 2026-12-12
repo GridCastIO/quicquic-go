@@ -2,6 +2,7 @@ package quic
 
 import (
 	"errors"
+	"iter"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -292,19 +293,21 @@ func (m *connIDGenerator) expirePathCIDs(now monotime.Time) {
 	}
 }
 
-// extraPathCIDs excludes path-zero active entries already owned by the legacy
-// map alias. Closing and destruction retain every additional routing obligation.
-func (m *connIDGenerator) extraPathCIDs() []protocol.ConnectionID {
-	var ids []protocol.ConnectionID
-	for id, set := range m.pathCIDs {
-		if id != 0 {
+// pathRoutes includes terminal paths until reclamation. Path zero already
+// owns the active source map and any retirements inherited at activation.
+func (m *connIDGenerator) pathRoutes() iter.Seq[pathRouteEntry] {
+	return func(yield func(pathRouteEntry) bool) {
+		for id, set := range m.pathCIDs {
 			for _, cid := range set.active {
-				ids = append(ids, cid)
+				if !yield(pathRouteEntry{id: cid, path: id}) {
+					return
+				}
+			}
+			for _, entry := range set.retiring {
+				if !yield(pathRouteEntry{id: entry.connID, path: id}) {
+					return
+				}
 			}
 		}
-		for _, entry := range set.retiring {
-			ids = append(ids, entry.connID)
-		}
 	}
-	return ids
 }
