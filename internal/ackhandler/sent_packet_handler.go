@@ -454,7 +454,7 @@ func (h *sentPacketHandler) publishSentPacket(pnSpace *packetNumberSpace, p *pac
 	h.congestion.OnPacketSent(t, h.bytesInFlight, congestion.NewPacketKey(encLevel, pn), size, isAckEliciting, false)
 	h.captureCongestionSend(pn, p, ecn, priorInFlight)
 
-	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
+	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && ecn != protocol.ECNUnsupported {
 		h.ecnTracker.SentPacket(pn, ecn)
 	}
 	if h.local != nil && h.local.ecn != nil && congestionKey(encLevel, pn).space == protocol.Encryption1RTT {
@@ -1368,11 +1368,11 @@ func (h *sentPacketHandler) ECNMode(isShortHeaderPacket bool) protocol.ECN {
 	if h.bbrECN != nil {
 		return h.bbrECN.mode(isShortHeaderPacket)
 	}
-	if h.local != nil && h.local.ecn != nil && (h.local.ecn.failed || h.local.ecn.closed) {
-		return protocol.ECNNon
-	}
 	if !h.enableECN {
 		return protocol.ECNUnsupported
+	}
+	if h.local != nil && h.local.ecn != nil && (h.local.ecn.failed || h.local.ecn.closed) {
+		return protocol.ECNNon
 	}
 	if !isShortHeaderPacket {
 		return protocol.ECNNon

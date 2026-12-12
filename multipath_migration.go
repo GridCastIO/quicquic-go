@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
@@ -368,9 +369,7 @@ func (p *pathCreditRegistry) commitTuple(m *pathMember, candidate *pathCandidate
 		c.emission.local.resetWriteState(&m.route)
 		p.startPMTU(m, m.transport, now)
 	}
-	if ecn, ok := recovery.(interface{ RestartTupleECN() }); ok {
-		ecn.RestartTupleECN()
-	}
+	recovery.SetPathECN(ackhandler.PathECN{Capable: p.targetECN(m.transport), RestartValidation: true})
 	p.recordValidated(m.addr)
 	p.observe(m, "migrated")
 	p.noteLiveness(m, now)

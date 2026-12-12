@@ -39,7 +39,16 @@ type SentPacketHandler interface {
 	GetLossDetectionTimeout() monotime.Time
 	OnLossDetectionTimeout(now monotime.Time) (TimeoutOutcome, error)
 
+	SetPathECN(target PathECN)
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
+}
+
+// PathECN describes the committed socket and the tuple validation policy.
+// Negotiated migrations restart validation even between capable sockets.
+// Ordinary switches preserve it when the capability is unchanged.
+type PathECN struct {
+	Capable           bool
+	RestartValidation bool
 }
 
 // TimeoutOutcome reports what an OnLossDetectionTimeout call did.

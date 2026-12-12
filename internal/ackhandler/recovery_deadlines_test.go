@@ -52,7 +52,7 @@ func TestSentPacketHandlerRecoveryDeadlines(t *testing.T) {
 		h := newHandler(500*time.Millisecond, &recorder)
 		stats := utils.NewRTTStats()
 		stats.UpdateRTT(rtt, 0)
-		require.NoError(t, h.AddPathWithRTT(1, 1200, stats))
+		require.NoError(t, h.AddPathWithRTT(1, 1200, stats, false))
 		stats.SetMaxAckDelay(0)
 		path := h.path(1)
 		var tracker packetTracker

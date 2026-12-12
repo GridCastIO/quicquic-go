@@ -12,6 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// AddPath models a test path on the same socket as the root.
+func (h *sentPacketHandler) AddPath(id protocol.PathID, size protocol.ByteCount) error {
+	return h.AddPathWithRTT(id, size, utils.NewRTTStats(), h.enableECN)
+}
+
 func TestSentPathIndependentLoss(t *testing.T) {
 	h := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
 	now := monotime.Time(time.Second)
@@ -485,7 +490,7 @@ func TestRenoECNMixedPathProbeACKAfterTupleRestart(t *testing.T) {
 
 	now = now.Add(2 * time.Millisecond)
 	target.MigratedPath(now, 1200)
-	target.RestartTupleECN()
+	target.SetPathECN(PathECN{Capable: true, RestartValidation: true})
 	require.EqualValues(t, 1, targetECN.numAckedECT0)
 	const level = protocol.Encryption1RTT
 	newTuple := PacketContext{PathID: pathID, TupleGeneration: 1}

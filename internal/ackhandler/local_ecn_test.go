@@ -172,7 +172,7 @@ func TestLocalECNTupleUnsubmitted(t *testing.T) {
 				_, old[i] = localECNPacket(t, h, now)
 			}
 			h.MigratedPath(now.Add(time.Millisecond), 1200)
-			h.RestartTupleECN()
+			h.SetPathECN(PathECN{Capable: true, RestartValidation: true})
 			for range tc.currentTests {
 				require.Equal(t, protocol.ECT0, h.ECNMode(true))
 				localECNPacket(t, h, now.Add(2*time.Millisecond))
@@ -614,4 +614,40 @@ func TestLocalECNLifecycleAndExhaustion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTargetECNDisabledInterval(t *testing.T) {
+	h, _ := newLocalECNTestHandler(t, false)
+	now := monotime.Now()
+	old, token := localECNPacket(t, h, now)
+	h.MigratedPath(now.Add(time.Millisecond), 1200)
+	h.SetPathECN(PathECN{})
+	ResetForMTUReduction(h, now.Add(2*time.Millisecond), 1200, nil)
+	require.Equal(t, protocol.ECNUnsupported, h.ECNMode(true))
+	pn, plain := localECNPacket(t, h, now.Add(3*time.Millisecond))
+	require.NoError(t, h.CompleteLocalPacket(plain, LocalPacketAccepted, now.Add(4*time.Millisecond)))
+	require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now.Add(5*time.Millisecond)))
+	ackBBRECNAt(t, h, now.Add(6*time.Millisecond), ackRanges(old, pn), 1, 0)
+	require.Equal(t, protocol.ECNUnsupported, h.ECNMode(true))
+	h.MigratedPath(now.Add(7*time.Millisecond), 1200)
+	h.SetPathECN(PathECN{Capable: true})
+	ResetForMTUReduction(h, now.Add(8*time.Millisecond), 1200, nil)
+	require.Equal(t, protocol.ECT0, h.ECNMode(true))
+	next, marked := localECNPacket(t, h, now.Add(9*time.Millisecond))
+	require.NoError(t, h.CompleteLocalPacket(marked, LocalPacketAccepted, now.Add(10*time.Millisecond)))
+	ackBBRECNAt(t, h, now.Add(11*time.Millisecond), ackRanges(next), 2, 0)
+	require.Equal(t, protocol.ECT0, h.ECNMode(true), "cumulative feedback includes the old tuple")
+}
+
+func TestTargetECNOrdinaryCapableSwitch(t *testing.T) {
+	h, _ := newLocalECNTestHandler(t, false)
+	now := monotime.Now()
+	for range numECNTestingPackets {
+		_, token := localECNPacket(t, h, now)
+		require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now))
+	}
+	require.Equal(t, protocol.ECNNon, h.ECNMode(true))
+	h.MigratedPath(now.Add(time.Millisecond), 1200)
+	h.SetPathECN(PathECN{Capable: true})
+	require.Equal(t, protocol.ECNNon, h.ECNMode(true), "an ordinary capable switch preserves the testing limit")
 }

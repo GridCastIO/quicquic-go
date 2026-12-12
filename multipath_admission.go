@@ -446,7 +446,7 @@ func (p *pathCreditRegistry) admitMember(id protocol.PathID, target *Transport, 
 	if p.historyUnits >= maxPathHistoryUnits {
 		return nil, fmt.Errorf("%w: retained path history is full", ErrMultipathResourceLimitV1)
 	}
-	if err := p.addRecoveryPath(id, now); err != nil {
+	if err := p.addRecoveryPath(id, target, now); err != nil {
 		return nil, err
 	}
 	if err := p.conn.receivedPacketHandler.AddPath(id); err != nil {
@@ -466,10 +466,18 @@ func (p *pathCreditRegistry) admitMember(id protocol.PathID, target *Transport, 
 	return member, nil
 }
 
+// A nil target denotes the original transport, even after path zero moves.
+func (p *pathCreditRegistry) targetECN(target *Transport) bool {
+	if target == nil {
+		target = p.origin
+	}
+	return target != nil && target.conn != nil && target.conn.capabilities().ECN
+}
+
 // addRecoveryPath installs the path's recovery context. Under BBR, emission's
 // adapter constructs the context with its own controller, pacing and local
 // credit; there is no silent Reno substitution.
-func (p *pathCreditRegistry) addRecoveryPath(id protocol.PathID, now monotime.Time) error {
+func (p *pathCreditRegistry) addRecoveryPath(id protocol.PathID, target *Transport, now monotime.Time) error {
 	if p.conn.emission.bbr != nil {
 		if _, err := p.conn.emission.addBBRPath(id, p.rtt[id], now); err != nil {
 			return fmt.Errorf("%w: %w", ErrMultipathResourceLimitV1, err)
@@ -477,12 +485,12 @@ func (p *pathCreditRegistry) addRecoveryPath(id protocol.PathID, now monotime.Ti
 		return nil
 	}
 	recovery, ok := p.conn.sentPacketHandler.(interface {
-		AddPathWithRTT(protocol.PathID, protocol.ByteCount, *utils.RTTStats) error
+		AddPathWithRTT(protocol.PathID, protocol.ByteCount, *utils.RTTStats, bool) error
 	})
 	if !ok {
 		return ErrMultipathUnsupportedV1
 	}
-	if err := recovery.AddPathWithRTT(id, protocol.MinInitialPacketSize, p.rtt[id]); err != nil {
+	if err := recovery.AddPathWithRTT(id, protocol.MinInitialPacketSize, p.rtt[id], p.targetECN(target)); err != nil {
 		return fmt.Errorf("%w: %w", ErrMultipathResourceLimitV1, err)
 	}
 	return nil

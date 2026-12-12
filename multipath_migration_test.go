@@ -19,12 +19,13 @@ import (
 )
 
 type migrationRawConn struct {
+	ecn bool
 	rawConn
 	addr net.Addr
 }
 
 func (c *migrationRawConn) LocalAddr() net.Addr            { return c.addr }
-func (c *migrationRawConn) capabilities() connCapabilities { return connCapabilities{} }
+func (c *migrationRawConn) capabilities() connCapabilities { return connCapabilities{ECN: c.ecn} }
 
 // migrationTarget is a granted, already initialized transport on its own socket.
 func migrationTarget(t *testing.T, f *admissionFixture) (*Transport, *nativeProbeSocket) {

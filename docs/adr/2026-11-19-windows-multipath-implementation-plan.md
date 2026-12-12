@@ -1,6 +1,6 @@
 # Windows multipath implementation plan
 
-**Date:** 2026-11-19. **Track:** MP-WIN in [MP-WIN-20261119](2026-11-19-windows-multipath-program.md). **Status:** Accepted handoff; implementation not dispatched. **Parent issue:** pending. **Normative scope:** Current outcome, boundaries, invariants, evidence, blockers and stop conditions. **Audit history:** [Handoff audit](../audits/2026-11-19-windows-multipath-handoff/README.md); [planning PR #1483](https://github.com/GridCastIO/quicquic-go/pull/1483).
+**Date:** 2026-11-19. **Track:** MP-WIN in [MP-WIN-20261119](2026-11-19-windows-multipath-program.md). **Status:** R4 complete (#1539). **Parent issue:** [MP-WIN (#1535)](https://github.com/GridCastIO/quicquic-go/issues/1535). **Normative scope:** Current outcome, boundaries, invariants, evidence, blockers and stop conditions. **Audit history:** [Handoff audit](../audits/2026-11-19-windows-multipath-handoff/README.md); [planning PR #1483](https://github.com/GridCastIO/quicquic-go/pull/1483).
 
 ## Outcome and settled profile
 
@@ -25,7 +25,7 @@ Source anchors below describe the inspected default-branch tree; immutable sourc
 | `native_protection_plan.go:26` needs endpoint members; construction/staging reference the ordinary sender | R2 can port the plan and direct endpoint while the synchronous ordinary construction remains selected. R5 switches construction/staging/ordinary routes together; no placeholder protection type gains authority. |
 | `sys_conn_windows.go:188` selects an unchecked ordinary scalar reader unless managed/URO; `managed_packet_receive_windows.go:61` owns admitted-family ECN setup | R3 supplies a real checked granted-reader interface and shared metadata operations, without reusing the `managed` lifecycle flag for a grant. R5 installs it before constructor capability consumption. |
 | `sys_conn_windows.go:134` probes USO but discards the effective setting; transport wrapping at `transport.go:503` owns receive-format permission | R2 reads effective preset offload options before creating the native writer; R3/R5 preserve caller settings and restrict URO to existing permission. |
-| `internal/ackhandler/sent_path.go:92` inherits root ECN eligibility; `multipath_migration.go:340` commits a new target without handing off capability; `connection.go:1118` switches ordinary paths through the separate reset route | R4 repairs target-capability publication at the connection/recovery transitions for negotiated and ordinary paths. The socket writer does not silently suppress a mark already registered by recovery. |
+| `admitMember`, `commitTuple` and `Conn.switchToNewPath` publish the committed socket’s ECN capability to recovery | R4 repairs target-capability publication at the connection/recovery transitions for negotiated and ordinary paths. The socket writer does not silently suppress a mark already registered by recovery. |
 | `sys_conn.go:102` wraps DF setup and `sys_conn_df_windows.go:23` implements Windows DF; `native_ordinary.go:711` feeds local size outcomes to the path finder | R5 derives conservative granted-socket DF from all admitted families, then preserves the existing path-finder feedback chain. Definite local size rejection, unrelated unsubmitted disposal, uncertainty and subsequent ACK/loss stay different facts. |
 | `native_transport_other.go:1`, `multipath_admission_native.go:1` and `packet_emission_path_other.go:1` select Windows refusals/stubs; `multipath_api.go:123` admits Linux amd64 only | R2 changes only low-level endpoint build selection; R5 changes private transport integration; Q2 alone changes public eligibility. Complementary real/stub constraints must compile together at each step. |
 | `native_qualification_test.go:1` and its driver are Linux amd64; peer and ordinary-cost tooling have Linux assumptions | E/P/C slices supply Windows observation adapters. Existing Linux observations and campaign allocations cannot qualify Windows. |
@@ -45,20 +45,20 @@ Reuse the audited shared interfaces from [MP-MAC-P1 (#1488)](https://github.com/
 | R1 | New; frontier | Behavior-preserving native platform operations | None | None |
 | R2 | New; blocked | Windows scalar endpoint and public datagram results | R1 | R5 installs the completed endpoint route |
 | R3 | New; frontier | Checked Windows granted-reader interface | None | R5 installs the completed reader |
-| R4 | New; frontier | Target-capability ECN transitions | None | None |
-| R5 | New; blocked | Private Windows transport and path integration | R2, R3, R4 | Removes unconnected reader/private integration seam |
+| R4 | Complete (#1539) | Target-capability ECN transitions | None | None |
+| R5 | New; blocked | Private Windows transport and path integration | R2, R3, R4 (complete) | Removes unconnected reader/private integration seam |
 | E1 | New; blocked | Native scalar/family/PMTU case fixture and records | R5 | None |
 | E2 | New; blocked | Pending-IOCP deadline and actual-return method | E1 | None |
 | E3 | New; blocked | Shared-endpoint contention and pressure observation | E1 | None |
 | P1 | New; frontier for adapter development | Windows subject with remote pinned Linux peer | MP-MAC-P1 (#1488), complete | None |
-| P2 | New; blocked | Fresh STREAM content on both actual ingress paths | MP-MAC-P2 (#1489) | None |
+| P2 | New; frontier | Fresh STREAM content on both actual ingress paths | MP-MAC-P2 (#1489) | None |
 | C1 | New; blocked | Windows ordinary workloads and truthful native metrics | R5, MP-MAC-C1 (#1490) | None |
 | C2 | New; blocked | Windows lifecycle-memory observations | C1, MP-MAC-C2 (#1491) | None |
 | C3 | New; blocked | Windows topology/control comparison adapter | C1, MP-MAC-C4 (#1493) | None |
 | Q1 | New; blocked | Concrete owner-approved execution/venue protocol | E2, E3, P1, P2, C2, C3 | None |
 | Q2 | New; blocked | Qualification, public activation, CI and support | Q1 | None |
 
-R1/R3/R4 are independent frontier work in dedicated worktrees. E2/E3 can overlap after E1; P1 can now begin on its merged shared tuple/launch interface without waiting for R5; its two-host controls still need the declared development access. C2/C3 share the metric interface but have no dependency on each other. Cross-program edges consume actual tuple, receipt, metric, lifecycle or topology interfaces, not file proximity. Mainline merges and shared-host execution coordination are scheduling concerns, not extra blocking edges. Each row is exactly one intended PR and fresh implementation context.
+R1 and R3 are independent frontier work in dedicated worktrees. E2/E3 can overlap after E1; P1 can now begin on its merged shared tuple/launch interface without waiting for R5; its two-host controls still need the declared development access. C2/C3 share the metric interface but have no dependency on each other. Cross-program edges consume actual tuple, receipt, metric, lifecycle or topology interfaces, not file proximity. Mainline merges and shared-host execution coordination are scheduling concerns, not extra blocking edges. Each row is exactly one intended PR and fresh implementation context.
 
 ## Common slice contract and finite evidence
 

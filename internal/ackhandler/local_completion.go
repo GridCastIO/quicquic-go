@@ -182,13 +182,17 @@ func (h *sentPacketHandler) RegisterLocalPathProbe(context PacketContext, t mono
 }
 
 func (h *sentPacketHandler) validateLocalPacket(context PacketContext, t monotime.Time, pn protocol.PacketNumber, level protocol.EncryptionLevel, ecn protocol.ECN, size protocol.ByteCount) (*sentPacketHandler, *packetNumberSpace, error) {
-	if h.local == nil || h.local.closed || (ecn != protocol.ECNNon && ecn != protocol.ECNUnsupported && (h.local.ecn == nil || level != protocol.Encryption1RTT || (ecn != protocol.ECT0 && ecn != protocol.ECT1))) {
+	if h.local == nil || h.local.closed {
 		return nil, nil, errLocalPacketMode
 	}
 	if context.PathID != h.pathID {
 		if path := h.path(context.PathID); path != nil && level == protocol.Encryption1RTT {
 			return path.validateLocalPacket(context, t, pn, level, ecn, size)
 		}
+		return nil, nil, errLocalPacketMode
+	}
+	// Only the selected path can authorize a mark.
+	if ecn != protocol.ECNNon && ecn != protocol.ECNUnsupported && (h.local.ecn == nil || level != protocol.Encryption1RTT || (ecn != protocol.ECT0 && ecn != protocol.ECT1)) {
 		return nil, nil, errLocalPacketMode
 	}
 	if level != protocol.EncryptionInitial && level != protocol.EncryptionHandshake && level != protocol.Encryption0RTT && level != protocol.Encryption1RTT {
