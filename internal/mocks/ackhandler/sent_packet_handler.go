@@ -676,6 +676,42 @@ func (c *MockSentPacketHandlerSetMaxDatagramSizeCall) DoAndReturn(f func(protoco
 	return c
 }
 
+// SetPathECN mocks base method.
+func (m *MockSentPacketHandler) SetPathECN(target ackhandler.PathECN) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetPathECN", target)
+}
+
+// SetPathECN indicates an expected call of SetPathECN.
+func (mr *MockSentPacketHandlerMockRecorder) SetPathECN(target any) *MockSentPacketHandlerSetPathECNCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPathECN", reflect.TypeOf((*MockSentPacketHandler)(nil).SetPathECN), target)
+	return &MockSentPacketHandlerSetPathECNCall{Call: call}
+}
+
+// MockSentPacketHandlerSetPathECNCall wrap *gomock.Call
+type MockSentPacketHandlerSetPathECNCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSentPacketHandlerSetPathECNCall) Return() *MockSentPacketHandlerSetPathECNCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSentPacketHandlerSetPathECNCall) Do(f func(ackhandler.PathECN)) *MockSentPacketHandlerSetPathECNCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSentPacketHandlerSetPathECNCall) DoAndReturn(f func(ackhandler.PathECN)) *MockSentPacketHandlerSetPathECNCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // TimeUntilSend mocks base method.
 func (m *MockSentPacketHandler) TimeUntilSend() monotime.Time {
 	m.ctrl.T.Helper()

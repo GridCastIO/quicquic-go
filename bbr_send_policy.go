@@ -47,7 +47,7 @@ func (e *packetEmission) addBBRPath(id protocol.PathID, rtt *utils.RTTStats, now
 		return nil, fmt.Errorf("BBR path unavailable: %d", id)
 	}
 	p := newBBRSendPolicyWithCeiling(1, size, e.bbr.ceiling, now)
-	b, err := recovery.AddBBRPath(id, size, e.bbr.ceiling, rtt, func() protocol.ByteCount { return e.bbrPendingBytes(p) }, e.bbrECNAuthority(func() *bbrSendPolicy { return p }))
+	b, err := recovery.AddBBRPath(id, size, e.bbr.ceiling, rtt, func() protocol.ByteCount { return e.bbrPendingBytes(p) }, e.bbrECNAuthority(id, func() *bbrSendPolicy { return p }))
 	if err != nil {
 		return nil, err
 	}

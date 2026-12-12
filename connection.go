@@ -1292,6 +1292,7 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 	// post-fallback searches change their ceiling policy.
 	c.mtuRetry.pathCeiling = tr.packetCeiling.size()
 	c.resetPathPacketSize(now, now)
+	c.sentPacketHandler.SetPathECN(ackhandler.PathECN{Capable: tr.conn.capabilities().ECN})
 	conn := newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
 	var queue sender
 	if c.emission.local != nil {

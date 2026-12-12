@@ -1,6 +1,6 @@
 # Windows multipath program
 
-**Date:** 2026-11-19. **Identity:** MP-WIN-20261119. **Status:** Accepted handoff; no implementation dispatched. **Tracking issue:** pending. **Audit history:** [Source and slice audit](../audits/2026-11-19-windows-multipath-handoff/README.md).
+**Date:** 2026-11-19. **Identity:** MP-WIN-20261119. **Status:** R4 complete (#1539). **Tracking issue:** [Windows multipath program (#1551)](https://github.com/GridCastIO/quicquic-go/issues/1551). **Audit history:** [Source and slice audit](../audits/2026-11-19-windows-multipath-handoff/README.md).
 
 ## Purpose and source of truth
 
@@ -10,20 +10,20 @@ Package the Windows profile from [planning issue #1397](https://github.com/GridC
 
 | Track | Plan | Parent issue | Size | Frontier | Status |
 | --- | --- | --- | --- | --- | --- |
-| MP-WIN — Native Windows multipath | [Implementation plan](2026-11-19-windows-multipath-implementation-plan.md) | pending | 15 slices / intended PRs | R1, R3, R4, P1 adapter | Implementation pending |
+| MP-WIN — Native Windows multipath | [Implementation plan](2026-11-19-windows-multipath-implementation-plan.md) | #1535 | 15 slices / intended PRs | R1, R3, P1 adapter, P2 | R4 complete (#1539) |
 
 | Slice | Blocked by | State |
 | --- | --- | --- |
 | R1 — Extract native platform operations without changing behavior | None | FRONTIER |
 | R2 — Implement the Windows scalar endpoint and datagram results | R1 | BLOCKED |
 | R3 — Add the checked Windows granted-reader interface | None | FRONTIER |
-| R4 — Publish target ECN capability at path transitions | None | FRONTIER |
-| R5 — Integrate private Windows transports and paths | R2, R3, R4 | BLOCKED |
+| R4 — Publish target ECN capability at path transitions | None | COMPLETE (#1539) |
+| R5 — Integrate private Windows transports and paths | R2, R3, R4 (complete) | BLOCKED |
 | E1 — Supply native socket, family and PMTU case receipts | R5 | BLOCKED |
 | E2 — Establish the pending-IOCP deadline and borrow method | E1 | BLOCKED |
 | E3 — Add contention and pressure observations | E1 | BLOCKED |
 | P1 — Connect a Windows subject to the pinned Linux peer | MP-MAC-P1 (#1488), complete | FRONTIER for adapter development; native validation requires operator access |
-| P2 — Attribute fresh STREAM content to both ingress paths | MP-MAC-P2 (#1489) | BLOCKED |
+| P2 — Attribute fresh STREAM content to both ingress paths | MP-MAC-P2 (#1489), complete | FRONTIER |
 | C1 — Add Windows ordinary workloads and native metrics | R5, MP-MAC-C1 (#1490) | BLOCKED |
 | C2 — Adapt lifecycle-memory observations for Windows | C1, MP-MAC-C2 (#1491) | BLOCKED |
 | C3 — Adapt topology comparisons to native Windows subjects | C1, MP-MAC-C4 (#1493) | BLOCKED |
@@ -32,7 +32,7 @@ Package the Windows profile from [planning issue #1397](https://github.com/GridC
 
 Cross-program children retain their existing mappings: [MP-MAC-P1 (#1488)](https://github.com/GridCastIO/quicquic-go/issues/1488), [P2 (#1489)](https://github.com/GridCastIO/quicquic-go/issues/1489), [C1 (#1490)](https://github.com/GridCastIO/quicquic-go/issues/1490), [C2 (#1491)](https://github.com/GridCastIO/quicquic-go/issues/1491), [C4 (#1493)](https://github.com/GridCastIO/quicquic-go/issues/1493), transitively [relay C3 (#1492)](https://github.com/GridCastIO/quicquic-go/issues/1492). These are genuine consumed-interface blockers; open PRs are not established baselines. Verify accepted merged interfaces before dependent dispatch. This program does not dispatch, duplicate or rebaseline those tracks.
 
-R1/R3/R4 may run independently in dedicated worktrees. Prefer R1 first to expose the platform-operation interface and unblock R2, alongside R3/R4 when capacity allows; priority does not add edges. P1’s shared launch/tuple predecessor [issue #1488](https://github.com/GridCastIO/quicquic-go/issues/1488) has merged in [PR #1499](https://github.com/GridCastIO/quicquic-go/pull/1499), so adapter development can begin. P1 requires independently supplied operator development access for its native controls; Q1 cannot supply that prerequisite. P2 consumes the shared DATAGRAM phase/receipt interface and validates STREAM attribution independently of P1 on supported Linux; its live aggregate control retains the shared requirement for operator approval of the bounded inventory before execution. P1 returns the finalized peer artifact before remote cleanup; P2 uses the same local artifact contract in either merge order. Missing external access keeps affected validation and the child open. E2/E3 can overlap after E1, and C2/C3 after their actual inputs merge. Shared files and shared hosts require coordination, not invented serial ordering. Q1 binds concrete operating decisions; Q2 cannot become ready from compilation or a missing-evidence receipt.
+R1 and R3 may run independently in dedicated worktrees. Prefer R1 first to expose the platform-operation interface and unblock R2, alongside R3 when capacity allows; priority does not add edges. P1’s shared launch/tuple predecessor [issue #1488](https://github.com/GridCastIO/quicquic-go/issues/1488) has merged in [PR #1499](https://github.com/GridCastIO/quicquic-go/pull/1499), so adapter development can begin. P1 requires independently supplied operator development access for its native controls; Q1 cannot supply that prerequisite. P2 consumes the shared DATAGRAM phase/receipt interface and validates STREAM attribution independently of P1 on supported Linux; its live aggregate control retains the shared requirement for operator approval of the bounded inventory before execution. P1 returns the finalized peer artifact before remote cleanup; P2 uses the same local artifact contract in either merge order. Missing external access keeps affected validation and the child open. E2/E3 can overlap after E1, and C2/C3 after their actual inputs merge. Shared files and shared hosts require coordination, not invented serial ordering. Q1 binds concrete operating decisions; Q2 cannot become ready from compilation or a missing-evidence receipt.
 
 ## Outcomes closed without additional implementation
 

@@ -29,6 +29,7 @@ var (
 )
 
 type nativeProbeWrite struct {
+	oob         []byte
 	data        []byte
 	destination netip.AddrPort
 }
@@ -57,8 +58,8 @@ func (s *nativeProbeSocket) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
-func (s *nativeProbeSocket) WriteMsgUDPAddrPort(data, _ []byte, destination netip.AddrPort) (int, int, error) {
-	s.writes = append(s.writes, nativeProbeWrite{data: bytes.Clone(data), destination: destination})
+func (s *nativeProbeSocket) WriteMsgUDPAddrPort(data, oob []byte, destination netip.AddrPort) (int, int, error) {
+	s.writes = append(s.writes, nativeProbeWrite{oob: bytes.Clone(oob), data: bytes.Clone(data), destination: destination})
 	if s.hold != nil && s.hold(data) {
 		<-s.gate
 	}

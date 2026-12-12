@@ -16,21 +16,16 @@ import (
 // units already bound them, as each admitted path holds one until reclamation.
 const maxRecoveryPaths = 4
 
-// AddPath installs a further recovery context with its own RTT object.
-func (h *sentPacketHandler) AddPath(id protocol.PathID, size protocol.ByteCount) error {
-	return h.AddPathWithRTT(id, size, utils.NewRTTStats())
-}
-
 // AddPathWithRTT installs a recovery context after authentication or local
 // commitment, sampling the RTT object crypto already reads for key retention.
 // Neither an ACK nor an untrusted path identifier can allocate recovery state.
 // IDs only rise, and retired contexts don't count against the two live slots.
 // A rich root admits only rich paths: there is no silent Reno substitution.
-func (h *sentPacketHandler) AddPathWithRTT(id protocol.PathID, size protocol.ByteCount, rtt *utils.RTTStats) error {
+func (h *sentPacketHandler) AddPathWithRTT(id protocol.PathID, size protocol.ByteCount, rtt *utils.RTTStats, capable bool) error {
 	if h.congestionEvents != nil {
 		return fmt.Errorf("ackhandler: recovery path unavailable: %d", id)
 	}
-	_, err := h.admitPath(id, size, rtt, false)
+	_, err := h.admitPath(id, size, rtt, capable)
 	return err
 }
 
@@ -65,7 +60,7 @@ func (h *sentPacketHandler) addRichPath(id protocol.PathID, size protocol.ByteCo
 	if h.congestionEvents == nil || sink == nil || pending == nil {
 		return nil, fmt.Errorf("ackhandler: rich recovery path unavailable: %d", id)
 	}
-	path, err := h.admitPath(id, size, rtt, true)
+	path, err := h.admitPath(id, size, rtt, false)
 	if err != nil {
 		return nil, err
 	}
@@ -79,21 +74,21 @@ func (h *sentPacketHandler) addRichPath(id protocol.PathID, size protocol.ByteCo
 	return path, nil
 }
 
-func (h *sentPacketHandler) admitPath(id protocol.PathID, size protocol.ByteCount, rtt *utils.RTTStats, rich bool) (*sentPacketHandler, error) {
+func (h *sentPacketHandler) admitPath(id protocol.PathID, size protocol.ByteCount, rtt *utils.RTTStats, capable bool) (*sentPacketHandler, error) {
 	if (h.local != nil && h.local.closed) || h.pathRoot != nil || id == 0 || id <= h.largestPath || h.liveContexts() >= 2 || len(h.paths) >= maxRecoveryPaths || !h.handshakeConfirmed ||
 		len(h.lostPackets.lostPackets) > 32 || len(h.ackCarriers.carriers) > maxRetiredAckCarriers/2 || size < protocol.MinInitialPacketSize {
 		return nil, fmt.Errorf("ackhandler: recovery path unavailable: %d", id)
 	}
 	rtt.SetMaxAckDelay(h.rttStats.MaxAckDelay())
 	// A rich path marks no ECN until AddBBRPath installs its own validation.
-	path := newSentPacketHandler(0, size, rtt, h.connStats, true, h.enableECN && !rich, h.ignorePacketsBelow, h.perspective, newPathLossRecorder(h.qlogger), h.logger, nil)
+	path := newSentPacketHandler(0, size, rtt, h.connStats, true, capable, h.ignorePacketsBelow, h.perspective, newPathLossRecorder(h.qlogger), h.logger, nil)
 	path.pathID, path.pathRoot, path.pathPolicy = id, h, h.pathPolicy
 	path.initialPackets, path.handshakePackets = nil, nil
 	path.handshakeConfirmed, path.peerCompletedAddressValidation, path.peerAddressValidated = true, true, true
 	if h.local != nil {
 		path.local = &localCompletions{}
-		if h.local.ecn != nil && h.bbrECN == nil && !rich {
-			// Each path validates its own ECN, exactly as the root does.
+		if capable {
+			// Validation belongs to this socket and packet number space.
 			path.local.ecn = &localECNEvidence{watermark: protocol.InvalidPacketNumber}
 			path.ecnTracker.(*ecnTracker).local = path.local.ecn
 		}
@@ -166,11 +161,26 @@ func (h *sentPacketHandler) RemovePath(id protocol.PathID) {
 	delete(h.paths, id)
 }
 
-// RestartTupleECN starts this path's ECN validation over for a new tuple. Cumulative
-// accounting and the PN space persist.
-func (h *sentPacketHandler) RestartTupleECN() {
+// SetPathECN publishes the committed socket after migration. Retain the
+// tracker and local evidence across disabled intervals: counters, late ACKs
+// and outstanding local completions still belong to this packet number space.
+func (h *sentPacketHandler) SetPathECN(target PathECN) {
+	if h.bbrECN != nil {
+		return // BBR reads the committed target through its generation/drain callback.
+	}
+	if !target.RestartValidation && h.enableECN == target.Capable {
+		return
+	}
+	h.enableECN = target.Capable
 	if t, ok := h.ecnTracker.(*ecnTracker); ok {
 		t.restartTuple()
+	} else if target.Capable {
+		t := newECNTracker(h.logger, h.qlogger)
+		if h.local != nil {
+			h.local.ecn = &localECNEvidence{watermark: protocol.InvalidPacketNumber}
+			t.local = h.local.ecn
+		}
+		h.ecnTracker = t
 	}
 }
 

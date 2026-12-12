@@ -112,7 +112,7 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 	if e.firstTestingPacket == protocol.InvalidPacketNumber {
 		e.firstTestingPacket = pn
 	}
-	if e.numSentECT0+e.numSentECT1-e.tupleSent >= numECNTestingPackets || (e.local != nil && e.numSentTesting >= numECNTestingPackets) {
+	if e.testingCount() >= numECNTestingPackets {
 		if e.qlogger != nil {
 			e.qlogger.RecordEvent(qlog.ECNStateUpdated{
 				State: qlog.ECNStateUnknown,
@@ -123,11 +123,21 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 	}
 }
 
+// testingCount excludes late old-tuple completions from both the marking
+// budget and the all-CE decision. Local reservations include pending tests,
+// so failIfMangled waits for settlement before using this count.
+func (e *ecnTracker) testingCount() int64 {
+	if e.local != nil {
+		return int64(e.numSentTesting)
+	}
+	return e.numSentECT0 + e.numSentECT1 - e.tupleSent
+}
+
 // releaseTestingPacket returns a local unsubmitted registration's reservation only
 // when it belongs to the current testing interval. Historical local evidence can
 // outlive tuple restart, so it cannot establish current interval membership.
 func (e *ecnTracker) releaseTestingPacket(pn protocol.PacketNumber) {
-	if e.firstTestingPacket == protocol.InvalidPacketNumber || pn < e.firstTestingPacket {
+	if !e.inTestingInterval(pn) {
 		return
 	}
 	e.numSentTesting--
@@ -137,11 +147,25 @@ func (e *ecnTracker) releaseTestingPacket(pn protocol.PacketNumber) {
 	}
 }
 
+// Local records outlive tuple validation. Packet numbers keep increasing,
+// so the first test separates current evidence from earlier tuples.
+func (e *ecnTracker) inTestingInterval(pn protocol.PacketNumber) bool {
+	return e.firstTestingPacket != protocol.InvalidPacketNumber && pn >= e.firstTestingPacket
+}
+
 // restartTuple validates a new tuple from here. A failure stays, so a tuple doesn't
 // mark after one on the path, and marking less is always safe.
 func (e *ecnTracker) restartTuple() {
 	if e.state == ecnStateFailed {
 		return
+	}
+	if e.local != nil {
+		// A deferred counter snapshot still applies, but its testing receipt
+		// cannot establish capability on the new tuple.
+		e.local.testingReceipt = false
+		// The ledger still owns outstanding transmissions. Only reservations
+		// from the new testing interval may delay its mangling verdict.
+		e.local.testingPending = 0
 	}
 	e.state = ecnStateInitial
 	e.numSentTesting, e.numLostTesting = 0, 0
@@ -340,7 +364,7 @@ func (e *ecnTracker) failIfMangled() {
 		return
 	}
 	numAckedECNCE := e.numAckedECNCE - e.tupleCE + int64(e.numLostTesting)
-	if e.numSentECT0+e.numSentECT1-e.tupleSent > numAckedECNCE {
+	if e.testingCount() > numAckedECNCE {
 		return
 	}
 	if e.qlogger != nil {
@@ -376,7 +400,7 @@ func (e *ecnTracker) ecnMarking(pn protocol.PacketNumber) protocol.ECN {
 func (e *ecnTracker) isTestingPacket(pn protocol.PacketNumber) bool {
 	if e.local != nil {
 		r := e.local.find(pn)
-		return r != nil && r.testing && r.mark != protocol.ECNNon
+		return r != nil && r.testing && r.mark != protocol.ECNNon && e.inTestingInterval(pn)
 	}
 	if e.firstTestingPacket == protocol.InvalidPacketNumber {
 		return false

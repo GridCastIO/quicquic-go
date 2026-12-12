@@ -39,7 +39,17 @@ type SentPacketHandler interface {
 	GetLossDetectionTimeout() monotime.Time
 	OnLossDetectionTimeout(now monotime.Time) (TimeoutOutcome, error)
 
+	SetPathECN(target PathECN)
 	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
+}
+
+// PathECN describes the committed socket and the tuple validation policy.
+// Reno restarts validation on negotiated migrations and preserves it on
+// ordinary switches with unchanged capability. BBR uses its generation
+// and drain fence instead.
+type PathECN struct {
+	Capable           bool
+	RestartValidation bool
 }
 
 // TimeoutOutcome reports what an OnLossDetectionTimeout call did.
