@@ -485,16 +485,10 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			var willRotate bool
 			connID, willRotate = p.destConnID.Peek()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
-			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, size == 0, now, v, nil)
-			if oneRTTPayload.length == 0 && willRotate && oneRTTPayload.discardedDatagram {
-				// A real origin DATAGRAM was discarded using the rotated CID's header
-				// length. Commit rotation and re-compose so the newly queued
-				// RETIRE_CONNECTION_ID frame leaves on the rotated CID immediately.
-				connID = p.destConnID.Get()
-				oneRTTConnIDCommitted = true
-				oneRTTPayload = p.maybeGetShortHeaderPacket(nil, ackhandler.AckCarriage{}, oneRTTSealer, hdrLen, maxSize-size, onlyAck, false, now, v, nil)
-			}
+			oneRTTPayload, connID, oneRTTConnIDCommitted = p.selectShortHeaderPayload(
+				nil, ackhandler.AckCarriage{}, oneRTTSealer, connID, willRotate, oneRTTPacketNumberLen, maxSize,
+				shortHeaderSend{onlyAck: onlyAck, preceding: size}, now, v, nil,
+			)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -721,22 +715,13 @@ func (p *packetPacker) appendPacket(
 	}
 	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
-	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, true, now, v, nil)
+	pl, connID, committed := p.selectShortHeaderPayload(
+		route, acks, sealer, connID, willRotate, pnLen, maxPacketSize, shortHeaderSend{onlyAck: onlyAck}, now, v, nil,
+	)
 	if pl.length == 0 {
-		if !willRotate || !pl.discardedDatagram {
-			return shortHeaderPacket{}, errNothingToPack
-		}
-		// A real origin DATAGRAM was discarded using the rotated CID's header
-		// length. Commit rotation so onActiveConnIDChange lowers the admission
-		// limit, and re-compose once to emit the newly queued RETIRE_CONNECTION_ID
-		// on the rotated CID rather than arming an unused CID.
-		connID = p.commitShortHeaderConnID(route, connID)
-		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, onlyAck, false, now, v, nil)
-		if pl.length == 0 {
-			return shortHeaderPacket{}, errNothingToPack
-		}
-	} else {
+		return shortHeaderPacket{}, errNothingToPack
+	}
+	if !committed {
 		connID = p.commitShortHeaderConnID(route, connID)
 	}
 	kp := sealer.KeyPhase()
@@ -768,28 +753,23 @@ func (p *packetPacker) appendPreparedPacketProtected(route *pathRoute, acks ackh
 	}
 	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
-	hdrLen := wire.ShortHeaderLen(connID, pnLen)
 	var pl payload
+	var committed bool
 	if datagramOnly {
 		pl, err = p.datagramPayload(route, datagram, maxPacketSize, connID, pnLen, sealer, v)
 		if err != nil {
 			return err
 		}
-		connID = p.commitShortHeaderConnID(route, connID)
 	} else {
-		pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, true, now, v, prepared.StreamStorage())
+		pl, connID, committed = p.selectShortHeaderPayload(
+			route, acks, sealer, connID, willRotate, pnLen, maxPacketSize, shortHeaderSend{}, now, v, prepared.StreamStorage(),
+		)
 		if pl.length == 0 {
-			if !willRotate || !pl.discardedDatagram {
-				return errNothingToPack
-			}
-			connID = p.commitShortHeaderConnID(route, connID)
-			pl = p.maybeGetShortHeaderPacket(route, acks, sealer, hdrLen, maxPacketSize, false, false, now, v, prepared.StreamStorage())
-			if pl.length == 0 {
-				return errNothingToPack
-			}
-		} else {
-			connID = p.commitShortHeaderConnID(route, connID)
+			return errNothingToPack
 		}
+	}
+	if !committed {
+		connID = p.commitShortHeaderConnID(route, connID)
 	}
 	kp := sealer.KeyPhase()
 	seal, err := p.prepareShortHeaderPayload(context, buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
@@ -908,18 +888,50 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(sealer sealer, maxSize proto
 	return hdr, p.maybeGetAppDataPacket(nil, ackhandler.AckCarriage{}, maxPayloadSize, false, false, maxSize > protocol.MaxPacketBufferSize, false, now, v, nil)
 }
 
-func (p *packetPacker) maybeGetShortHeaderPacket(
+// The zero value is an ordinary application send. Coalescing accounts for
+// preceding packets, while a PTO can reserve IMMEDIATE_ACK or guarantee a PING.
+type shortHeaderSend struct {
+	onlyAck        bool
+	preceding      protocol.ByteCount
+	immediate      *wire.ImmediateAckFrame
+	addPingIfEmpty bool
+}
+
+// selectShortHeaderPayload sizes both attempts for the same peeked CID.
+// On the connection goroutine composition cannot change the manager's choice
+// (see commitShortHeaderConnID). Leave ordinary commitment to the caller,
+// since an earlier coalesced packet can still fail to serialize.
+func (p *packetPacker) selectShortHeaderPayload(
 	route *pathRoute,
 	acks ackhandler.AckCarriage,
 	sealer handshake.ShortHeaderSealer,
-	hdrLen, maxPacketSize protocol.ByteCount,
-	onlyAck, allowDatagramDiscard bool,
+	connID protocol.ConnectionID,
+	willRotate bool,
+	pnLen protocol.PacketNumberLen,
+	maxPacketSize protocol.ByteCount,
+	send shortHeaderSend,
 	now monotime.Time,
 	v protocol.Version,
 	streamStorage []ackhandler.StreamFrame,
-) payload {
-	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
-	return p.maybeGetAppDataPacket(route, acks, maxPayloadSize, onlyAck, true, maxPacketSize > protocol.MaxPacketBufferSize, allowDatagramDiscard, now, v, streamStorage)
+) (pl payload, selected protocol.ConnectionID, committed bool) {
+	room := maxPacketSize - send.preceding
+	available := room - wire.ShortHeaderLen(connID, pnLen) - protocol.ByteCount(sealer.Overhead())
+	if send.immediate != nil {
+		available -= send.immediate.Length(v)
+	}
+	jumbo := room > protocol.MaxPacketBufferSize
+	allowDiscard := !send.onlyAck && send.preceding == 0 && send.immediate == nil
+	pl = p.maybeGetAppDataPacket(route, acks, available, send.onlyAck, true, jumbo, allowDiscard, now, v, streamStorage)
+	if pl.length != 0 || !pl.discardedDatagram || !willRotate || send.addPingIfEmpty {
+		return pl, connID, false
+	}
+
+	// The discarded frame no longer fits after rotation. Publish the new
+	// admission limit and try once for the newly queued RETIRE_CONNECTION_ID.
+	// Even an empty retry keeps the rotation, and cannot discard again.
+	connID = p.commitShortHeaderConnID(route, connID)
+	pl = p.maybeGetAppDataPacket(route, acks, available, send.onlyAck, true, jumbo, false, now, v, streamStorage)
+	return pl, connID, true
 }
 
 func (p *packetPacker) maybeGetAppDataPacket(
@@ -1186,20 +1198,15 @@ func (p *packetPacker) packPTOProbePacket1RTT(route *pathRoute, acks ackhandler.
 	kp := s.KeyPhase()
 	context, numbers, connID, willRotate := p.peekShortHeaderIdentity(route)
 	pn, pnLen := numbers.PeekPacketNumber(protocol.Encryption1RTT)
-	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	available := maxPacketSize - protocol.ByteCount(s.Overhead()) - hdrLen
-	immediate := &wire.ImmediateAckFrame{}
+	var immediate *wire.ImmediateAckFrame
 	if p.ackFrequency != nil {
-		available -= immediate.Length(v)
+		immediate = &wire.ImmediateAckFrame{}
 	}
-	pl := p.maybeGetAppDataPacket(route, acks, available, false, true, maxPacketSize > protocol.MaxPacketBufferSize, p.ackFrequency == nil, now, v, nil)
-	var committed bool
-	if pl.length == 0 && !addPingIfEmpty && willRotate && pl.discardedDatagram {
-		connID = p.commitShortHeaderConnID(route, connID)
-		committed = true
-		pl = p.maybeGetAppDataPacket(route, acks, available, false, true, maxPacketSize > protocol.MaxPacketBufferSize, false, now, v, nil)
-	}
-	if p.ackFrequency != nil && (pl.length > 0 || addPingIfEmpty) {
+	pl, connID, committed := p.selectShortHeaderPayload(
+		route, acks, s, connID, willRotate, pnLen, maxPacketSize,
+		shortHeaderSend{immediate: immediate, addPingIfEmpty: addPingIfEmpty}, now, v, nil,
+	)
+	if immediate != nil && (pl.length > 0 || addPingIfEmpty) {
 		pl.frames = append(pl.frames, ackhandler.Frame{Frame: immediate, Handler: emptyHandler{}})
 		pl.length += immediate.Length(v)
 		*p.pingCount(route) = 0
