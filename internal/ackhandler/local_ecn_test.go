@@ -653,22 +653,31 @@ func TestTargetECNOrdinaryCapableSwitch(t *testing.T) {
 }
 
 func TestTargetECNDelayedTestingReceipt(t *testing.T) {
-	h, _ := newLocalECNTestHandler(t, false)
-	now := monotime.Now()
-	old, token := localECNPacket(t, h, now)
-	require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now))
-	h.MigratedPath(now.Add(time.Millisecond), 1200)
-	h.SetPathECN(PathECN{})
-	h.MigratedPath(now.Add(2*time.Millisecond), 1200)
-	h.SetPathECN(PathECN{Capable: true})
-	for i := range numECNTestingPackets {
-		require.Equal(t, protocol.ECT0, h.ECNMode(true))
-		now = now.Add(3 * time.Millisecond)
-		_, current := localECNPacket(t, h, now)
-		require.NoError(t, h.CompleteLocalPacket(current, LocalPacketAccepted, now))
-		if i == 0 {
-			ackBBRECNAt(t, h, now.Add(time.Millisecond), ackRanges(old), 1, 0)
-		}
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late completion=%t", late), func(t *testing.T) {
+			h, _ := newLocalECNTestHandler(t, false)
+			now := monotime.Now()
+			old, token := localECNPacket(t, h, now)
+			if !late {
+				require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now))
+			}
+			h.MigratedPath(now.Add(time.Millisecond), 1200)
+			h.SetPathECN(PathECN{})
+			h.MigratedPath(now.Add(2*time.Millisecond), 1200)
+			h.SetPathECN(PathECN{Capable: true})
+			for i := range numECNTestingPackets {
+				require.Equal(t, protocol.ECT0, h.ECNMode(true))
+				now = now.Add(3 * time.Millisecond)
+				_, current := localECNPacket(t, h, now)
+				require.NoError(t, h.CompleteLocalPacket(current, LocalPacketAccepted, now))
+				if late && i == 7 {
+					require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, now.Add(time.Millisecond)))
+				}
+				if !late && i == 0 {
+					ackBBRECNAt(t, h, now.Add(time.Millisecond), ackRanges(old), 1, 0)
+				}
+			}
+			require.Equal(t, protocol.ECNNon, h.ECNMode(true), "only a receipt from the new tuple can validate it")
+		})
 	}
-	require.Equal(t, protocol.ECNNon, h.ECNMode(true), "only a receipt from the new tuple can validate it")
 }

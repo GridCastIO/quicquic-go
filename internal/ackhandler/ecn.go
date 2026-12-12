@@ -112,7 +112,13 @@ func (e *ecnTracker) SentPacket(pn protocol.PacketNumber, ecn protocol.ECN) {
 	if e.firstTestingPacket == protocol.InvalidPacketNumber {
 		e.firstTestingPacket = pn
 	}
-	if e.numSentECT0+e.numSentECT1-e.tupleSent >= numECNTestingPackets || (e.local != nil && e.numSentTesting >= numECNTestingPackets) {
+	// Late local completions count toward peer feedback, but only this
+	// interval's testing reservations can exhaust its marking budget.
+	tests := e.numSentECT0 + e.numSentECT1 - e.tupleSent
+	if e.local != nil {
+		tests = int64(e.numSentTesting)
+	}
+	if tests >= numECNTestingPackets {
 		if e.qlogger != nil {
 			e.qlogger.RecordEvent(qlog.ECNStateUpdated{
 				State: qlog.ECNStateUnknown,
