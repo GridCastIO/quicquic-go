@@ -687,8 +687,8 @@ func (p *packetPacker) peekShortHeaderIdentity(route *pathRoute) (ackhandler.Pac
 	return p.pathZeroContext(), p.pnManager, cid, willRotate
 }
 
-// commitShortHeaderConnID commits path zero's destination CID once a packet is
-// guaranteed to be serialized.
+// commitShortHeaderConnID commits path zero's destination CID before serialization
+// or, after an oversized DATAGRAM discard, before a retry that may stay empty.
 //
 // Borrowed invariant: packing runs synchronously on the connection goroutine and
 // payload composition does not mutate connIDManager's active CID, spare queue,

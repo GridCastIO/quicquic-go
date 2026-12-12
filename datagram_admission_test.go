@@ -1893,23 +1893,26 @@ func TestDatagramAdmissionRotationAtPacking(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, packet)
 				buf = packet.buffer
+				defer buf.Release()
 			case "optional PTO", "required PTO":
 				packet, err := tp.packer.PackPTOProbePacket(protocol.Encryption1RTT, 1200, mode == "required PTO", now, protocol.Version1)
 				require.NoError(t, err)
 				require.NotNil(t, packet)
 				buf = packet.buffer
+				defer buf.Release()
 			case "prepared":
 				buf = getPacketBuffer()
+				defer buf.Release()
 				prepared := ackhandler.PreparePacket()
 				defer prepared.Discard()
 				var header nativeHeaderFacts
 				require.NoError(t, tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, false, now, protocol.Version1, &prepared, &header))
 			default:
 				buf = getPacketBuffer()
+				defer buf.Release()
 				_, err := tp.packer.AppendPacket(buf, 1200, now, protocol.Version1)
 				require.NoError(t, err)
 			}
-			defer buf.Release()
 			require.Equal(t, 1, source.gets)
 			require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
 			require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
