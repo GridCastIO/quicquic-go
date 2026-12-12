@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
 	"github.com/GridCastIO/quicquic-go/internal/mocks"
 	mockackhandler "github.com/GridCastIO/quicquic-go/internal/mocks/ackhandler"
@@ -1846,6 +1847,91 @@ func TestDatagramAdmission0RTTPeerLimitIncreaseDeferral(t *testing.T) {
 			c.datagramQueue.Pop()
 		}
 	})
+}
+
+type countingDestConnID struct {
+	destConnIDSource
+	gets int
+}
+
+func (c *countingDestConnID) Get() protocol.ConnectionID {
+	c.gets++
+	return c.destConnIDSource.Get()
+}
+
+func TestDatagramAdmissionRotationAtPacking(t *testing.T) {
+	longCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xee}, 20))
+	for _, mode := range []string{"ordinary", "prepared", "coalesced", "optional PTO", "required PTO", "fitting follower"} {
+		t.Run(mode, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			c, tp, _ := newCoalescedSendLoopConn(t, ctrl, protocol.PerspectiveClient, 4)
+			source := &countingDestConnID{destConnIDSource: c.connIDManager}
+			tp.packer.destConnID = source
+			tp.packer.pnManager = tp.pnManager
+			tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(42), protocol.PacketNumberLen2)
+			tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(42))
+			sealer := newAEAD16ShortSealer(ctrl)
+			tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
+
+			require.NoError(t, c.SendDatagram(bytes.Repeat([]byte{'a'}, 1163)))
+			follower := []byte("fits after rotation")
+			if mode == "fitting follower" {
+				require.NoError(t, c.SendDatagram(follower))
+			}
+			require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber: 1, ConnectionID: longCID, StatelessResetToken: protocol.StatelessResetToken{0xee, 1},
+			}))
+			c.connIDManager.SetHandshakeComplete()
+
+			now := monotime.Now()
+			var buf *packetBuffer
+			switch mode {
+			case "coalesced":
+				tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+				tp.sealingManager.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysDropped)
+				packet, err := tp.packer.PackCoalescedPacket(false, 1200, now, protocol.Version1)
+				require.NoError(t, err)
+				require.NotNil(t, packet)
+				buf = packet.buffer
+				defer buf.Release()
+			case "optional PTO", "required PTO":
+				packet, err := tp.packer.PackPTOProbePacket(protocol.Encryption1RTT, 1200, mode == "required PTO", now, protocol.Version1)
+				require.NoError(t, err)
+				require.NotNil(t, packet)
+				buf = packet.buffer
+				defer buf.Release()
+			case "prepared":
+				buf = getPacketBuffer()
+				defer buf.Release()
+				prepared := ackhandler.PreparePacket()
+				defer prepared.Discard()
+				var header nativeHeaderFacts
+				require.NoError(t, tp.packer.appendPreparedPacket(nil, ackhandler.AckCarriage{}, buf, 1200, false, now, protocol.Version1, &prepared, &header))
+			default:
+				buf = getPacketBuffer()
+				defer buf.Release()
+				_, err := tp.packer.AppendPacket(buf, 1200, now, protocol.Version1)
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, source.gets)
+			require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
+			require.EqualValues(t, 1156, c.maxPayloadSizeEstimate.Load())
+			require.Nil(t, c.datagramQueue.Peek())
+			require.Equal(t, longCID, protocol.ParseConnectionID(buf.Data[1:1+longCID.Len()]))
+			offset, pn, _, _, err := wire.ParseShortHeader(buf.Data, longCID.Len())
+			require.NoError(t, err)
+			require.EqualValues(t, 42, pn)
+			frames := buf.Data[offset : len(buf.Data)-sealer.Overhead()]
+			switch mode {
+			case "fitting follower":
+				require.Equal(t, append([]byte{0x31, byte(len(follower))}, follower...), frames)
+			case "required PTO":
+				require.Equal(t, []byte{0, 1}, frames) // padding and the guaranteed PING
+			default:
+				require.Equal(t, []byte{0x19, 0}, frames) // RETIRE_CONNECTION_ID(0)
+			}
+		})
+	}
 }
 
 func TestDatagramAdmissionRotationDiscardAndFollowerProgress(t *testing.T) {

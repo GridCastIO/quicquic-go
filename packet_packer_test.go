@@ -2270,3 +2270,72 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, *tokens)
 	})
 }
+
+func TestPacketPackerEmptyRetryKeepsNextOversizedDatagram(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveServer)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newAEAD16ShortSealer(ctrl), nil)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(42), protocol.PacketNumberLen2)
+	tp.framer.EXPECT().HasData().Return(false).Times(2)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil).Times(2)
+	require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{Data: make([]byte, 1200)}))
+	next := &wire.DatagramFrame{Data: make([]byte, 1200)}
+	gets := 0
+	tp.packer.destConnID = &trackingDestConnID{cid: protocol.ParseConnectionID([]byte{1, 2, 3, 4}), onGet: func() {
+		gets++
+		// A concurrent sender may refill the queue between attempts.
+		require.Nil(t, tp.datagramQueue.Peek())
+		require.NoError(t, tp.datagramQueue.Add(next))
+	}}
+	buf := getPacketBuffer()
+	defer buf.Release()
+	_, err := tp.packer.AppendPacket(buf, 1200, monotime.Now(), protocol.Version1)
+	require.ErrorIs(t, err, errNothingToPack)
+	require.Empty(t, buf.Data)
+	require.Equal(t, 1, gets)
+	require.Same(t, next, tp.datagramQueue.Peek())
+}
+
+func TestPackCoalescedHandshakeAppendFailureBeforeShortHeaderCommit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveServer)
+	gets := 0
+	tp.packer.destConnID = &trackingDestConnID{cid: protocol.ParseConnectionID([]byte{1, 2, 3, 4}), onGet: func() { gets++ }}
+	tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
+	tp.sealingManager.EXPECT().GetHandshakeSealer().Return(newTestLongHeaderSealer(), nil)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newAEAD16ShortSealer(ctrl), nil)
+	tp.handshakeStream.Write([]byte("handshake"))
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.EncryptionHandshake, gomock.Any(), false).Return(nil)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(7), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(8))
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(42), protocol.PacketNumberLen2)
+	tp.framer.EXPECT().HasData().Return(false)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+	require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{Data: []byte("fits")}))
+	packet, err := tp.packer.PackCoalescedPacket(false, 1200, monotime.Now(), protocol.Version1)
+	require.ErrorContains(t, err, "Peeked and Popped packet numbers do not match")
+	require.Nil(t, packet)
+	require.Nil(t, tp.datagramQueue.Peek(), "1-RTT payload selected before Handshake append")
+	require.Equal(t, 1, gets, "only the Handshake header may commit")
+}
+
+func TestPacketPackerDiscardOnFixedRoute(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveServer)
+	// A short path-zero CID would fit this frame. Only the supplied path's
+	// longer ID and packet number space may participate in the attempt.
+	tp.packer.destConnID = &trackingDestConnID{cid: protocol.ParseConnectionID([]byte{1, 2, 3, 4}), onGet: func() { t.Fatal("committed path zero") }}
+	numbers := mockackhandler.NewMockSentPacketHandler(ctrl)
+	route := &pathRoute{context: ackhandler.PacketContext{PathID: 1}, connID: protocol.ParseConnectionID(bytes.Repeat([]byte{0xee}, 20)), recovery: numbers}
+	numbers.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(42), protocol.PacketNumberLen2)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newAEAD16ShortSealer(ctrl), nil)
+	tp.framer.EXPECT().HasData().Return(false)
+	tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, gomock.Any(), true).Return(nil)
+	require.NoError(t, tp.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 1163)}))
+	buf := getPacketBuffer()
+	defer buf.Release()
+	_, err := tp.packer.appendPacket(route, ackhandler.AckCarriage{}, buf, false, 1200, monotime.Now(), protocol.Version1)
+	require.ErrorIs(t, err, errNothingToPack)
+	require.Nil(t, tp.datagramQueue.Peek())
+	require.Empty(t, buf.Data)
+}
