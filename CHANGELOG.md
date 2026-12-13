@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-## v0.65.1 — planned
+## v0.65.1 — 2026-12-13
 
-[Patch scope and upgrade guidance](docs/releases/v0.65.1.md). The Go minimum remains 1.26.0.
+Published [v0.65.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1) at 04:31 UTC. [Patch scope and upgrade guidance](docs/releases/v0.65.1.md). The Go minimum remains 1.26.0.
 
 - **Dependency and Go updates.** Raise golang.org/x/net to v0.64.0 for [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) and [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052). Rebuild with Go 1.26.12 or 1.27.5 or a later supported patch for the standard-library fixes ([PR #1819](https://github.com/GridCastIO/quicquic-go/pull/1819)).
 - **Path changes.** ECN marking follows the committed socket capability when switching paths. Reno validation distinguishes delayed feedback from evidence for the current interval ([PR #1829](https://github.com/GridCastIO/quicquic-go/pull/1829)).
