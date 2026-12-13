@@ -28,6 +28,12 @@ A daily check is a monitoring cadence, not a response deadline. Notify Josh when
 5. **Make the release decision.** Josh weighs urgency, evidence, release timing and the facts consumers need. Agents prepare that material. A security fix that changes the documented contract is released as a minor version with migration guidance ([ADR 0016](../adr/0016-version-aware-compatibility.md)).
 6. **Record the disposition.** Keep the applicability decision, its evidence, fix and release references, and the notification decision somewhere appropriate to their confidentiality. Entries Josh classifies as disclosable belong in the release record, as in the [v0.63.0 record](../releases/v0.63.0.md#upstream-advisory-applicability-record). An applicable unfixed finding stays out of the repository and public issues. Its fix is a separate security task under Josh's disposition.
 
+## Reconcile watch issues during upgrades
+
+When preparing a Go or dependency refresh, search open issues with `is:issue is:open "Upstream advisory watch" in:title`. Match the release versions and advisory IDs, including revised records, against the proposed changes. In the PR, reference each related issue by number where disclosure permits. Distinguish toolchain fixes from dependency updates consumers must select.
+
+After merge, repeat the search for notices that arrived during review. Compare revised records with the disposition before treating them as duplicates. For each resolved watch, record the permitted evidence and the merged PR number, distinguish availability on main from a published version, then close the issue and reconcile OmniFocus. Keep unresolved assessments open and private details in the owner's private record. Link the release evidence when available. A green scan alone does not close a watch.
+
 ## Reproduce an applicability review
 
 Upstream advisories and their affected and patched ranges:
