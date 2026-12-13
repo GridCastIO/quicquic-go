@@ -1,6 +1,6 @@
 # Windows multipath implementation and qualification plan
 
-**Toolchain update, December 13, 2026.** The November plan records Go 1.26.11 and 1.27.4. The [v0.65.1 unit matrix](../../.github/workflows/unit.yml) uses Go 1.26.12 and 1.27.5, and the [module](../../go.mod) selects Go 1.27.5. At Q1, reconcile the candidate versions with the installed toolchains on both Windows targets before collecting qualification results. The hosted matrix does not establish native availability.
+**Toolchain update, December 13, 2026.** The November plan records Go 1.26.11 and 1.27.4. The [v0.65.1 unit matrix](https://github.com/GridCastIO/quicquic-go/blob/v0.65.1/.github/workflows/unit.yml) uses Go 1.26.12 and 1.27.5, and the [module at that release](https://github.com/GridCastIO/quicquic-go/blob/v0.65.1/go.mod) specifies `toolchain go1.27.5`. These CI versions leave the native qualification pins and prerequisites unchanged.
 
 **Dispatch successor:** The [current implementation plan](2026-11-19-windows-multipath-implementation-plan.md) and [Windows program index](2026-11-19-windows-multipath-program.md) retain this target/evidence context and replace the proposed W1–W6 work units with audited child contracts. Issue #1397 remains the completed planning deliverable; implementation and qualification use the successor package.
 
