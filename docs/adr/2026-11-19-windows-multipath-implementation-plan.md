@@ -1,5 +1,7 @@
 # Windows multipath implementation plan
 
+**Toolchain update, December 13, 2026.** The November plan records Go 1.26.11 and 1.27.4. The [v0.65.1 unit matrix](../../.github/workflows/unit.yml) uses Go 1.26.12 and 1.27.5, and the [module](../../go.mod) selects Go 1.27.5. At Q1, reconcile the candidate versions with the installed toolchains on both Windows targets before collecting qualification results. The hosted matrix does not establish native availability.
+
 **Date:** 2026-11-19. **Track:** MP-WIN in [MP-WIN-20261119](2026-11-19-windows-multipath-program.md). **Status:** R4 complete (#1539). **Parent issue:** [MP-WIN (#1535)](https://github.com/GridCastIO/quicquic-go/issues/1535). **Normative scope:** Current outcome, boundaries, invariants, evidence, blockers and stop conditions. **Audit history:** [Handoff audit](../audits/2026-11-19-windows-multipath-handoff/README.md); [planning PR #1483](https://github.com/GridCastIO/quicquic-go/pull/1483).
 
 ## Outcome and settled profile

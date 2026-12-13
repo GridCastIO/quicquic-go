@@ -1,5 +1,7 @@
 # FreeBSD multipath implementation and qualification plan
 
+**Toolchain update, December 13, 2026.** The November plan records Go 1.26.11 and 1.27.4. The [v0.65.1 unit matrix](../../.github/workflows/unit.yml) uses Go 1.26.12 and 1.27.5, and the [module](../../go.mod) selects Go 1.27.5. For V1, record the actual guest binaries and the infrastructure owner’s delivery evidence for both architectures. Keep the Q1 tool delivery prerequisite open until the owner reconciles the pinned versions and supplies the required receipts.
+
 **Date:** 2026-11-19. **Identity:** MP-FBSD-1398, revision 2. **Status:** owner-approved planning scope; implementation and qualification pending. **Issue:** [Plan multipath support for FreeBSD (#1398)](https://github.com/GridCastIO/quicquic-go/issues/1398). The owner approved this documentation-only work through review and merge after confirming the infrastructure controller on m4mini. Completion publishes a plan; it neither enables FreeBSD multipath nor dispatches the future slices, provisions infrastructure, runs qualification, or allocates campaign capacity.
 
 The [implementation handoff](2026-11-19-freebsd-multipath-implementation-plan.md) and [program index](2026-11-19-freebsd-multipath-program.md) refine the proposed F0–F4 units into audited child contracts. They preserve this target/profile and its explicit native-evidence and applicability decisions.

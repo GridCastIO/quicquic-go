@@ -16,6 +16,10 @@ Issues and PRDs live in GitHub Issues in `GridCastIO/quicquic-go`. Use the `gh` 
 
 For multiline bodies, write the exact Markdown to a file and use `--body-file`.
 
+## OmniFocus reconciliation
+
+Update the corresponding OmniFocus task when an issue changes. For parallel multipath work, apply the existing on-hold `Waiting` tag to dependency-blocked children and list the open blockers in their notes. Preserve unrelated tags. When a prerequisite closes, check each successor against GitHub and the plan, including any external prerequisites. Remove the dependency hold and stale blocker text once the child is ready. Keep any separate approval needed to run an experiment explicit in its note.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.**
