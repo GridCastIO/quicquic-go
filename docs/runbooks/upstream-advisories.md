@@ -30,7 +30,11 @@ A daily check is a monitoring cadence, not a response deadline. Notify Josh when
 
 ## Reconcile watch issues during upgrades
 
-When preparing a Go or dependency refresh, search open issues with `is:issue is:open "Upstream advisory watch" in:title`. Match the release versions and advisory IDs, including revised records, against the proposed changes. In the PR, reference each related issue by number where disclosure permits. Distinguish toolchain fixes from dependency updates consumers must select.
+When preparing a Go or dependency refresh, search open issues with `is:issue is:open "Upstream advisory watch" in:title`. Apply upgrade reconciliation and closure only to change notices marked `<!-- upstream-advisory-watch:change -->`. Follow [Monitoring runner](#monitoring-runner) for monitoring failures and enablement tests.
+
+Match the release versions and advisory IDs, including revised records, against the proposed changes. Read each linked advisory in full, including revisions. Check all affected modules, packages and fixed versions using the [full record](#reproduce-an-applicability-review) (`.affected`), since an issue summary may list just one module. In the PR, reference each related issue by number where disclosure permits. Distinguish toolchain fixes from dependency updates consumers must select.
+
+The Go database watch tracks `stdlib`, `toolchain` and `github.com/quic-go/quic-go`. Dependency-only notices can be absent. Consult the existing [daily results](../../.github/workflows/govulncheck.yml) and the [release procedure, preparation step 4](release.md#prepare-and-validate) for candidate checks.
 
 After merge, repeat the search for notices that arrived during review. Compare revised records with the disposition before treating them as duplicates. For each resolved watch, record the permitted evidence and the merged PR number, distinguish availability on main from a published version, then close the issue and reconcile OmniFocus. Keep unresolved assessments open and private details in the owner's private record. Link the release evidence when available. A green scan alone does not close a watch.
 
