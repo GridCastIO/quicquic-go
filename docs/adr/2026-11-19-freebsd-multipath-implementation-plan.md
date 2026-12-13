@@ -1,5 +1,7 @@
 # FreeBSD multipath implementation plan
 
+**Toolchain update, December 13, 2026.** The November plan records Go 1.26.11 and 1.27.4. The [v0.65.1 unit matrix](https://github.com/GridCastIO/quicquic-go/blob/v0.65.1/.github/workflows/unit.yml) uses Go 1.26.12 and 1.27.5, and the [module at that release](https://github.com/GridCastIO/quicquic-go/blob/v0.65.1/go.mod) specifies `toolchain go1.27.5`. These CI versions leave the native qualification pins and prerequisites unchanged. V1 records the primary binary identity and inventories available tools. For missing required tools, including the secondary toolchain, V1 records the infrastructure owner, delivery pointer, affected consumer and expected receipt. The corresponding delivery receipts are required for Q1 readiness.
+
 **Date:** 2026-11-19. **Track:** MP-FBSD, one track in [MP-FBSD-20261119](2026-11-19-freebsd-multipath-program.md). **Status:** Accepted handoff; not yet implemented; no implementation dispatched. **Parent issue:** pending. **Normative scope:** Current slice contracts, preserved profile, evidence, dependencies and stop conditions. **Audit history:** [Handoff audit](../audits/2026-11-19-freebsd-multipath-handoff/README.md); [planning PR #1482](https://github.com/GridCastIO/quicquic-go/pull/1482). The completed [planning issue #1398](https://github.com/GridCastIO/quicquic-go/issues/1398) stays closed.
 
 ## Outcome and authority

@@ -16,6 +16,12 @@ Issues and PRDs live in GitHub Issues in `GridCastIO/quicquic-go`. Use the `gh` 
 
 For multiline bodies, write the exact Markdown to a file and use `--body-file`.
 
+## OmniFocus reconciliation
+
+Update the corresponding OmniFocus task when an issue changes. For parallel multipath work, recheck affected successors against GitHub and the plan whenever a prerequisite changes, including issue closure or reopening, dependency edits and changes to external delivery evidence.
+
+While any dispatch prerequisite remains unmet, apply or restore the existing on-hold `Waiting` tag and list the remaining blockers in the task note. When all dispatch prerequisites are satisfied, clear stale blocker text and remove the dependency hold. Preserve other reasons to wait, unrelated tags and any separate operator approval required to run an experiment.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.**
