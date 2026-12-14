@@ -1,6 +1,6 @@
 # Upstream advisories and Go compatibility
 
-This runbook applies the independent maintenance policy settled in [#651](https://github.com/the-sarge/quic-go-fast/issues/651#issuecomment-6563772122) and recorded in [ADR 0015](../adr/0015-independent-maintenance.md). Joshua Sargent owns security triage, Go compatibility, disclosure, release timing and consumer notification unless he explicitly delegates them. Agents monitor sources, assess applicability and prepare fixes and evidence. Security response is best effort, with no fixed response-time commitment. This runbook adds no review panel, gate or budget, and authorizes no automatic merge, release, third-party notification or consumer cutover.
+This runbook applies the independent maintenance policy settled in [#651](https://github.com/GridCastIO/quicquic-go/issues/651#issuecomment-6563772122) and recorded in [ADR 0015](../adr/0015-independent-maintenance.md). Joshua Sargent owns security triage, Go compatibility, disclosure, release timing and consumer notification unless he explicitly delegates them. Agents monitor sources, assess applicability and prepare fixes and evidence. Security response is best effort, with no fixed response-time commitment. This runbook adds no review panel, gate or budget, and authorizes no automatic merge, release, third-party notification or consumer cutover.
 
 ## Sources and cadence
 
@@ -75,7 +75,7 @@ Then read the fixed code at the candidate, find existing regression tests, and s
 
 ## Monitoring runner
 
-On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step ([#1109 decision receipt](https://github.com/the-sarge/quic-go-fast/issues/1109#issuecomment-6940490276)): a daily GitHub Actions scheduled workflow beside the existing `govulncheck` workflow. It is implemented in [`.github/workflows/upstream-advisories.yml`](../../.github/workflows/upstream-advisories.yml) and [`.github/advisorywatch/`](../../.github/advisorywatch/) under [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
+On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step ([#1109 decision receipt](https://github.com/GridCastIO/quicquic-go/issues/1109#issuecomment-6940490276)): a daily GitHub Actions scheduled workflow beside the existing `govulncheck` workflow. It is implemented in [`.github/workflows/upstream-advisories.yml`](../../.github/workflows/upstream-advisories.yml) and [`.github/advisorywatch/`](../../.github/advisorywatch/) under [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
 
 - **Sources.** Upstream `quic-go` published security advisories and published releases (GitHub REST API), Go Vulnerability Database entries (`vuln.go.dev/index/modules.json`) for `github.com/quic-go/quic-go`, `stdlib`, and `toolchain`, and Go release history (`go.dev/dl/?mode=json&include=all`) to detect new releases, the first release candidate (`go1.Xrc1`) of each new Go release, and any `go.mod`-declared Go family leaving Go's two-release security-support window.
 - **Durable watch state.** A canonical `state.json` persisted on the dedicated orphan branch `state/upstream-advisory-watch` with `concurrency` serialization. Only new or changed public items notify. In `check` mode, a missing, unreadable, or schema-invalid state is reported as a monitoring failure, not treated as "nothing new". One-time initialization uses manual `workflow_dispatch` with `mode: bootstrap`.
@@ -83,7 +83,7 @@ On 2026-11-17, Josh chose the runner that fulfills the policy's monitoring step 
 - **Failure notification.** When a source cannot be read, the state cannot be loaded or saved, or a workflow step fails, the workflow notifies `the-sarge` via an open monitoring-failure issue (commenting on an existing open failure issue to avoid duplicate spam) and exits non-zero without advancing state past the failure.
 - **Privacy.** Unpublished vulnerability details never enter the workflow, its state, its logs or its issues.
 
-Post-merge enablement checks to record on [#1468](https://github.com/GridCastIO/quicquic-go/issues/1468):
+The [enablement record (#1468)](https://github.com/GridCastIO/quicquic-go/issues/1468#issuecomment-7667027891) confirms the four setup checks.
 
 1. the schedule is active;
 2. a recent scheduled run succeeded;

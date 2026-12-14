@@ -1,6 +1,6 @@
 # Git Hooks
 
-This directory contains an optional pre-commit hook for working with quic-go. Install it with:
+This directory contains an optional pre-commit hook for working with quicquic-go. Install it with:
 
 ```bash
 git config core.hooksPath .githooks
