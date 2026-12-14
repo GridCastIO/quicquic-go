@@ -53,7 +53,9 @@ Receive coalescing is enabled on transport-created sockets and on supported exte
 
 For reusable sockets, `NewManagedPacketEndpointV1` creates an endpoint with exclusive leases. `ConfigureManagedPacketIOV1` binds a lease to the transport. Managed Linux and Windows endpoints retain a normalizing receiver across leases, so endpoint/lease `ReadFrom` continues returning one UDP datagram. Lease close interrupts and joins its I/O and permits reuse; `Transport.Close` alone does not release the lease. Lease return discards already consumed QUIC storage without draining kernel-queued traffic. Endpoint close is terminal. See the [managed endpoint contract](../managed_packet_endpoint.go).
 
-`ConfigureFixedPeerV1` fixes a transport's permitted UDP peer before initialization, guarding receive, ordinary/batched/stateless output and alternate paths. It does not authenticate peer identity or enable migration. The [fast.8 release record](releases/v0.62.1-fast.8.md#bundle-behavior-and-consumer-decisions) describe the opt-in network/setup admission, candidate selection and receive-phase extensions.
+`ConfigureFixedPeerV1` fixes a transport's permitted UDP peer before initialization, guarding receive, ordinary/batched/stateless output and alternate paths. It does not authenticate peer identity or enable migration. The [fast.7 changes and compatibility notes](releases/v0.62.1-fast.7.md#changes-and-compatibility) describe opt-in network admission, setup admission, candidate selection and receive phases. For delegated network admission, see “Bundle behavior and consumer decisions” in the [published fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8).
+
+See [Experimental multipath QUIC](#experimental-multipath-quic) for socket grants, constructor behavior, transport-wide routing, shutdown and the 4,096-participant limit.
 
 ## Experimental multipath QUIC
 

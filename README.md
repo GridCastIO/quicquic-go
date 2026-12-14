@@ -28,15 +28,19 @@ Client: Got 'foobar'
 
 ## Adopt quicquic-go
 
-In your Go module, install the [v0.65.1 stable patch](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1). Rebuild with Go 1.26.12 or 1.27.5 or a later supported patch for the [standard-library fixes](docs/releases/v0.65.1.md#upgrade-guidance).
+In your Go module, choose the package you need from the [v0.65.1 stable patch](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1). Rebuild with Go 1.26.12 or 1.27.5 or a later supported patch for the [v0.65.1 standard-library fixes](https://github.com/GridCastIO/quicquic-go/blob/abfd96fcddeadac143919e3f34555610070f0adc/docs/releases/v0.65.1.md#upgrade-guidance).
 
 ```sh
+# QUIC streams and datagrams
 go get github.com/GridCastIO/quicquic-go@v0.65.1
+
+# HTTP/3 (also installs the QUIC transport)
+go get github.com/GridCastIO/quicquic-go/http3@v0.65.1
 ```
 
 - **QUIC** — Import `github.com/GridCastIO/quicquic-go` as `quic`. Start with `quic.ListenAddr` and `quic.DialAddr`. Set the same application protocol in `tls.Config.NextProtos` on both ends.
 - **HTTP/3** — Import `github.com/GridCastIO/quicquic-go/http3`. Use `&http3.Transport{}` with `http.Client` or give `http3.Server` an `http.Handler`. See [HTTP/3 error handling](http3/README.md#error-handling).
-- **Migration** — Use keyed struct literals. If you use upstream quic-go or the former `the-sarge/quic-go-fast` fork, follow the [migration guide](docs/usage.md#migrate-to-quicquic-go) before removing any module replacement.
+- **Migration** — Use keyed struct literals. If you use upstream quic-go or the former `the-sarge/quic-go-fast` fork, follow [Migrate to quicquic-go](docs/usage.md#migrate-to-quicquic-go) before removing any module replacement.
 
 ## Improvements over the v0.62.0 baseline
 
@@ -50,9 +54,9 @@ Shipped capabilities combine this project's own work and selected upstream fixes
 - **Recovery from spurious loss.** Reno restores a cutback when all supporting losses are proved spurious.
 - **Connection lifecycle and path reliability.** Correct handshake sizing, path validation, cancellation, socket cleanup and HTTP/3 reuse/shutdown. Fast.9 also keeps idle path-MTU discovery progressing.
 
-**Experimental BBRv3 for lossy bulk transfers.** Opt in with `Config.SetCongestionControlV1("bbrv3")`. The measured benefit below is against fast.8 Reno. BBR remains **unqualified**: higher memory use, control-message latency and adverse Reno coexistence remain limitations. **Reno remains the default.** See the [fast.8 BBR evidence](docs/releases/v0.62.1-fast.8.md#corrected-bbr-and-subsequent-recovery).
+**Experimental BBRv3 for lossy bulk transfers.** Opt in with `Config.SetCongestionControlV1("bbrv3")`. The measured benefit below is against fast.8 Reno. BBR remains **unqualified**: higher memory use, control-message latency and adverse Reno coexistence remain limitations. **Reno remains the default.** See “Corrected BBR and subsequent recovery” in the [published fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8) and the [Linux advancement decision (#990)](https://github.com/GridCastIO/quicquic-go/issues/990#issuecomment-6357898036).
 
-**Experimental multipath QUIC.** Opt in with `Config.ConfigureMultipathV1(true, 2, "primary-backup")` and an explicit native UDP socket grant. Draft-21 QUIC v1 on Linux amd64, Linux arm64, and Apple-silicon Macs running macOS 27 (Darwin 27) supports default Reno or explicitly selected BBR. The macOS 27 and Linux arm64 profiles shipped in [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0); `v0.63.0` admits only Linux amd64. BBR also accepts `"aggregate"`, using uncoupled paced byte round-robin after its positive fixed comparison. BBR retains exact accepted ordinary-cost exceptions and its unqualified controller status. No universal performance, fairness or adoption claim follows. See the [socket requirements and activation steps](docs/usage.md#experimental-multipath-quic), the [tested profile, evidence and limitations](docs/audits/2026-11-15-bbr-b12-support.md), the [macOS support record](docs/audits/2026-11-19-macos-multipath-q2-support.md) and the [Linux ARM64 support record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md).
+**Experimental multipath QUIC.** Opt in with `Config.ConfigureMultipathV1(true, 2, "primary-backup")` and an explicit native UDP socket grant. Draft-21 QUIC v1 on Linux amd64, Linux arm64, and Apple-silicon Macs running macOS 27 (Darwin 27) supports default Reno or explicitly selected BBR. The macOS 27 and Linux arm64 profiles shipped in [v0.64.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.64.0); `v0.63.0` admits only Linux amd64. BBR also accepts `"aggregate"`, using uncoupled paced byte round-robin after its positive fixed comparison. BBR retains exact accepted ordinary-cost exceptions and its unqualified controller status. No universal performance, fairness or adoption claim follows. See [Experimental multipath QUIC](docs/usage.md#experimental-multipath-quic) for socket requirements and activation steps. Review the [tested profile, evidence and limitations](docs/audits/2026-11-15-bbr-b12-support.md), the [macOS support record](docs/audits/2026-11-19-macos-multipath-q2-support.md) and the [Linux ARM64 support record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md).
 
 ## Performance evidence
 
@@ -66,13 +70,13 @@ These measurements compare individual changes against the baselines in the table
 | [macOS batch send](https://github.com/the-sarge/quic-go-fast/blob/23c83b9896980511286ca8b81cd632f7ec56afed/docs/audits/2026-09-12-d1-sendmsgx-results.md) | **1.17× throughput**, send syscalls/packet **×0.126** | Batch versus per-packet sends in the adoption build; paired Darwin 25 arm64 loopback transfers |
 | [Experimental BBRv3](https://github.com/the-sarge/quic-go-fast/blob/563785cf44a6be8b36f360bdf0e80acdf59df8ae/docs/audits/2026-10-22-bundle-990-readiness/result.md) | **14.06× STREAM / 14.27× DATAGRAM useful throughput** | Fast.8 BBR versus fast.8 Reno; Linux emulation, 100 Mbps each way, 100 ms base RTT, 0.1% random forward loss; median of five paired ratios per traffic type |
 
-These workload-specific results do not establish an aggregate speedup of the current source over current upstream quic-go. The short-DATAGRAM result also raised mean RTT by 22.7 µs and lifetime minimum RTT by 9.8 µs, accepted under the [recorded decision (#743)](https://github.com/GridCastIO/quicquic-go/issues/743#issuecomment-6331925155). The [fast.1 measurements](CHANGELOG.md#recorded-measurements) and [fast.8 release notes](https://github.com/the-sarge/quic-go-fast/releases/tag/v0.62.1-fast.8) retain the baselines, accepted costs and limitations.
+These workload-specific results do not establish an aggregate speedup of the current source over current upstream quic-go. The short-DATAGRAM result also raised mean RTT by 22.7 µs and lifetime minimum RTT by 9.8 µs, accepted under the [recorded decision (#743)](https://github.com/GridCastIO/quicquic-go/issues/743#issuecomment-6331925155). The [fast.1 measurements](CHANGELOG.md#recorded-measurements) and [fast.8 release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8) retain the baselines, accepted costs and limitations.
 
 ## Support and development
 
 [Report a bug or request a feature](https://github.com/GridCastIO/quicquic-go/issues). For suspected vulnerabilities, follow the [private reporting policy](SECURITY.md).
 
-To run the example against current development source, use the [maintenance toolchain](docs/usage.md#development-toolchains).
+To run the example against current development source, see [Development toolchains](docs/usage.md#development-toolchains).
 
 ```sh
 git clone --single-branch --branch main https://github.com/GridCastIO/quicquic-go.git
@@ -80,7 +84,7 @@ cd quicquic-go
 go run ./example/echo
 ```
 
-See the [conventions](docs/agents/conventions.md), [local checks and review process](docs/REVIEW-LOOP.md) and [release runbook](docs/runbooks/release.md). Unit and integration CI run on Linux, macOS and Windows, with Linux race testing and native Linux ARM64 multipath tests. Cross-compilation alone establishes build coverage. Native offloads depend on the host and packet I/O path.
+See the [conventions](docs/agents/conventions.md), [local checks and review process](docs/REVIEW-LOOP.md) and [release runbook](docs/runbooks/release.md). Unit and integration CI run on Linux, macOS and Windows, with Linux race testing and native Linux ARM64 multipath tests. Other cross-compiled targets have build evidence only. Native offloads depend on the host and packet I/O path.
 
 The [evidence index](docs/audit-evidence.md) and [development journal](docs/DEV-JOURNAL.md) record past work. Go module archives exclude `docs/audits/`. Use the repository to inspect those records.
 
