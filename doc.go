@@ -1,13 +1,22 @@
-// Package quic is the root package of quicquic-go, an independently maintained
-// QUIC and HTTP/3 implementation in Go, focused on transport performance and
-// practical application integration.
+// Package quic implements QUIC clients and servers in Go with reliable
+// streams and unreliable datagrams.
 //
-// It implements QUIC version 1 (RFC 9000, RFC 9001 and RFC 9002), QUIC
-// version 2 (RFC 9369) and the unreliable DATAGRAM extension (RFC 9221).
-// Experimental extensions are opt-in, and their documentation states their
-// maturity and support boundaries. HTTP/3 is provided by the http3 package.
+// Use [ListenAddr] and [Listener.Accept] on the server and [DialAddr] on
+// the client. Set a common application protocol in tls.Config.NextProtos.
+// Use [Conn.OpenStreamSync] and [Conn.AcceptStream] for a bidirectional
+// stream. For messages that can tolerate loss, enable Config.EnableDatagrams
+// on the receiver and use [Conn.SendDatagram] and [Conn.ReceiveDatagram].
 //
-// The module path is github.com/GridCastIO/quicquic-go; the package name
-// remains quic. The project derives from quic-go, with quic-go v0.62.0 as its
-// historical baseline.
+// The [echo example] runs both endpoints locally. Use [Transport] for
+// control over the UDP socket. For HTTP/3, see the [http3 package].
+//
+// quicquic-go is independently maintained and derives from quic-go v0.62.0.
+// It supports QUIC v1 (RFC 9000, RFC 9001 and RFC 9002), QUIC v2 (RFC 9369)
+// and DATAGRAM (RFC 9221). Reno is the default congestion controller.
+// Multipath QUIC and BBRv3 are experimental and opt-in. See the
+// [integration guide] for platform and ownership requirements.
+//
+// [echo example]: https://github.com/GridCastIO/quicquic-go/blob/main/example/echo/echo.go
+// [http3 package]: https://pkg.go.dev/github.com/GridCastIO/quicquic-go/http3
+// [integration guide]: https://github.com/GridCastIO/quicquic-go/blob/main/docs/usage.md
 package quic
