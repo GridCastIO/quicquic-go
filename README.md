@@ -11,7 +11,7 @@ Use `quic` for reliable QUIC streams and unreliable QUIC DATAGRAMs (RFC 9221), a
 
 > **Latest release:** [`v0.65.1`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1) ([release record](docs/releases/v0.65.1.md) · [changelog](CHANGELOG.md)) · **Requires Go 1.26.0+** (rebuild with Go 1.26.12, 1.27.5, or a later supported patch for the [v0.65.1 standard-library fixes](docs/releases/v0.65.1.md#upgrade-guidance)).
 >
-> **Compatibility & maturity:** Patch releases preserve the [public contract](docs/adr/0016-version-aware-compatibility.md); minor releases may introduce breaking changes with migration notes. Reno is the default; BBRv3 (unqualified) and Multipath QUIC are experimental and opt-in. Formerly `the-sarge/quic-go-fast` ([origins and license](#origins-and-license)).
+> **Compatibility & maturity:** Patch releases preserve the [public contract](docs/adr/0016-version-aware-compatibility.md); minor releases may introduce breaking changes with migration notes. Reno is the default; BBRv3 (unqualified), Multipath QUIC, and jumbo packet ceilings are experimental and opt-in. Formerly `the-sarge/quic-go-fast` ([origins and license](#origins-and-license)).
 
 ## Try a QUIC stream
 
@@ -33,7 +33,7 @@ Client: Got 'foobar'
 
 ## Adopt quicquic-go
 
-Install the package you need from [`v0.65.1`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1):
+From your Go module (run `go mod init <module>` first in a new project), install the package you need from [`v0.65.1`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1):
 
 ```sh
 # QUIC streams and datagrams
@@ -43,7 +43,7 @@ go get github.com/GridCastIO/quicquic-go@v0.65.1
 go get github.com/GridCastIO/quicquic-go/http3@v0.65.1
 ```
 
-The module path is case-sensitive (`github.com/GridCastIO/quicquic-go`) and the root package name is `quic`:
+The module path is case-sensitive (`github.com/GridCastIO/quicquic-go`) and the root package name is `quic`. The client snippet below targets a compatible QUIC echo server: replace `example.com:443` and `my-app-proto` with your server's address and matching ALPN, keep TLS certificate verification enabled with a certificate trusted for that hostname, and expect the server to echo the exact request bytes before closing its send side:
 
 ```go
 package main
@@ -54,43 +54,63 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
 )
 
-func main() {
-	ctx := context.Background()
+func run(ctx context.Context, addr string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
 	tlsConf := &tls.Config{NextProtos: []string{"my-app-proto"}}
 	quicConf := &quic.Config{EnableDatagrams: true}
 
-	conn, err := quic.DialAddr(ctx, "example.com:443", tlsConf, quicConf)
+	conn, err := quic.DialAddr(ctx, addr, tlsConf, quicConf)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer conn.CloseWithError(0, "")
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if _, err := stream.Write([]byte("hello over QUIC")); err != nil {
-		log.Fatal(err)
-	}
-	if err := stream.Close(); err != nil {
-		log.Fatal(err)
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := stream.SetDeadline(deadline); err != nil {
+			return err
+		}
 	}
 
-	reply, err := io.ReadAll(stream)
+	msg := []byte("hello over QUIC")
+	if _, err := stream.Write(msg); err != nil {
+		return err
+	}
+	if err := stream.Close(); err != nil {
+		return err
+	}
+
+	reply, err := io.ReadAll(io.LimitReader(stream, int64(len(msg)+1)))
 	if err != nil {
-		log.Fatal(err)
+		return err
+	}
+	if len(reply) != len(msg) {
+		return fmt.Errorf("unexpected reply length %d (want %d)", len(reply), len(msg))
 	}
 	fmt.Println(string(reply))
+	return nil
+}
+
+func main() {
+	if err := run(context.Background(), "example.com:443"); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
 - **QUIC:** Start with `quic.ListenAddr` and `quic.DialAddr`, setting the same application protocol in `tls.Config.NextProtos` on both ends.
 - **HTTP/3:** Import `github.com/GridCastIO/quicquic-go/http3`, use `&http3.Transport{}` with `http.Client`, or give `http3.Server` an `http.Handler`. Inspect HTTP/3 errors with `errors.As` / `errors.Is` against `*http3.Error` ([HTTP/3 error handling](http3/README.md#error-handling)).
-- **Keyed struct literals:** Always use keyed literals for `quic.Config` and other exported structs; positional literals do not compile and are outside the compatibility promise.
+- **Keyed struct literals:** Use keyed literals for `quic.Config` and other exported structs. Positional literals are outside the compatibility promise, and some—including `quic.Config`—already fail to compile.
 - **Migrating from `quic-go` or `quic-go-fast`:** Follow [Migrate to quicquic-go](docs/usage.md#migrate-to-quicquic-go) before removing any `replace` directive. Applications staying on `v0.62.1-fast.10` keep their `github.com/quic-go/quic-go` imports and existing replacement (see "Adoption" in the [fast.10 release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.10)).
 
 ## Key capabilities
@@ -99,23 +119,24 @@ See the [integration and platform guide](docs/usage.md) for API ownership contra
 
 - **Cross-platform packet batching and coalescing.** Linux GSO/GRO, Windows USO/URO, and qualified macOS `sendmsg_x` batch sends move more packets per socket call—including equal-size short-DATAGRAM segmentation—with capability checks and ordinary socket fallbacks.
 - **Application-owned transport I/O and admission.** External packet I/O (`ConfigureExternalPacketIOV1`), reusable managed socket leases (`NewManagedPacketEndpointV1`, `ConfigureManagedPacketIOV1`), fixed-peer filtering (`ConfigureFixedPeerV1`), bounded connection-setup admission, candidate selection (`CandidateGroupV1`), and receive-phase control give applications explicit ownership of sockets and traffic.
-- **Bulk DATAGRAM and stream efficiency.** Bounded 128-entry send and 1,024-entry receive DATAGRAM queues with drop counters, pre-allocation overflow rejection, graceful DATAGRAM admission sealing/discard, zero intermediate parser copies, linear-cost large `TryWriteAll` stream writes, stream FIN acknowledgment (`WaitFINAckedV1`), and a 4,096-entry reassembly gap limit.
-- **Managed ECN and path-MTU discovery.** Qualified managed paths preserve ECN on Linux, macOS, FreeBSD, and Windows. Path-MTU discovery runs on qualified Linux and macOS leases (including idle progress), with opt-in jumbo packet ceilings and repeatable post-fallback recovery ([JR1 guide](docs/usage.md#migrate-jumbo-recovery-for-jr1)).
-- **ACK control and loss recovery.** Default Reno restores spurious loss cutbacks and grows windows from acknowledged bytes. Opt-in local ACK thresholds (2–32 packets) serve compatible peers, and single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency) (`draft-ietf-quic-ack-frequency-14`, `ConfigureAckFrequencyV1`) reduces return-path ACK overhead.
+- **Bulk DATAGRAM and stream efficiency.** Bounded 128-entry DATAGRAM send queue and 1,024-entry receive queue (`Conn.DatagramReceiveDropsV1` exposes receive-overflow drops), pre-allocation overflow rejection, removal of an intermediate DATAGRAM parser copy, graceful DATAGRAM admission sealing/discard, linear-cost large `TryWriteAll` stream writes, stream FIN acknowledgment (`WaitFINAckedV1`), and a 4,096-entry reassembly gap limit.
+- **Managed ECN and path-MTU discovery.** Qualified managed paths preserve ECN on Linux, macOS, FreeBSD, and Windows. Standard path-MTU discovery runs on qualified Linux and macOS leases (including idle progress). Experimental opt-in jumbo packet ceilings (`Transport.ConfigurePacketCeilingV1`) and JR1 post-fallback recovery carry limited physical-link evidence and add no real-link qualification or recovery-time guarantee ([JR1 guide](docs/usage.md#migrate-jumbo-recovery-for-jr1)).
+- **ACK control and loss recovery.** Default Reno can restore its latest cutback when every supporting loss has surviving proof that it was spurious, and grows windows from acknowledged bytes. Opt-in local ACK thresholds (2–32 packets) serve compatible peers, and single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency) (`draft-ietf-quic-ack-frequency-14`, `ConfigureAckFrequencyV1`) reduces return-path ACK overhead.
 - **Connection lifecycle and HTTP/3 reliability.** Structured `*http3.Error` conversion, opt-in drained-connection shutdown, complete `ReceiveStream` buffer draining on qualifying remote close, 64 KiB Handshake and 1-RTT `CRYPTO` receive windows, and lower tracing and receive allocation overhead.
 
 ## Experimental features
 
-Both features below are **opt-in and disabled by default** (single-path Reno remains the default). Neither carries a blanket performance, fairness, or production-adoption claim—evaluate against your own workloads.
+These features are **opt-in and disabled by default** (single-path Reno with the standard 1,452-byte packet ceiling remains the default). None carries a blanket performance, fairness, or production-adoption claim—evaluate against your own workloads.
 
-| Feature | Opt-in API | Supported profile | Caveats and records |
+| Feature | Opt-in API | Availability / profile | Caveats and records |
 | --- | --- | --- | --- |
-| **BBRv3 congestion control** (`draft-07`) | `Config.SetCongestionControlV1("bbrv3")` | Cross-platform | Unqualified: higher memory use, control-message latency, adverse Reno coexistence, and a measured Startup trade-off in [v0.65.1](docs/releases/v0.65.1.md). See "Corrected BBR and subsequent recovery" in the [fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8) and [Linux advancement decision (#990)](https://github.com/GridCastIO/quicquic-go/issues/990#issuecomment-6357898036). |
-| **Multipath QUIC** (`draft-21`, QUIC v1) | `Config.ConfigureMultipathV1(true, 2, "primary-backup")` + `Transport.ConfigureMultipathIOV1` | Linux `amd64`, Linux `arm64`, macOS 27 (`darwin/arm64`); up to 2 paths; Reno or BBR (`"primary-backup"`), BBR only (`"aggregate"`) | Requires an explicit native `*net.UDPConn` grant. See [Experimental multipath QUIC](docs/usage.md#experimental-multipath-quic), [BBR / Linux amd64 record](docs/audits/2026-11-15-bbr-b12-support.md), [macOS record](docs/audits/2026-11-19-macos-multipath-q2-support.md), and [Linux ARM64 record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md). |
+| **BBRv3 congestion control** (`draft-07`) | `Config.SetCongestionControlV1("bbrv3")` | Selectable across platforms; no qualified controller profile | Unqualified: higher memory use, control-message latency, adverse Reno coexistence, and a measured Startup trade-off in [v0.65.1](docs/releases/v0.65.1.md). See "Corrected BBR and subsequent recovery" in the [fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8) and [Linux advancement decision (#990)](https://github.com/GridCastIO/quicquic-go/issues/990#issuecomment-6357898036). |
+| **Multipath QUIC** (`draft-21`, QUIC v1) | `Config.ConfigureMultipathV1(true, 2, "primary-backup")`; caller-owned sockets also require an explicit `Transport` with `Transport.ConfigureMultipathIOV1` on an unconnected `*net.UDPConn` | Linux `amd64` (`v0.63.0+`), Linux `arm64` and macOS 27 (`darwin/arm64`, `v0.64.0+`); up to 2 paths; Reno or BBR (`"primary-backup"`), BBR only (`"aggregate"`) | The `Addr` helpers and default HTTP/3 client grant sockets they own; plain `Dial`, `Listen`, and HTTP/3 `Server.Serve` refuse multipath on supplied sockets. Additional validated paths start as backups—with `"aggregate"`, each sender must call `Path.SetLocalUseV1("active")` on paths used concurrently. BBR retains owner-accepted ordinary-traffic cost exceptions (goodput ratios 0.944/0.959; server CPU/useful-byte 1.21×/1.16× in the recorded Linux venue). See [Experimental multipath QUIC](docs/usage.md#experimental-multipath-quic), [BBR / Linux amd64 record](docs/audits/2026-11-15-bbr-b12-support.md), [macOS record](docs/audits/2026-11-19-macos-multipath-q2-support.md), and [Linux ARM64 record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md). |
+| **Jumbo packet ceilings** (JR1 recovery) | `Transport.ConfigurePacketCeilingV1(n)` (`1452–8972` bytes) | Operator-managed MTU 9000 links; incompatible with `ConfigureMultipathIOV1` | Limited physical-link evidence with exceptions; JR1 post-fallback recovery adds no real-link qualification or recovery-time guarantee. See [Migrate jumbo recovery for JR1](docs/usage.md#migrate-jumbo-recovery-for-jr1). |
 
 ## Performance evidence
 
-Historical measurements of individual changes against explicit on/off baselines (predating the full `fast.10` release):
+Historical measurements comparing individual changes against the baselines listed below (predating the full `fast.10` release):
 
 | Change | Recorded result | Baseline and workload |
 | --- | --- | --- |
@@ -123,7 +144,7 @@ Historical measurements of individual changes against explicit on/off baselines 
 | [Linux GRO](https://github.com/the-sarge/quic-go-fast/blob/23c83b9896980511286ca8b81cd632f7ec56afed/docs/audits/2026-09-11-g2-gro-results.md) | **1.26× throughput**, receive syscalls/datagram **×0.263** | GRO on vs. off in adoption build (peer GSO on in both); paired Linux loopback |
 | [Windows USO](https://github.com/the-sarge/quic-go-fast/blob/23c83b9896980511286ca8b81cd632f7ec56afed/docs/audits/2026-09-11-w2-uso-results.md) | **3.01× throughput**, send submissions/packet **×0.0815** | USO on vs. off in same Windows message-I/O build; paired hosted Windows loopback |
 | [macOS batch send](https://github.com/the-sarge/quic-go-fast/blob/23c83b9896980511286ca8b81cd632f7ec56afed/docs/audits/2026-09-12-d1-sendmsgx-results.md) | **1.17× throughput**, send syscalls/packet **×0.126** | Batch vs. per-packet sends in adoption build; paired Darwin 25 `arm64` loopback |
-| [Experimental BBRv3](https://github.com/the-sarge/quic-go-fast/blob/563785cf44a6be8b36f360bdf0e80acdf59df8ae/docs/audits/2026-10-22-bundle-990-readiness/result.md) | **14.06× STREAM / 14.27× DATAGRAM useful throughput** | Fast.8 BBR vs. fast.8 Reno; Linux emulation, 100 Mbps bidirectional, 100 ms RTT, 0.1% random forward loss (median of 5 paired ratios) |
+| [Experimental BBRv3](https://github.com/the-sarge/quic-go-fast/blob/563785cf44a6be8b36f360bdf0e80acdf59df8ae/docs/audits/2026-10-22-bundle-990-readiness/result.md) | **14.06× STREAM / 14.27× DATAGRAM useful throughput** | Fast.8 BBR vs. fast.8 Reno; Linux emulation, 100 Mbps each way, 100 ms base RTT, 0.1% random forward loss (median of 5 paired ratios per traffic type) |
 
 These workload-specific results do not establish an aggregate speedup of current source over current upstream `quic-go`. Short-DATAGRAM batching also raised mean RTT by 22.7 µs and lifetime minimum RTT by 9.8 µs ([decision #743](https://github.com/GridCastIO/quicquic-go/issues/743#issuecomment-6331925155)). Full baselines, accepted costs, and limitations live in [CHANGELOG.md](CHANGELOG.md#recorded-measurements) and the [fast.8 release notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8).
 
