@@ -38,8 +38,8 @@ Inventory any other changes included since the chosen previous release. The impl
 4. Run a fresh `govulncheck ./...` and record the scanner and Go versions. Inspect reachable findings before release, and record the target platform and any uncalled module advisories. To scan for another `GOOS`/`GOARCH`, build the scanner for the host first, then set the target environment when invoking that executable. A clean scan of this module path does not cover inherited upstream code. Refresh the upstream-advisory applicability record at the candidate commit under the [advisory runbook](upstream-advisories.md), with Josh's disposition, and include only what he classifies as disclosable.
 5. Verify that a separate consumer builds QUIC and HTTP/3 from a fresh environment without replacements:
    - Use a new module and an empty module cache.
-   - Before tagging, require the candidate commit with `go get github.com/GridCastIO/quicquic-go@<full-sha>`, which Go resolves as a pseudo-version.
-   - After tagging, repeat with the real tag before publishing the GitHub Release, and verify the downloaded module version, commit and archive boundary.
+   - Before tagging, run `go get github.com/GridCastIO/quicquic-go/http3@<full-sha>` to fetch both packages and their dependencies. Go resolves the candidate commit as a pseudo-version.
+   - After tagging, repeat with `go get github.com/GridCastIO/quicquic-go/http3@<version>` using the real tag before publishing the GitHub Release, and verify the downloaded module version, commit and archive boundary.
    - Record the resolved version, `go.sum` lines and a versioned `govulncheck` of the consumer.
 6. Write release notes covering:
    - the v0.62.0 ancestry and the provenance of adopted upstream changes;

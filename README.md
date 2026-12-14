@@ -42,6 +42,8 @@ go get github.com/GridCastIO/quicquic-go/http3@v0.65.1
 - **HTTP/3** — Import `github.com/GridCastIO/quicquic-go/http3`. Use `&http3.Transport{}` with `http.Client` or give `http3.Server` an `http.Handler`. See [HTTP/3 error handling](http3/README.md#error-handling).
 - **Migration** — Use keyed struct literals. If you use upstream quic-go or the former `the-sarge/quic-go-fast` fork, follow [Migrate to quicquic-go](docs/usage.md#migrate-to-quicquic-go) before removing any module replacement.
 
+Applications staying on fast.10 keep their `github.com/quic-go/quic-go` imports and existing module replacement. See “Adoption” in the [published fast.10 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.10).
+
 ## Improvements over the v0.62.0 baseline
 
 Shipped capabilities combine this project's own work and selected upstream fixes. See the [integration guide](docs/usage.md) for API ownership and platform requirements.
