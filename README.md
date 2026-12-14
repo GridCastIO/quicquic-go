@@ -49,6 +49,7 @@ The module path is case-sensitive (`github.com/GridCastIO/quicquic-go`) and the 
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -97,6 +98,9 @@ func run(ctx context.Context, addr string) error {
 	if len(reply) != len(msg) {
 		return fmt.Errorf("unexpected reply length %d (want %d)", len(reply), len(msg))
 	}
+	if !bytes.Equal(reply, msg) {
+		return fmt.Errorf("unexpected echo %q", reply)
+	}
 	fmt.Println(string(reply))
 	return nil
 }
@@ -121,7 +125,7 @@ See the [integration and platform guide](docs/usage.md) for API ownership contra
 - **Application-owned transport I/O and admission.** External packet I/O (`ConfigureExternalPacketIOV1`), reusable managed socket leases (`NewManagedPacketEndpointV1`, `ConfigureManagedPacketIOV1`), fixed-peer filtering (`ConfigureFixedPeerV1`), bounded connection-setup admission, candidate selection (`CandidateGroupV1`), and receive-phase control give applications explicit ownership of sockets and traffic.
 - **Bulk DATAGRAM and stream efficiency.** Bounded 128-entry DATAGRAM send queue and 1,024-entry receive queue (`Conn.DatagramReceiveDropsV1` exposes receive-overflow drops), pre-allocation overflow rejection, removal of an intermediate DATAGRAM parser copy, graceful DATAGRAM admission sealing/discard, linear-cost large `TryWriteAll` stream writes, stream FIN acknowledgment (`WaitFINAckedV1`), and a 4,096-entry reassembly gap limit.
 - **Managed ECN and path-MTU discovery.** Qualified managed paths preserve ECN on Linux, macOS, FreeBSD, and Windows. Standard path-MTU discovery runs on qualified Linux and macOS leases (including idle progress). Experimental opt-in jumbo packet ceilings (`Transport.ConfigurePacketCeilingV1`) and JR1 post-fallback recovery carry limited physical-link evidence and add no real-link qualification or recovery-time guarantee ([JR1 guide](docs/usage.md#migrate-jumbo-recovery-for-jr1)).
-- **ACK control and loss recovery.** Default Reno can restore its latest cutback when every supporting loss has surviving proof that it was spurious, and grows windows from acknowledged bytes. Opt-in local ACK thresholds (2–32 packets) serve compatible peers, and single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency) (`draft-ietf-quic-ack-frequency-14`, `ConfigureAckFrequencyV1`) reduces return-path ACK overhead.
+- **ACK control and loss recovery.** Default Reno can restore its latest cutback when every supporting loss has surviving proof that it was spurious, and grows windows from acknowledged bytes. Opt-in local ACK thresholds (2–32 packets) serve compatible peers, and single-path [negotiated ACK Frequency](docs/usage.md#negotiated-ack-frequency) (`draft-ietf-quic-ack-frequency-14`, `ConfigureAckFrequencyV1`) can reduce return-path ACK overhead on bulk transfers.
 - **Connection lifecycle and HTTP/3 reliability.** Structured `*http3.Error` conversion, opt-in drained-connection shutdown, complete `ReceiveStream` buffer draining on qualifying remote close, 64 KiB Handshake and 1-RTT `CRYPTO` receive windows, and lower tracing and receive allocation overhead.
 
 ## Experimental features
@@ -131,7 +135,7 @@ These features are **opt-in and disabled by default** (single-path Reno with the
 | Feature | Opt-in API | Availability / profile | Caveats and records |
 | --- | --- | --- | --- |
 | **BBRv3 congestion control** (`draft-07`) | `Config.SetCongestionControlV1("bbrv3")` | Selectable across platforms; no qualified controller profile | Unqualified: higher memory use, control-message latency, adverse Reno coexistence, and a measured Startup trade-off in [v0.65.1](docs/releases/v0.65.1.md). See "Corrected BBR and subsequent recovery" in the [fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8) and [Linux advancement decision (#990)](https://github.com/GridCastIO/quicquic-go/issues/990#issuecomment-6357898036). |
-| **Multipath QUIC** (`draft-21`, QUIC v1) | `Config.ConfigureMultipathV1(true, 2, "primary-backup")`; caller-owned sockets also require an explicit `Transport` with `Transport.ConfigureMultipathIOV1` on an unconnected `*net.UDPConn` | Linux `amd64` (`v0.63.0+`), Linux `arm64` and macOS 27 (`darwin/arm64`, `v0.64.0+`); up to 2 paths; Reno or BBR (`"primary-backup"`), BBR only (`"aggregate"`) | The `Addr` helpers and default HTTP/3 client grant sockets they own; plain `Dial`, `Listen`, and HTTP/3 `Server.Serve` refuse multipath on supplied sockets. Additional validated paths start as backups—with `"aggregate"`, each sender must call `Path.SetLocalUseV1("active")` on paths used concurrently. BBR retains three owner-accepted ordinary-traffic cost exceptions in the recorded Linux venue: mixed-bulk goodput 0.944 and server CPU/useful-byte 1.21×, plus stateless-pressure CPU/useful-byte 1.16× (0.959 goodput passed). See [Experimental multipath QUIC](docs/usage.md#experimental-multipath-quic), [BBR / Linux amd64 record](docs/audits/2026-11-15-bbr-b12-support.md), [macOS record](docs/audits/2026-11-19-macos-multipath-q2-support.md), and [Linux ARM64 record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md). |
+| **Multipath QUIC** (`draft-21`, QUIC v1) | `Config.ConfigureMultipathV1(true, 2, "primary-backup")`; caller-owned sockets also require an explicit `Transport` with `Transport.ConfigureMultipathIOV1` on an unconnected `*net.UDPConn` | Linux `amd64` (`v0.63.0+`), Linux `arm64` and macOS 27 (`darwin/arm64`, `v0.64.0+`); up to 2 paths; Reno or BBR (`"primary-backup"`), BBR only (`"aggregate"`) | The `Addr` helpers and default HTTP/3 client grant sockets they own; plain `Dial`, `Listen`, and HTTP/3 `Server.Serve` refuse multipath on supplied sockets. Additional validated paths start as backups—with `"aggregate"`, each sender must call `Path.SetLocalUseV1("active")` on paths used concurrently. Against an unregistered, controller-matched BBR baseline in the recorded Linux venue, the native multipath endpoint retains three owner-accepted ordinary-traffic cost exceptions: mixed-bulk goodput 0.944 and server CPU/useful-byte 1.21×, plus stateless-pressure CPU/useful-byte 1.16× (0.959 goodput passed). See [Experimental multipath QUIC](docs/usage.md#experimental-multipath-quic), [BBR / Linux amd64 record](docs/audits/2026-11-15-bbr-b12-support.md), [macOS record](docs/audits/2026-11-19-macos-multipath-q2-support.md), and [Linux ARM64 record](docs/audits/2026-12-01-linux-arm64-multipath-q2-support.md). |
 | **Jumbo packet ceilings** (JR1 recovery) | `Transport.ConfigurePacketCeilingV1(n)` (`1452–8972` bytes) | Operator-managed MTU 9000 links; incompatible with `ConfigureMultipathIOV1` | Limited physical-link evidence with exceptions; JR1 post-fallback recovery adds no real-link qualification or recovery-time guarantee. See [Migrate jumbo recovery for JR1](docs/usage.md#migrate-jumbo-recovery-for-jr1). |
 
 ## Performance evidence
