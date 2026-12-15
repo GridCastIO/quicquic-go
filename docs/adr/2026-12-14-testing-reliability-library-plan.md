@@ -1,6 +1,6 @@
 # Protocol library testing contracts implementation plan
 
-**Accepted · 2026-12-14 · Track 3 of 4 · Implementation pending** · [Program index](2026-12-14-testing-reliability-program.md)
+**Accepted · 2026-12-14 · Track 3 of 4 · Complete** · [Program index](2026-12-14-testing-reliability-program.md)
 
 The slice graph names the prerequisites. The current decisions, slice boundaries and acceptance evidence govern. Audit history starts in the plan publication discussion. Keep execution receipts and later review history in the corresponding change discussions.
 
@@ -22,7 +22,7 @@ Apply the standard independently and then compare the safe application lessons. 
 
 | Slice | Delivery | Blocked by | Disposition | Temporary seam removed |
 | --- | --- | --- | --- | --- |
-| L1 | Make protocol test evidence discoverable in maintained conventions | A1 | New | None |
+| L1 | Make protocol test evidence discoverable in maintained conventions | A1 | Complete | None |
 
 ## Implementation slices
 
@@ -50,9 +50,9 @@ Use the revised shared handoff and review roles. Record in review history which 
 
 ## Acceptance criteria
 
-- [ ] L1 delivers “Make protocol test evidence discoverable in maintained conventions” through the named owner and passes the positive and negative examples in its slice.
-- [ ] Preserve the specified existing guarantees and exclusions. Confirm the final diff introduces no extra approval, runtime setting, validation gate or new authority outside the slice.
-- [ ] Update the local index and slice status for the predicted merged outcome. Cross-repository readiness requires verified closure and a live blocker check in the private program record.
+- [x] L1 delivers “Make protocol test evidence discoverable in maintained conventions” through the named owner and passes the positive and negative examples in its slice.
+- [x] Preserve the specified existing guarantees and exclusions. Confirm the final diff introduces no extra approval, runtime setting, validation gate or new authority outside the slice.
+- [x] Update the local index and slice status for the predicted merged outcome. Cross-repository readiness requires verified closure and a live blocker check in the private program record.
 
 ## Validation gates
 

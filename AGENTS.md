@@ -18,4 +18,4 @@ Run the local checks in [the repository execution overlay](docs/REVIEW-LOOP.md) 
 
 ### Maintained-code conventions
 
-Use [the maintained-code and test-helper conventions](docs/agents/conventions.md) for future maintenance sweeps; distinguish enforced rules, observed practices, package differences, and frozen evidence.
+Use [the maintained-code and test-helper conventions](docs/agents/conventions.md) for maintenance sweeps and for test design, review, and diagnosis. It owns navigation to local testing contracts and distinguishes enforced rules, accepted contracts, observed practices, tooling, examples, package differences, and frozen evidence.
