@@ -244,11 +244,12 @@ func TestTransportParameterSetsDefaultValuesWhenNotSent(t *testing.T) {
 		StatelessResetToken:     &protocol.StatelessResetToken{},
 		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
 	}).Marshal(protocol.PerspectiveServer)
-	omittedData := (&TransportParameters{
-		AckDelayExponent:        protocol.DefaultAckDelayExponent,
-		StatelessResetToken:     &protocol.StatelessResetToken{},
-		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
-	}).Marshal(protocol.PerspectiveServer)
+	// Construct a server parameter block with only the required connection IDs so
+	// max_idle_timeout, max_udp_payload_size, ack_delay_exponent, and
+	// active_connection_id_limit are genuinely omitted on the wire.
+	omittedData := quicvarint.Append(nil, uint64(originalDestinationConnectionIDParameterID))
+	omittedData = quicvarint.Append(omittedData, 0)
+	omittedData = appendInitialSourceConnectionID(omittedData)
 
 	p := &TransportParameters{}
 	require.NoError(t, p.Unmarshal(explicitData, protocol.PerspectiveServer))
