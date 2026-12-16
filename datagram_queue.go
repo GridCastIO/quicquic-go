@@ -312,9 +312,6 @@ func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool,
 			return f, discarded
 		}
 		if !allowDiscard {
-			if discarded {
-				h.sendLen.Store(int32(h.sendQueue.Len()))
-			}
 			return nil, false
 		}
 		h.sendQueue.PopFront()

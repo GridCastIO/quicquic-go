@@ -69,9 +69,10 @@ type framer struct {
 	// Retransmissions are not incremental: repair all lost data for the first queued stream.
 	// New losses extend its batch, so A, B, A is repaired as A, A, B, delaying B.
 	// The ring buffer provides FIFO scheduling while reusing its storage.
-	retransmissionQueue  [8]ringbuffer.RingBuffer[protocol.StreamID]
-	retransmissionQueued int         // total entries across retransmissionQueue; protected by mutex
-	hasLiveStreams       atomic.Bool // true iff len(activeStreams)>0 || len(retransmissionStreams)>0; written under mutex
+	retransmissionQueue    [8]ringbuffer.RingBuffer[protocol.StreamID]
+	streamQueued           int         // total entries across incrementalStreams and nonIncrementalStreams; protected by mutex
+	retransmissionQueued   int         // total entries across retransmissionQueue; protected by mutex
+	hasQueuedStreamEntries atomic.Bool // true iff streamQueued+retransmissionQueued > 0; written under mutex
 
 	controlFrameMutex   sync.Mutex
 	hasControlFrames    atomic.Bool // true iff any control frame source is non-empty; written under controlFrameMutex
@@ -106,25 +107,12 @@ func (f *framer) syncControlFramesLocked() {
 	f.hasControlFrames.Store(f.hasControlFramesLocked())
 }
 
-func (f *framer) syncLiveStreamsLocked() {
-	f.hasLiveStreams.Store(len(f.activeStreams) > 0 || len(f.retransmissionStreams) > 0)
+func (f *framer) syncQueuedStreamEntriesLocked() {
+	f.hasQueuedStreamEntries.Store(f.streamQueued+f.retransmissionQueued > 0)
 }
 
 func (f *framer) HasData() bool {
-	if f.hasControlFrames.Load() || f.hasLiveStreams.Load() {
-		return true
-	}
-
-	f.mutex.Lock()
-	for urgency := range f.incrementalStreams {
-		if !f.incrementalStreams[urgency].Empty() || !f.nonIncrementalStreams[urgency].Empty() ||
-			!f.retransmissionQueue[urgency].Empty() {
-			f.mutex.Unlock()
-			return true
-		}
-	}
-	f.mutex.Unlock()
-	return false
+	return f.hasControlFrames.Load() || f.hasQueuedStreamEntries.Load()
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {
@@ -305,7 +293,7 @@ activeStreams:
 		}
 	}
 
-	f.syncLiveStreamsLocked()
+	f.syncQueuedStreamEntriesLocked()
 	f.mutex.Unlock()
 
 	if overflowStreamBlocked != nil || overflowConnBlocked != nil {
@@ -436,8 +424,9 @@ func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 	} else {
 		f.nonIncrementalStreams[urgency].Push(id, generation)
 	}
+	f.streamQueued++
 	f.activeStreams[id] = queuedStream{streamFrameGetter: str, generation: generation}
-	f.hasLiveStreams.Store(true)
+	f.hasQueuedStreamEntries.Store(true)
 }
 
 func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFrameGetter) {
@@ -454,7 +443,7 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 	f.retransmissionQueue[urgency].PushBack(id)
 	f.retransmissionQueued++
 	f.retransmissionStreams[id] = str
-	f.hasLiveStreams.Store(true)
+	f.hasQueuedStreamEntries.Store(true)
 }
 
 func (f *framer) AddStreamWithControlFrames(str streamControlFrameGetter) {
@@ -482,7 +471,6 @@ func (f *framer) Close() {
 	f.deliveryStreams = nil
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
-	f.hasLiveStreams.Store(false)
 	f.mutex.Unlock()
 }
 
@@ -497,7 +485,6 @@ func (f *framer) RemoveActiveStream(id protocol.StreamID) {
 	delete(f.activeStreams, id)
 	delete(f.retransmissionStreams, id)
 	delete(f.deliveryStreams, id)
-	f.syncLiveStreamsLocked()
 }
 
 func (f *framer) UpdateStreamPriority(id protocol.StreamID) {
@@ -517,6 +504,8 @@ func (f *framer) UpdateStreamPriority(id protocol.StreamID) {
 		} else {
 			f.nonIncrementalStreams[urgency].Push(id, generation)
 		}
+		f.streamQueued++
+		f.hasQueuedStreamEntries.Store(true)
 		str.generation = generation
 		f.activeStreams[id] = str
 	}
@@ -543,6 +532,7 @@ func (f *framer) getNextIncrementalStreamFrame(
 		return ackhandler.StreamFrame{}, nil, false
 	}
 	entry := queue.PopFront()
+	f.streamQueued--
 	str, ok := f.activeStreams[entry.id]
 	if !ok {
 		return ackhandler.StreamFrame{}, nil, false
@@ -555,6 +545,7 @@ func (f *framer) getNextIncrementalStreamFrame(
 	frame, blocked, hasMoreData := f.popStreamFrame(entry.id, str, maxLen, v)
 	if hasMoreData {
 		queue.PushBack(entry)
+		f.streamQueued++
 	}
 	f.lastSendWasIncremental[urgency] = true
 	return frame, blocked, hasMoreData
@@ -573,17 +564,20 @@ func (f *framer) getNextNonIncrementalStreamFrame(
 	str, ok := f.activeStreams[id]
 	if !ok {
 		queue.Pop()
+		f.streamQueued--
 		return ackhandler.StreamFrame{}, nil, false
 	}
 	_, _, generation := str.priority()
 	if generation != queuedGeneration {
 		queue.Pop()
+		f.streamQueued--
 		return ackhandler.StreamFrame{}, nil, false
 	}
 
 	frame, blocked, hasMoreData := f.popStreamFrame(id, str, maxLen, v)
 	if !hasMoreData {
 		queue.Pop()
+		f.streamQueued--
 	}
 	f.lastSendWasIncremental[urgency] = false
 	return frame, blocked, hasMoreData
@@ -622,10 +616,11 @@ func (f *framer) Handle0RTTRejection() {
 		f.lastSendWasIncremental[urgency] = false
 		f.retransmissionQueue[urgency].Clear()
 	}
+	f.streamQueued = 0
 	f.retransmissionQueued = 0
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
-	f.hasLiveStreams.Store(false)
+	f.hasQueuedStreamEntries.Store(false)
 	clear(f.streamsWithControlFrames)
 	f.maxStreamsUni = 0
 	f.maxStreamsBidi = 0

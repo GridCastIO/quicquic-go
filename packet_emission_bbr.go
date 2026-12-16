@@ -390,6 +390,11 @@ func (e *packetEmission) planBounded(route *pathRoute, p *bbrSendPolicy, mode ac
 
 func (e *packetEmission) boundedDatagrams(now monotime.Time, size, limit protocol.ByteCount, segmented bool) emissionResult {
 	exhausted := false
+	// Nonzero routes can disable GSO asynchronously after planning; recheck
+	// live route fallback before committing a segmented buffer.
+	if segmented && e.route != nil {
+		segmented = e.boundedSegmentsOn(e.route, size)
+	}
 	var buf *packetBuffer
 	if segmented {
 		if e.largeNativeBBRGSO(e.route, size) && limit > protocol.MaxLargePacketBufferSize {

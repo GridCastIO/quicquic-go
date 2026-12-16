@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
+	mockackhandler "github.com/GridCastIO/quicquic-go/internal/mocks/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -1270,4 +1272,65 @@ func TestFramerFastPathTransitions(t *testing.T) {
 		require.Positive(t, l)
 		require.False(t, f.HasData())
 	})
+}
+
+func TestFramerReprioritizationReadinessAndDelayedAck(t *testing.T) {
+	for _, incremental := range []bool{true, false} {
+		name := "non-incremental"
+		if incremental {
+			name = "incremental"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			f := newFramer(newConnectionFlowController(1<<20, 1<<20, nil, nil, nil))
+			str := NewMockStreamFrameGetter(ctrl)
+			gen := uint32(0)
+			str.EXPECT().isClosedForShutdown().Return(false).AnyTimes()
+			str.EXPECT().priority().DoAndReturn(func() (int8, bool, uint32) {
+				return defaultUrgency, incremental, gen
+			}).AnyTimes()
+
+			f.AddActiveStream(4, str)
+			require.True(t, f.HasData())
+
+			// Publish a new generation before calling UpdateStreamPriority, matching SendStream.SetPriority.
+			gen = 1
+			frames, streamFrames, l := f.AppendStreamFrames(nil, nil, 1200, protocol.Version1)
+			require.Empty(t, frames)
+			require.Empty(t, streamFrames)
+			require.Zero(t, l)
+			require.False(t, f.HasData(), "draining sole stale entry must leave HasData false before UpdateStreamPriority")
+
+			// An in-order ACK-eliciting receive below the delayed-ACK threshold must not flush early.
+			acks := ackhandler.NewReceivedPacketHandler(utils.DefaultLogger)
+			now := monotime.Now()
+			require.NoError(t, acks.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			packer := newPacketPacker(
+				protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+				staticDestConnID(protocol.ParseConnectionID([]byte{5, 6, 7, 8})),
+				newCryptoStreamManager(protocol.PerspectiveClient),
+				mockackhandler.NewMockSentPacketHandler(ctrl),
+				newRetransmissionQueue(),
+				NewMockSealingManager(ctrl),
+				f,
+				acks,
+				nil,
+				protocol.PerspectiveClient,
+			)
+			var pl payload
+			packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil, &pl)
+			require.Nil(t, pl.ack, "delayed ACK must not be selected while scheduling queues are empty")
+
+			// Once UpdateStreamPriority queues the new generation, readiness returns and the ACK piggybacks.
+			f.UpdateStreamPriority(4)
+			require.True(t, f.HasData())
+			sf := ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: 4, Data: []byte("hello"), DataLenPresent: true}}
+			str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(sf, nil, false)
+			pl = payload{}
+			packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil, &pl)
+			require.NotNil(t, pl.ack, "delayed ACK must piggyback once the reprioritized stream is ready")
+			require.Len(t, pl.streamFrames, 1)
+			require.False(t, f.HasData())
+		})
+	}
 }

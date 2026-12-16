@@ -1536,22 +1536,8 @@ func (p *packetPacker) appendShortHeaderPacketInto(
 	if err != nil {
 		return err
 	}
-	if generation, ok := seal.sealer.(interface{ KeyGeneration() protocol.KeyPhase }); ok {
-		context.KeyGeneration = generation.KeyGeneration()
-	}
-	raw, err := p.encryptPacket(buffer.Data[seal.bufferStart:], seal.sealer, pn, seal.payloadOffset, protocol.ByteCount(pnLen))
-	if err != nil {
+	if err := p.sealAndCommitShortHeader(&context, numbers, buffer, seal, pn, pnLen); err != nil {
 		return err
-	}
-	buffer.Data = buffer.Data[:seal.bufferStart+len(raw)]
-	if numbers == nil {
-		numbers, err = p.packetNumbersOn(context.PathID)
-		if err != nil {
-			return err
-		}
-	}
-	if newPN := numbers.PopPacketNumber(protocol.Encryption1RTT); newPN != pn {
-		return fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", pn, newPN)
 	}
 	*dst = shortHeaderPacket{
 		Context: context, PacketNumber: pn, PacketNumberLen: pnLen,
@@ -1640,22 +1626,44 @@ func (p *packetPacker) prepareShortHeaderPayload(
 
 // This is the irreversible commitment boundary. No caller may abandon the
 // prepared datagram after sealing without consuming its number and registering it.
+func (p *packetPacker) sealAndCommitShortHeader(
+	context *ackhandler.PacketContext,
+	numbers packetNumberManager,
+	buffer *packetBuffer,
+	seal shortHeaderSeal,
+	pn protocol.PacketNumber,
+	pnLen protocol.PacketNumberLen,
+) error {
+	if generation, ok := seal.sealer.(interface{ KeyGeneration() protocol.KeyPhase }); ok {
+		context.KeyGeneration = generation.KeyGeneration()
+	}
+	raw, err := p.encryptPacket(buffer.Data[seal.bufferStart:], seal.sealer, pn, seal.payloadOffset, protocol.ByteCount(pnLen))
+	if err != nil {
+		return err
+	}
+	buffer.Data = buffer.Data[:seal.bufferStart+len(raw)]
+	if numbers == nil {
+		numbers, err = p.packetNumbersOn(context.PathID)
+		if err != nil {
+			return err
+		}
+	}
+	if newPN := numbers.PopPacketNumber(protocol.Encryption1RTT); newPN != pn {
+		return fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", pn, newPN)
+	}
+	return nil
+}
+
 func (p *packetPacker) commitShortHeaderPacket(buffer *packetBuffer, prepared preparedShortHeaderPacket) (shortHeaderPacket, error) {
 	packet := prepared.shortHeaderPacket
-	if generation, ok := prepared.sealer.(interface{ KeyGeneration() protocol.KeyPhase }); ok {
-		packet.Context.KeyGeneration = generation.KeyGeneration()
+	seal := shortHeaderSeal{
+		bufferStart:   prepared.bufferStart,
+		payloadOffset: prepared.payloadOffset,
+		length:        packet.Length,
+		sealer:        prepared.sealer,
 	}
-	raw, err := p.encryptPacket(buffer.Data[prepared.bufferStart:], prepared.sealer, packet.PacketNumber, prepared.payloadOffset, protocol.ByteCount(packet.PacketNumberLen))
-	if err != nil {
+	if err := p.sealAndCommitShortHeader(&packet.Context, nil, buffer, seal, packet.PacketNumber, packet.PacketNumberLen); err != nil {
 		return shortHeaderPacket{}, err
-	}
-	buffer.Data = buffer.Data[:prepared.bufferStart+len(raw)]
-	numbers, err := p.packetNumbersOn(packet.Context.PathID)
-	if err != nil {
-		return shortHeaderPacket{}, err
-	}
-	if newPN := numbers.PopPacketNumber(protocol.Encryption1RTT); newPN != packet.PacketNumber {
-		return shortHeaderPacket{}, fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", packet.PacketNumber, newPN)
 	}
 	return packet, nil
 }
