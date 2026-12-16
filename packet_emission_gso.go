@@ -36,8 +36,10 @@ func (e *packetEmission) softwareBBRSegmentsOn(route *pathRoute, size protocol.B
 
 // boundedSegmentsOn reports whether a BBR opportunity on route may build more
 // than one size-byte packet into its member: segmented by wire GSO, or by
-// Darwin's software segments (#1590). The plan, the packing loop and the
-// protected-buffer tier all read this one predicate.
+// Darwin's software segments (#1590). planBounded inlines the ordinary path-zero
+// non-native case and carries plan.segmented into boundedDatagrams (which
+// rechecks this predicate before construction for nonzero routes); the
+// protected-buffer tier reads this predicate directly.
 func (e *packetEmission) boundedSegmentsOn(route *pathRoute, size protocol.ByteCount) bool {
 	return e.boundedGSOOn(route) || e.softwareBBRSegmentsOn(route, size)
 }

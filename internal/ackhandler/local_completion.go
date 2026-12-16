@@ -248,9 +248,12 @@ func (h *sentPacketHandler) registerPreparedPacket(prepared *PacketPreparation, 
 	streams := prepared.streams
 	prepared.p, prepared.streams = nil, nil
 	// Capture ACK targets before the original accounting/logger callback point.
-	targets := snapshotAckTargets(p.LargestAcked, p.Frames, protocol.Encryption1RTT)
+	var targets ackTargets
+	if p.LargestAcked != protocol.InvalidPacketNumber || len(p.Frames) > 0 {
+		targets = snapshotAckTargets(p.LargestAcked, p.Frames, protocol.Encryption1RTT)
+	}
 	priorInFlight := h.accountSentPacket(ps, pn, p.Length)
-	h.initializeSentPacket(p, r, now, protocol.Encryption1RTT, streams, targets)
+	h.initializeSentPacket(p, r, now, protocol.Encryption1RTT, streams, &targets)
 	h.publishSentPacket(ps, p, pn, ecn, priorInFlight)
 	h.finishLocalRegistration(ps, pn, now)
 	return LocalCompletionToken{registration: r}, nil

@@ -3686,8 +3686,8 @@ func (c *Conn) noteEmissionRegistration() {
 	c.connIDManager.SentPacket()
 }
 
-func (c *Conn) noteEmissionActivity(p shortHeaderPacket, now monotime.Time) {
-	if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && (len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames)) {
+func (c *Conn) noteEmissionActivity(ackEliciting bool, now monotime.Time) {
+	if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && ackEliciting {
 		c.firstAckElicitingPacketAfterIdleSentTime = now
 	}
 }

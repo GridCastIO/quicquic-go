@@ -355,6 +355,9 @@ func (h *sentPacketHandler) DeliveryExpiry() monotime.Time {
 	if d := h.congestionEvents; d != nil {
 		next = d.sampler.nextExpiry
 	}
+	if len(h.paths) == 0 {
+		return next
+	}
 	for _, path := range h.paths {
 		if d := path.congestionEvents; d != nil && !d.sampler.nextExpiry.IsZero() && (next.IsZero() || d.sampler.nextExpiry.Before(next)) {
 			next = d.sampler.nextExpiry
@@ -366,6 +369,9 @@ func (h *sentPacketHandler) DeliveryExpiry() monotime.Time {
 func (h *sentPacketHandler) ExpireDelivery(now monotime.Time) {
 	if d := h.congestionEvents; d != nil {
 		d.expire(now)
+	}
+	if len(h.paths) == 0 {
+		return
 	}
 	for _, path := range h.paths {
 		if d := path.congestionEvents; d != nil {

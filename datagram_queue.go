@@ -81,6 +81,7 @@ type datagramQueue struct {
 	closeOnce sync.Once
 	sendMx    sync.Mutex
 	sendQueue ringbuffer.RingBuffer[*wire.DatagramFrame]
+	sendLen   atomic.Int32  // number of queued frames in sendQueue; written under sendMx
 	sent      chan struct{} // signals blocked Add callers that send capacity is available
 	sendDrops atomic.Uint64 // queued frames dropped due to path fit, peer-limit pruning, or owner-requested discard
 	// Idle backing storage for copies made at admission, bounded by the send
@@ -176,6 +177,7 @@ func (h *datagramQueue) addContext(ctx context.Context, f *wire.DatagramFrame, v
 				h.copySendPayload(f)
 			}
 			h.sendQueue.PushBack(f)
+			h.sendLen.Store(int32(h.sendQueue.Len()))
 			h.signalSendCapacityLocked()
 			h.sendMx.Unlock()
 			h.hasData()
@@ -247,6 +249,9 @@ func (h *datagramQueue) recycleSendPayload(f *wire.DatagramFrame) {
 // Peek gets the next DATAGRAM frame for sending.
 // If actually sent out, Pop needs to be called before the next call to Peek.
 func (h *datagramQueue) Peek() *wire.DatagramFrame {
+	if h.sendLen.Load() == 0 {
+		return nil
+	}
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 	if h.sendQueue.Empty() {
@@ -266,6 +271,7 @@ func (h *datagramQueue) pop() bool {
 		return false
 	}
 	_ = h.sendQueue.PopFront()
+	h.sendLen.Store(int32(h.sendQueue.Len()))
 	h.signalSendCapacityLocked()
 	return true
 }
@@ -280,6 +286,7 @@ func (h *datagramQueue) popExpected(expected *wire.DatagramFrame) bool {
 		return false
 	}
 	_ = h.sendQueue.PopFront()
+	h.sendLen.Store(int32(h.sendQueue.Len()))
 	h.signalSendCapacityLocked()
 	return true
 }
@@ -289,6 +296,9 @@ func (h *datagramQueue) popExpected(expected *wire.DatagramFrame) bool {
 // discarded under a single lock acquisition so concurrent senders cannot
 // extend one packing attempt unboundedly.
 func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool, v protocol.Version) (*wire.DatagramFrame, bool) {
+	if h.sendLen.Load() == 0 {
+		return nil, false
+	}
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
 
@@ -297,6 +307,7 @@ func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool,
 		f := h.sendQueue.PeekFront()
 		if f.Length(v) <= maxLen {
 			h.sendQueue.PopFront()
+			h.sendLen.Store(int32(h.sendQueue.Len()))
 			h.signalSendCapacityLocked()
 			return f, discarded
 		}
@@ -307,6 +318,7 @@ func (h *datagramQueue) popFitting(maxLen protocol.ByteCount, allowDiscard bool,
 		discarded = true
 	}
 	if discarded {
+		h.sendLen.Store(int32(h.sendQueue.Len()))
 		h.signalSendCapacityLocked()
 	}
 	return nil, discarded
@@ -431,6 +443,7 @@ func (h *datagramQueue) sealAndDiscardUnsent(reason error) int {
 	dropped := h.sendQueue.Len()
 	if dropped > 0 {
 		h.sendQueue.Clear()
+		h.sendLen.Store(0)
 		h.sendDrops.Add(uint64(dropped))
 	}
 	h.sendPayloadCache = nil
@@ -488,6 +501,7 @@ func (h *datagramQueue) discardOversizedLocked(room protocol.ByteCount, version 
 		}
 	}
 	if dropped {
+		h.sendLen.Store(int32(h.sendQueue.Len()))
 		h.signalSendCapacityLocked()
 	}
 }

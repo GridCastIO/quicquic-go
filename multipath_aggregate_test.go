@@ -4,6 +4,7 @@ package quic
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
@@ -352,5 +353,100 @@ func TestAggregateReadinessMatchesConstructionCapacity(t *testing.T) {
 		prefer()
 		f.pass(t)
 		require.NotEmpty(t, socket.writes, "path 1 keeps sending through its own endpoint")
+	})
+}
+
+// A nonzero route can disable GSO asynchronously after planning and reservation.
+// boundedDatagrams must recheck the live route fallback before committing a
+// segmented buffer, while an eligible nonzero route continues to batch and the
+// opportunity's connection capability snapshot stays single-query.
+func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
+	runCase := func(t *testing.T, disableAfterPlan bool) (registrations, datagrams int, gsoSize uint16, packets, writes, maxWriteLen, capQueries int) {
+		t.Helper()
+		f := newBBRPathFixture(t, protocol.PerspectiveServer)
+		f.aggregate(t, scheduleAggregate)
+		e := &f.c.emission
+		native := f.c.conn.(*nativeOrdinaryConn)
+		caps := native.sendConn.capabilities()
+		caps.GSO = true
+		counter := &countingCapabilitiesConn{sendConn: native.sendConn, caps: caps}
+		native.sendConn = counter
+		sender := e.local.(*nativeOrdinarySender)
+		sender.nativeGSO = false
+
+		f.write(t, 12000)
+		route := &f.c.pathCredit.members[1].route
+		e.useRoute(route)
+		p := f.bbrPath(1)
+		time.Sleep(10 * time.Millisecond)
+		now := monotime.Now()
+		size := e.packetSize()
+		recovery := e.selected().(boundedRecovery)
+		recovery.PrepareBBRSend(now)
+		p.controller.SetMaxDatagramSize(size)
+		p.update(p.controller.PacingRate(), size, now)
+		p.budget(now)
+		p.quantum = max(2*size, protocol.ByteCount(min(uint64(65536), p.rate/1000)))
+		p.tokens = min(p.tokens, int64(p.quantum)*1e9)
+		mode, allowance := recovery.SendAllowance(now)
+		require.Equal(t, ackhandler.SendAny, mode)
+		require.GreaterOrEqual(t, allowance, 2*size)
+
+		e.inOpportunity = true
+		defer func() { e.inOpportunity, e.capsTaken = false, false }()
+		counter.queries = 0
+		plan := e.planBounded(route, p, mode, allowance, size, nil, false, true, now)
+		require.Equal(t, stepSend, plan.step)
+		require.True(t, plan.segmented)
+		require.GreaterOrEqual(t, plan.request, 2*size)
+		require.True(t, e.reserveLocal(plan.request, true, false, now))
+
+		if disableAfterPlan {
+			route.writeState.gsoDisabled.Store(true)
+		}
+		f.socket.writes = nil
+		res := e.boundedDatagrams(now, size, plan.request, plan.segmented)
+		require.NoError(t, res.err)
+		require.True(t, res.progress)
+
+		require.NotNil(t, sender.pending)
+		require.Len(t, sender.pending.request.members, 1)
+		require.Same(t, &route.writeState, sender.pending.request.members[0].writeState)
+		registrations = sender.pending.count
+		datagrams = sender.pending.datagrams
+		gsoSize = sender.pending.request.members[0].gsoSize
+
+		e.local.finish()
+		synctest.Wait()
+
+		parsed := f.parseWrites(t, 1)
+		for _, w := range f.socket.writes {
+			maxWriteLen = max(maxWriteLen, len(w.data))
+		}
+		return registrations, datagrams, gsoSize, len(parsed), len(f.socket.writes), maxWriteLen, counter.queries
+	}
+
+	t.Run("disabled after planning commits one unsegmented packet", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			registrations, datagrams, gsoSize, packets, writes, maxWriteLen, capQueries := runCase(t, true)
+			require.Equal(t, 1, registrations)
+			require.Equal(t, 1, datagrams)
+			require.Zero(t, gsoSize)
+			require.Equal(t, 1, packets)
+			require.Equal(t, 1, writes)
+			require.LessOrEqual(t, maxWriteLen, int(protocol.MinInitialPacketSize))
+			require.Equal(t, 1, capQueries)
+		})
+	})
+	t.Run("unchanged eligible route still batches", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			registrations, datagrams, gsoSize, packets, writes, _, capQueries := runCase(t, false)
+			require.GreaterOrEqual(t, registrations, 2)
+			require.Equal(t, registrations, datagrams)
+			require.Equal(t, uint16(protocol.MinInitialPacketSize), gsoSize)
+			require.GreaterOrEqual(t, packets, 2)
+			require.GreaterOrEqual(t, writes, 2)
+			require.Equal(t, 1, capQueries)
+		})
 	})
 }

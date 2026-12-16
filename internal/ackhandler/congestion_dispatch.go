@@ -69,20 +69,25 @@ type congestionDispatch struct {
 }
 
 func (h *sentPacketHandler) captureCongestionSend(pn protocol.PacketNumber, p *packet, ecn protocol.ECN, prior protocol.ByteCount) {
+	h.captureCongestionSendWithAckEliciting(pn, p, ecn, prior, p.IsAckEliciting())
+}
+
+func (h *sentPacketHandler) captureCongestionSendWithAckEliciting(pn protocol.PacketNumber, p *packet, ecn protocol.ECN, prior protocol.ByteCount, isAckEliciting bool) {
 	d := h.congestionEvents
 	if d == nil {
 		return
 	}
 	d.ordinal++
+	key := congestionKey(p.EncryptionLevel, pn)
 	// 0-RTT shares the application space. Retain its actual unmarked
 	// ordinal even after recovery disposal; it never adds testing marks.
-	if h.bbrECN != nil && congestionKey(p.EncryptionLevel, pn).space == protocol.Encryption1RTT {
+	if h.bbrECN != nil && key.space == protocol.Encryption1RTT {
 		h.bbrECN.sentPacket(pn, d.ordinal, d.pathGeneration, ecn)
 	}
 	d.expire(p.SendTime)
 	registrationValid := !p.SendTime.IsZero() && !p.SendTime.Before(d.registrationTime)
 	info := congestion.PacketInfo{
-		Space:             congestionKey(p.EncryptionLevel, pn).space,
+		Space:             key.space,
 		Ordinal:           d.ordinal,
 		PathGeneration:    d.pathGeneration,
 		PacketNumber:      pn,
@@ -91,7 +96,7 @@ func (h *sentPacketHandler) captureCongestionSend(pn protocol.PacketNumber, p *p
 		RegistrationValid: registrationValid,
 		TimingExcluded:    p.local != nil,
 		Length:            p.Length,
-		AckEliciting:      p.IsAckEliciting(),
+		AckEliciting:      isAckEliciting,
 		InFlight:          p.includedInBytesInFlight,
 		PathProbe:         p.isPathProbePacket,
 		MTUProbe:          p.IsPathMTUProbePacket,
@@ -100,14 +105,14 @@ func (h *sentPacketHandler) captureCongestionSend(pn protocol.PacketNumber, p *p
 	if p.local != nil {
 		p.local.richOrdinal = info.Ordinal
 	}
-	d.recovery.sentLocal(info, d.pathGeneration, p.local)
+	d.recovery.sentLocal(&info, key, d.pathGeneration, p.local)
 	if p.local != nil {
 		d.advanceLocalQualification()
 	}
 	// Cursor advancement can fence timing during registration (for example
 	// after eviction). Establish the origin and snapshot only after that fence.
 	// The pending-bytes authority takes the local credit lock; ask it last.
-	if registrationValid && p.IsAckEliciting() && !p.isPathProbePacket &&
+	if registrationValid && isAckEliciting && !p.isPathProbePacket &&
 		(d.sampler.sendOrigin.IsZero() || (prior == 0 && d.sampler.outstanding == 0)) && d.pendingBytes() == 0 {
 		// A genuine idle restart and the legacy route retain their lifecycle
 		// semantics. Local origin restoration fences timing only: intervening
@@ -134,7 +139,7 @@ func (h *sentPacketHandler) captureCongestionSend(pn protocol.PacketNumber, p *p
 		}
 		d.sampler.sent(&info, prior, h.bytesInFlight)
 		d.reserveRecord()
-		d.packets.set(congestionKey(p.EncryptionLevel, pn), info)
+		d.packets.setPtr(key, &info)
 	} else {
 		d.sampler.missing++ // Optional evidence never evicts mandatory recovery.
 		d.sampler.evidenceLost = true

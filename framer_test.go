@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
+	mockackhandler "github.com/GridCastIO/quicquic-go/internal/mocks/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -1198,4 +1200,137 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 		require.False(t, f.HasData())
 		require.True(t, ctrl.Satisfied())
 	})
+}
+
+func TestFramerFastPathTransitions(t *testing.T) {
+	t.Run("control frame empty transitions including max streams loss requeue", func(t *testing.T) {
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		now := monotime.Now()
+		require.False(t, f.HasData())
+		frames, l := f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Empty(t, frames)
+		require.Zero(t, l)
+
+		f.QueueControlFrame(&wire.PingFrame{})
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+
+		f.QueueMaxStreams(protocol.StreamTypeBidi, 4)
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+
+		// Re-queueing the same MAX_STREAMS limit on loss must restore HasData and emit again.
+		frames[0].Handler.OnLost(frames[0].Frame)
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+	})
+
+	t.Run("removed retransmission stream drains stale queue entry", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		str := NewMockStreamFrameGetter(ctrl)
+		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
+		f.AddStreamWithRetransmission(4, str)
+		require.True(t, f.HasData())
+
+		f.RemoveActiveStream(4)
+		// Stale entry remains in retransmissionQueue until drained; AppendStreamFrames must drain it without calling str.
+		frames, streamFrames, l := f.AppendStreamFrames(nil, nil, 1200, protocol.Version1)
+		require.Empty(t, frames)
+		require.Empty(t, streamFrames)
+		require.Zero(t, l)
+		require.False(t, f.HasData())
+	})
+
+	t.Run("0-RTT rejection resets live stream and filtered control frame state", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		str := NewMockStreamFrameGetter(ctrl)
+		str.EXPECT().isClosedForShutdown().Return(false)
+		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
+		f.AddActiveStream(4, str)
+		f.QueueControlFrame(&wire.MaxDataFrame{MaximumData: 100})
+		require.True(t, f.HasData())
+
+		f.Handle0RTTRejection()
+		require.False(t, f.HasData())
+
+		f.QueueControlFrame(&wire.PingFrame{})
+		f.Handle0RTTRejection()
+		require.True(t, f.HasData())
+		frames, l := f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+	})
+}
+
+func TestFramerReprioritizationReadinessAndDelayedAck(t *testing.T) {
+	for _, incremental := range []bool{true, false} {
+		name := "non-incremental"
+		if incremental {
+			name = "incremental"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			f := newFramer(newConnectionFlowController(1<<20, 1<<20, nil, nil, nil))
+			str := NewMockStreamFrameGetter(ctrl)
+			gen := uint32(0)
+			str.EXPECT().isClosedForShutdown().Return(false).AnyTimes()
+			str.EXPECT().priority().DoAndReturn(func() (int8, bool, uint32) {
+				return defaultUrgency, incremental, gen
+			}).AnyTimes()
+
+			f.AddActiveStream(4, str)
+			require.True(t, f.HasData())
+
+			// Publish a new generation before calling UpdateStreamPriority, matching SendStream.SetPriority.
+			gen = 1
+			frames, streamFrames, l := f.AppendStreamFrames(nil, nil, 1200, protocol.Version1)
+			require.Empty(t, frames)
+			require.Empty(t, streamFrames)
+			require.Zero(t, l)
+			require.False(t, f.HasData(), "draining sole stale entry must leave HasData false before UpdateStreamPriority")
+
+			// An in-order ACK-eliciting receive below the delayed-ACK threshold must not flush early.
+			acks := ackhandler.NewReceivedPacketHandler(utils.DefaultLogger)
+			now := monotime.Now()
+			require.NoError(t, acks.ReceivedPacket(0, protocol.ECNNon, protocol.Encryption1RTT, now, true))
+			packer := newPacketPacker(
+				protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+				staticDestConnID(protocol.ParseConnectionID([]byte{5, 6, 7, 8})),
+				newCryptoStreamManager(protocol.PerspectiveClient),
+				mockackhandler.NewMockSentPacketHandler(ctrl),
+				newRetransmissionQueue(),
+				NewMockSealingManager(ctrl),
+				f,
+				acks,
+				nil,
+				protocol.PerspectiveClient,
+			)
+			var pl payload
+			packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil, &pl)
+			require.Nil(t, pl.ack, "delayed ACK must not be selected while scheduling queues are empty")
+
+			// Once UpdateStreamPriority queues the new generation, readiness returns and the ACK piggybacks.
+			f.UpdateStreamPriority(4)
+			require.True(t, f.HasData())
+			sf := ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: 4, Data: []byte("hello"), DataLenPresent: true}}
+			str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(sf, nil, false)
+			pl = payload{}
+			packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, true, false, false, now, protocol.Version1, nil, &pl)
+			require.NotNil(t, pl.ack, "delayed ACK must piggyback once the reprioritized stream is ready")
+			require.Len(t, pl.streamFrames, 1)
+			require.False(t, f.HasData())
+		})
+	}
 }

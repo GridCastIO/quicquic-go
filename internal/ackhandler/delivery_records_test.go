@@ -185,6 +185,60 @@ func TestDeliveryRecordsBound(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
+func TestDeliveryRecordsReplaceAtLoadBoundary(t *testing.T) {
+	var r deliveryRecords
+	// Fill to the exact 7/8 load boundary of minDeliverySlots (14 of 16 slots).
+	const boundary = minDeliverySlots * 7 / 8
+	for pn := range protocol.PacketNumber(boundary) {
+		k := congestionKey(protocol.Encryption1RTT, pn)
+		r.set(k, deliveryInfo(k, uint64(pn)+1))
+	}
+	checkDeliveryRecords(t, &r)
+	require.Len(t, r.slots, minDeliverySlots)
+	slotsPtr := &r.slots[0]
+
+	// Replacing every existing key at the exact 7/8 load boundary must not grow the table.
+	for pn := range protocol.PacketNumber(boundary) {
+		k := congestionKey(protocol.Encryption1RTT, pn)
+		updated := deliveryInfo(k, uint64(pn)+100)
+		r.set(k, updated)
+		got, ok := r.get(k)
+		require.True(t, ok)
+		require.Equal(t, updated, got)
+	}
+	checkDeliveryRecords(t, &r)
+	require.Len(t, r.slots, minDeliverySlots)
+	require.Same(t, slotsPtr, &r.slots[0], "replacement at 7/8 load must not grow table")
+
+	// Delete a subset to trigger backward-shift deletion, then replace surviving keys
+	// and insert new keys up to and past the load boundary.
+	for pn := protocol.PacketNumber(0); pn < boundary; pn += 2 {
+		require.True(t, r.delete(congestionKey(protocol.Encryption1RTT, pn)))
+	}
+	checkDeliveryRecords(t, &r)
+	for pn := protocol.PacketNumber(1); pn < boundary; pn += 2 {
+		k := congestionKey(protocol.Encryption1RTT, pn)
+		updated := deliveryInfo(k, uint64(pn)+200)
+		r.set(k, updated)
+		got, ok := r.get(k)
+		require.True(t, ok)
+		require.Equal(t, updated, got)
+	}
+	// Refill to boundary and verify one more distinct key grows to 2*minDeliverySlots.
+	for pn := protocol.PacketNumber(100); pn < 100+boundary/2; pn++ {
+		k := congestionKey(protocol.Encryption1RTT, pn)
+		r.set(k, deliveryInfo(k, uint64(pn)))
+	}
+	require.Len(t, r.slots, minDeliverySlots)
+	extra := congestionKey(protocol.Encryption1RTT, 999)
+	r.set(extra, deliveryInfo(extra, 999))
+	checkDeliveryRecords(t, &r)
+	require.Len(t, r.slots, 2*minDeliverySlots)
+	got, ok := r.get(extra)
+	require.True(t, ok)
+	require.Equal(t, deliveryInfo(extra, 999), got)
+}
+
 func deliveryLiveHeap(build func() any) uint64 {
 	var before, after runtime.MemStats
 	runtime.GC()

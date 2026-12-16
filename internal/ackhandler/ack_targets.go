@@ -52,8 +52,8 @@ func (a *ackTargets) add(id protocol.PathID, below protocol.PacketNumber) {
 	a.count++
 }
 
-func (a ackTargets) apply(ignore func(protocol.PathID, protocol.PacketNumber)) {
-	if ignore == nil {
+func (a *ackTargets) apply(ignore func(protocol.PathID, protocol.PacketNumber)) {
+	if ignore == nil || a.count == 0 {
 		return
 	}
 	for i := 0; i < a.count; i++ {

@@ -207,6 +207,9 @@ func (h *sentPacketHandler) validPacketContext(context PacketContext, level prot
 
 func (h *sentPacketHandler) earliestRecoveryPath() *sentPacketHandler {
 	selected := h
+	if len(h.paths) == 0 {
+		return selected
+	}
 	for _, path := range h.paths {
 		if !path.alarm.Time.IsZero() && (selected.alarm.Time.IsZero() || path.alarm.Time.Before(selected.alarm.Time)) {
 			selected = path

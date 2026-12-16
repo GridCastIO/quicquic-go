@@ -53,7 +53,9 @@ func TestEmissionDropsBlockedReportsOn0RTTRejection(t *testing.T) {
 
 	c.dropEncryptionLevel(protocol.Encryption0RTT, now)
 	compose := func() payload {
-		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+		var pl payload
+		c.emission.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil, &pl)
+		return pl
 	}
 	packet := compose()
 	require.Empty(t, packet.streamFrames)
@@ -109,7 +111,9 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 	c.framer.QueueControlFrame(ping)
 
 	compose := func(ackAllowed bool) payload {
-		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, ackAllowed, false, false, now, protocol.Version1, nil)
+		var pl payload
+		c.emission.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, ackAllowed, false, false, now, protocol.Version1, nil, &pl)
+		return pl
 	}
 
 	// Pack the 0-RTT packet through the real packer so it attaches the shared
@@ -455,7 +459,9 @@ func TestEmissionMaxStreamsCoalescingAndRecovery(t *testing.T) {
 	c.peerParams = &wire.TransportParameters{}
 
 	compose := func() payload {
-		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+		var pl payload
+		c.emission.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil, &pl)
+		return pl
 	}
 	registerSent := func(frames []ackhandler.Frame) protocol.PacketNumber {
 		pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption1RTT)
@@ -625,7 +631,9 @@ func TestEmissionDropsMaxStreamsOn0RTTRejection(t *testing.T) {
 	ctx := context.Background()
 
 	compose := func() payload {
-		return c.emission.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil)
+		var pl payload
+		c.emission.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil, &pl)
+		return pl
 	}
 
 	// Queue two credit increases per type (limits 9 -> 10) before 0-RTT rejection.

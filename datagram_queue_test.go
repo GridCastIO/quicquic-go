@@ -1156,3 +1156,73 @@ func TestDatagramQueuePopFittingBoundedUnderConcurrentRefills(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestDatagramQueueEmptyFastPathTransitions(t *testing.T) {
+	q := newDatagramQueue(func() {}, utils.DefaultLogger)
+	checkLen := func(want int) {
+		t.Helper()
+		require.Equal(t, want, q.sendQueue.Len())
+		require.Equal(t, want, int(q.sendLen.Load()))
+	}
+
+	checkLen(0)
+	require.Nil(t, q.Peek())
+	f, discarded := q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+
+	// Admission and refused oversized dequeue leave sendLen unchanged.
+	big := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'a'}, 100)}
+	require.NoError(t, q.Add(big))
+	checkLen(1)
+	require.Equal(t, big, q.Peek())
+	f, discarded = q.popFitting(20, false, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+	checkLen(1)
+	require.Equal(t, big, q.Peek())
+
+	// Successful dequeue updates sendLen.
+	small := &wire.DatagramFrame{DataLenPresent: true, Data: []byte("ok")}
+	require.NoError(t, q.Add(small))
+	checkLen(2)
+	f, discarded = q.popFitting(20, true, protocol.Version1)
+	require.Equal(t, small, f)
+	require.True(t, discarded)
+	checkLen(0)
+	require.Nil(t, q.Peek())
+
+	// Complete discard drain updates sendLen to 0.
+	require.NoError(t, q.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'x'}, 100)}))
+	checkLen(1)
+	f, discarded = q.popFitting(20, true, protocol.Version1)
+	require.Nil(t, f)
+	require.True(t, discarded)
+	checkLen(0)
+	require.Nil(t, q.Peek())
+
+	// Partial pruning and pruning to empty both keep sendLen exact.
+	keep := &wire.DatagramFrame{DataLenPresent: true, Data: []byte("keep")}
+	require.NoError(t, q.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'b'}, 100)}))
+	require.NoError(t, q.Add(keep))
+	checkLen(2)
+	q.discardOversized(20, protocol.Version1)
+	checkLen(1)
+	require.Equal(t, keep, q.Peek())
+	q.discardOversized(2, protocol.Version1)
+	checkLen(0)
+	require.Nil(t, q.Peek())
+	f, discarded = q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+
+	// sealAndDiscardUnsent empties queue and updates sendLen to 0.
+	require.NoError(t, q.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte("small")}))
+	checkLen(1)
+	require.Equal(t, 1, q.sealAndDiscardUnsent(assert.AnError))
+	checkLen(0)
+	require.Nil(t, q.Peek())
+	f, discarded = q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+}

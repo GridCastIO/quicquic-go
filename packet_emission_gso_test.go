@@ -251,11 +251,7 @@ func TestGSOEqualSizeSegmentLimit(t *testing.T) {
 				sizes[i] = 8
 			}
 			payloads := gsoTestPayloads(sizes...)
-			// Concurrent SendDatagram callers can keep the queue topped up past
-			// its 32-entry admission bound; push directly to model that.
-			for _, p := range payloads {
-				test.conn.datagramQueue.sendQueue.PushBack(&wire.DatagramFrame{DataLenPresent: true, Data: p})
-			}
+			queueGSOTestDatagrams(t, test.conn, payloads)
 			batches, _ := gsoTestDatagramWrites(t, emitGSOWrites(t, test, now), payloads)
 			require.Len(t, batches, 2)
 			require.Len(t, batches[0], maxGSOSegments)
