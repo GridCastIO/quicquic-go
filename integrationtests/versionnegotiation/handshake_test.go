@@ -190,3 +190,35 @@ func TestServerDisablesVersionNegotiation(t *testing.T) {
 	require.True(t, nerr.Timeout())
 	require.Empty(t, clientEventTracer.Events(qlog.VersionNegotiationReceived{}))
 }
+
+func TestVersionNegotiationWithGetConfigForClient(t *testing.T) {
+	serverConfig := &quic.Config{
+		Versions: []quic.Version{quic.Version2},
+		GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) {
+			return &quic.Config{}, nil
+		},
+	}
+	server, err := quic.ListenAddr("localhost:0", getTLSConfig(), serverConfig)
+	require.NoError(t, err)
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(
+		ctx,
+		fmt.Sprintf("localhost:%d", server.Addr().(*net.UDPAddr).Port),
+		getTLSClientConfig(),
+		maybeAddQLOGTracer(&quic.Config{
+			Versions: []quic.Version{quic.Version1, quic.Version2},
+		}),
+	)
+	require.NoError(t, err)
+	defer conn.CloseWithError(0, "")
+
+	sconn, err := server.Accept(ctx)
+	require.NoError(t, err)
+	defer sconn.CloseWithError(0, "")
+
+	require.Equal(t, quic.Version2, conn.ConnectionState().Version)
+	require.Equal(t, quic.Version2, sconn.ConnectionState().Version)
+}

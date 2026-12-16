@@ -429,6 +429,10 @@ var newConnection = func(
 		InitialSourceConnectionID: srcConnID,
 		RetrySourceConnectionID:   retrySrcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
+		VersionInformation: wire.VersionInformation{
+			ChosenVersion:     s.version,
+			AvailableVersions: s.config.Versions,
+		},
 	}
 	s.advertiseMultipath(params)
 	s.advertiseAckFrequency(params)
@@ -567,6 +571,11 @@ var newClientConnection = func(
 		ActiveConnectionIDLimit:   protocol.MaxActiveConnectionIDs,
 		InitialSourceConnectionID: srcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
+		VersionInformation: wire.VersionInformation{
+			ChosenVersion: s.version,
+			// without compatible version negotiation (RFC 9368, Section 2.3), only our own version is compatible
+			AvailableVersions: []protocol.Version{s.version},
+		},
 	}
 	s.advertiseMultipath(params)
 	s.advertiseAckFrequency(params)
@@ -3423,6 +3432,12 @@ func (c *Conn) handleTransportParameters(params *wire.TransportParameters) error
 			ErrorMessage: err.Error(),
 		}
 	}
+	if err := c.checkVersionInformation(params.VersionInformation); err != nil {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.VersionNegotiationErrorErrorCode,
+			ErrorMessage: err.Error(),
+		}
+	}
 
 	if c.perspective == protocol.PerspectiveClient && c.peerParams != nil && c.ConnectionState().Used0RTT && !params.ValidForUpdate(c.peerParams) {
 		return &qerr.TransportError{
@@ -3484,6 +3499,35 @@ func (c *Conn) checkTransportParameters(params *wire.TransportParameters) error 
 		}
 	} else if params.RetrySourceConnectionID != nil {
 		return errors.New("received retry_source_connection_id, although no Retry was performed")
+	}
+	return nil
+}
+
+// checkVersionInformation implements the downgrade prevention of RFC 9368, Section 4.
+func (c *Conn) checkVersionInformation(vi wire.VersionInformation) error {
+	if vi.ChosenVersion == 0 {
+		// A client that reacted to a Version Negotiation packet must close the connection,
+		// unless it negotiated QUIC v1 (RFC 9368, Sections 4 and 8).
+		if c.perspective == protocol.PerspectiveClient && c.versionNegotiated && c.version != protocol.Version1 {
+			// Deferred follow-up: enforcing this would break interoperability with deployed
+			// servers that do not yet send version_information (matching upstream quic-go#6451).
+			return nil
+		}
+		return nil
+	}
+	if vi.ChosenVersion != c.version {
+		return fmt.Errorf("chosen version %s doesn't match the connection's version %s", vi.ChosenVersion, c.version)
+	}
+	// Only a client that reacted to a Version Negotiation packet validates the server's
+	// Available Versions (RFC 9368, Section 4).
+	if c.perspective == protocol.PerspectiveServer || !c.versionNegotiated {
+		return nil
+	}
+	// The server's Available Versions must not be empty, and the client must have selected the same
+	// version from a Version Negotiation packet listing them plus the Negotiated Version.
+	v, _ := protocol.ChooseSupportedVersion(c.config.Versions, append(slices.Clip(vi.AvailableVersions), c.version))
+	if len(vi.AvailableVersions) == 0 || v != c.version {
+		return fmt.Errorf("version downgrade detected (server's available versions: %s)", vi.AvailableVersions)
 	}
 	return nil
 }

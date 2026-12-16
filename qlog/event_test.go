@@ -235,6 +235,7 @@ func TestTransportErrors(t *testing.T) {
 		{qerr.KeyUpdateError, "key_update_error"},
 		{qerr.AEADLimitReached, "aead_limit_reached"},
 		{qerr.NoViablePathError, "no_viable_path"},
+		{qerr.VersionNegotiationErrorErrorCode, "version_negotiation_error"},
 	}
 
 	for _, tt := range tests {
@@ -291,6 +292,7 @@ func TestSentTransportParameters(t *testing.T) {
 		InitialMaxStreamsBidi:           10,
 		InitialMaxStreamsUni:            20,
 		MaxDatagramFrameSize:            protocol.InvalidByteCount,
+		VersionInformation:              &VersionInformationParameter{ChosenVersion: protocol.Version1},
 		EnableResetStreamAt:             true,
 	})
 
@@ -312,6 +314,10 @@ func TestSentTransportParameters(t *testing.T) {
 	require.Equal(t, float64(10), ev["initial_max_streams_bidi"])
 	require.Equal(t, float64(20), ev["initial_max_streams_uni"])
 	require.True(t, ev["reset_stream_at"].(bool))
+	require.Equal(t, map[string]any{
+		"chosen_version":     "1",
+		"available_versions": []any{},
+	}, ev["version_information"])
 	require.NotContains(t, ev, "preferred_address")
 	require.NotContains(t, ev, "max_datagram_frame_size")
 }
@@ -408,11 +414,19 @@ func TestReceivedTransportParameters(t *testing.T) {
 	name, ev := testEventEncoding(t, &ParametersSet{
 		Initiator: InitiatorRemote,
 		SentBy:    protocol.PerspectiveClient,
+		VersionInformation: &VersionInformationParameter{
+			ChosenVersion:     protocol.Version2,
+			AvailableVersions: []Version{protocol.Version1, protocol.Version2},
+		},
 	})
 
 	require.Equal(t, "transport:parameters_set", name)
 	require.Equal(t, "remote", ev["initiator"])
 	require.Equal(t, float64(0), ev["max_ack_delay"])
+	require.Equal(t, map[string]any{
+		"chosen_version":     "6b3343cf",
+		"available_versions": []any{"1", "6b3343cf"},
+	}, ev["version_information"])
 	require.NotContains(t, ev, "original_destination_connection_id")
 	require.NotContains(t, ev, "min_ack_delay")
 }
@@ -445,6 +459,7 @@ func TestRestoredTransportParameters(t *testing.T) {
 	require.Equal(t, float64(100), ev["initial_max_stream_data_bidi_local"])
 	require.Equal(t, float64(200), ev["initial_max_stream_data_bidi_remote"])
 	require.Equal(t, float64(300), ev["initial_max_stream_data_uni"])
+	require.NotContains(t, ev, "version_information")
 }
 
 func TestPacketSent(t *testing.T) {

@@ -932,6 +932,8 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			return nil
 		}
 		config = prepareConfigForClient(conf)
+		// Version Negotiation and version acceptance use the listener's versions.
+		config.Versions = s.config.Versions
 	}
 
 	var conn *wrappedConn

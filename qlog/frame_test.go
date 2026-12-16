@@ -392,6 +392,20 @@ func TestConnectionCloseFrame(t *testing.T) {
 				"reason":         "lorem ipsum",
 			},
 		},
+		{
+			name: "version negotiation error code",
+			frame: &ConnectionCloseFrame{
+				ErrorCode:    uint64(qerr.VersionNegotiationErrorErrorCode),
+				ReasonPhrase: "downgrade",
+			},
+			expected: map[string]any{
+				"frame_type":     "connection_close",
+				"error_space":    "transport",
+				"error_code":     "version_negotiation_error",
+				"raw_error_code": int(qerr.VersionNegotiationErrorErrorCode),
+				"reason":         "downgrade",
+			},
+		},
 	}
 
 	for _, tt := range tests {
