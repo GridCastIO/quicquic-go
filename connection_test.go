@@ -2651,7 +2651,7 @@ func TestConnectionIdleTimeout(t *testing.T) {
 }
 
 func TestConnectionIdleTimeoutDeadlineSaturation(t *testing.T) {
-	const maxWireIdleTimeout = time.Duration(math.MaxInt64/time.Millisecond) * time.Millisecond
+	const maxWireIdleTimeout = (math.MaxInt64 / time.Millisecond) * time.Millisecond
 	encodePeerMaxIdleTimeout := func(t *testing.T, ms uint64) *wire.TransportParameters {
 		t.Helper()
 		b := quicvarint.Append(nil, 0x1) // max_idle_timeout
