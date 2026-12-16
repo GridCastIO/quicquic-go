@@ -733,15 +733,17 @@ func (p *packetPacker) appendPacketInto(
 		return err
 	}
 	var (
-		context    ackhandler.PacketContext
-		numbers    packetNumberManager
-		connID     protocol.ConnectionID
-		willRotate bool
+		context       ackhandler.PacketContext
+		numbers       packetNumberManager
+		commitNumbers packetNumberManager
+		connID        protocol.ConnectionID
+		willRotate    bool
 	)
 	if route == nil {
 		connID, willRotate = p.destConnID.Peek()
 		context = p.pathZeroContext()
 		numbers = p.pnManager
+		commitNumbers = p.pnManager
 	} else {
 		context, numbers, connID = route.context, route.recovery, route.connID
 	}
@@ -758,7 +760,7 @@ func (p *packetPacker) appendPacketInto(
 	}
 	kp := sealer.KeyPhase()
 
-	return p.appendShortHeaderPacketInto(context, numbers, buf, connID, pn, pnLen, kp, &pl, 0, maxPacketSize, sealer, false, v, dst)
+	return p.appendShortHeaderPacketInto(context, commitNumbers, buf, connID, pn, pnLen, kp, &pl, 0, maxPacketSize, sealer, false, v, dst)
 }
 
 // appendPreparedPacket writes ordinary native facts into the sole preparation.

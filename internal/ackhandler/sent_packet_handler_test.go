@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -1808,54 +1809,101 @@ func TestSentPacketHandlerAckTargetsReuseAndLimitPanicOrder(t *testing.T) {
 	sph.DropPackets(protocol.EncryptionInitial, now)
 	sph.DropPackets(protocol.EncryptionHandshake, now)
 
-	// Send and acknowledge a batch of ACK-carrying packets so pooled packets
-	// with non-empty ackTargets return to the pool.
-	const batch = 16
-	var ackCarrierPNs []protocol.PacketNumber
-	for i := range batch {
-		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
-		sph.SentPacket(
-			now,
-			pn,
-			protocol.PacketNumber(10+i),
-			[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("a")}}},
-			nil,
-			protocol.Encryption1RTT,
-			protocol.ECNNon,
-			1200,
-			false, false,
-		)
-		ackCarrierPNs = append(ackCarrierPNs, pn)
-		now = now.Add(time.Millisecond)
-	}
-	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: appendAckRanges(nil, ackCarrierPNs...)}, protocol.Encryption1RTT, now)
-	require.NoError(t, err)
-	require.Len(t, prunes, batch)
-	require.Equal(t, pruneCall{path: 0, below: protocol.PacketNumber(10 + batch)}, prunes[batch-1])
+	// Isolate packetPool so reuse of a dirty ACK-carrying *packet is deterministic
+	// even under -race (which randomly drops sync.Pool.Put) or GC.
+	t.Cleanup(func() {
+		packetPool = sync.Pool{New: func() any { return &packet{} }}
+	})
+	packetPool = sync.Pool{New: func() any { return &packet{} }}
 
-	// Send and acknowledge a batch of pure-data packets (InvalidPacketNumber, no frames).
-	// Even when pooled packets are reused, no stale ackTargets may fire.
-	prunes = prunes[:0]
-	var dataPNs []protocol.PacketNumber
-	for range batch * 2 {
-		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
-		sph.SentPacket(
-			now,
-			pn,
-			protocol.InvalidPacketNumber,
-			[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("d")}}},
-			nil,
-			protocol.Encryption1RTT,
-			protocol.ECNNon,
-			1200,
-			false, false,
-		)
-		dataPNs = append(dataPNs, pn)
-		now = now.Add(time.Millisecond)
+	h := sph.(*sentPacketHandler)
+	ackPN := sph.PopPacketNumber(protocol.Encryption1RTT)
+	sph.SentPacket(
+		now,
+		ackPN,
+		protocol.PacketNumber(10),
+		[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("a")}}},
+		nil,
+		protocol.Encryption1RTT,
+		protocol.ECNNon,
+		1200,
+		false, false,
+	)
+	var dirty *packet
+	for _, p := range h.appDataPackets.history.Packets() {
+		dirty = p
 	}
-	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: appendAckRanges(nil, dataPNs...)}, protocol.Encryption1RTT, now)
+	require.NotNil(t, dirty)
+	require.Equal(t, 1, dirty.ackTargets.count)
+
+	now = now.Add(time.Millisecond)
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(ackPN)}, protocol.Encryption1RTT, now)
 	require.NoError(t, err)
-	require.Empty(t, prunes, "pure data packets must not replay stale ackTargets")
+	require.Equal(t, []pruneCall{{path: 0, below: 11}}, prunes)
+	// putPacket leaves ackTargets populated; acquirePacket must clear it on reuse.
+	require.Equal(t, 1, dirty.ackTargets.count)
+
+	// Force the next acquisition through both ordinary SentPacket (acquirePacket(false))
+	// and PreparePacket (acquirePacket(true)) to receive this exact dirty *packet.
+	prunes = prunes[:0]
+	packetPool = sync.Pool{New: func() any { return dirty }}
+	dataPN := sph.PopPacketNumber(protocol.Encryption1RTT)
+	sph.SentPacket(
+		now,
+		dataPN,
+		protocol.InvalidPacketNumber,
+		[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("d")}}},
+		nil,
+		protocol.Encryption1RTT,
+		protocol.ECNNon,
+		1200,
+		false, false,
+	)
+	var reused *packet
+	for _, p := range h.appDataPackets.history.Packets() {
+		reused = p
+	}
+	require.Same(t, dirty, reused)
+	require.Zero(t, reused.ackTargets.count)
+	now = now.Add(time.Millisecond)
+	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(dataPN)}, protocol.Encryption1RTT, now)
+	require.NoError(t, err)
+	require.Empty(t, prunes, "ordinary pure data packet must not replay stale ackTargets")
+
+	// Repeat for PreparePacket -> RegisterPreparedPacket (acquirePacket(true)).
+	localSPH, err := NewLocalSentPacketHandler(
+		0,
+		1200,
+		utils.NewRTTStats(),
+		&utils.ConnectionStats{},
+		true,
+		false,
+		func(path protocol.PathID, below protocol.PacketNumber) {
+			prunes = append(prunes, pruneCall{path: path, below: below})
+		},
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+	require.NoError(t, err)
+	localSPH.DropPackets(protocol.EncryptionInitial, now)
+	localSPH.DropPackets(protocol.EncryptionHandshake, now)
+	dirty.ackTargets = ackTargets{count: 1, targets: [2]ackTarget{{path: 0, below: 42}}}
+	packetPool = sync.Pool{New: func() any { return dirty }}
+	prep := PreparePacket()
+	require.Same(t, dirty, prep.p)
+	require.Zero(t, prep.p.ackTargets.count)
+	prep.SetLargestAcked(protocol.InvalidPacketNumber)
+	prep.SetLength(1200)
+	prep.SetFrames(nil, []StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("p")}}})
+	prepPN := localSPH.PopPacketNumber(protocol.Encryption1RTT)
+	tok, err := RegisterPreparedPacket(localSPH, &prep, now, prepPN, protocol.ECNNon)
+	require.NoError(t, err)
+	require.NoError(t, localSPH.CompleteLocalPacket(tok, LocalPacketAccepted, now))
+	now = now.Add(time.Millisecond)
+	_, err = localSPH.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(prepPN)}, protocol.Encryption1RTT, now)
+	require.NoError(t, err)
+	require.Empty(t, prunes, "prepared pure data packet must not replay stale ackTargets")
 
 	// Exceeding the two-target ACK carrier limit must still panic before packet accounting.
 	bytesBefore := connStats.BytesSent.Load()

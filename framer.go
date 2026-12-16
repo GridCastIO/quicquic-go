@@ -97,11 +97,13 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	}
 }
 
+func (f *framer) hasControlFramesLocked() bool {
+	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
+		f.maxStreamsUniQueued || f.maxStreamsBidiQueued
+}
+
 func (f *framer) syncControlFramesLocked() {
-	f.hasControlFrames.Store(
-		len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
-			f.maxStreamsUniQueued || f.maxStreamsBidiQueued,
-	)
+	f.hasControlFrames.Store(f.hasControlFramesLocked())
 }
 
 func (f *framer) syncLiveStreamsLocked() {
@@ -182,8 +184,7 @@ func (f *framer) AppendControlFrames(
 		return frames, 0
 	}
 	f.controlFrameMutex.Lock()
-	if len(f.pathResponses) == 0 && !f.maxStreamsUniQueued && !f.maxStreamsBidiQueued &&
-		len(f.streamsWithControlFrames) == 0 && len(f.controlFrames) == 0 {
+	if !f.hasControlFramesLocked() {
 		f.hasControlFrames.Store(false)
 		f.controlFrameMutex.Unlock()
 		return frames, 0
