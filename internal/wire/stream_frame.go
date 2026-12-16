@@ -179,13 +179,20 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 		return nil, true
 	}
 
-	new := GetStreamFrameForSize(f.DataLen() - n)
+	rem := f.DataLen() - n
+	var new *StreamFrame
+	if rem < protocol.MinStreamFrameBufferSize {
+		// Don't use a pooled buffer for a small remainder, see MinStreamFrameBufferSize.
+		new = &StreamFrame{Data: make([]byte, rem)}
+	} else {
+		new = GetStreamFrameForSize(rem)
+		new.Data = new.Data[:rem]
+	}
 	if n <= protocol.MaxPacketBufferSize && cap(f.Data) > int(protocol.MaxPacketBufferSize) {
 		// A small retransmission must not retain the jumbo backing buffer.
 		prefix := GetStreamFrame()
 		prefix.Data = prefix.Data[:n]
 		copy(prefix.Data, f.Data[:n])
-		new.Data = new.Data[:f.DataLen()-n]
 		copy(new.Data, f.Data[n:])
 		f.Data, new.Data = new.Data, f.Data
 		f.fromPool, new.fromPool = new.fromPool, f.fromPool
@@ -195,7 +202,6 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 		// Keep the original buffer for the prefix and copy only the tail.
 		new.Data, f.Data = f.Data, new.Data
 		new.fromPool, f.fromPool = f.fromPool, new.fromPool
-		f.Data = f.Data[:protocol.ByteCount(len(new.Data))-n]
 		copy(f.Data, new.Data[n:])
 		new.Data = new.Data[:n]
 	}

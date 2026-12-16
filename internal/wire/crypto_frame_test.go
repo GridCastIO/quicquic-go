@@ -83,9 +83,10 @@ func TestCryptoFrameMaxDataLength(t *testing.T) {
 }
 
 func TestCryptoFrameSplitting(t *testing.T) {
+	data := []byte("foobar")
 	f := &CryptoFrame{
 		Offset: 0x1337,
-		Data:   []byte("foobar"),
+		Data:   data,
 	}
 	hdrLen := f.Length(protocol.Version1) - 6
 	new, needsSplit := f.MaybeSplitOffFrame(hdrLen+3, protocol.Version1)
@@ -94,6 +95,64 @@ func TestCryptoFrameSplitting(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(0x1337), new.Offset)
 	require.Equal(t, []byte("bar"), f.Data)
 	require.Equal(t, protocol.ByteCount(0x1337+3), f.Offset)
+	// the split-off frame doesn't use the original buffer
+	data[0] = 'x'
+	require.Equal(t, []byte("foo"), new.Data)
+}
+
+func TestCryptoFrameSplittingBoundsRetainedCapacity(t *testing.T) {
+	const totalLen = 1200
+	const chunkLen = 16
+	orig := make([]byte, totalLen)
+	for i := range orig {
+		orig[i] = byte(i)
+	}
+	expected := make([]byte, totalLen)
+	copy(expected, orig)
+	f := &CryptoFrame{
+		Offset: 0x100,
+		Data:   orig,
+	}
+
+	var splits []*CryptoFrame
+	var splitCapSum int
+	expectedOffset := protocol.ByteCount(0x100)
+	for {
+		maxSize := (&CryptoFrame{Offset: f.Offset, Data: orig[:chunkLen]}).Length(protocol.Version1)
+		split, needsSplit := f.MaybeSplitOffFrame(maxSize, protocol.Version1)
+		if !needsSplit {
+			require.Nil(t, split)
+			require.Equal(t, expectedOffset, f.Offset)
+			break
+		}
+		require.NotNil(t, split)
+		require.Equal(t, expectedOffset, split.Offset)
+		require.Len(t, split.Data, chunkLen)
+		// Each split-off prefix must hold its own small slice rather than the oversized backing array.
+		// Allow modest runtime size-class rounding from bytes.Clone.
+		require.LessOrEqual(t, cap(split.Data), 2*chunkLen)
+		splitCapSum += cap(split.Data)
+		splits = append(splits, split)
+		expectedOffset += protocol.ByteCount(len(split.Data))
+	}
+
+	var reassembled []byte
+	for _, s := range splits {
+		reassembled = append(reassembled, s.Data...)
+	}
+	reassembled = append(reassembled, f.Data...)
+	require.Equal(t, expected, reassembled)
+	// Total memory held across all split prefixes plus the original backing buffer stays O(L),
+	// well below the O(L^2/n) capacity pinned when each prefix retained the original buffer.
+	require.LessOrEqual(t, splitCapSum, 2*totalLen)
+
+	// Mutating the original backing array after splitting must not alter any split-off prefix.
+	clear(orig)
+	var afterMutation []byte
+	for _, s := range splits {
+		afterMutation = append(afterMutation, s.Data...)
+	}
+	require.Equal(t, expected[:len(afterMutation)], afterMutation)
 }
 
 func TestCryptoFrameNoSplitWhenEnoughSpace(t *testing.T) {
