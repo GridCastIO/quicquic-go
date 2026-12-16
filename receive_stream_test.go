@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"io"
 	"os"
 	"sync/atomic"
@@ -277,7 +278,33 @@ func testReceiveStreamFlowControlUpdates(t *testing.T, hasStreamWindowUpdate, ha
 		f, ok, hasMore := str.getControlFrame(now)
 		require.True(t, ok)
 		require.Equal(t, &wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: protocol.ByteCount(n) + streamReceiveWindow}, f.Frame)
+		require.NotNil(t, f.Handler)
 		require.False(t, hasMore)
+
+		// A lost frame superseded by a newer limit is not sent again.
+		f.Handler.OnLost(&wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: streamReceiveWindow})
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+
+		// A lost frame carrying the latest limit is retransmitted.
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Times(2)
+		f.Handler.OnLost(f.Frame)
+		retransmitted, ok, hasMore := str.getControlFrame(now)
+		require.True(t, ok)
+		require.Equal(t, f.Frame, retransmitted.Frame)
+		require.False(t, hasMore)
+
+		// A queued retransmission is suppressed once the final size is known.
+		f.Handler.OnLost(f.Frame)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 4, Fin: true}, now))
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+
+		// Late loss after the final size is known does not re-notify the sender.
+		f.Handler.OnLost(f.Frame)
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+		require.True(t, mockCtrl.Satisfied())
 	}
 	if hasConnWindowUpdate {
 		_, ok, hasMore := str.getControlFrame(now)
@@ -739,11 +766,137 @@ func TestReceiveStreamCancellation(t *testing.T) {
 		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("foobar"), Fin: true}, monotime.Now()))
 		require.True(t, mockCtrl.Satisfied())
 
-		// receiving a RESET_STREAM frame after CancelRead has no effect
+		// a lost STOP_SENDING frame is retransmitted after the FIN and a RESET_STREAM_AT frame:
+		// the peer still has to deliver the reliable data
+		require.NotNil(t, f.Handler)
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 4321, FinalSize: 6, ReliableSize: 3}, monotime.Now()))
+		mockSender.EXPECT().onHasStreamControlFrame(str.StreamID(), str).Times(2)
+		f.Handler.OnLost(f.Frame)
+		f, ok, _ = str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.Equal(t, &wire.StopSendingFrame{StreamID: 42, ErrorCode: 1234}, f.Frame)
+		f.Handler.OnLost(f.Frame)
+
+		// receiving a RESET_STREAM frame after CancelRead has no effect on Read...
 		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 4321, FinalSize: 6}, monotime.Now()))
 		n, err = strWithTimeout.Read([]byte{0})
 		require.Zero(t, n)
 		require.ErrorIs(t, err, &StreamError{StreamID: 42, ErrorCode: 1234, Remote: false})
+
+		// ... but the queued STOP_SENDING frame is not sent anymore, and late loss does not re-queue it
+		_, ok, _ = str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		f.Handler.OnLost(f.Frame)
+		_, ok, _ = str.getControlFrame(monotime.Now())
+		require.False(t, ok)
+		require.True(t, mockCtrl.Satisfied())
+	})
+}
+
+func TestReceiveStreamMaxStreamDataAndStopSendingSuppression(t *testing.T) {
+	t.Run("MAX_STREAM_DATA suppressed after CancelRead and coalesced with newer update", func(t *testing.T) {
+		const streamID = protocol.StreamID(12)
+		mockCtrl := gomock.NewController(t)
+		mockSender := NewMockStreamSender(mockCtrl)
+		connFC := newConnectionFlowController(100, 100, nil, &utils.RTTStats{}, utils.DefaultLogger)
+		streamFC := newStreamFlowController(streamID, connFC, 4, 4, 0, &utils.RTTStats{}, utils.DefaultLogger)
+		str := newReceiveStream(streamID, mockSender, streamFC)
+
+		now := monotime.Now()
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("abcd")}, now))
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str)
+		n, err := str.Read(make([]byte, 3))
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+
+		first, ok, hasMore := str.getControlFrame(now)
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: 7}, first.Frame)
+		require.NotNil(t, first.Handler)
+
+		// Loss of first followed by more reads coalesces into the newer window update.
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Times(2)
+		first.Handler.OnLost(first.Frame)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 4, Data: []byte("efg")}, now))
+		n, err = str.Read(make([]byte, 4))
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+		second, ok, hasMore := str.getControlFrame(now)
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: 11}, second.Frame)
+
+		// Earlier frame loss is now superseded.
+		first.Handler.OnLost(first.Frame)
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+
+		// CancelRead suppresses queued MAX_STREAM_DATA (leaving only STOP_SENDING with hasMore=false)
+		// and suppresses late MAX_STREAM_DATA loss callbacks.
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str).Times(2)
+		second.Handler.OnLost(second.Frame)
+		str.CancelRead(77)
+		stopFrame, ok, hasMore := str.getControlFrame(now)
+		require.True(t, ok)
+		require.False(t, hasMore)
+		require.Equal(t, &wire.StopSendingFrame{StreamID: streamID, ErrorCode: 77}, stopFrame.Frame)
+		require.NotNil(t, stopFrame.Handler)
+
+		second.Handler.OnLost(second.Frame)
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+
+		// Shutdown suppresses late STOP_SENDING loss callbacks without notifying the sender.
+		str.closeForShutdown(errors.New("closed"))
+		stopFrame.Handler.OnLost(stopFrame.Frame)
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+		require.True(t, mockCtrl.Satisfied())
+	})
+
+	t.Run("MAX_STREAM_DATA suppressed on RESET_STREAM and shutdown", func(t *testing.T) {
+		const streamID = protocol.StreamID(16)
+		mockCtrl := gomock.NewController(t)
+		mockSender := NewMockStreamSender(mockCtrl)
+		connFC := newConnectionFlowController(100, 100, nil, &utils.RTTStats{}, utils.DefaultLogger)
+		streamFC := newStreamFlowController(streamID, connFC, 4, 4, 0, &utils.RTTStats{}, utils.DefaultLogger)
+		str := newReceiveStream(streamID, mockSender, streamFC)
+
+		now := monotime.Now()
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("abcd")}, now))
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str)
+		_, err := str.Read(make([]byte, 3))
+		require.NoError(t, err)
+
+		f, ok, _ := str.getControlFrame(now)
+		require.True(t, ok)
+		require.NotNil(t, f.Handler)
+
+		// Queued loss is suppressed by RESET_STREAM, and late loss after RESET_STREAM is ignored.
+		mockSender.EXPECT().onHasStreamControlFrame(streamID, str)
+		f.Handler.OnLost(f.Frame)
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{StreamID: streamID, FinalSize: 4, ErrorCode: 9}, now))
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+		f.Handler.OnLost(f.Frame)
+		_, ok, _ = str.getControlFrame(now)
+		require.False(t, ok)
+
+		// Late loss after closeForShutdown on a separate open stream is also ignored.
+		streamFC2 := newStreamFlowController(streamID+4, connFC, 4, 4, 0, &utils.RTTStats{}, utils.DefaultLogger)
+		str2 := newReceiveStream(streamID+4, mockSender, streamFC2)
+		require.NoError(t, str2.handleStreamFrame(&wire.StreamFrame{Data: []byte("abcd")}, now))
+		mockSender.EXPECT().onHasStreamControlFrame(streamID+4, str2)
+		_, err = str2.Read(make([]byte, 3))
+		require.NoError(t, err)
+		f2, ok, _ := str2.getControlFrame(now)
+		require.True(t, ok)
+		str2.closeForShutdown(errors.New("shutdown"))
+		f2.Handler.OnLost(f2.Frame)
+		_, ok, _ = str2.getControlFrame(now)
+		require.False(t, ok)
+		require.True(t, mockCtrl.Satisfied())
 	})
 }
 

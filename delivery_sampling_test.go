@@ -608,3 +608,25 @@ func TestDeliveryLimitationPendingRetireConnectionID(t *testing.T) {
 	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 0}, frames[0].Frame)
 	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
 }
+
+func TestDeliveryLimitationPendingMaxData(t *testing.T) {
+	f := newFramer(newConnectionFlowController(100, 100, nil, nil, nil), nil)
+	f.enableDeliveryObservations()
+	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+
+	f.QueueMaxData()
+	require.Equal(t, congestion.SendUnknown, f.deliveryLimitation())
+
+	frames, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 100}, frames[0].Frame)
+	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+
+	// Re-queueing the current MAX_DATA limit on loss must also report SendUnknown.
+	frames[0].Handler.OnLost(frames[0].Frame)
+	require.Equal(t, congestion.SendUnknown, f.deliveryLimitation())
+
+	frames, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+}

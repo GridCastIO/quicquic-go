@@ -69,5 +69,8 @@ func (e *packetEmission) registerPrepared(prepared *ackhandler.PacketPreparation
 		return err
 	}
 	e.local.register(token, carriesDatagram(frames))
+	if carriesUnownedPing(frames) {
+		e.local.registerKeepAlive()
+	}
 	return nil
 }

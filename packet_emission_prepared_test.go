@@ -59,6 +59,8 @@ func (s *preparedTestLocal) register(token ackhandler.LocalCompletionToken, data
 	s.onRegister(token, datagram)
 }
 
+func (*preparedTestLocal) registerKeepAlive() {}
+
 type preparedTestPolicy struct {
 	emissionPolicy
 	onLog          func(ackhandler.PreparedPacketView, nativeHeaderFacts)

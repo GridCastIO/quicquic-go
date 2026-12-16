@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -107,6 +108,12 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 	var streamLimitErr *StreamLimitReachedError
 	require.ErrorAs(t, err, &streamLimitErr)
 
+	ncid := &wire.NewConnectionIDFrame{
+		SequenceNumber: 2,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}
+	c.framer.QueueControlFrame(ncid)
+	c.framer.QueueMaxData()
 	ping := &wire.PingFrame{}
 	c.framer.QueueControlFrame(ping)
 
@@ -116,31 +123,44 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 		return pl
 	}
 
-	// Pack the 0-RTT packet through the real packer so it attaches the shared
-	// application-data retransmission handler to STOP_SENDING and STREAMS_BLOCKED.
+	// Pack the 0-RTT packet through the real packer so it attaches frame-specific
+	// handlers to STOP_SENDING and MAX_DATA, the shared retransmission handler to
+	// STREAMS_BLOCKED and NEW_CONNECTION_ID, and no retransmission handler to PING.
 	earlyPacket := compose(false)
-	var sawStopSending, sawStreamsBlocked, sawPing bool
+	var sawStopSending, sawStreamsBlocked, sawMaxData, sawPing, sawNCID bool
 	var preservedNonStream []wire.Frame
 	for _, f := range earlyPacket.frames {
-		require.NotNil(t, f.Handler)
 		switch f.Frame.(type) {
 		case *wire.StopSendingFrame:
+			require.NotNil(t, f.Handler)
 			sawStopSending = true
 		case *wire.StreamsBlockedFrame:
+			require.NotNil(t, f.Handler)
 			sawStreamsBlocked = true
+		case *wire.MaxDataFrame:
+			require.NotNil(t, f.Handler)
+			sawMaxData = true
 		case *wire.PingFrame:
+			require.Nil(t, f.Handler)
 			sawPing = true
+		case *wire.NewConnectionIDFrame:
+			require.NotNil(t, f.Handler)
+			sawNCID = true
 			preservedNonStream = append(preservedNonStream, f.Frame)
 		default:
+			require.NotNil(t, f.Handler)
 			preservedNonStream = append(preservedNonStream, f.Frame)
 		}
 	}
 	require.True(t, sawStopSending, "expected 0-RTT packet to pack STOP_SENDING")
 	require.True(t, sawStreamsBlocked, "expected 0-RTT packet to pack STREAMS_BLOCKED")
+	require.True(t, sawMaxData, "expected 0-RTT packet to pack MAX_DATA")
 	require.True(t, sawPing, "expected 0-RTT packet to pack PING")
+	require.True(t, sawNCID, "expected 0-RTT packet to pack NEW_CONNECTION_ID")
 
-	// Register the 0-RTT packet and trigger Retry so recovery requeues its frames
-	// into retransmissionQueue.
+	// Register the 0-RTT packet and trigger Retry so recovery dispatches each frame's
+	// loss handler (requeueing STREAMS_BLOCKED/NEW_CONNECTION_ID into retransmissionQueue,
+	// STOP_SENDING onto the 0-RTT stream, MAX_DATA onto framer, and dropping PING).
 	pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption0RTT)
 	c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, earlyPacket.streamFrames, earlyPacket.frames, protocol.Encryption0RTT, protocol.ECNNon, 100, false, false)
 	c.sentPacketHandler.ResetForRetry(now)
@@ -676,5 +696,102 @@ func TestEmissionDropsMaxStreamsOn0RTTRejection(t *testing.T) {
 	require.Len(t, pkt.frames, 2)
 	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 9}, pkt.frames[0].Frame)
 	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 9}, pkt.frames[1].Frame)
+	require.False(t, c.framer.HasData())
+}
+
+func TestEmissionMaxDataCoalescingAndRecovery(t *testing.T) {
+	const initialWindow = protocol.ByteCount(1000)
+	c := newConfiguredEmissionTestConnection(t, false, &Config{
+		InitialPacketSize:              1200,
+		DisablePathMTUDiscovery:        true,
+		InitialConnectionReceiveWindow: uint64(initialWindow),
+		MaxConnectionReceiveWindow:     uint64(initialWindow),
+	}).conn
+	now := monotime.Now()
+
+	compose := func() payload {
+		var pl payload
+		c.emission.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, 1200, false, false, false, false, now, protocol.Version1, nil, &pl)
+		return pl
+	}
+	registerSent := func(frames []ackhandler.Frame) protocol.PacketNumber {
+		pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption1RTT)
+		c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, frames, protocol.Encryption1RTT, protocol.ECNNon, 100, false, false)
+		return pn
+	}
+	ackRangesForSent := func(pns []protocol.PacketNumber) []wire.AckRange {
+		// Merge only consecutive sent packet numbers so skipped numbers are never acknowledged.
+		var ranges []wire.AckRange
+		for _, pn := range slices.Backward(pns) {
+			if len(ranges) != 0 && ranges[len(ranges)-1].Smallest == pn+1 {
+				ranges[len(ranges)-1].Smallest = pn
+			} else {
+				ranges = append(ranges, wire.AckRange{Smallest: pn, Largest: pn})
+			}
+		}
+		return ranges
+	}
+
+	// Two prepareEmission calls before packing coalesce into a single MAX_DATA at the latest window.
+	require.True(t, c.connFlowController.AddBytesRead(500))
+	c.prepareEmission(now)
+	require.True(t, c.connFlowController.AddBytesRead(500))
+	c.prepareEmission(now)
+
+	pkt1 := compose()
+	require.Empty(t, pkt1.streamFrames)
+	require.Len(t, pkt1.frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 2000}, pkt1.frames[0].Frame)
+	require.NotNil(t, pkt1.frames[0].Handler)
+	pn1 := registerSent(pkt1.frames)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.False(t, c.framer.HasData())
+
+	// Advance window and send a superseding MAX_DATA, then trigger packet-threshold loss of pn1.
+	require.True(t, c.connFlowController.AddBytesRead(500))
+	c.prepareEmission(now)
+	pkt2 := compose()
+	require.Len(t, pkt2.frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 2500}, pkt2.frames[0].Frame)
+	pn2 := registerSent(pkt2.frames)
+
+	ackedPNs := []protocol.PacketNumber{pn2}
+	for range 3 {
+		ackedPNs = append(ackedPNs, registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}}))
+	}
+	// ACK pn2 and the trailing packets so pn1 is declared lost while pn2 is ACKed.
+	_, err := c.sentPacketHandler.ReceivedAck(&wire.AckFrame{
+		AckRanges: ackRangesForSent(ackedPNs),
+	}, protocol.Encryption1RTT, now.Add(time.Millisecond))
+	require.NoError(t, err)
+	require.Greater(t, ackedPNs[len(ackedPNs)-1], pn1)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.False(t, c.framer.HasData(), "loss of superseded MAX_DATA must not re-queue")
+	require.Empty(t, compose().frames)
+
+	// Advance window again, lose the current MAX_DATA packet via packet-threshold loss,
+	// and verify framerMaxDataHandler re-queues it without using retransmissionQueue.
+	require.True(t, c.connFlowController.AddBytesRead(500))
+	c.prepareEmission(now)
+	pkt3 := compose()
+	require.Len(t, pkt3.frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 3000}, pkt3.frames[0].Frame)
+	pn3 := registerSent(pkt3.frames)
+
+	tailPNs := make([]protocol.PacketNumber, 0, 3)
+	for range 3 {
+		tailPNs = append(tailPNs, registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}}))
+	}
+	_, err = c.sentPacketHandler.ReceivedAck(&wire.AckFrame{
+		AckRanges: ackRangesForSent(tailPNs),
+	}, protocol.Encryption1RTT, now.Add(2*time.Millisecond))
+	require.NoError(t, err)
+	require.Greater(t, tailPNs[0], pn3)
+	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
+	require.True(t, c.framer.HasData(), "loss of current MAX_DATA must re-queue")
+
+	retx := compose()
+	require.Len(t, retx.frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 3000}, retx.frames[0].Frame)
 	require.False(t, c.framer.HasData())
 }
