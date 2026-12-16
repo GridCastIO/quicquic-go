@@ -891,6 +891,101 @@ func TestFramerUpdatesStreamRetransmissionPriority(t *testing.T) {
 	require.Equal(t, updatedStreamID, frames[1].Frame.StreamID)
 }
 
+func TestFramerCompactsStaleQueueEntries(t *testing.T) {
+	t.Run("priority updates, re-adds, and removals", func(t *testing.T) {
+		const id = protocol.StreamID(4)
+		framer := newTestFramerWithSendCredit()
+		str := newLiveMockStreamFrameGetter(gomock.NewController(t))
+		var generation uint32
+		var calls int
+		str.EXPECT().priority().DoAndReturn(func() (int8, bool, uint32) {
+			calls++
+			return defaultUrgency, generation%2 == 0, generation
+		}).AnyTimes()
+		str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(
+			ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: id}}, nil, false,
+		).AnyTimes()
+		// AppendStreamFrames loops once per queued entry, checking stream 4's priority each time
+		countChecks := func() int {
+			calls = 0
+			_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MaxByteCount, protocol.Version1)
+			require.NotEmpty(t, frames)
+			require.False(t, framer.HasData(), "draining all active streams must clear HasData")
+			return calls
+		}
+		framer.AddActiveStream(id, str)
+
+		// leave stale entries in both queues, ending with a non-incremental entry
+		for range 1001 {
+			generation++
+			framer.UpdateStreamPriority(id)
+		}
+		require.Less(t, countChecks(), 10)
+
+		// re-adding a stream with a new priority leaves its old entry behind
+		for range 1000 {
+			generation++
+			framer.AddActiveStream(id, str)
+		}
+		require.Less(t, countChecks(), 10)
+
+		// completed streams leave their entries behind
+		for i := protocol.StreamID(8); i < 800; i += 4 {
+			framer.AddActiveStream(i, str)
+			framer.RemoveActiveStream(i)
+		}
+		framer.AddActiveStream(id, str)
+		require.Less(t, countChecks(), 10)
+	})
+
+	t.Run("higher-urgency stream saturates packets while lower-urgency queue churns", func(t *testing.T) {
+		const highID = protocol.StreamID(0)
+		framer := newTestFramerWithSendCredit()
+		ctrl := gomock.NewController(t)
+
+		highStr := newLiveMockStreamFrameGetter(ctrl)
+		highStr.EXPECT().priority().Return(int8(0), false, uint32(0)).AnyTimes()
+		highStr.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(
+			func(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
+				f := &wire.StreamFrame{StreamID: highID, DataLenPresent: true}
+				f.Data = make([]byte, f.MaxDataLen(protocol.MinStreamFrameSize, v))
+				return ackhandler.StreamFrame{Frame: f}, nil, true
+			},
+		).AnyTimes()
+		framer.AddActiveStream(highID, highStr)
+
+		for _, incremental := range []bool{true, false} {
+			lowStr := newLiveMockStreamFrameGetter(ctrl)
+			var gen uint32
+			lowStr.EXPECT().priority().DoAndReturn(func() (int8, bool, uint32) {
+				return 7, incremental, gen
+			}).AnyTimes()
+
+			for i := protocol.StreamID(4); i < 400; i += 4 {
+				gen++
+				framer.AddActiveStream(i, lowStr)
+				// Fill a packet from the high-urgency stream so urgency 7 is never popped.
+				_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MinStreamFrameSize, protocol.Version1)
+				require.Len(t, frames, 1)
+				require.Equal(t, highID, frames[0].Frame.StreamID)
+				framer.RemoveActiveStream(i)
+			}
+
+			if incremental {
+				require.LessOrEqual(t, framer.incrementalStreams[7].Len(), 2*len(framer.activeStreams)+1)
+			} else {
+				require.LessOrEqual(t, framer.nonIncrementalStreams[7].Len(), 2*len(framer.activeStreams)+1)
+			}
+		}
+
+		// Removing the saturating stream and draining must leave HasData false.
+		framer.RemoveActiveStream(highID)
+		_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MaxByteCount, protocol.Version1)
+		require.Empty(t, frames)
+		require.False(t, framer.HasData())
+	})
+}
+
 func TestFramerRemoveActiveStream(t *testing.T) {
 	t.Run("incremental", func(t *testing.T) {
 		testFramerRemoveActiveStream(t, true)
