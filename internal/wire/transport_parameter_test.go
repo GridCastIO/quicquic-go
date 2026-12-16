@@ -246,6 +246,32 @@ func TestTransportParameterSetsDefaultValuesWhenNotSent(t *testing.T) {
 	require.NoError(t, p.Unmarshal(data, protocol.PerspectiveServer))
 	require.EqualValues(t, protocol.DefaultAckDelayExponent, p.AckDelayExponent)
 	require.EqualValues(t, protocol.DefaultActiveConnectionIDLimit, p.ActiveConnectionIDLimit)
+	require.Equal(t, protocol.ByteCount(65527), p.MaxUDPPayloadSize)
+}
+
+func TestTransportParameterMaxIdleTimeout(t *testing.T) {
+	const maxDurationMS = uint64(math.MaxInt64 / time.Millisecond)
+	for _, tc := range []struct {
+		ms   uint64
+		want time.Duration
+	}{
+		{ms: 0, want: 0},
+		{ms: 500, want: 500 * time.Millisecond},
+		{ms: maxDurationMS, want: time.Duration(maxDurationMS) * time.Millisecond},
+		{ms: maxDurationMS + 1, want: time.Duration(maxDurationMS) * time.Millisecond},
+		{ms: quicvarint.Max, want: time.Duration(maxDurationMS) * time.Millisecond},
+	} {
+		b := quicvarint.Append(nil, uint64(maxIdleTimeoutParameterID))
+		b = quicvarint.Append(b, uint64(quicvarint.Len(tc.ms)))
+		b = quicvarint.Append(b, tc.ms)
+		var p TransportParameters
+		require.NoError(t, p.Unmarshal(appendInitialSourceConnectionID(b), protocol.PerspectiveClient))
+		require.Equal(t, tc.want, p.MaxIdleTimeout, "wire ms: %d", tc.ms)
+
+		var roundTrip TransportParameters
+		require.NoError(t, roundTrip.Unmarshal(p.Marshal(protocol.PerspectiveClient), protocol.PerspectiveClient))
+		require.Equal(t, tc.want, roundTrip.MaxIdleTimeout, "round-trip wire ms: %d", tc.ms)
+	}
 }
 
 func TestTransportParameterErrors(t *testing.T) {
