@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -718,6 +719,18 @@ func TestEmissionMaxDataCoalescingAndRecovery(t *testing.T) {
 		c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, frames, protocol.Encryption1RTT, protocol.ECNNon, 100, false, false)
 		return pn
 	}
+	ackRangesForSent := func(pns []protocol.PacketNumber) []wire.AckRange {
+		// Merge only consecutive sent packet numbers so skipped numbers are never acknowledged.
+		var ranges []wire.AckRange
+		for _, pn := range slices.Backward(pns) {
+			if len(ranges) != 0 && ranges[len(ranges)-1].Smallest == pn+1 {
+				ranges[len(ranges)-1].Smallest = pn
+			} else {
+				ranges = append(ranges, wire.AckRange{Smallest: pn, Largest: pn})
+			}
+		}
+		return ranges
+	}
 
 	// Two prepareEmission calls before packing coalesce into a single MAX_DATA at the latest window.
 	require.True(t, c.connFlowController.AddBytesRead(500))
@@ -742,16 +755,16 @@ func TestEmissionMaxDataCoalescingAndRecovery(t *testing.T) {
 	require.Equal(t, &wire.MaxDataFrame{MaximumData: 2500}, pkt2.frames[0].Frame)
 	pn2 := registerSent(pkt2.frames)
 
-	var ackPN protocol.PacketNumber
+	ackedPNs := []protocol.PacketNumber{pn2}
 	for range 3 {
-		ackPN = registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}})
+		ackedPNs = append(ackedPNs, registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}}))
 	}
 	// ACK pn2 and the trailing packets so pn1 is declared lost while pn2 is ACKed.
 	_, err := c.sentPacketHandler.ReceivedAck(&wire.AckFrame{
-		AckRanges: []wire.AckRange{{Smallest: pn2, Largest: ackPN}},
+		AckRanges: ackRangesForSent(ackedPNs),
 	}, protocol.Encryption1RTT, now.Add(time.Millisecond))
 	require.NoError(t, err)
-	require.Greater(t, ackPN, pn1)
+	require.Greater(t, ackedPNs[len(ackedPNs)-1], pn1)
 	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
 	require.False(t, c.framer.HasData(), "loss of superseded MAX_DATA must not re-queue")
 	require.Empty(t, compose().frames)
@@ -765,19 +778,15 @@ func TestEmissionMaxDataCoalescingAndRecovery(t *testing.T) {
 	require.Equal(t, &wire.MaxDataFrame{MaximumData: 3000}, pkt3.frames[0].Frame)
 	pn3 := registerSent(pkt3.frames)
 
-	var tailStart, tailEnd protocol.PacketNumber
-	for i := range 3 {
-		pn := registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}})
-		if i == 0 {
-			tailStart = pn
-		}
-		tailEnd = pn
+	tailPNs := make([]protocol.PacketNumber, 0, 3)
+	for range 3 {
+		tailPNs = append(tailPNs, registerSent([]ackhandler.Frame{{Frame: &wire.PingFrame{}}}))
 	}
 	_, err = c.sentPacketHandler.ReceivedAck(&wire.AckFrame{
-		AckRanges: []wire.AckRange{{Smallest: tailStart, Largest: tailEnd}},
+		AckRanges: ackRangesForSent(tailPNs),
 	}, protocol.Encryption1RTT, now.Add(2*time.Millisecond))
 	require.NoError(t, err)
-	require.Greater(t, tailStart, pn3)
+	require.Greater(t, tailPNs[0], pn3)
 	require.False(t, c.retransmissionQueue.HasData(protocol.Encryption1RTT))
 	require.True(t, c.framer.HasData(), "loss of current MAX_DATA must re-queue")
 
