@@ -160,7 +160,7 @@ func TestConfigPreparationForTransport(t *testing.T) {
 		require.EqualValues(t, protocol.DefaultInitialMaxData, prepared.InitialConnectionReceiveWindow)
 	})
 
-	t.Run("prepares effective values without widening caller mutation", func(t *testing.T) {
+	t.Run("prepares effective values without mutating caller config", func(t *testing.T) {
 		versions := []Version{protocol.SupportedVersions[0]}
 		tokenStore := NewLRUTokenStore(2, 3)
 		conf := &Config{
@@ -198,7 +198,58 @@ func TestConfigPreparationForTransport(t *testing.T) {
 		require.Same(t, tokenStore, prepared.TokenStore)
 	})
 
-	t.Run("preserves legacy clipping before version errors", func(t *testing.T) {
+	t.Run("clamps out-of-range fields only on effective copy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			initialSize      uint16
+			expectedPrepared uint16
+		}{
+			{
+				name:             "initial packet size below min",
+				initialSize:      1,
+				expectedPrepared: protocol.MinInitialPacketSize,
+			},
+			{
+				name:             "initial packet size above max",
+				initialSize:      protocol.MaxPacketBufferSize + 1,
+				expectedPrepared: protocol.MaxPacketBufferSize,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				conf := &Config{
+					Versions:                       []Version{protocol.SupportedVersions[0]},
+					InitialStreamReceiveWindow:     quicvarint.Max + 1,
+					MaxStreamReceiveWindow:         quicvarint.Max + 2,
+					InitialConnectionReceiveWindow: quicvarint.Max + 3,
+					MaxConnectionReceiveWindow:     quicvarint.Max + 4,
+					MaxIncomingStreams:             1<<60 + 1,
+					MaxIncomingUniStreams:          1<<60 + 2,
+					InitialPacketSize:              tc.initialSize,
+				}
+
+				prepared, err := prepareConfig(conf)
+				require.NoError(t, err)
+
+				require.Equal(t, uint64(quicvarint.Max), prepared.InitialStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), prepared.MaxStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), prepared.InitialConnectionReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), prepared.MaxConnectionReceiveWindow)
+				require.Equal(t, int64(1<<60), prepared.MaxIncomingStreams)
+				require.Equal(t, int64(1<<60), prepared.MaxIncomingUniStreams)
+				require.Equal(t, tc.expectedPrepared, prepared.InitialPacketSize)
+
+				require.Equal(t, uint64(quicvarint.Max+1), conf.InitialStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max+2), conf.MaxStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max+3), conf.InitialConnectionReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max+4), conf.MaxConnectionReceiveWindow)
+				require.Equal(t, int64(1<<60+1), conf.MaxIncomingStreams)
+				require.Equal(t, int64(1<<60+2), conf.MaxIncomingUniStreams)
+				require.Equal(t, tc.initialSize, conf.InitialPacketSize)
+			})
+		}
+	})
+
+	t.Run("does not mutate caller config on version error", func(t *testing.T) {
 		conf := &Config{
 			Versions:                       []Version{0x1234},
 			InitialStreamReceiveWindow:     quicvarint.Max + 1,
@@ -214,12 +265,12 @@ func TestConfigPreparationForTransport(t *testing.T) {
 		require.Nil(t, prepared)
 		require.ErrorContains(t, err, "invalid QUIC version: 0x1234")
 		require.Equal(t, uint64(quicvarint.Max+1), conf.InitialStreamReceiveWindow)
-		require.Equal(t, uint64(quicvarint.Max), conf.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(quicvarint.Max+1), conf.MaxStreamReceiveWindow)
 		require.Equal(t, uint64(quicvarint.Max+2), conf.InitialConnectionReceiveWindow)
-		require.Equal(t, uint64(quicvarint.Max), conf.MaxConnectionReceiveWindow)
-		require.Equal(t, int64(1<<60), conf.MaxIncomingStreams)
-		require.Equal(t, int64(1<<60), conf.MaxIncomingUniStreams)
-		require.Equal(t, uint16(protocol.MinInitialPacketSize), conf.InitialPacketSize)
+		require.Equal(t, uint64(quicvarint.Max+2), conf.MaxConnectionReceiveWindow)
+		require.Equal(t, int64(1<<60+1), conf.MaxIncomingStreams)
+		require.Equal(t, int64(1<<60+2), conf.MaxIncomingUniStreams)
+		require.Equal(t, uint16(1), conf.InitialPacketSize)
 	})
 }
 
@@ -254,6 +305,75 @@ func TestConfigPreparationConcurrentInRangeConfig(t *testing.T) {
 		require.NoError(t, result.err)
 		require.Equal(t, int64(7), result.prepared.MaxIncomingStreams)
 		require.Equal(t, uint16(1350), result.prepared.InitialPacketSize)
+	}
+}
+
+func TestConfigPreparationConcurrentOutOfRangeConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		initialSize      uint16
+		expectedPrepared uint16
+	}{
+		{
+			name:             "initial packet size below min",
+			initialSize:      1,
+			expectedPrepared: protocol.MinInitialPacketSize,
+		},
+		{
+			name:             "initial packet size above max",
+			initialSize:      protocol.MaxPacketBufferSize + 1,
+			expectedPrepared: protocol.MaxPacketBufferSize,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := &Config{
+				Versions:                       []Version{protocol.SupportedVersions[0]},
+				InitialStreamReceiveWindow:     quicvarint.Max + 1,
+				MaxStreamReceiveWindow:         quicvarint.Max + 2,
+				InitialConnectionReceiveWindow: quicvarint.Max + 3,
+				MaxConnectionReceiveWindow:     quicvarint.Max + 4,
+				MaxIncomingStreams:             1<<60 + 1,
+				MaxIncomingUniStreams:          1<<60 + 2,
+				InitialPacketSize:              tc.initialSize,
+			}
+			type result struct {
+				prepared *Config
+				err      error
+			}
+			const workers = 4
+			results := make(chan result, workers)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					<-start
+					prepared, err := prepareConfig(conf)
+					results <- result{prepared: prepared, err: err}
+				})
+			}
+			close(start)
+			wg.Wait()
+			close(results)
+
+			for result := range results {
+				require.NoError(t, result.err)
+				require.Equal(t, uint64(quicvarint.Max), result.prepared.InitialStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), result.prepared.MaxStreamReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), result.prepared.InitialConnectionReceiveWindow)
+				require.Equal(t, uint64(quicvarint.Max), result.prepared.MaxConnectionReceiveWindow)
+				require.Equal(t, int64(1<<60), result.prepared.MaxIncomingStreams)
+				require.Equal(t, int64(1<<60), result.prepared.MaxIncomingUniStreams)
+				require.Equal(t, tc.expectedPrepared, result.prepared.InitialPacketSize)
+			}
+
+			require.Equal(t, uint64(quicvarint.Max+1), conf.InitialStreamReceiveWindow)
+			require.Equal(t, uint64(quicvarint.Max+2), conf.MaxStreamReceiveWindow)
+			require.Equal(t, uint64(quicvarint.Max+3), conf.InitialConnectionReceiveWindow)
+			require.Equal(t, uint64(quicvarint.Max+4), conf.MaxConnectionReceiveWindow)
+			require.Equal(t, int64(1<<60+1), conf.MaxIncomingStreams)
+			require.Equal(t, int64(1<<60+2), conf.MaxIncomingUniStreams)
+			require.Equal(t, tc.initialSize, conf.InitialPacketSize)
+		})
 	}
 }
 

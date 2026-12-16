@@ -241,12 +241,12 @@ func TestListen(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid QUIC version: 0x1234")
 	require.Equal(t, uint64(quicvarint.Max+1), conf.InitialStreamReceiveWindow)
-	require.Equal(t, uint64(quicvarint.Max), conf.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(quicvarint.Max+1), conf.MaxStreamReceiveWindow)
 	require.Equal(t, uint64(quicvarint.Max+2), conf.InitialConnectionReceiveWindow)
-	require.Equal(t, uint64(quicvarint.Max), conf.MaxConnectionReceiveWindow)
-	require.Equal(t, int64(1<<60), conf.MaxIncomingStreams)
-	require.Equal(t, int64(1<<60), conf.MaxIncomingUniStreams)
-	require.Equal(t, uint16(protocol.MinInitialPacketSize), conf.InitialPacketSize)
+	require.Equal(t, uint64(quicvarint.Max+2), conf.MaxConnectionReceiveWindow)
+	require.Equal(t, int64(1<<60+1), conf.MaxIncomingStreams)
+	require.Equal(t, int64(1<<60+2), conf.MaxIncomingUniStreams)
+	require.Equal(t, uint16(1), conf.InitialPacketSize)
 }
 
 func TestListenAddr(t *testing.T) {
