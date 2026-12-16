@@ -361,7 +361,7 @@ func TestAggregateReadinessMatchesConstructionCapacity(t *testing.T) {
 // segmented buffer, while an eligible nonzero route continues to batch and the
 // opportunity's connection capability snapshot stays single-query.
 func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
-	runCase := func(t *testing.T, disableAfterPlan bool) (packets, writes int, maxWriteLen int, capQueries int) {
+	runCase := func(t *testing.T, disableAfterPlan bool) (registrations, datagrams int, gsoSize uint16, packets, writes, maxWriteLen, capQueries int) {
 		t.Helper()
 		f := newBBRPathFixture(t, protocol.PerspectiveServer)
 		f.aggregate(t, scheduleAggregate)
@@ -371,11 +371,12 @@ func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
 		caps.GSO = true
 		counter := &countingCapabilitiesConn{sendConn: native.sendConn, caps: caps}
 		native.sendConn = counter
-		e.local.(*nativeOrdinarySender).nativeGSO = false
+		sender := e.local.(*nativeOrdinarySender)
+		sender.nativeGSO = false
 
 		f.write(t, 12000)
 		route := &f.c.pathCredit.members[1].route
-		e.route = route
+		e.useRoute(route)
 		p := f.bbrPath(1)
 		time.Sleep(10 * time.Millisecond)
 		now := monotime.Now()
@@ -407,6 +408,14 @@ func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
 		res := e.boundedDatagrams(now, size, plan.request, plan.segmented)
 		require.NoError(t, res.err)
 		require.True(t, res.progress)
+
+		require.NotNil(t, sender.pending)
+		require.Len(t, sender.pending.request.members, 1)
+		require.Same(t, &route.writeState, sender.pending.request.members[0].writeState)
+		registrations = sender.pending.count
+		datagrams = sender.pending.datagrams
+		gsoSize = sender.pending.request.members[0].gsoSize
+
 		e.local.finish()
 		synctest.Wait()
 
@@ -414,12 +423,15 @@ func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
 		for _, w := range f.socket.writes {
 			maxWriteLen = max(maxWriteLen, len(w.data))
 		}
-		return len(parsed), len(f.socket.writes), maxWriteLen, counter.queries
+		return registrations, datagrams, gsoSize, len(parsed), len(f.socket.writes), maxWriteLen, counter.queries
 	}
 
 	t.Run("disabled after planning commits one unsegmented packet", func(t *testing.T) {
 		nativeOrdinaryTest(t, func(t *testing.T) {
-			packets, writes, maxWriteLen, capQueries := runCase(t, true)
+			registrations, datagrams, gsoSize, packets, writes, maxWriteLen, capQueries := runCase(t, true)
+			require.Equal(t, 1, registrations)
+			require.Equal(t, 1, datagrams)
+			require.Zero(t, gsoSize)
 			require.Equal(t, 1, packets)
 			require.Equal(t, 1, writes)
 			require.LessOrEqual(t, maxWriteLen, int(protocol.MinInitialPacketSize))
@@ -428,7 +440,10 @@ func TestBBRNonzeroRouteLiveGSOFallbackBeforeConstruction(t *testing.T) {
 	})
 	t.Run("unchanged eligible route still batches", func(t *testing.T) {
 		nativeOrdinaryTest(t, func(t *testing.T) {
-			packets, writes, _, capQueries := runCase(t, false)
+			registrations, datagrams, gsoSize, packets, writes, _, capQueries := runCase(t, false)
+			require.GreaterOrEqual(t, registrations, 2)
+			require.Equal(t, registrations, datagrams)
+			require.Equal(t, uint16(protocol.MinInitialPacketSize), gsoSize)
 			require.GreaterOrEqual(t, packets, 2)
 			require.GreaterOrEqual(t, writes, 2)
 			require.Equal(t, 1, capQueries)
