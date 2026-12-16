@@ -1176,6 +1176,8 @@ func FuzzTransportParameters(f *testing.F) {
 			RetrySourceConnectionID: &rcid,
 		}).Marshal(protocol.PerspectiveClient), savedParams},
 		{(&TransportParameters{
+			ActiveConnectionIDLimit: 2,
+			MaxAckDelay:             minAckDelay,
 			EnableResetStreamAt:     true,
 			RetrySourceConnectionID: &rcid,
 			MinAckDelay:             &minAckDelay,
@@ -1184,6 +1186,14 @@ func FuzzTransportParameters(f *testing.F) {
 				AvailableVersions: []protocol.Version{protocol.Version1},
 			},
 		}).Marshal(protocol.PerspectiveClient), savedParams},
+		{(&TransportParameters{
+			StatelessResetToken:     &protocol.StatelessResetToken{},
+			ActiveConnectionIDLimit: 2,
+			VersionInformation: VersionInformation{
+				ChosenVersion:     protocol.Version2,
+				AvailableVersions: []protocol.Version{protocol.Version1, protocol.Version2},
+			},
+		}).Marshal(protocol.PerspectiveServer), savedParams},
 		// session ticket
 		{savedParams, savedParams},
 		// with preferred address

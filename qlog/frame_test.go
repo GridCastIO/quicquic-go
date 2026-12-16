@@ -379,6 +379,21 @@ func TestConnectionCloseFrame(t *testing.T) {
 			},
 		},
 		{
+			name: "application error code colliding with transport error code",
+			frame: &ConnectionCloseFrame{
+				IsApplicationError: true,
+				ErrorCode:          uint64(qerr.VersionNegotiationErrorErrorCode),
+				ReasonPhrase:       "app error",
+			},
+			expected: map[string]any{
+				"frame_type":     "connection_close",
+				"error_space":    "application",
+				"error_code":     int(qerr.VersionNegotiationErrorErrorCode),
+				"raw_error_code": int(qerr.VersionNegotiationErrorErrorCode),
+				"reason":         "app error",
+			},
+		},
+		{
 			name: "transport error code",
 			frame: &ConnectionCloseFrame{
 				ErrorCode:    uint64(qerr.FlowControlError),

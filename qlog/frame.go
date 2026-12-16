@@ -491,7 +491,10 @@ func encodeConnectionCloseFrame(enc *jsontext.Encoder, f *ConnectionCloseFrame) 
 		errorSpace = "application"
 	}
 	h.WriteToken(jsontext.String(errorSpace))
-	errName := transportError(f.ErrorCode).String()
+	var errName string
+	if !f.IsApplicationError {
+		errName = transportError(f.ErrorCode).String()
+	}
 	if len(errName) > 0 {
 		h.WriteToken(jsontext.String("error_code"))
 		h.WriteToken(jsontext.String(errName))
