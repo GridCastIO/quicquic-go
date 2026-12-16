@@ -9,7 +9,7 @@ An independently maintained QUIC and HTTP/3 implementation in Go, built for sust
 
 Use `quic` for reliable QUIC streams and unreliable QUIC DATAGRAMs (RFC 9221), and `http3` with Go's standard `net/http` clients and handlers (RFC 9114). `quicquic-go` preserves standard QUIC (v1/v2) and HTTP/3 wire interoperability while adding cross-platform packet batching, lower allocation and copy overhead, managed ECN and path-MTU discovery, opt-in ACK Frequency, and application-owned transport I/O.
 
-> **Latest release:** [`v0.65.1`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1) ([release record](docs/releases/v0.65.1.md) · [changelog](CHANGELOG.md)) · **Requires Go 1.26.0+** (rebuild with Go 1.26.12, 1.27.5, or a later supported patch for the [v0.65.1 standard-library fixes](docs/releases/v0.65.1.md#upgrade-guidance)).
+> **Latest release:** [`v0.65.2`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.2) ([release record](docs/releases/v0.65.2.md) · [changelog](CHANGELOG.md)) · **Requires Go 1.26.0+** (rebuild with Go 1.26.12, 1.27.5, or a later supported patch for the [v0.65.1 standard-library fixes](docs/releases/v0.65.1.md#upgrade-guidance)).
 >
 > **Compatibility & maturity:** Patch releases preserve the [public contract](docs/adr/0016-version-aware-compatibility.md); minor releases may introduce breaking changes with migration notes. Reno is the default; BBRv3 (unqualified), Multipath QUIC, and jumbo packet ceilings are experimental and opt-in. Formerly `the-sarge/quic-go-fast` ([origins and license](#origins-and-license)).
 
@@ -18,7 +18,7 @@ Use `quic` for reliable QUIC streams and unreliable QUIC DATAGRAMs (RFC 9221), a
 With Go 1.26.0+ and UDP port 4242 free on localhost, run the [echo example](example/echo/echo.go) without cloning the repository:
 
 ```sh
-go run github.com/GridCastIO/quicquic-go/example/echo@v0.65.1
+go run github.com/GridCastIO/quicquic-go/example/echo@v0.65.2
 ```
 
 The program starts a server, opens a bidirectional stream, and echoes one message. It uses a self-signed certificate and skips server certificate verification for this local demo only; keep verification enabled in your application.
@@ -33,14 +33,14 @@ Client: Got 'foobar'
 
 ## Adopt quicquic-go
 
-From your Go module (run `go mod init <module>` first in a new project), install the package you need from [`v0.65.1`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1):
+From your Go module (run `go mod init <module>` first in a new project), install the package you need from [`v0.65.2`](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.2):
 
 ```sh
 # QUIC streams and datagrams
-go get github.com/GridCastIO/quicquic-go@v0.65.1
+go get github.com/GridCastIO/quicquic-go@v0.65.2
 
 # HTTP/3 (also installs the QUIC transport)
-go get github.com/GridCastIO/quicquic-go/http3@v0.65.1
+go get github.com/GridCastIO/quicquic-go/http3@v0.65.2
 ```
 
 The module path is case-sensitive (`github.com/GridCastIO/quicquic-go`) and the root package name is `quic`. The client snippet below targets a compatible QUIC echo server: replace `example.com:443` and `my-app-proto` with your server's address and matching ALPN, keep TLS certificate verification enabled with a certificate trusted for that hostname, and expect the server to echo the exact request bytes before closing its send side:
