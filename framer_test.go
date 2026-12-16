@@ -173,6 +173,59 @@ func TestFramerMaxStreams(t *testing.T) {
 	require.False(t, f.HasData())
 }
 
+func TestFramerMaxData(t *testing.T) {
+	now := monotime.Now()
+	fc := newConnectionFlowController(100, 100, nil, &utils.RTTStats{}, utils.DefaultLogger)
+	f := newFramer(fc, nil)
+	require.False(t, f.HasData())
+
+	// Multiple updates before packing coalesce to the latest receive window.
+	f.QueueMaxData()
+	f.QueueMaxData()
+	require.True(t, f.HasData())
+
+	// Insufficient room keeps MAX_DATA queued.
+	md := &wire.MaxDataFrame{MaximumData: 100}
+	frames, length := f.AppendControlFrames(nil, md.Length(protocol.Version1)-1, now, protocol.Version1)
+	require.Empty(t, frames)
+	require.Zero(t, length)
+	require.True(t, f.HasData())
+
+	frames, length = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, md, frames[0].Frame)
+	require.Equal(t, md.Length(protocol.Version1), length)
+	require.NotNil(t, frames[0].Handler)
+	require.False(t, f.HasData())
+	firstFrame := frames[0]
+
+	// A lost frame superseded by a newer limit is not sent again.
+	firstFrame.Handler.OnLost(&wire.MaxDataFrame{MaximumData: 50})
+	require.False(t, f.HasData())
+
+	// A lost frame carrying the latest limit is queued again and retransmitted.
+	firstFrame.Handler.OnLost(firstFrame.Frame)
+	require.True(t, f.HasData())
+	retransmitted, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Equal(t, frames, retransmitted)
+	require.False(t, f.HasData())
+
+	// A lost current frame coalesces with a subsequent window increase before packing.
+	firstFrame.Handler.OnLost(firstFrame.Frame)
+	require.True(t, f.HasData())
+	require.True(t, fc.AddBytesRead(80))
+	require.Equal(t, protocol.ByteCount(180), fc.GetWindowUpdate(now))
+	f.QueueMaxData()
+	frames, _ = f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.MaxDataFrame{MaximumData: 180}, frames[0].Frame)
+	require.False(t, f.HasData())
+
+	// Once the receive window advanced, loss of the earlier frame is ignored.
+	firstFrame.Handler.OnLost(firstFrame.Frame)
+	require.False(t, f.HasData())
+}
+
 func TestFramerRetireConnectionID(t *testing.T) {
 	m := newConnIDManager(
 		protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
@@ -1213,6 +1266,7 @@ func TestFramer0RTTRejection(t *testing.T) {
 	framer.QueueControlFrame(&wire.StreamsBlockedFrame{StreamLimit: 13})
 	framer.QueueMaxStreams(protocol.StreamTypeBidi, 14)
 	framer.QueueMaxStreams(protocol.StreamTypeUni, 15)
+	framer.QueueMaxData()
 	framer.QueueControlFrame(pc)
 
 	str := newLiveMockStreamFrameGetter(gomock.NewController(t))

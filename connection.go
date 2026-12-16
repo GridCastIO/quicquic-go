@@ -3659,8 +3659,8 @@ func (c *Conn) prepareEmission(now monotime.Time) emissionIntent {
 	if finder := c.selectedMTUFinder(); c.handshakeConfirmed && finder != nil && finder.ShouldSendProbe(now) {
 		return emissionIntent{mtu: finder}
 	}
-	if offset := c.connFlowController.GetWindowUpdate(now); offset > 0 {
-		c.framer.QueueControlFrame(&wire.MaxDataFrame{MaximumData: offset})
+	if c.connFlowController.GetWindowUpdate(now) > 0 {
+		c.framer.QueueMaxData()
 	}
 	return emissionIntent{}
 }

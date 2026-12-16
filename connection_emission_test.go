@@ -107,6 +107,12 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 	var streamLimitErr *StreamLimitReachedError
 	require.ErrorAs(t, err, &streamLimitErr)
 
+	ncid := &wire.NewConnectionIDFrame{
+		SequenceNumber: 2,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}
+	c.framer.QueueControlFrame(ncid)
+	c.framer.QueueMaxData()
 	ping := &wire.PingFrame{}
 	c.framer.QueueControlFrame(ping)
 
@@ -116,28 +122,40 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 		return pl
 	}
 
-	// Pack the 0-RTT packet through the real packer so it attaches the shared
-	// application-data retransmission handler to STOP_SENDING and STREAMS_BLOCKED.
+	// Pack the 0-RTT packet through the real packer so it attaches frame-specific
+	// handlers to STOP_SENDING and MAX_DATA, the shared retransmission handler to
+	// STREAMS_BLOCKED and NEW_CONNECTION_ID, and no retransmission handler to PING.
 	earlyPacket := compose(false)
-	var sawStopSending, sawStreamsBlocked, sawPing bool
+	var sawStopSending, sawStreamsBlocked, sawMaxData, sawPing, sawNCID bool
 	var preservedNonStream []wire.Frame
 	for _, f := range earlyPacket.frames {
-		require.NotNil(t, f.Handler)
 		switch f.Frame.(type) {
 		case *wire.StopSendingFrame:
+			require.NotNil(t, f.Handler)
 			sawStopSending = true
 		case *wire.StreamsBlockedFrame:
+			require.NotNil(t, f.Handler)
 			sawStreamsBlocked = true
+		case *wire.MaxDataFrame:
+			require.NotNil(t, f.Handler)
+			sawMaxData = true
 		case *wire.PingFrame:
+			require.Nil(t, f.Handler)
 			sawPing = true
+		case *wire.NewConnectionIDFrame:
+			require.NotNil(t, f.Handler)
+			sawNCID = true
 			preservedNonStream = append(preservedNonStream, f.Frame)
 		default:
+			require.NotNil(t, f.Handler)
 			preservedNonStream = append(preservedNonStream, f.Frame)
 		}
 	}
 	require.True(t, sawStopSending, "expected 0-RTT packet to pack STOP_SENDING")
 	require.True(t, sawStreamsBlocked, "expected 0-RTT packet to pack STREAMS_BLOCKED")
+	require.True(t, sawMaxData, "expected 0-RTT packet to pack MAX_DATA")
 	require.True(t, sawPing, "expected 0-RTT packet to pack PING")
+	require.True(t, sawNCID, "expected 0-RTT packet to pack NEW_CONNECTION_ID")
 
 	// Register the 0-RTT packet and trigger Retry so recovery requeues its frames
 	// into retransmissionQueue.

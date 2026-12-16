@@ -86,6 +86,7 @@ type framer struct {
 	maxStreamsBidi       protocol.StreamNum // the latest MAX_STREAMS limit
 	maxStreamsUniQueued  bool               // a MAX_STREAMS frame needs to be sent
 	maxStreamsBidiQueued bool               // a MAX_STREAMS frame needs to be sent
+	maxDataQueued        bool               // a MAX_DATA frame needs to be sent
 
 	queuedTooManyControlFrames bool
 }
@@ -102,7 +103,7 @@ func newFramer(connFlowController *connectionFlowController, connIDManager *conn
 
 func (f *framer) hasControlFramesLocked() bool {
 	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
-		f.maxStreamsUniQueued || f.maxStreamsBidiQueued
+		f.maxStreamsUniQueued || f.maxStreamsBidiQueued || f.maxDataQueued
 }
 
 func (f *framer) syncControlFramesLocked() {
@@ -163,6 +164,15 @@ func (f *framer) QueueMaxStreams(t protocol.StreamType, num protocol.StreamNum) 
 		f.maxStreamsBidiQueued = true
 		f.hasControlFrames.Store(true)
 	}
+}
+
+// QueueMaxData queues a MAX_DATA frame with the current connection-level limit.
+func (f *framer) QueueMaxData() {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	f.maxDataQueued = true
+	f.hasControlFrames.Store(true)
 }
 
 func (f *framer) AppendControlFrames(
@@ -355,6 +365,14 @@ func (f *framer) appendControlFrames(
 			frames = append(frames, ackhandler.Frame{Frame: &msf, Handler: (*framerMaxStreamsHandler)(f)})
 			length += frameLen
 			f.maxStreamsBidiQueued = false
+		}
+	}
+	if f.maxDataQueued {
+		frame := &wire.MaxDataFrame{MaximumData: f.connFlowController.ReceiveWindow()}
+		if frameLen := frame.Length(v); length+frameLen <= maxLen {
+			frames = append(frames, ackhandler.Frame{Frame: frame, Handler: (*framerMaxDataHandler)(f)})
+			length += frameLen
+			f.maxDataQueued = false
 		}
 	}
 	if f.connIDManager != nil && f.connIDManager.HasRetireConnectionIDFrame() {
@@ -660,6 +678,7 @@ func (f *framer) Handle0RTTRejection() {
 	f.maxStreamsBidi = 0
 	f.maxStreamsUniQueued = false
 	f.maxStreamsBidiQueued = false
+	f.maxDataQueued = false
 
 	var j int
 	for i, frame := range f.controlFrames {
@@ -699,5 +718,22 @@ func (f *framerMaxStreamsHandler) OnLost(frame wire.Frame) {
 			f.maxStreamsBidiQueued = true
 			f.hasControlFrames.Store(true)
 		}
+	}
+}
+
+type framerMaxDataHandler framer
+
+var _ ackhandler.FrameHandler = &framerMaxDataHandler{}
+
+func (f *framerMaxDataHandler) OnAcked(wire.Frame) {}
+
+// OnLost queues the frame again, unless it was superseded by a newer limit.
+func (f *framerMaxDataHandler) OnLost(frame wire.Frame) {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+
+	if frame.(*wire.MaxDataFrame).MaximumData == f.connFlowController.ReceiveWindow() {
+		f.maxDataQueued = true
+		f.hasControlFrames.Store(true)
 	}
 }
