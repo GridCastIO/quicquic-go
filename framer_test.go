@@ -1199,3 +1199,75 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 		require.True(t, ctrl.Satisfied())
 	})
 }
+
+func TestFramerFastPathTransitions(t *testing.T) {
+	t.Run("control frame empty transitions including max streams loss requeue", func(t *testing.T) {
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		now := monotime.Now()
+		require.False(t, f.HasData())
+		frames, l := f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Empty(t, frames)
+		require.Zero(t, l)
+
+		f.QueueControlFrame(&wire.PingFrame{})
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+
+		f.QueueMaxStreams(protocol.StreamTypeBidi, 4)
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+
+		// Re-queueing the same MAX_STREAMS limit on loss must restore HasData and emit again.
+		frames[0].Handler.OnLost(frames[0].Frame)
+		require.True(t, f.HasData())
+		frames, l = f.AppendControlFrames(nil, 1200, now, protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+	})
+
+	t.Run("removed retransmission stream drains stale queue entry", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		str := NewMockStreamFrameGetter(ctrl)
+		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
+		f.AddStreamWithRetransmission(4, str)
+		require.True(t, f.HasData())
+
+		f.RemoveActiveStream(4)
+		// Stale entry remains in retransmissionQueue until drained; AppendStreamFrames must drain it without calling str.
+		frames, streamFrames, l := f.AppendStreamFrames(nil, nil, 1200, protocol.Version1)
+		require.Empty(t, frames)
+		require.Empty(t, streamFrames)
+		require.Zero(t, l)
+		require.False(t, f.HasData())
+	})
+
+	t.Run("0-RTT rejection resets live stream and filtered control frame state", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		str := NewMockStreamFrameGetter(ctrl)
+		str.EXPECT().isClosedForShutdown().Return(false)
+		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
+		f.AddActiveStream(4, str)
+		f.QueueControlFrame(&wire.MaxDataFrame{MaximumData: 100})
+		require.True(t, f.HasData())
+
+		f.Handle0RTTRejection()
+		require.False(t, f.HasData())
+
+		f.QueueControlFrame(&wire.PingFrame{})
+		f.Handle0RTTRejection()
+		require.True(t, f.HasData())
+		frames, l := f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Positive(t, l)
+		require.False(t, f.HasData())
+	})
+}

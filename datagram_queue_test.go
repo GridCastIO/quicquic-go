@@ -1156,3 +1156,41 @@ func TestDatagramQueuePopFittingBoundedUnderConcurrentRefills(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestDatagramQueueEmptyFastPathTransitions(t *testing.T) {
+	q := newDatagramQueue(func() {}, utils.DefaultLogger)
+	require.Nil(t, q.Peek())
+	f, discarded := q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+
+	// Add oversized frame: non-discard keeps it queued, discard empties queue.
+	big := &wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'a'}, 100)}
+	require.NoError(t, q.Add(big))
+	require.Equal(t, big, q.Peek())
+	f, discarded = q.popFitting(20, false, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+	require.Equal(t, big, q.Peek())
+
+	f, discarded = q.popFitting(20, true, protocol.Version1)
+	require.Nil(t, f)
+	require.True(t, discarded)
+	require.Nil(t, q.Peek())
+
+	// discardOversized empties queue and updates fast-path state.
+	require.NoError(t, q.Add(&wire.DatagramFrame{DataLenPresent: true, Data: bytes.Repeat([]byte{'b'}, 100)}))
+	q.discardOversized(20, protocol.Version1)
+	require.Nil(t, q.Peek())
+	f, discarded = q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+
+	// sealAndDiscardUnsent empties queue and updates fast-path state.
+	require.NoError(t, q.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte("small")}))
+	require.Equal(t, 1, q.sealAndDiscardUnsent(assert.AnError))
+	require.Nil(t, q.Peek())
+	f, discarded = q.popFitting(1200, true, protocol.Version1)
+	require.Nil(t, f)
+	require.False(t, discarded)
+}

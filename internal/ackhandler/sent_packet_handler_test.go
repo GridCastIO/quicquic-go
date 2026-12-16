@@ -1783,6 +1783,104 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 	require.Equal(t, t2.Add(pathProbePacketLossTimeout), sph.GetLossDetectionTimeout())
 }
 
+func TestSentPacketHandlerAckTargetsReuseAndLimitPanicOrder(t *testing.T) {
+	type pruneCall struct {
+		path  protocol.PathID
+		below protocol.PacketNumber
+	}
+	var prunes []pruneCall
+	connStats := &utils.ConnectionStats{}
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		utils.NewRTTStats(),
+		connStats,
+		true,
+		false,
+		func(path protocol.PathID, below protocol.PacketNumber) {
+			prunes = append(prunes, pruneCall{path: path, below: below})
+		},
+		protocol.PerspectiveClient,
+		nil,
+		utils.DefaultLogger,
+	)
+	now := monotime.Now()
+	sph.DropPackets(protocol.EncryptionInitial, now)
+	sph.DropPackets(protocol.EncryptionHandshake, now)
+
+	// Send and acknowledge a batch of ACK-carrying packets so pooled packets
+	// with non-empty ackTargets return to the pool.
+	const batch = 16
+	var ackCarrierPNs []protocol.PacketNumber
+	for i := range batch {
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(
+			now,
+			pn,
+			protocol.PacketNumber(10+i),
+			[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("a")}}},
+			nil,
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false, false,
+		)
+		ackCarrierPNs = append(ackCarrierPNs, pn)
+		now = now.Add(time.Millisecond)
+	}
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: appendAckRanges(nil, ackCarrierPNs...)}, protocol.Encryption1RTT, now)
+	require.NoError(t, err)
+	require.Len(t, prunes, batch)
+	require.Equal(t, pruneCall{path: 0, below: protocol.PacketNumber(10 + batch)}, prunes[batch-1])
+
+	// Send and acknowledge a batch of pure-data packets (InvalidPacketNumber, no frames).
+	// Even when pooled packets are reused, no stale ackTargets may fire.
+	prunes = prunes[:0]
+	var dataPNs []protocol.PacketNumber
+	for range batch * 2 {
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(
+			now,
+			pn,
+			protocol.InvalidPacketNumber,
+			[]StreamFrame{{Frame: &wire.StreamFrame{Data: []byte("d")}}},
+			nil,
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false, false,
+		)
+		dataPNs = append(dataPNs, pn)
+		now = now.Add(time.Millisecond)
+	}
+	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: appendAckRanges(nil, dataPNs...)}, protocol.Encryption1RTT, now)
+	require.NoError(t, err)
+	require.Empty(t, prunes, "pure data packets must not replay stale ackTargets")
+
+	// Exceeding the two-target ACK carrier limit must still panic before packet accounting.
+	bytesBefore := connStats.BytesSent.Load()
+	pktsBefore := connStats.PacketsSent.Load()
+	pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+	require.Panics(t, func() {
+		sph.SentPacket(
+			now,
+			pn,
+			5,
+			nil,
+			[]Frame{
+				{Frame: &wire.AckFrame{HasPathID: true, PathID: 1, AckRanges: ackRanges(2)}},
+				{Frame: &wire.AckFrame{HasPathID: true, PathID: 2, AckRanges: ackRanges(3)}},
+			},
+			protocol.Encryption1RTT,
+			protocol.ECNNon,
+			1200,
+			false, false,
+		)
+	})
+	require.Equal(t, bytesBefore, connStats.BytesSent.Load())
+	require.Equal(t, pktsBefore, connStats.PacketsSent.Load())
+}
+
 // The packet tracking logic is pretty complex.
 // We test it with a randomized approach, to make sure that it doesn't panic under any circumstances.
 func TestSentPacketHandlerRandomized(t *testing.T) {

@@ -256,6 +256,7 @@ func TestGSOEqualSizeSegmentLimit(t *testing.T) {
 			for _, p := range payloads {
 				test.conn.datagramQueue.sendQueue.PushBack(&wire.DatagramFrame{DataLenPresent: true, Data: p})
 			}
+			test.conn.datagramQueue.sendLen.Store(int32(test.conn.datagramQueue.sendQueue.Len()))
 			batches, _ := gsoTestDatagramWrites(t, emitGSOWrites(t, test, now), payloads)
 			require.Len(t, batches, 2)
 			require.Len(t, batches[0], maxGSOSegments)

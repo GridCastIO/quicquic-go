@@ -240,6 +240,9 @@ func (h *ReceivedPacketHandler) AckDueOnPath(target protocol.PathID, now monotim
 // the mark. So with n competing targets, each leaves within n packets that may
 // carry it, however the others are replenished.
 func (h *ReceivedPacketHandler) AppendPathAckFrames(frames []Frame, maxSize protocol.ByteCount, now monotime.Time, onlyIfQueued bool, v protocol.Version, acks AckCarriage, carrier protocol.PathID) ([]Frame, protocol.ByteCount) {
+	if len(h.paths) == 0 {
+		return frames, 0
+	}
 	h.selections++
 	var (
 		chosenID protocol.PathID

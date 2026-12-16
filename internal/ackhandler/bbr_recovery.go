@@ -112,10 +112,10 @@ func (r *recoveryEvidence) slot(l int) int    { return (r.head + l) & r.mask }
 func (r *recoveryEvidence) logical(p int) int { return (p - r.head) & r.mask }
 
 func (r *recoveryEvidence) sent(p congestion.PacketInfo, generation uint64) {
-	r.sentLocal(p, generation, nil)
+	r.sentLocal(&p, congestionKey(p.EncryptionLevel, p.PacketNumber), generation, nil)
 }
 
-func (r *recoveryEvidence) sentLocal(p congestion.PacketInfo, generation uint64, local *localRegistration) {
+func (r *recoveryEvidence) sentLocal(p *congestion.PacketInfo, key congestionPacketKey, generation uint64, local *localRegistration) {
 	if r.index == nil {
 		size := r.capacity
 		if size == 0 {
@@ -133,11 +133,10 @@ func (r *recoveryEvidence) sentLocal(p congestion.PacketInfo, generation uint64,
 	} else {
 		r.count++
 	}
-	key := congestionKey(p.EncryptionLevel, p.PacketNumber)
 	o := recoveryOutcome{
 		number: key.number, space: key.space, level: p.EncryptionLevel, ordinal: p.Ordinal, sent: p.SendTime,
 		// Path/Retry reset clears the ledger; disposal prevents readmission.
-		receiptEligible: currentPathRecoveryReceipt(p, generation),
+		receiptEligible: p.PathGeneration == generation && !p.PathProbe,
 		endpoint:        r.measured && p.RegistrationValid && p.AckEliciting && !p.PathProbe && !p.MTUProbe,
 	}
 	if !p.RegistrationValid || p.PathProbe || p.MTUProbe {

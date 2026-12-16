@@ -39,6 +39,9 @@ func (e *packetEmission) softwareBBRSegmentsOn(route *pathRoute, size protocol.B
 // Darwin's software segments (#1590). The plan, the packing loop and the
 // protected-buffer tier all read this one predicate.
 func (e *packetEmission) boundedSegmentsOn(route *pathRoute, size protocol.ByteCount) bool {
+	if e.pathCredit == nil && route == nil && e.local == nil {
+		return e.opportunityCapabilities().GSO
+	}
 	return e.boundedGSOOn(route) || e.softwareBBRSegmentsOn(route, size)
 }
 

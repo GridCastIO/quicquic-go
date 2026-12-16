@@ -85,24 +85,51 @@ func (t *deliveryRecords) has(k congestionPacketKey) bool { return t.find(packDe
 
 // set inserts or replaces the record for k.
 func (t *deliveryRecords) set(k congestionPacketKey, info congestion.PacketInfo) {
+	t.setPtr(k, &info)
+}
+
+func (t *deliveryRecords) setPtr(k congestionPacketKey, info *congestion.PacketInfo) {
 	key := packDelivery(k)
-	if i := t.find(key); i >= 0 {
-		t.recs[t.slots[i].rec].info = info
-		return
+	if t.n > 0 {
+		mask := len(t.slots) - 1
+		for i := t.home(key); ; i = (i + 1) & mask {
+			switch t.slots[i].key {
+			case key:
+				t.recs[t.slots[i].rec].info = *info
+				return
+			case 0:
+				if (t.n+1)*8 <= len(t.slots)*7 {
+					r := t.allocRecord(key, info)
+					t.slots[i] = deliverySlot{key: key, rec: r}
+					t.n++
+					return
+				}
+				t.grow()
+				r := t.allocRecord(key, info)
+				t.place(key, r)
+				t.n++
+				return
+			}
+		}
 	}
-	if (t.n+1)*8 > len(t.slots)*7 {
+	if len(t.slots) == 0 {
 		t.grow()
 	}
-	var r int32
-	if n := len(t.free); n > 0 {
-		r, t.free = t.free[n-1], t.free[:n-1]
-		t.recs[r] = deliveryRecord{key: key, info: info}
-	} else {
-		r = int32(len(t.recs))
-		t.recs = append(t.recs, deliveryRecord{key: key, info: info})
-	}
+	r := t.allocRecord(key, info)
 	t.place(key, r)
 	t.n++
+}
+
+func (t *deliveryRecords) allocRecord(key uint64, info *congestion.PacketInfo) int32 {
+	if n := len(t.free); n > 0 {
+		r := t.free[n-1]
+		t.free = t.free[:n-1]
+		t.recs[r] = deliveryRecord{key: key, info: *info}
+		return r
+	}
+	r := int32(len(t.recs))
+	t.recs = append(t.recs, deliveryRecord{key: key, info: *info})
+	return r
 }
 
 func (t *deliveryRecords) place(key uint64, r int32) {

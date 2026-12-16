@@ -1258,10 +1258,12 @@ func TestPackerPreservesNegotiatedAckWhenSpaceIsLimited(t *testing.T) {
 		tp.packer.numNonAckElicitingAcks = protocol.MaxNonAckElicitingAcks
 		now := monotime.Now()
 		limit := frame.Length(protocol.Version1)
-		pl := tp.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, limit, onlyAck, true, false, false, now, protocol.Version1, nil)
+		var pl payload
+		tp.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, limit, onlyAck, true, false, false, now, protocol.Version1, nil, &pl)
 		require.Nil(t, pl.ack)
 		tp.ackFramer.EXPECT().GetAckFrame(protocol.Encryption1RTT, now, true).Return(frame)
-		pl = tp.packer.composeNextPacket(nil, ackhandler.AckCarriage{}, limit+1, onlyAck, true, false, false, now, protocol.Version1, nil)
+		pl = payload{}
+		tp.packer.composeNextPacketInto(nil, ackhandler.AckCarriage{}, limit+1, onlyAck, true, false, false, now, protocol.Version1, nil, &pl)
 		require.Same(t, frame, pl.ack)
 		require.Len(t, frame.AckRanges, 3)
 	}

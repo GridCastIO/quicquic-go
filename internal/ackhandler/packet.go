@@ -63,7 +63,9 @@ func acquirePacket(reuseStreams bool) *packet {
 	p.reusableStreamFrames = reuseStreams
 	p.Frames = nil
 	p.LargestAcked = 0
-	p.ackTargets = ackTargets{}
+	if p.ackTargets.count != 0 {
+		p.ackTargets = ackTargets{}
+	}
 	p.Length = 0
 	p.EncryptionLevel = protocol.EncryptionLevel(0)
 	p.SendTime = 0

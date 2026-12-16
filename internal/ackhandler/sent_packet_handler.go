@@ -374,7 +374,10 @@ func (h *sentPacketHandler) sentPacket(context PacketContext, t monotime.Time, p
 	if !h.validPacketContext(context, encLevel) {
 		panic("invalid path-zero packet context")
 	}
-	targets := snapshotAckTargets(largestAcked, frames, encLevel)
+	var targets ackTargets
+	if encLevel == protocol.Encryption1RTT && (largestAcked != protocol.InvalidPacketNumber || len(frames) > 0) {
+		targets = snapshotAckTargets(largestAcked, frames, encLevel)
+	}
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	priorInFlight := h.accountSentPacket(pnSpace, pn, size)
 
@@ -385,7 +388,7 @@ func (h *sentPacketHandler) sentPacket(context PacketContext, t monotime.Time, p
 	p.LargestAcked = largestAcked
 	p.IsPathMTUProbePacket = isPathMTUProbePacket
 	p.isPathProbePacket = isPathProbePacket
-	h.initializeSentPacket(p, local, t, encLevel, streamFrames, targets)
+	h.initializeSentPacket(p, local, t, encLevel, streamFrames, &targets)
 	h.publishSentPacket(pnSpace, p, pn, ecn, priorInFlight)
 }
 
@@ -397,10 +400,8 @@ func (h *sentPacketHandler) accountSentPacket(pnSpace *packetNumberSpace, pn pro
 	h.connStats.BytesSent.Add(uint64(size))
 	h.connStats.PacketsSent.Add(1)
 
-	if h.logger.Debug() && (pnSpace.history.HasOutstandingPackets() || pnSpace.history.HasOutstandingPathProbes()) {
-		for p := max(0, pnSpace.largestSent+1); p < pn; p++ {
-			h.logger.Debugf("Skipping packet number %d", p)
-		}
+	if h.logger.Debug() {
+		h.logSkippedPacketNumbers(pnSpace, pn)
 	}
 
 	pnSpace.largestSent = pn
@@ -411,9 +412,17 @@ func (h *sentPacketHandler) accountSentPacket(pnSpace *packetNumberSpace, pn pro
 	return priorInFlight
 }
 
+func (h *sentPacketHandler) logSkippedPacketNumbers(pnSpace *packetNumberSpace, pn protocol.PacketNumber) {
+	if pnSpace.history.HasOutstandingPackets() || pnSpace.history.HasOutstandingPathProbes() {
+		for p := max(0, pnSpace.largestSent+1); p < pn; p++ {
+			h.logger.Debugf("Skipping packet number %d", p)
+		}
+	}
+}
+
 // initializeSentPacket binds recovery ownership after the accounting prelude.
 // Preparation keeps its original borrowed stream header until this point.
-func (h *sentPacketHandler) initializeSentPacket(p *packet, local *localRegistration, now monotime.Time, level protocol.EncryptionLevel, streams []StreamFrame, targets ackTargets) {
+func (h *sentPacketHandler) initializeSentPacket(p *packet, local *localRegistration, now monotime.Time, level protocol.EncryptionLevel, streams []StreamFrame, targets *ackTargets) {
 	p.local = local
 	if local != nil {
 		local.packet = p
@@ -425,7 +434,10 @@ func (h *sentPacketHandler) initializeSentPacket(p *packet, local *localRegistra
 		}
 	}
 	p.SendTime, p.EncryptionLevel = now, level
-	p.StreamFrames, p.ackTargets = streams, targets
+	p.StreamFrames = streams
+	if targets != nil && targets.count != 0 {
+		p.ackTargets = *targets
+	}
 }
 
 // publishSentPacket owns ordered callbacks, congestion/ECN and history effects.
@@ -437,7 +449,7 @@ func (h *sentPacketHandler) publishSentPacket(pnSpace *packetNumberSpace, p *pac
 
 	if isPathProbePacket {
 		h.congestion.OnPacketSent(t, h.bytesInFlight, congestion.NewPacketKey(encLevel, pn), size, isAckEliciting, true)
-		h.captureCongestionSend(pn, p, ecn, priorInFlight)
+		h.captureCongestionSendWithAckEliciting(pn, p, ecn, priorInFlight, isAckEliciting)
 		pnSpace.history.SentPathProbePacket(pn, p)
 		h.setLossDetectionTimer(t)
 		return
@@ -452,7 +464,7 @@ func (h *sentPacketHandler) publishSentPacket(pnSpace *packetNumberSpace, p *pac
 		}
 	}
 	h.congestion.OnPacketSent(t, h.bytesInFlight, congestion.NewPacketKey(encLevel, pn), size, isAckEliciting, false)
-	h.captureCongestionSend(pn, p, ecn, priorInFlight)
+	h.captureCongestionSendWithAckEliciting(pn, p, ecn, priorInFlight, isAckEliciting)
 
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && ecn != protocol.ECNUnsupported {
 		h.ecnTracker.SentPacket(pn, ecn)
@@ -918,7 +930,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 	}
 
 	for _, p := range h.ackedPackets {
-		if encLevel == protocol.Encryption1RTT {
+		if encLevel == protocol.Encryption1RTT && p.ackTargets.count != 0 {
 			p.ackTargets.apply(h.ignorePacketsBelow)
 		}
 
@@ -1441,7 +1453,10 @@ func (h *sentPacketHandler) localTrackedPackets() int {
 	if h.handshakePackets != nil {
 		numTrackedPackets += h.handshakePackets.history.Len()
 	}
-	return numTrackedPackets + h.unresolvedLocalOutsideHistory()
+	if h.local != nil {
+		numTrackedPackets += h.unresolvedLocalOutsideHistory()
+	}
+	return numTrackedPackets
 }
 
 func (h *sentPacketHandler) CanSendPathProbe() bool {
@@ -1475,7 +1490,12 @@ func (h *sentPacketHandler) sendMode(now monotime.Time, paced bool) SendMode {
 	if h.local != nil && h.local.closed {
 		return SendNone
 	}
-	numTrackedPackets := h.numTrackedPackets()
+	var numTrackedPackets int
+	if h.pathRoot == nil && len(h.paths) == 0 && h.local == nil && h.initialPackets == nil && h.handshakePackets == nil {
+		numTrackedPackets = h.appDataPackets.history.Len()
+	} else {
+		numTrackedPackets = h.numTrackedPackets()
+	}
 	// Multipath admission reserves the selected application's skip marker and
 	// packet against the shared ceiling before the packer consumes any work.
 	if h.pathRoot != nil || len(h.paths) != 0 {

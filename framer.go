@@ -3,6 +3,7 @@ package quic
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -68,9 +69,12 @@ type framer struct {
 	// Retransmissions are not incremental: repair all lost data for the first queued stream.
 	// New losses extend its batch, so A, B, A is repaired as A, A, B, delaying B.
 	// The ring buffer provides FIFO scheduling while reusing its storage.
-	retransmissionQueue [8]ringbuffer.RingBuffer[protocol.StreamID]
+	retransmissionQueue  [8]ringbuffer.RingBuffer[protocol.StreamID]
+	retransmissionQueued int         // total entries across retransmissionQueue; protected by mutex
+	hasLiveStreams       atomic.Bool // true iff len(activeStreams)>0 || len(retransmissionStreams)>0; written under mutex
 
 	controlFrameMutex   sync.Mutex
+	hasControlFrames    atomic.Bool // true iff any control frame source is non-empty; written under controlFrameMutex
 	controlFramesClosed bool
 	controlFrames       []wire.Frame
 	pathResponses       []*wire.PathResponseFrame
@@ -93,25 +97,31 @@ func newFramer(connFlowController *connectionFlowController) *framer {
 	}
 }
 
-func (f *framer) HasData() bool {
-	f.controlFrameMutex.Lock()
-	hasControlFrames := len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
-		f.maxStreamsUniQueued || f.maxStreamsBidiQueued
-	f.controlFrameMutex.Unlock()
+func (f *framer) syncControlFramesLocked() {
+	f.hasControlFrames.Store(
+		len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0 ||
+			f.maxStreamsUniQueued || f.maxStreamsBidiQueued,
+	)
+}
 
-	if hasControlFrames {
+func (f *framer) syncLiveStreamsLocked() {
+	f.hasLiveStreams.Store(len(f.activeStreams) > 0 || len(f.retransmissionStreams) > 0)
+}
+
+func (f *framer) HasData() bool {
+	if f.hasControlFrames.Load() || f.hasLiveStreams.Load() {
 		return true
 	}
 
 	f.mutex.Lock()
-	defer f.mutex.Unlock()
-
 	for urgency := range f.incrementalStreams {
 		if !f.incrementalStreams[urgency].Empty() || !f.nonIncrementalStreams[urgency].Empty() ||
 			!f.retransmissionQueue[urgency].Empty() {
+			f.mutex.Unlock()
 			return true
 		}
 	}
+	f.mutex.Unlock()
 	return false
 }
 
@@ -127,6 +137,7 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 			return
 		}
 		f.pathResponses = append(f.pathResponses, pr)
+		f.hasControlFrames.Store(true)
 		return
 	}
 	// This is a hack.
@@ -135,6 +146,7 @@ func (f *framer) QueueControlFrame(frame wire.Frame) {
 		return
 	}
 	f.controlFrames = append(f.controlFrames, frame)
+	f.hasControlFrames.Store(true)
 }
 
 // QueueMaxStreams queues a MAX_STREAMS frame, replacing a lower queued limit for the same stream type.
@@ -149,12 +161,14 @@ func (f *framer) QueueMaxStreams(t protocol.StreamType, num protocol.StreamNum) 
 		}
 		f.maxStreamsUni = num
 		f.maxStreamsUniQueued = true
+		f.hasControlFrames.Store(true)
 	case protocol.StreamTypeBidi:
 		if num <= f.maxStreamsBidi {
 			return
 		}
 		f.maxStreamsBidi = num
 		f.maxStreamsBidiQueued = true
+		f.hasControlFrames.Store(true)
 	}
 }
 
@@ -164,9 +178,20 @@ func (f *framer) AppendControlFrames(
 	now monotime.Time,
 	v protocol.Version,
 ) ([]ackhandler.Frame, protocol.ByteCount) {
+	if !f.hasControlFrames.Load() {
+		return frames, 0
+	}
 	f.controlFrameMutex.Lock()
-	defer f.controlFrameMutex.Unlock()
-	return f.appendControlFrames(frames, maxLen, now, v)
+	if len(f.pathResponses) == 0 && !f.maxStreamsUniQueued && !f.maxStreamsBidiQueued &&
+		len(f.streamsWithControlFrames) == 0 && len(f.controlFrames) == 0 {
+		f.hasControlFrames.Store(false)
+		f.controlFrameMutex.Unlock()
+		return frames, 0
+	}
+	frames, length := f.appendControlFrames(frames, maxLen, now, v)
+	f.syncControlFramesLocked()
+	f.controlFrameMutex.Unlock()
+	return frames, length
 }
 
 func (f *framer) AppendStreamFrames(
@@ -187,40 +212,44 @@ func (f *framer) AppendStreamFrames(
 
 	f.mutex.Lock()
 	// retransmit all lost STREAM data before sending new STREAM data
-retransmissions:
-	for urgency := range f.retransmissionQueue {
-		bucket := &f.retransmissionQueue[urgency]
-		for !bucket.Empty() && protocol.MinStreamFrameSize <= maxLen {
-			id := bucket.PeekFront()
-			str, ok := f.retransmissionStreams[id]
-			if !ok {
-				bucket.PopFront()
-				continue
-			}
-			currentUrgency, _, _ := str.priority()
-			if currentUrgency != int8(urgency) {
-				bucket.PopFront()
-				f.retransmissionQueue[currentUrgency].PushBack(id)
-				continue
-			}
-			// For the last STREAM frame, we'll remove the DataLen field later.
-			frameMaxLen := maxLen + protocol.ByteCount(quicvarint.Len(uint64(maxLen)))
-			sf, hasMoreRetransmissions := str.popRetransmissionFrame(frameMaxLen, v)
-			if !hasMoreRetransmissions {
-				bucket.PopFront()
-				delete(f.retransmissionStreams, id)
-			}
-			if sf.Frame == nil {
-				// If the retransmission didn't fit, retry it in the next packet.
-				if hasMoreRetransmissions {
-					break retransmissions
+	if f.retransmissionQueued > 0 {
+	retransmissions:
+		for urgency := range f.retransmissionQueue {
+			bucket := &f.retransmissionQueue[urgency]
+			for !bucket.Empty() && protocol.MinStreamFrameSize <= maxLen {
+				id := bucket.PeekFront()
+				str, ok := f.retransmissionStreams[id]
+				if !ok {
+					bucket.PopFront()
+					f.retransmissionQueued--
+					continue
 				}
-				continue
+				currentUrgency, _, _ := str.priority()
+				if currentUrgency != int8(urgency) {
+					bucket.PopFront()
+					f.retransmissionQueue[currentUrgency].PushBack(id)
+					continue
+				}
+				// For the last STREAM frame, we'll remove the DataLen field later.
+				frameMaxLen := maxLen + protocol.ByteCount(quicvarint.Len(uint64(maxLen)))
+				sf, hasMoreRetransmissions := str.popRetransmissionFrame(frameMaxLen, v)
+				if !hasMoreRetransmissions {
+					bucket.PopFront()
+					f.retransmissionQueued--
+					delete(f.retransmissionStreams, id)
+				}
+				if sf.Frame == nil {
+					// If the retransmission didn't fit, retry it in the next packet.
+					if hasMoreRetransmissions {
+						break retransmissions
+					}
+					continue
+				}
+				streamFrames = append(streamFrames, sf)
+				maxLen -= sf.Frame.Length(v)
+				lastFrame = sf
+				streamFrameLen += sf.Frame.Length(v)
 			}
-			streamFrames = append(streamFrames, sf)
-			maxLen -= sf.Frame.Length(v)
-			lastFrame = sf
-			streamFrameLen += sf.Frame.Length(v)
 		}
 	}
 	var hasNewStreamData bool
@@ -275,6 +304,7 @@ activeStreams:
 		}
 	}
 
+	f.syncLiveStreamsLocked()
 	f.mutex.Unlock()
 
 	if overflowStreamBlocked != nil || overflowConnBlocked != nil {
@@ -285,6 +315,7 @@ activeStreams:
 		if overflowConnBlocked != nil {
 			f.controlFrames = append(f.controlFrames, overflowConnBlocked)
 		}
+		f.hasControlFrames.Store(true)
 		f.controlFrameMutex.Unlock()
 	}
 
@@ -336,25 +367,27 @@ func (f *framer) appendControlFrames(
 	}
 
 	// add stream-related control frames
-	for str := range f.streamsWithControlFrames {
-	start:
-		remainingLen := maxLen - length
-		if remainingLen <= maxStreamControlFrameSize {
-			break
-		}
-		fr, ok, hasMore := str.getControlFrame(now)
-		if !hasMore {
-			delete(f.streamsWithControlFrames, str)
-		}
-		if !ok {
-			continue
-		}
-		frames = append(frames, fr)
-		length += fr.Frame.Length(v)
-		if hasMore {
-			// It is rare that a stream has more than one control frame to queue.
-			// We don't want to spawn another loop for just to cover that case.
-			goto start
+	if len(f.streamsWithControlFrames) > 0 {
+		for str := range f.streamsWithControlFrames {
+		start:
+			remainingLen := maxLen - length
+			if remainingLen <= maxStreamControlFrameSize {
+				break
+			}
+			fr, ok, hasMore := str.getControlFrame(now)
+			if !hasMore {
+				delete(f.streamsWithControlFrames, str)
+			}
+			if !ok {
+				continue
+			}
+			frames = append(frames, fr)
+			length += fr.Frame.Length(v)
+			if hasMore {
+				// It is rare that a stream has more than one control frame to queue.
+				// We don't want to spawn another loop for just to cover that case.
+				goto start
+			}
 		}
 	}
 
@@ -403,6 +436,7 @@ func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 		f.nonIncrementalStreams[urgency].Push(id, generation)
 	}
 	f.activeStreams[id] = queuedStream{streamFrameGetter: str, generation: generation}
+	f.hasLiveStreams.Store(true)
 }
 
 func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFrameGetter) {
@@ -417,7 +451,9 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 		return
 	}
 	f.retransmissionQueue[urgency].PushBack(id)
+	f.retransmissionQueued++
 	f.retransmissionStreams[id] = str
+	f.hasLiveStreams.Store(true)
 }
 
 func (f *framer) AddStreamWithControlFrames(str streamControlFrameGetter) {
@@ -428,6 +464,7 @@ func (f *framer) AddStreamWithControlFrames(str streamControlFrameGetter) {
 	}
 
 	f.streamsWithControlFrames[str] = struct{}{}
+	f.hasControlFrames.Store(true)
 }
 
 // Close releases all stream references retained by the framer on connection
@@ -436,6 +473,7 @@ func (f *framer) Close() {
 	f.controlFrameMutex.Lock()
 	f.controlFramesClosed = true
 	clear(f.streamsWithControlFrames)
+	f.syncControlFramesLocked()
 	f.controlFrameMutex.Unlock()
 
 	f.mutex.Lock()
@@ -443,6 +481,7 @@ func (f *framer) Close() {
 	f.deliveryStreams = nil
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
+	f.hasLiveStreams.Store(false)
 	f.mutex.Unlock()
 }
 
@@ -457,6 +496,7 @@ func (f *framer) RemoveActiveStream(id protocol.StreamID) {
 	delete(f.activeStreams, id)
 	delete(f.retransmissionStreams, id)
 	delete(f.deliveryStreams, id)
+	f.syncLiveStreamsLocked()
 }
 
 func (f *framer) UpdateStreamPriority(id protocol.StreamID) {
@@ -581,8 +621,10 @@ func (f *framer) Handle0RTTRejection() {
 		f.lastSendWasIncremental[urgency] = false
 		f.retransmissionQueue[urgency].Clear()
 	}
+	f.retransmissionQueued = 0
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
+	f.hasLiveStreams.Store(false)
 	clear(f.streamsWithControlFrames)
 	f.maxStreamsUni = 0
 	f.maxStreamsBidi = 0
@@ -601,6 +643,7 @@ func (f *framer) Handle0RTTRejection() {
 		}
 	}
 	f.controlFrames = slices.Delete(f.controlFrames, j, len(f.controlFrames))
+	f.syncControlFramesLocked()
 }
 
 type framerMaxStreamsHandler framer
@@ -619,10 +662,12 @@ func (f *framerMaxStreamsHandler) OnLost(frame wire.Frame) {
 	case protocol.StreamTypeUni:
 		if msf.MaxStreamNum == f.maxStreamsUni {
 			f.maxStreamsUniQueued = true
+			f.hasControlFrames.Store(true)
 		}
 	case protocol.StreamTypeBidi:
 		if msf.MaxStreamNum == f.maxStreamsBidi {
 			f.maxStreamsBidiQueued = true
+			f.hasControlFrames.Store(true)
 		}
 	}
 }

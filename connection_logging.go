@@ -118,6 +118,10 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 	}
 }
 
+func (c *Conn) shouldLogShortHeader() bool {
+	return c.qlogger != nil || c.logger.Debug()
+}
+
 func (c *Conn) logShortHeaderPacket(p shortHeaderPacket, ecn protocol.ECN, size protocol.ByteCount) {
 	c.logShortHeaderPacketWithDatagramPayloadChecksum(p, ecn, size, false, 0)
 }

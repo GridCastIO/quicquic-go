@@ -131,9 +131,10 @@ type emissionPolicy interface {
 	preparePacketSizeRecovery(monotime.Time) packetSizeRecoveryIntent
 	maxPacketSize() protocol.ByteCount
 	logPathProbe(shortHeaderPacket, net.Addr, protocol.ByteCount, qlog.DatagramPayloadChecksum)
+	shouldLogShortHeader() bool
 	logShortHeaderPacket(shortHeaderPacket, protocol.ECN, protocol.ByteCount)
 	logPreparedShortHeaderPacket(ackhandler.PreparedPacketView, nativeHeaderFacts, protocol.ECN, protocol.ByteCount)
-	noteEmissionActivity(shortHeaderPacket, monotime.Time)
+	noteEmissionActivity(bool, monotime.Time)
 	notePreparedEmissionActivity(ackhandler.PreparedPacketView, monotime.Time)
 	noteEmissionRegistration()
 	emissionReceivePending() bool
@@ -504,16 +505,18 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		if !confirmed {
 			e.policy.applyHandshakeMTUFallback()
 		}
-		if idx := e.findPendingPathResponse(false); idx >= 0 {
-			sent, blocked, err := e.sendOldTuplePathResponse(idx, now)
-			if err != nil {
-				return emissionResult{err: err}
-			}
-			if blocked {
-				return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
-			}
-			if sent {
-				return emissionResult{progress: true, retry: true}
+		if len(e.pendingPathResponses) > 0 {
+			if idx := e.findPendingPathResponse(false); idx >= 0 {
+				sent, blocked, err := e.sendOldTuplePathResponse(idx, now)
+				if err != nil {
+					return emissionResult{err: err}
+				}
+				if blocked {
+					return emissionResult{stop: emissionQueueFull, available: e.queue.Available(), blocked: blockModeHardBlocked}
+				}
+				if sent {
+					return emissionResult{progress: true, retry: true}
+				}
 			}
 		}
 		if e.pathCredit != nil {
@@ -546,10 +549,12 @@ func (e *packetEmission) send(now monotime.Time, confirmed bool) (result emissio
 		}
 		switch result.stop {
 		case emissionSendAny:
-			if idx := e.findPendingPathResponse(true); idx >= 0 {
-				result = e.sendActivePathResponse(idx, now)
-				result.progress = result.progress || progress
-				return result
+			if len(e.pendingPathResponses) > 0 {
+				if idx := e.findPendingPathResponse(true); idx >= 0 {
+					result = e.sendActivePathResponse(idx, now)
+					result.progress = result.progress || progress
+					return result
+				}
 			}
 			result = e.sendAny(now, confirmed)
 			result.progress = result.progress || progress
@@ -645,24 +650,28 @@ func (e *packetEmission) appendPacketProtected(buf *packetBuffer, maxSize protoc
 	if e.local != nil {
 		return e.appendNativePacket(buf, maxSize, datagramOnly, ecn, now, protection)
 	}
-	protection.synchronous()
+	if protection != nil {
+		protection.synchronous()
+	}
 	start := buf.Len()
 	var p shortHeaderPacket
 	var err error
 	if datagramOnly {
 		p, err = e.packer.AppendDatagramPacket(e.route, buf, maxSize, e.version)
 	} else {
-		p, err = e.packer.appendPacket(e.route, e.acks, buf, false, maxSize, now, e.version)
+		err = e.packer.appendPacketInto(e.route, e.acks, buf, false, maxSize, now, e.version, &p)
 	}
 	if err != nil {
 		return nativePacketReceipt{}, err
 	}
 	size := buf.Len() - start
-	if e.bbr != nil && e.paceReservation && (p.IsAckEliciting() || len(p.StreamFrames) != 0) {
+	if e.bbr != nil && e.paceReservation && (len(p.StreamFrames) != 0 || p.IsAckEliciting()) {
 		e.pacingBytes += size
 	}
-	e.policy.logShortHeaderPacket(p, ecn, size)
-	if err := e.registerPacket(p, ecn, now); err != nil {
+	if e.policy.shouldLogShortHeader() {
+		e.policy.logShortHeaderPacket(p, ecn, size)
+	}
+	if err := e.registerShortHeaderPacket(&p, ecn, now); err != nil {
 		return nativePacketReceipt{}, err
 	}
 	e.bindOrdinaryAck(buf, &p)
@@ -682,16 +691,26 @@ func (e *packetEmission) bindOrdinaryAck(buf *packetBuffer, p *shortHeaderPacket
 
 func (e *packetEmission) withoutGSO(now monotime.Time) (result emissionResult) {
 	for {
-		buf := getPacketBufferForCeiling(packetCeiling(e.packetSize()))
+		maxSize := e.packetSize()
+		var buf *packetBuffer
+		if maxSize <= protocol.MaxPacketBufferSize {
+			buf = getPacketBuffer()
+		} else {
+			buf = getPacketBufferForCeiling(packetCeiling(maxSize))
+		}
 		if !e.reserveNativeBuffer(buf) {
 			buf.Release()
 			result.stop, result.available = emissionQueueFull, e.queue.Available()
 			return result
 		}
-		var protection nativeProtectionConstruction
-		protection.begin(e, buf)
+		var protection *nativeProtectionConstruction
+		if e.local != nil {
+			var localProtection nativeProtectionConstruction
+			localProtection.begin(e, buf)
+			protection = &localProtection
+		}
 		ecn := e.selected().ECNMode(true)
-		if _, err := e.appendPacketProtected(buf, e.packetSize(), false, ecn, now, &protection); err != nil {
+		if _, err := e.appendPacketProtected(buf, maxSize, false, ecn, now, protection); err != nil {
 			if err == errNothingToPack {
 				protection.discard()
 				buf.Release()
@@ -702,7 +721,7 @@ func (e *packetEmission) withoutGSO(now monotime.Time) (result emissionResult) {
 			result.err = err // Storage is reclaimed; protocol registration is not refunded.
 			return result
 		}
-		e.handoff(buf, 0, ecn, sendMetadata{}, &protection)
+		e.handoff(buf, 0, ecn, sendMetadata{}, protection)
 		result.progress = true
 		if e.queue.WouldBlock() {
 			result.stop, result.available = emissionQueueFull, e.queue.Available()
@@ -795,7 +814,13 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 }
 
 func (e *packetEmission) registerPacket(p shortHeaderPacket, ecn protocol.ECN, now monotime.Time) error {
-	e.captureTerminalReceipts(p.Frames)
+	return e.registerShortHeaderPacket(&p, ecn, now)
+}
+
+func (e *packetEmission) registerShortHeaderPacket(p *shortHeaderPacket, ecn protocol.ECN, now monotime.Time) error {
+	if e.pathCredit != nil && len(p.Frames) > 0 {
+		e.captureTerminalReceipts(p.Frames)
+	}
 	if p.IsPathProbePacket {
 		return e.register(
 			p.Context,
@@ -811,7 +836,7 @@ func (e *packetEmission) registerPacket(p shortHeaderPacket, ecn protocol.ECN, n
 			true,
 		)
 	}
-	e.policy.noteEmissionActivity(p, now)
+	e.policy.noteEmissionActivity(len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames), now)
 
 	largestAcked := protocol.InvalidPacketNumber
 	if p.Ack != nil {
@@ -832,7 +857,7 @@ func (e *packetEmission) registerPacket(p shortHeaderPacket, ecn protocol.ECN, n
 	); err != nil {
 		return err
 	}
-	e.noteRegistration(p)
+	e.noteContextRegistration(p.Context, p.DestConnID)
 	return nil
 }
 
