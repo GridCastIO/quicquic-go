@@ -2,6 +2,7 @@ package quic
 
 import (
 	"crypto/rand"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -1531,62 +1532,134 @@ func TestConnIDManagerLocalRotationAllowsDuplicateNewConnID(t *testing.T) {
 }
 
 func TestConnIDManagerConcurrentRetireAndFramer(t *testing.T) {
-	m := newConnIDManager(
-		protocol.ParseConnectionID([]byte{0, 0, 0, 0}),
-		func(protocol.StatelessResetToken) {},
-		func(protocol.StatelessResetToken) {},
-		nil,
-	)
-	m.SetHandshakeComplete()
-	fr := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), m)
+	t.Run("synchronized pathMx contention", func(t *testing.T) {
+		enteredRemove := make(chan struct{})
+		releaseRemove := make(chan struct{})
+		m := newConnIDManager(
+			protocol.ParseConnectionID([]byte{0, 0, 0, 0}),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {
+				close(enteredRemove)
+				<-releaseRemove
+			},
+			nil,
+		)
+		m.SetHandshakeComplete()
+		fr := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), m)
 
-	// Allocate three path-probing CIDs (seq 1, 2, 3) plus active seq 0.
-	for seq := uint64(1); seq <= 3; seq++ {
 		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
-			SequenceNumber:      seq,
-			ConnectionID:        protocol.ParseConnectionID([]byte{byte(seq), 1, 2, 3}),
-			StatelessResetToken: protocol.StatelessResetToken{byte(seq)},
+			SequenceNumber:      1,
+			ConnectionID:        protocol.ParseConnectionID([]byte{1, 1, 2, 3}),
+			StatelessResetToken: protocol.StatelessResetToken{1},
 		}))
-		_, ok := m.GetConnIDForPath(pathID(seq))
+		_, ok := m.GetConnIDForPath(pathID(1))
 		require.True(t, ok)
-	}
 
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	// Simulate concurrent Path.Close() calls from application goroutines retiring path CIDs 1..3.
-	for id := pathID(1); id <= 3; id++ {
-		wg.Add(1)
-		go func(id pathID) {
-			defer wg.Done()
-			<-start
-			m.RetireConnIDForPath(id)
-		}(id)
-	}
+		retireDone := make(chan struct{})
+		go func() {
+			defer close(retireDone)
+			m.RetireConnIDForPath(pathID(1))
+		}()
+		<-enteredRemove
 
-	// Concurrently drive framer HasData / AppendControlFrames and loss/ack callbacks on the connection goroutine.
-	close(start)
-	acked := make(map[uint64]int)
-	retransmitted := make(map[uint64]bool)
-	drain := func() {
-		for fr.HasData() {
+		// Readiness is already published via hasRetireFrames while pathMx is still held.
+		require.True(t, m.HasRetireConnectionIDFrame())
+		require.True(t, fr.HasData())
+
+		packDone := make(chan []ackhandler.Frame, 1)
+		go func() {
 			frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
-			for _, f := range frames {
-				rc := f.Frame.(*wire.RetireConnectionIDFrame)
-				if !retransmitted[rc.SequenceNumber] {
-					retransmitted[rc.SequenceNumber] = true
-					f.Handler.OnLost(f.Frame)
-					continue
+			packDone <- frames
+		}()
+		// Wait deterministically until AppendControlFrames acquires controlFrameMutex
+		// and blocks on connIDManager.pathMx inside GetRetireConnectionIDFrame.
+		for fr.controlFrameMutex.TryLock() {
+			fr.controlFrameMutex.Unlock()
+			runtime.Gosched()
+		}
+		select {
+		case <-packDone:
+			t.Fatal("AppendControlFrames must wait while RetireConnIDForPath holds pathMx")
+		default:
+		}
+
+		close(releaseRemove)
+		<-retireDone
+		frames := <-packDone
+		require.Len(t, frames, 1)
+		require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 1}, frames[0].Frame)
+		require.False(t, fr.HasData())
+
+		// Loss re-arms readiness; subsequent drain + ACK clears in-flight state cleanly.
+		frames[0].Handler.OnLost(frames[0].Frame)
+		require.True(t, fr.HasData())
+		retransmitted, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+		require.Len(t, retransmitted, 1)
+		require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 1}, retransmitted[0].Frame)
+		retransmitted[0].Handler.OnAcked(retransmitted[0].Frame)
+		require.False(t, fr.HasData())
+		require.False(t, m.HasRetireConnectionIDFrame())
+		require.Empty(t, m.retireInFlight)
+	})
+
+	t.Run("multi-goroutine path close and framer drain", func(t *testing.T) {
+		m := newConnIDManager(
+			protocol.ParseConnectionID([]byte{0, 0, 0, 0}),
+			func(protocol.StatelessResetToken) {},
+			func(protocol.StatelessResetToken) {},
+			nil,
+		)
+		m.SetHandshakeComplete()
+		fr := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), m)
+
+		// Allocate three path-probing CIDs (seq 1, 2, 3) plus active seq 0.
+		for seq := uint64(1); seq <= 3; seq++ {
+			require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+				SequenceNumber:      seq,
+				ConnectionID:        protocol.ParseConnectionID([]byte{byte(seq), 1, 2, 3}),
+				StatelessResetToken: protocol.StatelessResetToken{byte(seq)},
+			}))
+			_, ok := m.GetConnIDForPath(pathID(seq))
+			require.True(t, ok)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		// Simulate concurrent Path.Close() calls from application goroutines retiring path CIDs 1..3.
+		for id := pathID(1); id <= 3; id++ {
+			wg.Add(1)
+			go func(id pathID) {
+				defer wg.Done()
+				<-start
+				m.RetireConnIDForPath(id)
+			}(id)
+		}
+
+		// Concurrently drive framer HasData / AppendControlFrames and loss/ack callbacks on the connection goroutine.
+		close(start)
+		acked := make(map[uint64]int)
+		retransmitted := make(map[uint64]bool)
+		drain := func() {
+			for fr.HasData() {
+				frames, _ := fr.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+				for _, f := range frames {
+					rc := f.Frame.(*wire.RetireConnectionIDFrame)
+					if !retransmitted[rc.SequenceNumber] {
+						retransmitted[rc.SequenceNumber] = true
+						f.Handler.OnLost(f.Frame)
+						continue
+					}
+					f.Handler.OnAcked(f.Frame)
+					acked[rc.SequenceNumber]++
 				}
-				f.Handler.OnAcked(f.Frame)
-				acked[rc.SequenceNumber]++
 			}
 		}
-	}
-	drain()
-	wg.Wait()
-	drain()
+		drain()
+		wg.Wait()
+		drain()
 
-	require.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1}, acked)
-	require.False(t, fr.HasData())
-	require.False(t, m.HasRetireConnectionIDFrame())
+		require.Equal(t, map[uint64]int{1: 1, 2: 1, 3: 1}, acked)
+		require.False(t, fr.HasData())
+		require.False(t, m.HasRetireConnectionIDFrame())
+	})
 }

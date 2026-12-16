@@ -483,6 +483,9 @@ func (e *packetEmission) finish(result emissionResult) emissionResult {
 		if available := e.capacity(); available != nil {
 			result.stop, result.available, result.deadline = emissionQueueFull, available, 0
 			result.blocked = blockModeHardBlocked
+		} else if result.stop == emissionQueueFull && !e.queue.WouldBlock() {
+			result.retry = true
+			result.blocked = blockModeNone
 		}
 	}
 	return result

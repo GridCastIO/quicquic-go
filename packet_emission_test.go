@@ -45,6 +45,133 @@ func TestEmissionResultQueueWakeup(t *testing.T) {
 			})
 		}
 	}
+
+	// Verify send continuation when queue capacity returns between WouldBlock and finish's capacity recheck
+	// after local CID rotation queues RETIRE_CONNECTION_ID on the final slot.
+	for _, gso := range []bool{false, true} {
+		for _, drainBeforeFinish := range []bool{true, false} {
+			name := fmt.Sprintf("gso=%t/rotation_final_slot/drain_before_finish=%t", gso, drainBeforeFinish)
+			t.Run(name, func(t *testing.T) {
+				tc := newEmissionTestConnection(t, gso)
+				c := tc.conn
+				c.connIDManager.ChangeInitialConnID(protocol.ParseConnectionID([]byte{0x11, 0x22, 0x33, 0x44}))
+				c.connIDManager.SetHandshakeComplete()
+				spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
+				tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+				require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+					SequenceNumber:      1,
+					ConnectionID:        spareCID,
+					StatelessResetToken: protocol.StatelessResetToken{1, 2, 3, 4},
+				}))
+
+				q := c.emission.queue.(*sendQueue)
+				for range sendQueueCapacity - 1 {
+					buf := getPacketBuffer()
+					buf.Data = append(buf.Data, 0xff)
+					q.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{})
+				}
+				var drainedBuf *packetBuffer
+				if drainBeforeFinish {
+					c.emission.queue = &drainOnAvailableSender{
+						sendQueue: q,
+						onAvailable: func() {
+							if drainedBuf == nil {
+								entry := <-q.queue
+								drainedBuf = entry.buf
+							}
+						},
+					}
+				}
+				defer func() {
+					if drainedBuf != nil {
+						drainedBuf.Release()
+					}
+					for len(q.queue) > 0 {
+						entry := <-q.queue
+						entry.release()
+					}
+				}()
+
+				require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte("rotation on final slot")}))
+				// Drain any pre-existing sendingScheduled token so only result.retry can schedule sending.
+				select {
+				case <-c.sendingScheduled:
+				default:
+				}
+
+				now := monotime.Now()
+				result := c.triggerSending(now)
+				require.NoError(t, result.err)
+				require.True(t, result.progress)
+				require.EqualValues(t, 1, c.connIDManager.activeSequenceNumber)
+				require.True(t, c.connIDManager.HasRetireConnectionIDFrame())
+
+				if !drainBeforeFinish {
+					require.Equal(t, emissionQueueFull, result.stop)
+					require.Equal(t, q.Available(), result.available)
+					require.False(t, result.retry)
+					require.Equal(t, blockModeHardBlocked, c.blocked)
+					select {
+					case <-c.sendingScheduled:
+						t.Fatal("still-full queue must not schedule immediate retry")
+					default:
+					}
+					return
+				}
+
+				require.Nil(t, result.available)
+				require.True(t, result.retry)
+				require.Equal(t, blockModeNone, c.blocked)
+				select {
+				case <-c.sendingScheduled:
+				default:
+					t.Fatal("writable queue after emissionQueueFull must schedule retry")
+				}
+
+				// Restore plain sendQueue and run the scheduled retry with no new application write,
+				// incoming packet, or timer: RETIRE_CONNECTION_ID(0) must be emitted on the rotated CID.
+				c.emission.queue = q
+				// Drain the prefilled dummy entries and the first emitted datagram packet so we inspect only the retry packet.
+				for len(q.queue) > 0 {
+					entry := <-q.queue
+					entry.release()
+				}
+				retryResult := c.triggerSending(now)
+				require.NoError(t, retryResult.err)
+				require.True(t, retryResult.progress)
+				require.False(t, c.connIDManager.HasRetireConnectionIDFrame())
+
+				var retiredSeqs []uint64
+				for len(q.queue) > 0 {
+					entry := <-q.queue
+					data := append([]byte(nil), entry.buf.Data...)
+					entry.release()
+					require.Equal(t, spareCID, protocol.ParseConnectionID(data[1:1+spareCID.Len()]))
+					frames, err := decodeSchedulingFrames(data, spareCID.Len())
+					require.NoError(t, err)
+					for _, f := range frames {
+						if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+							retiredSeqs = append(retiredSeqs, r.SequenceNumber)
+						}
+					}
+				}
+				require.Equal(t, []uint64{0}, retiredSeqs)
+			})
+		}
+	}
+}
+
+type drainOnAvailableSender struct {
+	*sendQueue
+	onAvailable func()
+}
+
+func (s *drainOnAvailableSender) Available() <-chan struct{} {
+	ch := s.sendQueue.Available()
+	if s.onAvailable != nil {
+		s.onAvailable()
+	}
+	return ch
 }
 
 // Recovery still registers real packets; only its next permitted send mode is
