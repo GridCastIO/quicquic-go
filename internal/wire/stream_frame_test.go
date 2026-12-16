@@ -297,6 +297,82 @@ func TestStreamSplitting(t *testing.T) {
 	require.Equal(t, []byte("foo"), frame.Data)
 	require.Equal(t, protocol.ByteCount(0x100+3), f.Offset)
 	require.Equal(t, []byte("bar"), f.Data)
+	// small remainders don't use a pooled buffer
+	require.False(t, f.fromPool)
+	require.Equal(t, 3, cap(f.Data))
+	require.NotPanics(t, frame.PutBack)
+	require.NotPanics(t, f.PutBack)
+
+	// large remainders use a pooled buffer
+	f.Data = bytes.Repeat([]byte("foobar"), 100)
+	frame, needsSplit = f.MaybeSplitOffFrame(f.Length(protocol.Version1)-300, protocol.Version1)
+	require.True(t, needsSplit)
+	require.NotNil(t, frame)
+	require.False(t, frame.fromPool)
+	require.True(t, f.fromPool)
+	require.Equal(t, bytes.Repeat([]byte("foobar"), 50), f.Data)
+	require.Equal(t, int(protocol.MaxPacketBufferSize), cap(f.Data))
+	require.NotPanics(t, frame.PutBack)
+	require.NotPanics(t, f.PutBack)
+}
+
+func TestStreamSplittingRemainderPoolThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		remLen       int
+		tailFromPool bool
+		tailCap      int
+	}{
+		{
+			name:         "just below MinStreamFrameBufferSize",
+			remLen:       protocol.MinStreamFrameBufferSize - 1,
+			tailFromPool: false,
+			tailCap:      protocol.MinStreamFrameBufferSize - 1,
+		},
+		{
+			name:         "at MinStreamFrameBufferSize",
+			remLen:       protocol.MinStreamFrameBufferSize,
+			tailFromPool: true,
+			tailCap:      int(protocol.MaxPacketBufferSize),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const totalLen = 600
+			payload := make([]byte, totalLen)
+			for i := range payload {
+				payload[i] = byte(i)
+			}
+			f := GetStreamFrame()
+			f.StreamID = 42
+			f.Offset = 0x100
+			f.DataLenPresent = true
+			f.Fin = true
+			f.Data = append(f.Data[:0], payload...)
+
+			prefixLen := totalLen - tc.remLen
+			maxBytes := (&StreamFrame{
+				StreamID:       f.StreamID,
+				Offset:         f.Offset,
+				DataLenPresent: true,
+				Data:           payload[:prefixLen],
+			}).Length(protocol.Version1)
+			prefix, needsSplit := f.MaybeSplitOffFrame(maxBytes, protocol.Version1)
+			require.True(t, needsSplit)
+			require.NotNil(t, prefix)
+			require.Equal(t, payload[:prefixLen], prefix.Data)
+			require.Equal(t, payload[prefixLen:], f.Data)
+			require.Equal(t, protocol.ByteCount(0x100), prefix.Offset)
+			require.Equal(t, protocol.ByteCount(0x100+prefixLen), f.Offset)
+			require.False(t, prefix.Fin)
+			require.True(t, f.Fin)
+			require.True(t, prefix.fromPool)
+			require.Equal(t, int(protocol.MaxPacketBufferSize), cap(prefix.Data))
+			require.Equal(t, tc.tailFromPool, f.fromPool)
+			require.Equal(t, tc.tailCap, cap(f.Data))
+			require.NotPanics(t, prefix.PutBack)
+			require.NotPanics(t, f.PutBack)
+		})
+	}
 }
 
 func TestStreamSplittingNoSplitForShortFrame(t *testing.T) {
@@ -387,26 +463,37 @@ func TestStreamSplittingProducesCorrectLengthFramesWithDataLen(t *testing.T) {
 
 func TestSplitJumboStreamFrame(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		size      int
-		maxBytes  protocol.ByteCount
-		prefixLen int
-		prefixCap int
-		tailCap   int
+		name           string
+		size           int
+		unpooledOrigin bool
+		maxBytes       protocol.ByteCount
+		prefixLen      int
+		prefixCap      int
+		prefixFromPool bool
+		tailCap        int
+		tailFromPool   bool
 	}{
-		{name: "jumbo prefix and tail", size: 8900, maxBytes: 4004, prefixLen: 4000, prefixCap: 8972, tailCap: 8972},
-		{name: "standard tail", size: 8900, maxBytes: 8804, prefixLen: 8800, prefixCap: 8972, tailCap: 1452},
-		{name: "standard prefix", size: 8900, maxBytes: 104, prefixLen: 100, prefixCap: 1452, tailCap: 8972},
-		{name: "standard prefix and tail", size: 1500, maxBytes: 1004, prefixLen: 1000, prefixCap: 1452, tailCap: 1452},
+		{name: "jumbo prefix and tail", size: 8900, maxBytes: 4004, prefixLen: 4000, prefixCap: 8972, prefixFromPool: true, tailCap: 8972, tailFromPool: true},
+		{name: "standard tail", size: 8900, maxBytes: 8504, prefixLen: 8500, prefixCap: 8972, prefixFromPool: true, tailCap: 1452, tailFromPool: true},
+		{name: "small tail", size: 8900, maxBytes: 8804, prefixLen: 8800, prefixCap: 8972, prefixFromPool: true, tailCap: 100, tailFromPool: false},
+		{name: "standard prefix", size: 8900, maxBytes: 104, prefixLen: 100, prefixCap: 1452, prefixFromPool: true, tailCap: 8972, tailFromPool: true},
+		{name: "standard prefix and tail", size: 1500, maxBytes: 1004, prefixLen: 1000, prefixCap: 1452, prefixFromPool: true, tailCap: 1452, tailFromPool: true},
+		{name: "standard prefix and small tail", size: 1500, maxBytes: 1404, prefixLen: 1400, prefixCap: 1452, prefixFromPool: true, tailCap: 100, tailFromPool: false},
+		{name: "unpooled oversized origin and small tail", size: 1500, unpooledOrigin: true, maxBytes: 1404, prefixLen: 1400, prefixCap: 1452, prefixFromPool: true, tailCap: 100, tailFromPool: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := bytes.Repeat([]byte("j"), tc.size)
-			f := GetStreamFrameForSize(protocol.ByteCount(tc.size))
+			var f *StreamFrame
+			if tc.unpooledOrigin {
+				f = &StreamFrame{Data: append([]byte(nil), data...)}
+			} else {
+				f = GetStreamFrameForSize(protocol.ByteCount(tc.size))
+				f.Data = append(f.Data[:0], data...)
+			}
 			f.StreamID = 42
 			f.Offset = 0
 			f.DataLenPresent = true
 			f.Fin = true
-			f.Data = append(f.Data[:0], data...)
 			prefix, split := f.MaybeSplitOffFrame(tc.maxBytes, protocol.Version1)
 			require.True(t, split)
 			require.Len(t, prefix.Data, tc.prefixLen)
@@ -416,9 +503,11 @@ func TestSplitJumboStreamFrame(t *testing.T) {
 			require.False(t, prefix.Fin)
 			require.True(t, f.Fin)
 			require.Equal(t, tc.prefixCap, cap(prefix.Data))
+			require.Equal(t, tc.prefixFromPool, prefix.fromPool)
 			require.Equal(t, tc.tailCap, cap(f.Data))
-			prefix.PutBack()
-			f.PutBack()
+			require.Equal(t, tc.tailFromPool, f.fromPool)
+			require.NotPanics(t, prefix.PutBack)
+			require.NotPanics(t, f.PutBack)
 		})
 	}
 }
