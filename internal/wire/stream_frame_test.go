@@ -304,20 +304,25 @@ func TestStreamSplitting(t *testing.T) {
 	require.NotPanics(t, f.PutBack)
 
 	// large remainders use a pooled buffer
-	f.Data = bytes.Repeat([]byte("foobar"), 100)
+	largeData := make([]byte, 600)
+	for i := range largeData {
+		largeData[i] = byte(i + 1)
+	}
+	f.Data = largeData
 	frame, needsSplit = f.MaybeSplitOffFrame(f.Length(protocol.Version1)-300, protocol.Version1)
 	require.True(t, needsSplit)
 	require.NotNil(t, frame)
 	require.False(t, frame.fromPool)
 	require.True(t, f.fromPool)
-	require.Equal(t, bytes.Repeat([]byte("foobar"), 50), f.Data)
+	require.Equal(t, largeData[:300], frame.Data)
+	require.Equal(t, largeData[300:], f.Data)
 	require.Equal(t, int(protocol.MaxPacketBufferSize), cap(f.Data))
 	require.NotPanics(t, frame.PutBack)
 	require.NotPanics(t, f.PutBack)
 }
 
 func TestStreamSplittingRemainderPoolThreshold(t *testing.T) {
-	for _, tc := range []struct {
+	for tcIdx, tc := range []struct {
 		name         string
 		remLen       int
 		tailFromPool bool
@@ -340,7 +345,7 @@ func TestStreamSplittingRemainderPoolThreshold(t *testing.T) {
 			const totalLen = 600
 			payload := make([]byte, totalLen)
 			for i := range payload {
-				payload[i] = byte(i)
+				payload[i] = byte(i + tcIdx*31 + 1)
 			}
 			f := GetStreamFrame()
 			f.StreamID = 42
@@ -462,7 +467,7 @@ func TestStreamSplittingProducesCorrectLengthFramesWithDataLen(t *testing.T) {
 }
 
 func TestSplitJumboStreamFrame(t *testing.T) {
-	for _, tc := range []struct {
+	for tcIdx, tc := range []struct {
 		name           string
 		size           int
 		unpooledOrigin bool
@@ -482,7 +487,10 @@ func TestSplitJumboStreamFrame(t *testing.T) {
 		{name: "unpooled oversized origin and small tail", size: 1500, unpooledOrigin: true, maxBytes: 1404, prefixLen: 1400, prefixCap: 1452, prefixFromPool: true, tailCap: 100, tailFromPool: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := bytes.Repeat([]byte("j"), tc.size)
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte(i + tcIdx*31 + 1)
+			}
 			var f *StreamFrame
 			if tc.unpooledOrigin {
 				f = &StreamFrame{Data: append([]byte(nil), data...)}
