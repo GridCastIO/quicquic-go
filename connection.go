@@ -799,6 +799,9 @@ runLoop:
 				}
 			}
 			if processedUndecryptablePacket {
+				if c.connIDManager != nil && c.connIDManager.HasRetireConnectionIDFrame() {
+					c.scheduleSending()
+				}
 				// if we processed any undecryptable packets, jump to the resetting of the timers directly
 				continue
 			}

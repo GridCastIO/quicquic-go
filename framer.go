@@ -75,7 +75,7 @@ type framer struct {
 	hasQueuedStreamEntries atomic.Bool // true iff streamQueued+retransmissionQueued > 0; written under mutex
 
 	controlFrameMutex   sync.Mutex
-	hasControlFrames    atomic.Bool // true iff any control frame source is non-empty; written under controlFrameMutex
+	hasControlFrames    atomic.Bool // true iff any controlFrameMutex-guarded control frame source is non-empty; written under controlFrameMutex (connIDManager tracks hasRetireFrames separately)
 	controlFramesClosed bool
 	controlFrames       []wire.Frame
 	pathResponses       []*wire.PathResponseFrame

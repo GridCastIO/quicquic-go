@@ -13,7 +13,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
-// maxRetiredConnIDs is the maximum number of retired connection IDs whose RETIRE_CONNECTION_ID frame wasn't acknowledged.
+// maxRetiredConnIDs is the maximum number of unacknowledged RETIRE_CONNECTION_ID frames allowed when processing NEW_CONNECTION_ID frames.
 const maxRetiredConnIDs = 32
 
 type displacedCIDID uint64
@@ -89,6 +89,11 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
 
+	prevPeerRetirePriorTo := h.peerRetirePriorTo
+	prevActiveSeq := h.activeSequenceNumber
+	prevQueueLen := len(h.queue)
+	prevUnacked := len(h.retireQueue) + len(h.retireInFlight)
+
 	if err := h.add(f); err != nil {
 		return err
 	}
@@ -102,7 +107,12 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	if live > protocol.MaxActiveConnectionIDs {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
-	if len(h.retireQueue)+len(h.retireInFlight) > maxRetiredConnIDs {
+	unacked := len(h.retireQueue) + len(h.retireInFlight)
+	changed := h.peerRetirePriorTo != prevPeerRetirePriorTo ||
+		h.activeSequenceNumber != prevActiveSeq ||
+		len(h.queue) != prevQueueLen ||
+		unacked != prevUnacked
+	if changed && unacked > maxRetiredConnIDs {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ConnectionIDLimitError,
 			ErrorMessage: "too many unacknowledged RETIRE_CONNECTION_ID frames",

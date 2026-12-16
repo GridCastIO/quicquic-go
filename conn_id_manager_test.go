@@ -1486,6 +1486,50 @@ func TestConnIDManagerRetireConnectionIDFrames(t *testing.T) {
 	require.NoError(t, add(maxRetiredConnIDs+3))
 }
 
+func TestConnIDManagerLocalRotationAllowsDuplicateNewConnID(t *testing.T) {
+	m := newConnIDManager(
+		protocol.ParseConnectionID([]byte{0, 0, 0, 0}),
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		nil,
+	)
+	m.SetHandshakeComplete()
+
+	makeFrame := func(seq, retirePriorTo uint64) *wire.NewConnectionIDFrame {
+		return &wire.NewConnectionIDFrame{
+			SequenceNumber:      seq,
+			RetirePriorTo:       retirePriorTo,
+			ConnectionID:        protocol.ParseConnectionID([]byte{byte(seq), byte(seq >> 8), 1, 2}),
+			StatelessResetToken: protocol.StatelessResetToken{byte(seq), byte(seq >> 8)},
+		}
+	}
+
+	// Fill unacknowledged RETIRE_CONNECTION_ID frames up to maxRetiredConnIDs (32),
+	// leaving seq 32 active and seq 33, 34 queued as live spares.
+	for seq := uint64(1); seq <= maxRetiredConnIDs; seq++ {
+		require.NoError(t, m.Add(makeFrame(seq, seq)))
+	}
+	require.NoError(t, m.Add(makeFrame(maxRetiredConnIDs+1, maxRetiredConnIDs)))
+	require.NoError(t, m.Add(makeFrame(maxRetiredConnIDs+2, maxRetiredConnIDs)))
+
+	// Local rotation retires active seq 32, pushing unacked count to maxRetiredConnIDs+1 (33).
+	m.packetsSinceLastChange = m.packetsPerConnectionID
+	require.Equal(t, makeFrame(maxRetiredConnIDs+1, maxRetiredConnIDs).ConnectionID, m.Get())
+	require.Equal(t, maxRetiredConnIDs+1, len(m.retireQueue)+len(m.retireInFlight))
+
+	// Valid duplicate NEW_CONNECTION_ID frames for live or already-queued retired CIDs must not fail.
+	require.NoError(t, m.Add(makeFrame(maxRetiredConnIDs+1, maxRetiredConnIDs)))
+	require.NoError(t, m.Add(makeFrame(maxRetiredConnIDs+2, maxRetiredConnIDs)))
+	require.NoError(t, m.Add(makeFrame(maxRetiredConnIDs, maxRetiredConnIDs)))
+
+	// A brand-new NEW_CONNECTION_ID while already over the limit must fail with ConnectionIDLimitError.
+	err := m.Add(makeFrame(maxRetiredConnIDs+3, maxRetiredConnIDs))
+	var terr *qerr.TransportError
+	require.ErrorAs(t, err, &terr)
+	require.Equal(t, qerr.ConnectionIDLimitError, terr.ErrorCode)
+	require.Equal(t, "too many unacknowledged RETIRE_CONNECTION_ID frames", terr.ErrorMessage)
+}
+
 func TestConnIDManagerConcurrentRetireAndFramer(t *testing.T) {
 	m := newConnIDManager(
 		protocol.ParseConnectionID([]byte{0, 0, 0, 0}),

@@ -180,7 +180,7 @@ func TestFramerRetireConnectionID(t *testing.T) {
 		func(protocol.StatelessResetToken) {},
 		nil,
 	)
-	// Retire connection IDs 0, 1, 2 (2 bytes each) and 1<<14 (5 bytes on wire).
+	// Retire connection IDs 0, 1, 2, 3 (2 bytes each) and 1<<14 (5 bytes on wire).
 	for seq := range uint64(3) {
 		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
 			SequenceNumber: seq + 1,
@@ -216,7 +216,7 @@ func TestFramerRetireConnectionID(t *testing.T) {
 	require.Equal(t, frameLen, length)
 	firstFrame := frames[0]
 
-	// Two small frames (seq 1, 2, 3) fit in 6 bytes; larger 5-byte varint seq 1<<14 is deferred.
+	// Three small frames (seq 1, 2, 3) fit in 6 bytes; larger 5-byte varint seq 1<<14 is deferred.
 	frames, length = framer.AppendControlFrames(nil, 3*frameLen, monotime.Now(), protocol.Version1)
 	require.Len(t, frames, 3)
 	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 1}, frames[0].Frame)
