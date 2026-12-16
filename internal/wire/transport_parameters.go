@@ -124,6 +124,12 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 
 	p.AckDelayExponent = protocol.DefaultAckDelayExponent
 	p.MaxAckDelay = protocol.DefaultMaxAckDelay
+	p.MaxIdleTimeout = 0
+	if fromSessionTicket {
+		p.MaxUDPPayloadSize = 0
+	} else {
+		p.MaxUDPPayloadSize = 65527 // RFC 9000, Section 18.2
+	}
 	p.MaxDatagramFrameSize = protocol.InvalidByteCount
 	p.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
 	p.InitialMaxPathID = nil
@@ -254,9 +260,6 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 	} else {
 		if sentBy == protocol.PerspectiveServer && !readOriginalDestinationConnectionID {
 			return errors.New("missing original_destination_connection_id")
-		}
-		if p.MaxUDPPayloadSize == 0 {
-			p.MaxUDPPayloadSize = 65527 // RFC 9000, Section 18.2
 		}
 		if !readInitialSourceConnectionID {
 			return errors.New("missing initial_source_connection_id")

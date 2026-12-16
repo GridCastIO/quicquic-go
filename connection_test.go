@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/GridCastIO/quicquic-go/qlog"
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
+	"github.com/GridCastIO/quicquic-go/quicvarint"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/assert"
@@ -2646,6 +2648,59 @@ func TestConnectionIdleTimeout(t *testing.T) {
 	t.Run("local timeout below minimum", func(t *testing.T) {
 		testConnectionIdleTimeout(t, 2*time.Second, 500*time.Millisecond, 2*time.Second)
 	})
+}
+
+func TestConnectionIdleTimeoutDeadlineSaturation(t *testing.T) {
+	const maxWireIdleTimeout = time.Duration(math.MaxInt64/time.Millisecond) * time.Millisecond
+	encodePeerMaxIdleTimeout := func(t *testing.T, ms uint64) *wire.TransportParameters {
+		t.Helper()
+		b := quicvarint.Append(nil, 0x1) // max_idle_timeout
+		b = quicvarint.Append(b, uint64(quicvarint.Len(ms)))
+		b = quicvarint.Append(b, ms)
+		b = quicvarint.Append(b, 0xf) // initial_source_connection_id (empty)
+		b = quicvarint.Append(b, 0)
+		var tp wire.TransportParameters
+		require.NoError(t, tp.Unmarshal(b, protocol.PerspectiveClient))
+		return &tp
+	}
+
+	for _, tcCase := range []struct {
+		name            string
+		wireMS          uint64
+		wantIdleTimeout time.Duration
+	}{
+		{name: "explicit zero", wireMS: 0, wantIdleTimeout: time.Duration(math.MaxInt64)},
+		{name: "quicvarint max", wireMS: quicvarint.Max, wantIdleTimeout: maxWireIdleTimeout},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			tc := newServerTestConnection(t,
+				mockCtrl,
+				&Config{MaxIdleTimeout: time.Duration(math.MaxInt64)},
+				false,
+				connectionOptHandshakeConfirmed(),
+				connectionOptRTT(time.Millisecond),
+			)
+			params := encodePeerMaxIdleTimeout(t, tcCase.wireMS)
+			require.NoError(t, tc.conn.handleTransportParameters(params))
+			require.Equal(t, tcCase.wantIdleTimeout, tc.conn.idleTimeout)
+
+			start := monotime.Time(time.Hour)
+			tc.conn.lastPacketReceivedTime = start
+			idleDeadline := tc.conn.nextIdleTimeoutTime()
+			require.Equal(t, monotime.Time(math.MaxInt64), idleDeadline)
+			require.True(t, idleDeadline.After(start))
+
+			// Use a real positive monotonic timestamp outside synctest so overflow would wrap negative.
+			now := monotime.Now()
+			require.Greater(t, int64(now), int64(0))
+			tc.conn.connIDManager.Close()
+			tc.conn.syncActiveCIDUnavailableDeadline()
+			cidDeadline := tc.conn.activeCIDUnavailableTime()
+			require.Equal(t, monotime.Time(math.MaxInt64), cidDeadline)
+			require.True(t, cidDeadline.After(now))
+		})
+	}
 }
 
 func testConnectionIdleTimeout(t *testing.T, localTimeout, peerTimeout, expectedTimeout time.Duration) {

@@ -237,16 +237,38 @@ func TestTransportParameterNoAckDelayExponentIfDefault(t *testing.T) {
 }
 
 func TestTransportParameterSetsDefaultValuesWhenNotSent(t *testing.T) {
-	data := (&TransportParameters{
+	explicitData := (&TransportParameters{
+		MaxIdleTimeout:          10 * time.Second,
+		MaxUDPPayloadSize:       1200,
 		AckDelayExponent:        protocol.DefaultAckDelayExponent,
 		StatelessResetToken:     &protocol.StatelessResetToken{},
 		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
 	}).Marshal(protocol.PerspectiveServer)
+	omittedData := (&TransportParameters{
+		AckDelayExponent:        protocol.DefaultAckDelayExponent,
+		StatelessResetToken:     &protocol.StatelessResetToken{},
+		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
+	}).Marshal(protocol.PerspectiveServer)
+
 	p := &TransportParameters{}
-	require.NoError(t, p.Unmarshal(data, protocol.PerspectiveServer))
+	require.NoError(t, p.Unmarshal(explicitData, protocol.PerspectiveServer))
+	require.Equal(t, protocol.ByteCount(1200), p.MaxUDPPayloadSize)
+	require.Equal(t, 10*time.Second, p.MaxIdleTimeout)
+
+	// Reusing the receiver must still apply the RFC 9000 defaults when omitted.
+	require.NoError(t, p.Unmarshal(omittedData, protocol.PerspectiveServer))
 	require.EqualValues(t, protocol.DefaultAckDelayExponent, p.AckDelayExponent)
 	require.EqualValues(t, protocol.DefaultActiveConnectionIDLimit, p.ActiveConnectionIDLimit)
 	require.Equal(t, protocol.ByteCount(65527), p.MaxUDPPayloadSize)
+	require.Zero(t, p.MaxIdleTimeout)
+
+	// Session ticket decoding preserves omission (MaxUDPPayloadSize == 0) even on a reused receiver.
+	require.NoError(t, p.Unmarshal(explicitData, protocol.PerspectiveServer))
+	require.Equal(t, protocol.ByteCount(1200), p.MaxUDPPayloadSize)
+	ticketData := (&TransportParameters{ActiveConnectionIDLimit: 2}).MarshalForSessionTicket(nil)
+	require.NoError(t, p.UnmarshalFromSessionTicket(ticketData))
+	require.Zero(t, p.MaxUDPPayloadSize)
+	require.Zero(t, p.MaxIdleTimeout)
 }
 
 func TestTransportParameterMaxIdleTimeout(t *testing.T) {

@@ -1100,7 +1100,7 @@ func (c *Conn) effectiveIdleTimeout() time.Duration {
 
 // Time when the connection should time out
 func (c *Conn) nextIdleTimeoutTime() monotime.Time {
-	return c.idleTimeoutStartTime().Add(c.effectiveIdleTimeout())
+	return pathDeadline(c.idleTimeoutStartTime(), c.effectiveIdleTimeout())
 }
 
 // syncActiveCIDUnavailableDeadline arms a fixed deadline when peer retirement
@@ -1116,7 +1116,7 @@ func (c *Conn) syncActiveCIDUnavailableDeadline() {
 	if !c.activeCIDUnavailableDeadline.IsZero() {
 		return
 	}
-	c.activeCIDUnavailableDeadline = monotime.Now().Add(c.effectiveIdleTimeout())
+	c.activeCIDUnavailableDeadline = pathDeadline(monotime.Now(), c.effectiveIdleTimeout())
 }
 
 func (c *Conn) activeCIDUnavailableTime() monotime.Time {
