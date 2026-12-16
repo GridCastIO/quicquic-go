@@ -1287,7 +1287,7 @@ func TestConnectionDeadlineWithBlockedWriter(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				tc := newServerTestConnection(t, ctrl, &Config{
 					EnableDatagrams: true, HandshakeIdleTimeout: 4 * timeout,
-					DisablePathMTUDiscovery: true,
+					MaxIdleTimeout: timeout, DisablePathMTUDiscovery: true,
 				}, false, connectionOptRTT(time.Millisecond))
 				c := tc.conn
 				c.installReceivePhase(true)
