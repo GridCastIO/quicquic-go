@@ -2,9 +2,13 @@ package quic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -615,4 +619,81 @@ func TestStreamsMapIncomingCloseRetiresUnacceptedReceiveStreamStorage(t *testing
 	require.NoError(t, err)
 	require.Equal(t, "accepted", string(data))
 	require.Equal(t, 1, acceptedReleased)
+}
+
+func TestStreamsMapIncomingGetOrOpenStreamLimitErrorRace(t *testing.T) {
+	const numStreams = 256
+	first := protocol.FirstIncomingUniStreamServer
+	m := newIncomingStreamsMap(
+		protocol.StreamTypeUni,
+		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
+		numStreams,
+		func(protocol.StreamType, protocol.StreamNum) {},
+		protocol.PerspectiveServer,
+	)
+
+	_, err := m.GetOrOpenStream(first + 4*(numStreams-1))
+	require.NoError(t, err)
+	for range numStreams {
+		_, err := m.AcceptStream(context.Background())
+		require.NoError(t, err)
+	}
+
+	initialMax := protocol.StreamNum(numStreams).StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient)
+	finalMax := initialMax + 4*numStreams
+	overLimitID := finalMax + 40
+
+	var reads atomic.Int64
+	var done atomic.Bool
+	var readerExited atomic.Bool
+	var wg sync.WaitGroup
+	errChan := make(chan error, 1)
+
+	wg.Go(func() {
+		defer readerExited.Store(true)
+		for {
+			reads.Add(1)
+			_, err := m.GetOrOpenStream(overLimitID)
+			if err == nil {
+				errChan <- fmt.Errorf("expected stream limit error for stream %d", overLimitID)
+				return
+			}
+			var te *qerr.TransportError
+			if !errors.As(err, &te) || te.ErrorCode != qerr.StreamLimitError {
+				errChan <- fmt.Errorf("unexpected error: %v", err)
+				return
+			}
+			var gotID, gotLimit protocol.StreamID
+			if _, scanErr := fmt.Sscanf(te.ErrorMessage, "peer tried to open stream %d (current limit: %d)", &gotID, &gotLimit); scanErr != nil ||
+				gotID != overLimitID || gotLimit < initialMax || gotLimit > finalMax {
+				errChan <- fmt.Errorf("unexpected error message %q (want id=%d, limit in [%d,%d])", te.ErrorMessage, overLimitID, initialMax, finalMax)
+				return
+			}
+			if done.Load() {
+				return
+			}
+		}
+	})
+	defer func() {
+		done.Store(true)
+		wg.Wait()
+	}()
+
+	for i := range numStreams {
+		if i%16 == 0 {
+			// Ensure the reader enters GetOrOpenStream across the mutation window
+			// without introducing a happens-before edge after its RUnlock.
+			target := reads.Load() + 1
+			for reads.Load() < target && !readerExited.Load() {
+				runtime.Gosched()
+			}
+		}
+		require.NoError(t, m.DeleteStream(first+4*protocol.StreamID(i)))
+	}
+	done.Store(true)
+	wg.Wait()
+	close(errChan)
+	for err := range errChan {
+		require.NoError(t, err)
+	}
 }
