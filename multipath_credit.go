@@ -114,7 +114,7 @@ func (c *Conn) enableMultipathCredit(capacity int, peerMax protocol.PathID, peer
 		}
 	}()
 	c.emission.pathCredit = p
-	c.connIDManager.enablePathCIDs()
+	c.connIDManager.enablePathCIDs(c.queueControlFrame)
 	c.connIDGenerator.pathCIDs = map[protocol.PathID]*issuedPathCIDs{0: {next: c.connIDGenerator.highestSeq + 1, active: c.connIDGenerator.activeSrcConnIDs, retiring: c.connIDGenerator.connIDsToRetire}}
 	c.connIDGenerator.connIDsToRetire = nil
 	if err := c.connIDGenerator.issuePathCIDs(0, min(peerCIDLimit, 2)); err != nil {

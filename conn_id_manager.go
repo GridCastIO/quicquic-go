@@ -4,12 +4,17 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
+
+// maxRetiredConnIDs is the maximum number of retired connection IDs whose RETIRE_CONNECTION_ID frame wasn't acknowledged.
+const maxRetiredConnIDs = 32
 
 type displacedCIDID uint64
 
@@ -34,6 +39,9 @@ type connIDManager struct {
 	pathProbing     map[pathID]newConnID               // initialized lazily
 	nextDisplacedID displacedCIDID                     // monotonic lease IDs for displaced active CIDs
 	displaced       map[displacedCIDID]displacedConnID // initialized lazily
+	retireQueue     []uint64                           // sequence numbers whose RETIRE_CONNECTION_ID frame needs to be sent
+	retireInFlight  []uint64                           // sequence numbers whose RETIRE_CONNECTION_ID frame wasn't acknowledged yet
+	hasRetireFrames atomic.Bool                        // true iff len(retireQueue) > 0; written under pathMx
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
@@ -52,7 +60,7 @@ type connIDManager struct {
 
 	addStatelessResetToken    func(protocol.StatelessResetToken)
 	removeStatelessResetToken func(protocol.StatelessResetToken)
-	queueControlFrame         func(wire.Frame)
+	queuePathControlFrame     func(wire.Frame) // multipath PATH_RETIRE_CONNECTION_ID frames only; connection goroutine only, never called under pathMx
 	onActiveConnIDChange      func(protocol.ConnectionID)
 
 	closed bool
@@ -62,14 +70,12 @@ func newConnIDManager(
 	initialDestConnID protocol.ConnectionID,
 	addStatelessResetToken func(protocol.StatelessResetToken),
 	removeStatelessResetToken func(protocol.StatelessResetToken),
-	queueControlFrame func(wire.Frame),
 	onActiveConnIDChange func(protocol.ConnectionID),
 ) *connIDManager {
 	return &connIDManager{
 		activeConnectionID:        initialDestConnID,
 		addStatelessResetToken:    addStatelessResetToken,
 		removeStatelessResetToken: removeStatelessResetToken,
-		queueControlFrame:         queueControlFrame,
 		onActiveConnIDChange:      onActiveConnIDChange,
 		queue:                     make([]newConnID, 0, protocol.MaxActiveConnectionIDs),
 	}
@@ -95,6 +101,12 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	}
 	if live > protocol.MaxActiveConnectionIDs {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
+	}
+	if len(h.retireQueue)+len(h.retireInFlight) > maxRetiredConnIDs {
+		return &qerr.TransportError{
+			ErrorCode:    qerr.ConnectionIDLimitError,
+			ErrorMessage: "too many unacknowledged RETIRE_CONNECTION_ID frames",
+		}
 	}
 	return nil
 }
@@ -183,18 +195,14 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 
 		for id, entry := range h.pathProbing {
 			if entry.SequenceNumber < h.peerRetirePriorTo {
-				h.queueControlFrame(&wire.RetireConnectionIDFrame{
-					SequenceNumber: entry.SequenceNumber,
-				})
+				h.retireLocked(entry.SequenceNumber)
 				h.removeStatelessResetToken(entry.StatelessResetToken)
 				delete(h.pathProbing, id)
 			}
 		}
 		for id, entry := range h.displaced {
 			if entry.seq < h.peerRetirePriorTo {
-				h.queueControlFrame(&wire.RetireConnectionIDFrame{
-					SequenceNumber: entry.seq,
-				})
+				h.retireLocked(entry.seq)
 				if entry.hasResetToken {
 					h.removeStatelessResetToken(entry.resetToken)
 				}
@@ -206,14 +214,12 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 			if entry.SequenceNumber >= h.peerRetirePriorTo {
 				newQueue = append(newQueue, entry)
 			} else {
-				h.queueControlFrame(&wire.RetireConnectionIDFrame{SequenceNumber: entry.SequenceNumber})
+				h.retireLocked(entry.SequenceNumber)
 			}
 		}
 		h.queue = newQueue
 		if h.activeSequenceNumber >= oldThreshold && h.activeSequenceNumber < h.peerRetirePriorTo {
-			h.queueControlFrame(&wire.RetireConnectionIDFrame{
-				SequenceNumber: h.activeSequenceNumber,
-			})
+			h.retireLocked(h.activeSequenceNumber)
 			h.horizon = max(h.horizon, h.activeSequenceNumber+1)
 			if h.activeStatelessResetToken != nil {
 				h.removeStatelessResetToken(*h.activeStatelessResetToken)
@@ -235,9 +241,7 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 		return nil
 	}
 	if f.SequenceNumber < h.horizon {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: f.SequenceNumber,
-		})
+		h.retireLocked(f.SequenceNumber)
 		return nil
 	}
 	return h.addConnectionID(f.SequenceNumber, f.ConnectionID, f.StatelessResetToken)
@@ -290,9 +294,7 @@ func (h *connIDManager) updateConnectionID() {
 func (h *connIDManager) updateConnectionIDLocked() {
 	h.assertNotClosed()
 	if h.activeEligibleLocked() {
-		h.queueControlFrame(&wire.RetireConnectionIDFrame{
-			SequenceNumber: h.activeSequenceNumber,
-		})
+		h.retireLocked(h.activeSequenceNumber)
 		h.horizon = max(h.horizon, h.activeSequenceNumber+1)
 		if h.activeStatelessResetToken != nil {
 			h.removeStatelessResetToken(*h.activeStatelessResetToken)
@@ -387,6 +389,38 @@ func (h *connIDManager) SentPacket() {
 		h.activeConnectionIDUsed = true
 	}
 	h.packetsSinceLastChange++
+}
+
+// retireLocked queues a RETIRE_CONNECTION_ID frame, unless one for this sequence number is queued or in flight,
+// which happens when the peer retransmits a NEW_CONNECTION_ID frame for a retired connection ID.
+// Callers must hold h.pathMx.
+func (h *connIDManager) retireLocked(seq uint64) {
+	if slices.Contains(h.retireQueue, seq) || slices.Contains(h.retireInFlight, seq) {
+		return
+	}
+	h.retireQueue = append(h.retireQueue, seq)
+	h.hasRetireFrames.Store(true)
+}
+
+func (h *connIDManager) HasRetireConnectionIDFrame() bool {
+	return h.hasRetireFrames.Load()
+}
+
+func (h *connIDManager) GetRetireConnectionIDFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+
+	if len(h.retireQueue) == 0 {
+		return ackhandler.Frame{}, false
+	}
+	f := &wire.RetireConnectionIDFrame{SequenceNumber: h.retireQueue[0]}
+	if f.Length(v) > maxLen {
+		return ackhandler.Frame{}, false
+	}
+	h.retireQueue = slices.Delete(h.retireQueue, 0, 1)
+	h.hasRetireFrames.Store(len(h.retireQueue) > 0)
+	h.retireInFlight = append(h.retireInFlight, f.SequenceNumber)
+	return ackhandler.Frame{Frame: f, Handler: (*connIDManagerRetireHandler)(h)}, true
 }
 
 func (h *connIDManager) shouldUpdateConnID() bool {
@@ -575,9 +609,7 @@ func (h *connIDManager) PromoteConnIDForPath(id pathID, retainDisplaced bool) (d
 			}
 			h.displaced[lease] = displaced
 		} else {
-			h.queueControlFrame(&wire.RetireConnectionIDFrame{
-				SequenceNumber: h.activeSequenceNumber,
-			})
+			h.retireLocked(h.activeSequenceNumber)
 			h.horizon = max(h.horizon, h.activeSequenceNumber+1)
 			if h.activeStatelessResetToken != nil {
 				h.removeStatelessResetToken(*h.activeStatelessResetToken)
@@ -609,9 +641,7 @@ func (h *connIDManager) RetireConnIDForPath(pathID pathID) {
 	if !ok {
 		return
 	}
-	h.queueControlFrame(&wire.RetireConnectionIDFrame{
-		SequenceNumber: entry.SequenceNumber,
-	})
+	h.retireLocked(entry.SequenceNumber)
 	h.horizon = max(h.horizon, entry.SequenceNumber+1)
 	h.removeStatelessResetToken(entry.StatelessResetToken)
 	delete(h.pathProbing, pathID)
@@ -684,9 +714,7 @@ func (h *connIDManager) RetireDisplacedConnID(id displacedCIDID) {
 	if !ok {
 		return
 	}
-	h.queueControlFrame(&wire.RetireConnectionIDFrame{
-		SequenceNumber: entry.seq,
-	})
+	h.retireLocked(entry.seq)
 	h.horizon = max(h.horizon, entry.seq+1)
 	if entry.hasResetToken {
 		h.removeStatelessResetToken(entry.resetToken)
@@ -738,4 +766,23 @@ func (h *connIDManager) assertNotClosed() {
 	if h.closed {
 		panic("connection ID manager is closed")
 	}
+}
+
+type connIDManagerRetireHandler connIDManager
+
+var _ ackhandler.FrameHandler = &connIDManagerRetireHandler{}
+
+func (h *connIDManagerRetireHandler) OnAcked(f wire.Frame) {
+	seq := f.(*wire.RetireConnectionIDFrame).SequenceNumber
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	h.retireInFlight = slices.DeleteFunc(h.retireInFlight, func(s uint64) bool { return s == seq })
+}
+
+func (h *connIDManagerRetireHandler) OnLost(f wire.Frame) {
+	seq := f.(*wire.RetireConnectionIDFrame).SequenceNumber
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	h.retireInFlight = slices.DeleteFunc(h.retireInFlight, func(s uint64) bool { return s == seq })
+	(*connIDManager)(h).retireLocked(seq)
 }

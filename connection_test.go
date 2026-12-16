@@ -316,6 +316,24 @@ func TestConnectionHandleConnectionFlowControlFrames(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestConnectionRetireConnectionID(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	tc := newClientTestConnection(t, mockCtrl, nil, false)
+	tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+	_, err := tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		RetirePriorTo:  1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+	}, protocol.Encryption1RTT, tc.destConnID, monotime.Now())
+	require.NoError(t, err)
+	require.True(t, tc.conn.framer.HasData())
+	frames, _ := tc.conn.framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 0}, frames[0].Frame)
+	require.NotNil(t, frames[0].Handler)
+	require.False(t, tc.conn.framer.HasData())
+}
+
 func TestConnectionServerInvalidFrames(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	tc := newServerTestConnection(t, mockCtrl, nil, false)
@@ -8679,15 +8697,11 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		tc.conn.connIDManager.SetHandshakeComplete()
 
 		var addedTokens, removedTokens []protocol.StatelessResetToken
-		var controlFrames []wire.Frame
 		tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 			addedTokens = append(addedTokens, tok)
 		}
 		tc.conn.connIDManager.removeStatelessResetToken = func(tok protocol.StatelessResetToken) {
 			removedTokens = append(removedTokens, tok)
-		}
-		tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-			controlFrames = append(controlFrames, f)
 		}
 
 		// Sequence 0 is active and handshake is complete; supply exactly one spare CID.
@@ -8756,7 +8770,7 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		closingTarget.mutex.Lock()
 		require.Empty(t, closingTarget.handlers)
 		closingTarget.mutex.Unlock()
-		require.Empty(t, controlFrames, "sole spare CID must not be retired or rotated onto origin")
+		require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "sole spare CID must not be retired or rotated onto origin")
 		require.Zero(t, tc.conn.connIDManager.activeSequenceNumber, "origin must stay on sequence 0")
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens, "reset token must be armed once for the compatible target only")
 		require.Empty(t, removedTokens)
@@ -8775,7 +8789,7 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		require.NoError(t, compatPath.Close())
 		synctest.Wait()
 		require.ErrorIs(t, <-compatErr, ErrPathClosed)
-		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, controlFrames)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, sendAndAckRetireFrames(tc.conn.connIDManager))
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
 	})
 }
@@ -8798,19 +8812,11 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			var addedTokens, removedTokens []protocol.StatelessResetToken
-			var controlFrames []wire.Frame
-			origQueueControlFrame := tc.conn.connIDManager.queueControlFrame
 			tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				addedTokens = append(addedTokens, tok)
 			}
 			tc.conn.connIDManager.removeStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				removedTokens = append(removedTokens, tok)
-			}
-			// Forward to the real Conn.queueControlFrame so an eager rotation would also
-			// enqueue RETIRE_CONNECTION_ID(0) into framer and emit an origin packet.
-			tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-				controlFrames = append(controlFrames, f)
-				origQueueControlFrame(f)
 			}
 
 			// Sequence 0 is active and handshake is complete; supply exactly one spare CID.
@@ -8874,7 +8880,7 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			require.Empty(t, originQueue, "no origin packet may be queued")
 			require.Zero(t, tc.conn.connIDManager.activeSequenceNumber, "origin must stay on sequence 0")
 			require.True(t, tc.conn.connIDManager.HasConnIDForPath(2), "sole spare CID must remain available")
-			require.Empty(t, controlFrames, "sole spare CID must not be retired")
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "sole spare CID must not be retired")
 			require.Empty(t, addedTokens, "spare stateless reset token must not be armed")
 			require.Empty(t, removedTokens)
 
@@ -8905,13 +8911,13 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			require.Empty(t, originQueue, "no origin packet should be emitted for the probe turn")
 			require.Zero(t, tc.conn.connIDManager.activeSequenceNumber)
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
-			require.Empty(t, controlFrames)
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame())
 
 			// Abandoning compatPath after sending its probe still retires seq 1 and disarms its token.
 			require.NoError(t, compatPath.Close())
 			synctest.Wait()
 			require.ErrorIs(t, <-compatErr, ErrPathClosed)
-			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, controlFrames)
+			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, sendAndAckRetireFrames(tc.conn.connIDManager))
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
 		})
 	})
@@ -8933,14 +8939,8 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			var addedTokens []protocol.StatelessResetToken
-			var controlFrames []wire.Frame
-			origQueueControlFrame := tc.conn.connIDManager.queueControlFrame
 			tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				addedTokens = append(addedTokens, tok)
-			}
-			tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-				controlFrames = append(controlFrames, f)
-				origQueueControlFrame(f)
 			}
 
 			spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
@@ -8977,7 +8977,7 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			// Rotation state and RETIRE_CONNECTION_ID(0) must be committed and emitted on seq 1.
 			require.EqualValues(t, 1, tc.conn.connIDManager.activeSequenceNumber)
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
-			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, controlFrames)
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "RETIRE_CONNECTION_ID(0) should have been drained into emitted packets")
 
 			var sawRetire bool
 			for _, pkt := range packets {

@@ -174,6 +174,9 @@ func (f *framer) enableDeliveryObservations() {
 }
 
 func (f *framer) deliveryLimitation() congestion.SendLimitation {
+	if f.connIDManager != nil && f.connIDManager.HasRetireConnectionIDFrame() {
+		return congestion.SendUnknown
+	}
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
 	f.mutex.Lock()

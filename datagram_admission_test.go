@@ -159,8 +159,6 @@ func TestDatagramAdmissionJumboFallbackLongDCID(t *testing.T) {
 		const fallbackMTU protocol.ByteCount = 1438
 
 		// Arm a queued CID and complete the handshake so a speculative Get() would rotate.
-		var controlFrames []wire.Frame
-		c.connIDManager.queueControlFrame = func(f wire.Frame) { controlFrames = append(controlFrames, f) }
 		require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
 			SequenceNumber:      1,
 			ConnectionID:        protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
@@ -178,7 +176,8 @@ func TestDatagramAdmissionJumboFallbackLongDCID(t *testing.T) {
 		// Queued 1401B frame pruned (room=1399 < 1404), and CID did NOT speculatively rotate.
 		require.Nil(t, c.datagramQueue.Peek())
 		require.EqualValues(t, 1, c.datagramQueue.sendDrops.Load())
-		require.Empty(t, controlFrames, "fallback shrink must not speculatively rotate CID via Get()")
+		require.Zero(t, c.connIDManager.activeSequenceNumber, "fallback shrink must not speculatively rotate CID via Get()")
+		require.False(t, c.connIDManager.HasRetireConnectionIDFrame(), "fallback shrink must not queue RETIRE_CONNECTION_ID")
 
 		// Post-fallback admission rejects 1401B and 1395B with limit 1394.
 		var tooLarge *DatagramTooLargeError
@@ -1009,8 +1008,6 @@ func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
 			c, tp, sealer := newSinglePathDatagramConn(t, ctrl, 4, initialMTU, 1452)
 
 			// Arm a queued CID and complete handshake so speculative Get() during shrink would rotate.
-			var controlFrames []wire.Frame
-			c.connIDManager.queueControlFrame = func(f wire.Frame) { controlFrames = append(controlFrames, f) }
 			require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
 				SequenceNumber:      1,
 				ConnectionID:        protocol.ParseConnectionID([]byte{9, 9, 9, 9}),
@@ -1037,7 +1034,8 @@ func TestDatagramAdmissionSinglePathShrinkBacklogProgress(t *testing.T) {
 				c.resetPathPacketSize(now, now)
 			}
 
-			require.Empty(t, controlFrames, "shrink pruning must not speculatively rotate CID via Get()")
+			require.Zero(t, c.connIDManager.activeSequenceNumber, "shrink pruning must not speculatively rotate CID via Get()")
+			require.False(t, c.connIDManager.HasRetireConnectionIDFrame(), "shrink pruning must not queue RETIRE_CONNECTION_ID")
 			require.Equal(t, 1, c.datagramQueue.sendQueue.Len())
 			require.EqualValues(t, 2, c.datagramQueue.sendDrops.Load())
 
@@ -1180,7 +1178,7 @@ func newCoalescedSendLoopConn(
 	tp.packer.acks = &c.receivedPacketHandler
 	// Use a fresh empty framer so NEW_CONNECTION_ID frames queued during setup
 	// do not piggyback on the coalesced / 0-RTT / standalone 1-RTT test packets.
-	c.framer = newFramer(c.connFlowController)
+	c.framer = newFramer(c.connFlowController, c.connIDManager)
 	tp.packer.framer = c.framer
 	c.handshakeConfirmed = false
 	q := newSendQueue(c.conn, &c.handshakeSendFeedback).(*sendQueue)

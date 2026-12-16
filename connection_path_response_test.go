@@ -2346,9 +2346,9 @@ func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) 
 				protocol.ConnectionID{},
 				func(protocol.StatelessResetToken) {},
 				func(protocol.StatelessResetToken) {},
-				tc.conn.queueControlFrame,
 				nil,
 			)
+			tc.conn.framer.connIDManager = tc.conn.connIDManager
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			errChan := make(chan error, 1)

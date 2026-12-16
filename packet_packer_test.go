@@ -2052,7 +2052,7 @@ func TestPackPostHandshakeCryptoCompetesWithControlAndStream(t *testing.T) {
 func TestPacketPackerDeliveryLimitationPostHandshakeCrypto(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveServer)
-	f := newFramer(nil)
+	f := newFramer(nil, nil)
 	f.enableDeliveryObservations()
 	tp.packer.framer = f
 
@@ -2070,15 +2070,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 	longSpareCID := protocol.ParseConnectionID(bytes.Repeat([]byte{0xab}, 20))
 	spareToken := protocol.StatelessResetToken{0xab, 0xcd}
 
-	newArmedManager := func(t *testing.T) (*connIDManager, *[]wire.Frame, *[]protocol.StatelessResetToken) {
+	newArmedManager := func(t *testing.T) (*connIDManager, *[]protocol.StatelessResetToken) {
 		t.Helper()
-		var frames []wire.Frame
 		var tokens []protocol.StatelessResetToken
 		m := newConnIDManager(
 			initialCID,
 			func(tok protocol.StatelessResetToken) { tokens = append(tokens, tok) },
 			func(protocol.StatelessResetToken) {},
-			func(f wire.Frame) { frames = append(frames, f) },
 			nil,
 		)
 		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
@@ -2087,22 +2085,22 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 			StatelessResetToken: spareToken,
 		}))
 		m.SetHandshakeComplete()
-		return m, &frames, &tokens
+		return m, &tokens
 	}
 
-	assertUntouched := func(t *testing.T, m *connIDManager, frames *[]wire.Frame, tokens *[]protocol.StatelessResetToken) {
+	assertUntouched := func(t *testing.T, m *connIDManager, tokens *[]protocol.StatelessResetToken) {
 		t.Helper()
 		require.Zero(t, m.activeSequenceNumber, "active CID must stay at sequence 0")
 		require.Equal(t, initialCID, m.activeConnectionID)
 		require.Len(t, m.queue, 1, "spare CID must remain queued")
-		require.Empty(t, *frames, "must not queue RETIRE_CONNECTION_ID")
+		require.False(t, m.HasRetireConnectionIDFrame(), "must not queue RETIRE_CONNECTION_ID")
 		require.Empty(t, *tokens, "must not arm spare stateless reset token")
 	}
 
 	t.Run("appendPacket ordinary empty", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2114,13 +2112,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		defer buf.Release()
 		_, err := tp.packer.AppendPacket(buf, 1200, monotime.Now(), protocol.Version1)
 		require.ErrorIs(t, err, errNothingToPack)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("appendPacket onlyAck empty", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2130,13 +2128,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		_, buf, err := tp.packer.PackAckOnlyPacket(1200, monotime.Now(), protocol.Version1)
 		require.ErrorIs(t, err, errNothingToPack)
 		require.Nil(t, buf)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("appendPreparedPacket ordinary empty", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2151,13 +2149,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		var header nativeHeaderFacts
 		err := tp.packer.appendPreparedPacketProtected(nil, ackhandler.AckCarriage{}, buf, 1200, false, monotime.Now(), protocol.Version1, &prepared, &header, nil)
 		require.ErrorIs(t, err, errNothingToPack)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("appendPreparedPacket datagramOnly non-fitting", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2172,13 +2170,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		err := tp.packer.appendPreparedPacketProtected(nil, ackhandler.AckCarriage{}, buf, 1200, true, monotime.Now(), protocol.Version1, &prepared, &header, nil)
 		require.ErrorIs(t, err, errNothingToPack)
 		require.NotNil(t, tp.datagramQueue.Peek(), "non-fitting datagram must stay queued")
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("AppendDatagramPacket non-fitting", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2190,13 +2188,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		_, err := tp.packer.AppendDatagramPacket(nil, buf, 1200, protocol.Version1)
 		require.ErrorIs(t, err, errNothingToPack)
 		require.NotNil(t, tp.datagramQueue.Peek())
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("PackCoalescedPacket empty 1-RTT", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped)
@@ -2209,13 +2207,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		pkt, err := tp.packer.PackCoalescedPacket(false, 1200, monotime.Now(), protocol.Version1)
 		require.NoError(t, err)
 		require.Nil(t, pkt)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("packPTOProbePacket1RTT empty without ping", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2226,13 +2224,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		pkt, err := tp.packer.PackPTOProbePacket(protocol.Encryption1RTT, 1200, false, monotime.Now(), protocol.Version1)
 		require.NoError(t, err)
 		require.Nil(t, pkt)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("datagramRoom does not rotate", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2241,13 +2239,13 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		room, ok := tp.packer.datagramRoom(nil, 1200)
 		require.True(t, ok)
 		require.Equal(t, 1200-wire.ShortHeaderLen(longSpareCID, protocol.PacketNumberLen2)-protocol.ByteCount(sealer.Overhead()), room)
-		assertUntouched(t, m, frames, tokens)
+		assertUntouched(t, m, tokens)
 	})
 
 	t.Run("non-empty ordinary pack commits rotated longer CID with exact header sizing", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		tp := newTestPacketPacker(t, ctrl, protocol.PerspectiveClient)
-		m, frames, tokens := newArmedManager(t)
+		m, tokens := newArmedManager(t)
 		tp.packer.destConnID = m
 		sealer := newMockShortHeaderSealer(ctrl)
 		tp.sealingManager.EXPECT().Get1RTTSealer().Return(sealer, nil)
@@ -2268,7 +2266,7 @@ func TestPacketPackerDoesNotRotateDestConnIDOnEmptyPack(t *testing.T) {
 		require.Equal(t, longSpareCID, pkt.DestConnID)
 		require.Equal(t, protocol.ByteCount(1200), buf.Len())
 		require.EqualValues(t, 1, m.activeSequenceNumber)
-		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, *frames)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, sendAndAckRetireFrames(m))
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, *tokens)
 	})
 }

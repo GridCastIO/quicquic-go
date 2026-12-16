@@ -28,7 +28,7 @@ func newLiveMockStreamFrameGetter(ctrl *gomock.Controller) *MockStreamFrameGette
 func newTestFramerWithSendCredit() *framer {
 	conn := newConnectionFlowController(0, 0, nil, nil, nil)
 	conn.UpdateSendWindow(protocol.MaxByteCount)
-	return newFramer(conn)
+	return newFramer(conn, nil)
 }
 
 func appendFramerFrames(
@@ -48,7 +48,7 @@ func TestFramerControlFrames(t *testing.T) {
 	pc := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 6, 7, 8}}
 	mdf := &wire.MaxDataFrame{MaximumData: 1337}
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	require.False(t, framer.HasData())
 	framer.QueueControlFrame(pc)
 	require.True(t, framer.HasData())
@@ -74,7 +74,7 @@ func TestFramerMaxStreams(t *testing.T) {
 	uni17 := &wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 17}
 	bidi20 := &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 20}
 
-	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	require.False(t, f.HasData())
 
 	// Multiple increases per type coalesce to the highest limit; lower/equal updates are ignored.
@@ -173,12 +173,88 @@ func TestFramerMaxStreams(t *testing.T) {
 	require.False(t, f.HasData())
 }
 
+func TestFramerRetireConnectionID(t *testing.T) {
+	m := newConnIDManager(
+		protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		nil,
+	)
+	// Retire connection IDs 0, 1, 2 (2 bytes each) and 1<<14 (5 bytes on wire).
+	for seq := range uint64(3) {
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+			SequenceNumber: seq + 1,
+			RetirePriorTo:  seq + 1,
+			ConnectionID:   protocol.ParseConnectionID([]byte{1, 2, 3, byte(seq)}),
+		}))
+	}
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1 << 14,
+		RetirePriorTo:  1 << 14,
+		ConnectionID:   protocol.ParseConnectionID([]byte{4, 5, 6, 7}),
+	}))
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber: (1 << 14) + 1,
+		RetirePriorTo:  (1 << 14) + 1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{5, 6, 7, 8}),
+	}))
+
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), m)
+	require.True(t, framer.HasData())
+
+	// Insufficient room keeps the frame queued.
+	frameLen := (&wire.RetireConnectionIDFrame{SequenceNumber: 0}).Length(protocol.Version1)
+	frames, length := framer.AppendControlFrames(nil, frameLen-1, monotime.Now(), protocol.Version1)
+	require.Empty(t, frames)
+	require.Zero(t, length)
+	require.True(t, framer.HasData())
+
+	// Only one small frame fits (exact length check).
+	frames, length = framer.AppendControlFrames(nil, frameLen, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 0}, frames[0].Frame)
+	require.Equal(t, frameLen, length)
+	firstFrame := frames[0]
+
+	// Two small frames (seq 1, 2, 3) fit in 6 bytes; larger 5-byte varint seq 1<<14 is deferred.
+	frames, length = framer.AppendControlFrames(nil, 3*frameLen, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 3)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 1}, frames[0].Frame)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 2}, frames[1].Frame)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 3}, frames[2].Frame)
+	require.Equal(t, 3*frameLen, length)
+	require.True(t, framer.HasData())
+
+	// Larger varint sequence number (length 5) does not fit in 4 bytes, fits in 5 bytes.
+	largeFrame := &wire.RetireConnectionIDFrame{SequenceNumber: 1 << 14}
+	largeLen := largeFrame.Length(protocol.Version1)
+	require.Equal(t, protocol.ByteCount(5), largeLen)
+	frames, length = framer.AppendControlFrames(nil, largeLen-1, monotime.Now(), protocol.Version1)
+	require.Empty(t, frames)
+	require.Zero(t, length)
+	require.True(t, framer.HasData())
+	frames, length = framer.AppendControlFrames(nil, largeLen, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, largeFrame, frames[0].Frame)
+	require.Equal(t, largeLen, length)
+	require.False(t, framer.HasData())
+
+	// Loss re-arms HasData and re-emits the lost frame.
+	firstFrame.Handler.OnLost(firstFrame.Frame)
+	require.True(t, framer.HasData())
+	frames, length = framer.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, firstFrame.Frame, frames[0].Frame)
+	require.Equal(t, frameLen, length)
+	require.False(t, framer.HasData())
+}
+
 func TestFramerControlFrameSizing(t *testing.T) {
 	const maxSize = protocol.ByteCount(1000)
 	bf := &wire.DataBlockedFrame{MaximumData: 0x1337}
 	bfLen := bf.Length(protocol.Version1)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	numFrames := int(maxSize / bfLen) // max number of frames that fit into maxSize
 	for i := 0; i < numFrames+1; i++ {
 		framer.QueueControlFrame(bf)
@@ -198,7 +274,7 @@ func TestFramerStreamControlFrames(t *testing.T) {
 	mdf1 := &wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: 1337}
 	mdf2 := &wire.MaxStreamDataFrame{StreamID: streamID, MaximumStreamData: 1338}
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.QueueControlFrame(ping)
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
 	framer.AddStreamWithControlFrames(str)
@@ -220,7 +296,7 @@ func TestFramerStreamControlFramesSizing(t *testing.T) {
 	mdf1 := &wire.MaxStreamDataFrame{MaximumStreamData: 1337}
 
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.AddStreamWithControlFrames(str)
 	str.EXPECT().getControlFrame(gomock.Any()).Return(ackhandler.Frame{Frame: mdf1}, true, true).AnyTimes()
 	frames, _, l := appendFramerFrames(framer, nil, nil, 100, monotime.Now(), protocol.Version1)
@@ -288,7 +364,7 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 func TestFramerFINAtZeroSendCredit(t *testing.T) {
 	const streamID protocol.StreamID = 4
 	conn := newConnectionFlowController(0, 0, nil, nil, nil)
-	fr := newFramer(conn)
+	fr := newFramer(conn, nil)
 	fc := newStreamFlowController(streamID, conn, 0, 0, 0, nil, nil)
 	sender := NewMockStreamSender(gomock.NewController(t))
 	str := newSendStream(context.Background(), streamID, sender, fc, false)
@@ -330,7 +406,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := newConnectionFlowController(0, 0, nil, nil, nil)
 			conn.UpdateSendWindow(tc.connectionCredit)
-			fr := newFramer(conn)
+			fr := newFramer(conn, nil)
 			appendFrames := func() ([]ackhandler.Frame, []ackhandler.StreamFrame) {
 				frames, streams, _ := appendFramerFrames(fr, nil, nil, 1200, monotime.Now(), protocol.Version1)
 				return frames, streams
@@ -417,7 +493,7 @@ func testFramerDataBlocked(t *testing.T, fits bool) {
 
 	str := newLiveMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	framer := newFramer(fc)
+	framer := newFramer(fc, nil)
 	framer.AddActiveStream(streamID, str)
 
 	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).DoAndReturn(
@@ -451,7 +527,7 @@ func testFramerDataBlocked(t *testing.T, fits bool) {
 }
 
 func TestFramerDetectsFrameDoS(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	for i := range maxControlFrames - 1 {
 		framer.QueueControlFrame(&wire.PingFrame{})
 		framer.QueueControlFrame(&wire.PingFrame{})
@@ -469,7 +545,7 @@ func TestFramerDetectsFrameDoS(t *testing.T) {
 }
 
 func TestFramerDetectsFramePathResponseDoS(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	var pathResponses []*wire.PathResponseFrame
 	for range 2 * maxPathResponses {
 		var f wire.PathResponseFrame
@@ -491,7 +567,7 @@ func TestFramerDetectsFramePathResponseDoS(t *testing.T) {
 }
 
 func TestFramerPacksSinglePathResponsePerPacket(t *testing.T) {
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	f1 := &wire.PathResponseFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}}
 	f2 := &wire.PathResponseFrame{Data: [8]byte{2, 3, 4, 5, 6, 7, 8, 9}}
 	cf1 := &wire.DataBlockedFrame{MaximumData: 1337}
@@ -593,7 +669,7 @@ func TestFramerPrioritizesStreamRetransmissions(t *testing.T) {
 	str2.EXPECT().popRetransmissionFrame(gomock.Any(), protocol.Version1).Return(ackhandler.StreamFrame{Frame: thirdRetransmission}, false)
 	newDataStr.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(ackhandler.StreamFrame{Frame: newData}, nil, false)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	require.False(t, framer.HasData())
 	framer.AddStreamWithRetransmission(secondRetransStreamID, str2)
 	require.True(t, framer.HasData())
@@ -633,7 +709,7 @@ func TestFramerSplitsStreamRetransmissions(t *testing.T) {
 	})
 	str2.EXPECT().popRetransmissionFrame(gomock.Any(), protocol.Version1).Return(ackhandler.StreamFrame{Frame: retransmit2}, false)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.AddStreamWithRetransmission(firstStreamID, str1)
 	framer.AddStreamWithRetransmission(secondStreamID, str2)
 
@@ -773,7 +849,7 @@ func TestFramerRequeuesRetransmissionAfterPriorityChange(t *testing.T) {
 		ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: streamID}}, false,
 	)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.AddStreamWithRetransmission(streamID, str)
 	urgency = 2
 	_, frames, _ := appendFramerFrames(framer, nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
@@ -805,7 +881,7 @@ func TestFramerUpdatesStreamRetransmissionPriority(t *testing.T) {
 		ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: otherStreamID}}, false,
 	)
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.AddStreamWithRetransmission(updatedStreamID, updatedStr)
 	framer.AddStreamWithRetransmission(otherStreamID, otherStr)
 	urgency = 2
@@ -827,7 +903,7 @@ func TestFramerRemoveActiveStream(t *testing.T) {
 // testFramerRemoveActiveStream verifies that queued data is discarded when a stream is removed.
 func testFramerRemoveActiveStream(t *testing.T, incremental bool) {
 	const id = protocol.StreamID(42)
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	require.False(t, framer.HasData())
 	str := newLiveMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, incremental, uint32(0)).AnyTimes()
@@ -843,7 +919,7 @@ func testFramerRemoveActiveStream(t *testing.T, incremental bool) {
 
 func TestFramerMinStreamFrameSize(t *testing.T) {
 	const id = protocol.StreamID(42)
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	str := newLiveMockStreamFrameGetter(gomock.NewController(t))
 	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
 	framer.AddActiveStream(id, str)
@@ -961,7 +1037,7 @@ func TestFramer0RTTRejection(t *testing.T) {
 	ping := &wire.PingFrame{}
 	pc := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 6, 7, 8}}
 
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	framer.QueueControlFrame(ncid)
 	framer.QueueControlFrame(&wire.DataBlockedFrame{MaximumData: 1337})
 	framer.QueueControlFrame(&wire.StreamDataBlockedFrame{StreamID: 42, MaximumStreamData: 1337})
@@ -1007,7 +1083,7 @@ func TestFramerReplacementDataAfter0RTTRejection(t *testing.T) {
 	const streamID protocol.StreamID = 2
 	conn := newConnectionFlowController(0, 0, nil, nil, nil)
 	conn.UpdateSendWindow(100)
-	fr := newFramer(conn)
+	fr := newFramer(conn, nil)
 	sender := NewMockStreamSender(gomock.NewController(t))
 	newStream := func() *SendStream {
 		fc := newStreamFlowController(streamID, conn, 0, 0, 100, nil, nil)
@@ -1071,7 +1147,7 @@ func TestFramerActiveRegistrationRequiresLiveStream(t *testing.T) {
 }
 
 func TestFramerCloseClearsStreamsAndRejectsLateAdds(t *testing.T) {
-	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 	f.deliveryStreams = make(map[protocol.StreamID]streamFrameGetter)
 
 	str := newLiveMockStreamFrameGetter(gomock.NewController(t))
@@ -1152,7 +1228,7 @@ func TestFramerAppendStreamFramesControlMutexOnlyOnOverflow(t *testing.T) {
 func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 	t.Run("deduplicates same getter instance", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 		str := NewMockStreamControlFrameGetter(ctrl)
 		rsf := &wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 11}
 
@@ -1169,7 +1245,7 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 
 	t.Run("tight maxLen still emits live getter alongside retired getter", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 		retired := NewMockStreamControlFrameGetter(ctrl)
 		live := NewMockStreamControlFrameGetter(ctrl)
 		rsf := &wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 77}
@@ -1204,7 +1280,7 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 
 func TestFramerFastPathTransitions(t *testing.T) {
 	t.Run("control frame empty transitions including max streams loss requeue", func(t *testing.T) {
-		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 		now := monotime.Now()
 		require.False(t, f.HasData())
 		frames, l := f.AppendControlFrames(nil, 1200, now, protocol.Version1)
@@ -1236,7 +1312,7 @@ func TestFramerFastPathTransitions(t *testing.T) {
 
 	t.Run("removed retransmission stream drains stale queue entry", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 		str := NewMockStreamFrameGetter(ctrl)
 		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
 		f.AddStreamWithRetransmission(4, str)
@@ -1253,7 +1329,7 @@ func TestFramerFastPathTransitions(t *testing.T) {
 
 	t.Run("0-RTT rejection resets live stream and filtered control frame state", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
-		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+		f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 		str := NewMockStreamFrameGetter(ctrl)
 		str.EXPECT().isClosedForShutdown().Return(false)
 		str.EXPECT().priority().Return(defaultUrgency, true, uint32(0))
@@ -1282,7 +1358,7 @@ func TestFramerReprioritizationReadinessAndDelayedAck(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			f := newFramer(newConnectionFlowController(1<<20, 1<<20, nil, nil, nil))
+			f := newFramer(newConnectionFlowController(1<<20, 1<<20, nil, nil, nil), nil)
 			str := NewMockStreamFrameGetter(ctrl)
 			gen := uint32(0)
 			str.EXPECT().isClosedForShutdown().Return(false).AnyTimes()

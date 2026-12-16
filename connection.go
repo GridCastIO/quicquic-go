@@ -373,7 +373,6 @@ var newConnection = func(
 		destConnID,
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
 		runner.RemoveResetToken,
-		s.queueControlFrame,
 		s.onActiveConnIDChange,
 	)
 	s.connIDGenerator = newConnIDGenerator(
@@ -515,7 +514,6 @@ var newClientConnection = func(
 		destConnID,
 		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
 		runner.RemoveResetToken,
-		s.queueControlFrame,
 		s.onActiveConnIDChange,
 	)
 	s.connIDGenerator = newConnIDGenerator(
@@ -657,7 +655,7 @@ func (c *Conn) preSetup() {
 		uint64(c.config.MaxIncomingUniStreams),
 		c.perspective,
 	)
-	c.framer = newFramer(c.connFlowController)
+	c.framer = newFramer(c.connFlowController, c.connIDManager)
 	c.receivedPackets.Init(8)
 	c.notifyReceivedPacket = make(chan struct{}, 1)
 	c.closeChan = make(chan struct{}, 1)

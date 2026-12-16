@@ -33,7 +33,7 @@ func BenchmarkCryptoDeliveryLimitation(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			tp := newTestPacketPacker(b, gomock.NewController(b), protocol.PerspectiveServer)
 			benchmarkDiscardCrypto(tp)
-			f := newFramer(nil)
+			f := newFramer(nil, nil)
 			f.enableDeliveryObservations()
 			tp.packer.framer = f
 			if pending {
