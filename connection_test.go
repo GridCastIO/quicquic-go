@@ -1523,6 +1523,10 @@ func TestConnectionTransportParameters(t *testing.T) {
 		OriginalDestinationConnectionID: tc.destConnID,
 		MaxBidiStreamNum:                1,
 		MaxUniStreamNum:                 1,
+		VersionInformation: wire.VersionInformation{
+			ChosenVersion:     protocol.Version1,
+			AvailableVersions: []protocol.Version{protocol.Version1},
+		},
 	}
 	require.NoError(t, tc.conn.handleTransportParameters(params))
 	require.Equal(t, protocol.ByteCount(1337), connFC.SendWindowSize())
@@ -1544,6 +1548,10 @@ func TestConnectionTransportParameters(t *testing.T) {
 				OriginalDestinationConnectionID: tc.destConnID,
 				InitialMaxStreamsBidi:           1,
 				InitialMaxStreamsUni:            1,
+				VersionInformation: &qlog.VersionInformationParameter{
+					ChosenVersion:     protocol.Version1,
+					AvailableVersions: []qlog.Version{protocol.Version1},
+				},
 			},
 		},
 		eventRecorder.Events(qlog.ParametersSet{}),
@@ -1695,6 +1703,187 @@ func TestConnectionTransportParameterValidationFailureClient(t *testing.T) {
 		err := tc.conn.handleTransportParameters(params)
 		assert.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.TransportParameterError})
 		assert.ErrorContains(t, err, "expected retry_source_connection_id to equal")
+	})
+}
+
+func TestConnectionVersionInformationSent(t *testing.T) {
+	t.Run("server advertises listener versions", func(t *testing.T) {
+		var recorder events.Recorder
+		_ = newServerTestConnection(t,
+			nil,
+			&Config{
+				Versions:                []Version{Version2, Version1},
+				DisablePathMTUDiscovery: true,
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: &recorder}
+				},
+			},
+			false,
+		)
+		logged := recorder.Events(qlog.ParametersSet{})
+		require.Len(t, logged, 1)
+		require.Equal(t, &qlog.VersionInformationParameter{
+			ChosenVersion:     Version1,
+			AvailableVersions: []Version{Version2, Version1},
+		}, logged[0].(qlog.ParametersSet).VersionInformation)
+	})
+
+	t.Run("client advertises only its chosen version", func(t *testing.T) {
+		var recorder events.Recorder
+		_ = newClientTestConnection(t,
+			nil,
+			&Config{
+				Versions:                []Version{Version1, Version2},
+				DisablePathMTUDiscovery: true,
+				Tracer: func(context.Context, bool, ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: &recorder}
+				},
+			},
+			false,
+		)
+		logged := recorder.Events(qlog.ParametersSet{})
+		require.Len(t, logged, 1)
+		require.Equal(t, &qlog.VersionInformationParameter{
+			ChosenVersion:     Version1,
+			AvailableVersions: []Version{Version1},
+		}, logged[0].(qlog.ParametersSet).VersionInformation)
+	})
+}
+
+func TestConnectionVersionInformationServer(t *testing.T) {
+	vnErr := &TransportError{ErrorCode: VersionNegotiationErrorErrorCode}
+	t.Run("absent", func(t *testing.T) {
+		tc := newServerTestConnection(t, nil, nil, false)
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{}))
+	})
+	t.Run("matching", func(t *testing.T) {
+		tc := newServerTestConnection(t, nil, nil, false)
+		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+			VersionInformation: wire.VersionInformation{
+				ChosenVersion:     protocol.Version1,
+				AvailableVersions: []protocol.Version{protocol.Version1},
+			},
+		}))
+	})
+	t.Run("chosen version mismatch", func(t *testing.T) {
+		tc := newServerTestConnection(t, nil, nil, false)
+		err := tc.conn.handleTransportParameters(&wire.TransportParameters{
+			VersionInformation: wire.VersionInformation{ChosenVersion: protocol.Version2},
+		})
+		require.ErrorIs(t, err, vnErr)
+	})
+}
+
+func TestConnectionVersionInformationClient(t *testing.T) {
+	v1 := protocol.Version1
+	v2 := protocol.Version2
+	vnErr := &TransportError{ErrorCode: VersionNegotiationErrorErrorCode}
+
+	t.Run("after version negotiation", func(t *testing.T) {
+		// the client offered v1 and switched to v2 after Version Negotiation
+		handle := func(chosen protocol.Version, available []protocol.Version) error {
+			tc := newClientTestConnection(t,
+				nil,
+				&Config{Versions: []Version{v1, v2}, DisablePathMTUDiscovery: true},
+				false,
+				func(c *Conn) {
+					c.version = v2
+					c.versionNegotiated = true
+				},
+			)
+			return tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				VersionInformation: wire.VersionInformation{
+					ChosenVersion:     chosen,
+					AvailableVersions: available,
+				},
+			})
+		}
+		require.NoError(t, handle(0, nil)) // older servers don't send version_information
+		backing := []protocol.Version{v2, 0xdeadbeef}
+		require.NoError(t, handle(v2, backing[:1]))
+		require.Equal(t, protocol.Version(0xdeadbeef), backing[1], "must not mutate available_versions backing array")
+		require.ErrorIs(t, handle(v1, []protocol.Version{v2}), vnErr)     // chosen version mismatch
+		require.ErrorIs(t, handle(v2, nil), vnErr)                        // no available versions
+		require.ErrorIs(t, handle(v2, []protocol.Version{v1, v2}), vnErr) // downgrade: the client would have selected v1
+	})
+
+	t.Run("without version negotiation", func(t *testing.T) {
+		handle := func(chosen protocol.Version, available []protocol.Version) error {
+			tc := newClientTestConnection(t,
+				nil,
+				&Config{Versions: []Version{v1, v2}, DisablePathMTUDiscovery: true},
+				false,
+			)
+			return tc.conn.handleTransportParameters(&wire.TransportParameters{
+				InitialSourceConnectionID:       tc.destConnID,
+				OriginalDestinationConnectionID: tc.destConnID,
+				VersionInformation: wire.VersionInformation{
+					ChosenVersion:     chosen,
+					AvailableVersions: available,
+				},
+			})
+		}
+		require.NoError(t, handle(v1, nil))
+		require.NoError(t, handle(v1, []protocol.Version{v2, v1}))
+		require.ErrorIs(t, handle(v2, []protocol.Version{v2}), vnErr) // chosen version mismatch
+	})
+
+	t.Run("large available_versions downgrade close packs within initial packet size", func(t *testing.T) {
+		available := make([]protocol.Version, 0, 142)
+		available = append(available, v1, v2)
+		for i := range 140 {
+			available = append(available, protocol.Version(0x10000+i))
+		}
+		mockCtrl := gomock.NewController(t)
+		tc := newClientTestConnection(t,
+			mockCtrl,
+			&Config{Versions: []Version{v1, v2}, DisablePathMTUDiscovery: true},
+			false,
+			func(c *Conn) {
+				c.version = v2
+				c.versionNegotiated = true
+			},
+		)
+		raw := (&wire.TransportParameters{
+			ActiveConnectionIDLimit:         protocol.DefaultActiveConnectionIDLimit,
+			InitialSourceConnectionID:       tc.destConnID,
+			OriginalDestinationConnectionID: tc.destConnID,
+			VersionInformation: wire.VersionInformation{
+				ChosenVersion:     v2,
+				AvailableVersions: available,
+			},
+		}).Marshal(protocol.PerspectiveServer)
+		var parsed wire.TransportParameters
+		require.NoError(t, parsed.Unmarshal(raw, protocol.PerspectiveServer))
+
+		err := tc.conn.handleTransportParameters(&parsed)
+		transportErr, ok := errors.AsType[*qerr.TransportError](err)
+		require.True(t, ok)
+		require.Equal(t, qerr.VersionNegotiationErrorErrorCode, transportErr.ErrorCode)
+
+		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveClient)
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(newTestLongHeaderSealer(), nil)
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(newTestLongHeaderSealer(), nil)
+		tp.sealingManager.EXPECT().Get0RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1))
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2))
+
+		p, err := tp.packer.PackConnectionClose(transportErr, protocol.InitialPacketSize, v2)
+		require.NoError(t, err)
+		require.LessOrEqual(t, p.buffer.Len(), protocol.ByteCount(protocol.InitialPacketSize))
+		require.Len(t, p.longHdrPackets, 2)
+		for _, pkt := range p.longHdrPackets {
+			require.Len(t, pkt.frames, 1)
+			ccf, ok := pkt.frames[0].Frame.(*wire.ConnectionCloseFrame)
+			require.True(t, ok)
+			require.False(t, ccf.IsApplicationError)
+			require.Equal(t, uint64(qerr.VersionNegotiationErrorErrorCode), ccf.ErrorCode)
+		}
 	})
 }
 

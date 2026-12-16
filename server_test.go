@@ -940,6 +940,7 @@ func TestServerGetConfigForClientAccept(t *testing.T) {
 	}
 	server := newTestServer(t, &serverOpts{
 		config: &Config{
+			Versions: []Version{protocol.Version1},
 			GetConfigForClient: func(*ClientInfo) (*Config, error) {
 				return callbackConfig, nil
 			},
@@ -962,7 +963,7 @@ func TestServerGetConfigForClientAccept(t *testing.T) {
 		require.EqualValues(t, 1234, args.config.MaxIncomingStreams)
 		require.Equal(t, uint64(quicvarint.Max), args.config.InitialStreamReceiveWindow)
 		require.Equal(t, uint64(quicvarint.Max), args.config.InitialConnectionReceiveWindow)
-		require.Equal(t, []Version{0x1234}, args.config.Versions)
+		require.Equal(t, []Version{protocol.Version1}, args.config.Versions)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
@@ -1555,4 +1556,15 @@ func TestServerFixtureStopsTransport(t *testing.T) {
 	default:
 		t.Fatal("server fixture returned before its transport listener stopped")
 	}
+}
+
+func TestServerDeduplicatesListenerVersions(t *testing.T) {
+	versions := []Version{protocol.Version2, protocol.Version1, protocol.Version2}
+	orig := slices.Clone(versions)
+	callerConf := &Config{Versions: versions}
+	server := newTestServer(t, &serverOpts{config: callerConf})
+
+	require.Equal(t, []Version{protocol.Version2, protocol.Version1}, server.config.Versions)
+	require.Equal(t, orig, versions)
+	require.Equal(t, orig, callerConf.Versions)
 }

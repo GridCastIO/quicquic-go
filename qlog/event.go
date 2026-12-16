@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
-	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/qlogwriter/jsontext"
 )
 
@@ -150,47 +149,12 @@ func (e ConnectionClosed) Encode(enc *jsontext.Encoder, _ time.Time) error {
 		h.WriteToken(jsontext.String("connection_error"))
 		if e.ConnectionError.IsCryptoError() {
 			h.WriteToken(jsontext.String(fmt.Sprintf("crypto_error_%#x", uint16(*e.ConnectionError))))
+		} else if errName := transportError(*e.ConnectionError).String(); errName != "" {
+			h.WriteToken(jsontext.String(errName))
 		} else {
-			switch *e.ConnectionError {
-			case qerr.NoError:
-				h.WriteToken(jsontext.String("no_error"))
-			case qerr.InternalError:
-				h.WriteToken(jsontext.String("internal_error"))
-			case qerr.ConnectionRefused:
-				h.WriteToken(jsontext.String("connection_refused"))
-			case qerr.FlowControlError:
-				h.WriteToken(jsontext.String("flow_control_error"))
-			case qerr.StreamLimitError:
-				h.WriteToken(jsontext.String("stream_limit_error"))
-			case qerr.StreamStateError:
-				h.WriteToken(jsontext.String("stream_state_error"))
-			case qerr.FinalSizeError:
-				h.WriteToken(jsontext.String("final_size_error"))
-			case qerr.FrameEncodingError:
-				h.WriteToken(jsontext.String("frame_encoding_error"))
-			case qerr.TransportParameterError:
-				h.WriteToken(jsontext.String("transport_parameter_error"))
-			case qerr.ConnectionIDLimitError:
-				h.WriteToken(jsontext.String("connection_id_limit_error"))
-			case qerr.ProtocolViolation:
-				h.WriteToken(jsontext.String("protocol_violation"))
-			case qerr.InvalidToken:
-				h.WriteToken(jsontext.String("invalid_token"))
-			case qerr.ApplicationErrorErrorCode:
-				h.WriteToken(jsontext.String("application_error"))
-			case qerr.CryptoBufferExceeded:
-				h.WriteToken(jsontext.String("crypto_buffer_exceeded"))
-			case qerr.KeyUpdateError:
-				h.WriteToken(jsontext.String("key_update_error"))
-			case qerr.AEADLimitReached:
-				h.WriteToken(jsontext.String("aead_limit_reached"))
-			case qerr.NoViablePathError:
-				h.WriteToken(jsontext.String("no_viable_path"))
-			default:
-				h.WriteToken(jsontext.String("unknown"))
-				h.WriteToken(jsontext.String("error_code"))
-				h.WriteToken(jsontext.Uint(uint64(*e.ConnectionError)))
-			}
+			h.WriteToken(jsontext.String("unknown"))
+			h.WriteToken(jsontext.String("error_code"))
+			h.WriteToken(jsontext.Uint(uint64(*e.ConnectionError)))
 		}
 	}
 	if e.ApplicationError != nil {
@@ -684,6 +648,12 @@ func (e KeyDiscarded) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	return h.err
 }
 
+// VersionInformationParameter is the version_information transport parameter (RFC 9368).
+type VersionInformationParameter struct {
+	ChosenVersion     Version
+	AvailableVersions []Version
+}
+
 type ParametersSet struct {
 	Restore                         bool
 	Initiator                       Initiator
@@ -707,6 +677,7 @@ type ParametersSet struct {
 	InitialMaxStreamsUni            int64
 	PreferredAddress                *PreferredAddress
 	MaxDatagramFrameSize            protocol.ByteCount
+	VersionInformation              *VersionInformationParameter
 	EnableResetStreamAt             bool
 }
 
@@ -795,6 +766,17 @@ func (e ParametersSet) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	if e.MaxDatagramFrameSize != protocol.InvalidByteCount {
 		h.WriteToken(jsontext.String("max_datagram_frame_size"))
 		h.WriteToken(jsontext.Int(int64(e.MaxDatagramFrameSize)))
+	}
+	if vi := e.VersionInformation; vi != nil {
+		h.WriteToken(jsontext.String("version_information"))
+		h.WriteToken(jsontext.BeginObject)
+		h.WriteToken(jsontext.String("chosen_version"))
+		h.WriteToken(jsontext.String(version(vi.ChosenVersion).String()))
+		h.WriteToken(jsontext.String("available_versions"))
+		if err := versions(vi.AvailableVersions).encode(enc); err != nil {
+			return err
+		}
+		h.WriteToken(jsontext.EndObject)
 	}
 	if e.EnableResetStreamAt {
 		h.WriteToken(jsontext.String("reset_stream_at"))

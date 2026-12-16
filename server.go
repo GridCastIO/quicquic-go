@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -279,6 +280,8 @@ func newServer(
 	setupAdmission setupAdmission,
 	ceiling packetCeiling,
 ) *baseServer {
+	config = config.Clone()
+	config.Versions = dedupeVersions(config.Versions)
 	s := &baseServer{
 		conn:                      conn,
 		connContext:               connContext,
@@ -321,6 +324,30 @@ func newServer(
 	go s.runSendQueue()
 	s.logger.Debugf("Listening for %s connections on %s", conn.LocalAddr().Network(), conn.LocalAddr().String())
 	return s
+}
+
+func dedupeVersions(versions []protocol.Version) []protocol.Version {
+	if len(versions) <= 1 {
+		return versions
+	}
+	var deduped []protocol.Version
+	seen := make(map[protocol.Version]struct{}, min(len(versions), len(protocol.SupportedVersions)))
+	for i, v := range versions {
+		if _, ok := seen[v]; ok {
+			if deduped == nil {
+				deduped = slices.Clone(versions[:i])
+			}
+			continue
+		}
+		seen[v] = struct{}{}
+		if deduped != nil {
+			deduped = append(deduped, v)
+		}
+	}
+	if deduped == nil {
+		return versions
+	}
+	return deduped
 }
 
 func (s *baseServer) run() {
@@ -932,6 +959,8 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			return nil
 		}
 		config = prepareConfigForClient(conf)
+		// Version Negotiation and version acceptance use the listener's versions.
+		config.Versions = s.config.Versions
 	}
 
 	var conn *wrappedConn

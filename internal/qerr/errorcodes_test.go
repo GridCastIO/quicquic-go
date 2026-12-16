@@ -32,6 +32,8 @@ func TestTransportErrorCodeStringer(t *testing.T) {
 
 	// test that there's a string representation for unknown error codes
 	require.Equal(t, "unknown error code: 0x1337", TransportErrorCode(0x1337).String())
+	require.Equal(t, TransportErrorCode(0x11), VersionNegotiationErrorErrorCode)
+	require.Equal(t, "VERSION_NEGOTIATION_ERROR", VersionNegotiationErrorErrorCode.String())
 }
 
 func TestIsCryptoError(t *testing.T) {
