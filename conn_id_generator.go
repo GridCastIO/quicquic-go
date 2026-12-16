@@ -100,6 +100,9 @@ func (cr connRunners) RemoveConnectionID(id protocol.ConnectionID) {
 	}
 }
 
+// maxConnIDsToRetire is the maximum number of retired connection IDs that are kept until they expire.
+const maxConnIDsToRetire = 8 * protocol.MaxIssuedConnectionIDs
+
 type connIDToRetire struct {
 	t       monotime.Time
 	connID  protocol.ConnectionID
@@ -208,6 +211,13 @@ func (m *connIDGenerator) queueConnIDForRetiring(connID protocol.ConnectionID, e
 		runners = append(runners, runner)
 	}
 	m.connIDsToRetire = slices.Insert(m.connIDsToRetire, idx, connIDToRetire{t: expiry, connID: connID, runners: runners})
+	// Without a limit, a peer could grow this list indefinitely by retiring each connection ID
+	// as soon as we issue it, while delaying its ACKs to inflate the PTO.
+	// Removing the connection ID that expires first only means we stop routing its packets a bit earlier.
+	if len(m.connIDsToRetire) > maxConnIDsToRetire {
+		m.removeRetiringConnID(m.connIDsToRetire[0])
+		m.connIDsToRetire = slices.Delete(m.connIDsToRetire, 0, 1)
+	}
 }
 
 func (m *connIDGenerator) generateRegisteredCID(path *protocol.PathID) (protocol.ConnectionID, error) {
