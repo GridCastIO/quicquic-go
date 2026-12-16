@@ -3,7 +3,9 @@ package ackhandler
 import (
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
@@ -415,4 +417,71 @@ func TestSentPacketHistoryDifference(t *testing.T) {
 	require.Equal(t, protocol.PacketNumber(4), hist.Difference(7, 1)) // 4 and 5 were skipped
 	require.Equal(t, protocol.PacketNumber(3), hist.Difference(7, 2)) // 4 and 5 were skipped
 	require.Equal(t, protocol.PacketNumber(5), hist.Difference(9, 1)) // 4, 5 and 8 were skipped
+}
+
+func TestSentPacketHistoryRemoveOutOfOrderMixedPaths(t *testing.T) {
+	base := monotime.Now()
+	t1 := base.Add(time.Second)
+	t2 := base.Add(2 * time.Second)
+	t3 := base.Add(3 * time.Second)
+	t6 := base.Add(6 * time.Second)
+
+	newAckEliciting := func(sendTime monotime.Time, local *localRegistration) *packet {
+		p := ackElicitingPacket()
+		p.SendTime = sendTime
+		p.local = local
+		return p
+	}
+
+	hist := newSentPacketHistory(true)
+	hist.SkippedPacket(0)
+	require.Zero(t, hist.Len())
+
+	hist.SentPacket(1, newAckEliciting(t1, nil))
+	hist.SkippedPacket(2)
+	hist.SentPacket(3, newAckEliciting(t3, &localRegistration{outcome: LocalPacketAccepted, eligibleAt: t3}))
+	hist.SentPathProbePacket(4, ackElicitingPacket())
+	hist.SkippedPacket(5)
+	hist.SentPacket(6, newAckEliciting(t6, &localRegistration{outcome: LocalPacketAccepted, eligibleAt: t6}))
+	hist.SentPacket(7, newAckEliciting(t2, nil))
+
+	require.Equal(t, protocol.PacketNumber(1), hist.LowestPacketNumber())
+	require.Equal(t, 7, hist.Len())
+	require.Equal(t, 2, hist.numUnresolvedLocal)
+	require.Equal(t, t6, hist.latestLocalPTO())
+
+	// Out-of-order removal behind a skipped packet keeps h.packets[0] intact
+	// and updates local PTO winner without trimming the prefix.
+	require.NoError(t, hist.Remove(6))
+	require.Equal(t, protocol.PacketNumber(1), hist.LowestPacketNumber())
+	require.Equal(t, 7, hist.Len())
+	require.Equal(t, 2, hist.numUnresolvedLocal)
+	require.Equal(t, t3, hist.latestLocalPTO())
+
+	// Interior DeclareLost behind a skipped packet also keeps h.packets[0] intact.
+	hist.DeclareLost(3)
+	require.Equal(t, protocol.PacketNumber(1), hist.LowestPacketNumber())
+	require.Equal(t, 7, hist.Len())
+	require.Equal(t, t2, hist.latestLocalPTO())
+
+	// Removing the head trims leading skipped/lost holes up to the path-probe marker at PN 4.
+	require.NoError(t, hist.Remove(1))
+	require.Equal(t, protocol.PacketNumber(4), hist.LowestPacketNumber())
+	require.Equal(t, 4, hist.Len())
+	require.Equal(t, 1, hist.numUnresolvedLocal)
+	require.Equal(t, t2, hist.latestLocalPTO())
+
+	// Removing the trailing packet behind the head path-probe marker keeps PN 4 at index 0.
+	require.NoError(t, hist.Remove(7))
+	require.Equal(t, protocol.PacketNumber(4), hist.LowestPacketNumber())
+	require.Equal(t, 4, hist.Len())
+	require.Zero(t, hist.latestLocalPTO())
+	require.False(t, hist.HasOutstandingPackets())
+
+	// Retiring the head path-probe marker trims the remaining holes and empties history.
+	require.NotNil(t, hist.RemovePathProbe(4))
+	require.Zero(t, hist.Len())
+	require.Equal(t, protocol.InvalidPacketNumber, hist.LowestPacketNumber())
+	require.Zero(t, hist.numUnresolvedLocal)
+	require.False(t, hist.HasOutstandingPathProbes())
 }
