@@ -455,11 +455,6 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 				{receivedPacket: makePacket(1)},
 				{receivedPacket: makePacket(2)},
 			}
-			// Ensure sendingScheduled starts empty.
-			select {
-			case <-tc.conn.sendingScheduled:
-			default:
-			}
 
 			var writtenMu sync.Mutex
 			var written [][]byte
@@ -478,9 +473,19 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
 			tc.connRunner.EXPECT().Remove(gomock.Any())
 			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any())
+			var drainedStartupSignal atomic.Bool
 			gomock.InOrder(
-				u.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
-					protocol.PacketNumber(1), protocol.PacketNumberLen1, protocol.KeyPhaseZero, pingPayload, nil,
+				u.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						// Drain the client-startup scheduleSending() signal placed by run() before runLoop,
+						// so only the post-undecryptable wakeup can schedule sending.
+						select {
+						case <-tc.conn.sendingScheduled:
+							drainedStartupSignal.Store(true)
+						default:
+						}
+						return protocol.PacketNumber(1), protocol.PacketNumberLen1, protocol.KeyPhaseZero, pingPayload, nil
+					},
 				),
 				u.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
 					protocol.PacketNumber(2), protocol.PacketNumberLen1, protocol.KeyPhaseZero, ncidPayload, nil,
@@ -496,6 +501,7 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 				<-runDone
 			}()
 			synctest.Wait()
+			require.True(t, drainedStartupSignal.Load(), "expected client startup signal to be drained before NEW_CONNECTION_ID")
 
 			writtenMu.Lock()
 			packets := append([][]byte(nil), written...)
@@ -9163,18 +9169,18 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
 			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "RETIRE_CONNECTION_ID(0) should have been drained into emitted packets")
 
-			var sawRetire bool
+			var retiredSeqs []uint64
 			for _, pkt := range packets {
 				require.Equal(t, spareCID, protocol.ParseConnectionID(pkt[1:1+spareCID.Len()]))
 				frames, err := decodeSchedulingFrames(pkt, spareCID.Len())
 				require.NoError(t, err)
 				for _, f := range frames {
-					if r, ok := f.(*wire.RetireConnectionIDFrame); ok && r.SequenceNumber == 0 {
-						sawRetire = true
+					if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+						retiredSeqs = append(retiredSeqs, r.SequenceNumber)
 					}
 				}
 			}
-			require.True(t, sawRetire, "RETIRE_CONNECTION_ID(0) must be emitted on the rotated CID")
+			require.Equal(t, []uint64{0}, retiredSeqs, "exactly one RETIRE_CONNECTION_ID(0) must be emitted on the rotated CID")
 		})
 	})
 }
