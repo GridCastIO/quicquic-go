@@ -1829,6 +1829,62 @@ func TestConnectionVersionInformationClient(t *testing.T) {
 		require.NoError(t, handle(v1, []protocol.Version{v2, v1}))
 		require.ErrorIs(t, handle(v2, []protocol.Version{v2}), vnErr) // chosen version mismatch
 	})
+
+	t.Run("large available_versions downgrade close packs within initial packet size", func(t *testing.T) {
+		available := make([]protocol.Version, 0, 142)
+		available = append(available, v1, v2)
+		for i := range 140 {
+			available = append(available, protocol.Version(0x10000+i))
+		}
+		mockCtrl := gomock.NewController(t)
+		tc := newClientTestConnection(t,
+			mockCtrl,
+			&Config{Versions: []Version{v1, v2}, DisablePathMTUDiscovery: true},
+			false,
+			func(c *Conn) {
+				c.version = v2
+				c.versionNegotiated = true
+			},
+		)
+		raw := (&wire.TransportParameters{
+			ActiveConnectionIDLimit:         protocol.DefaultActiveConnectionIDLimit,
+			InitialSourceConnectionID:       tc.destConnID,
+			OriginalDestinationConnectionID: tc.destConnID,
+			VersionInformation: wire.VersionInformation{
+				ChosenVersion:     v2,
+				AvailableVersions: available,
+			},
+		}).Marshal(protocol.PerspectiveServer)
+		var parsed wire.TransportParameters
+		require.NoError(t, parsed.Unmarshal(raw, protocol.PerspectiveServer))
+
+		err := tc.conn.handleTransportParameters(&parsed)
+		transportErr, ok := errors.AsType[*qerr.TransportError](err)
+		require.True(t, ok)
+		require.Equal(t, qerr.VersionNegotiationErrorErrorCode, transportErr.ErrorCode)
+
+		tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveClient)
+		tp.sealingManager.EXPECT().GetInitialSealer().Return(newTestLongHeaderSealer(), nil)
+		tp.sealingManager.EXPECT().GetHandshakeSealer().Return(newTestLongHeaderSealer(), nil)
+		tp.sealingManager.EXPECT().Get0RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+		tp.sealingManager.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable)
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1))
+		tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2), protocol.PacketNumberLen2)
+		tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2))
+
+		p, err := tp.packer.PackConnectionClose(transportErr, protocol.InitialPacketSize, v2)
+		require.NoError(t, err)
+		require.LessOrEqual(t, p.buffer.Len(), protocol.ByteCount(protocol.InitialPacketSize))
+		require.Len(t, p.longHdrPackets, 2)
+		for _, pkt := range p.longHdrPackets {
+			require.Len(t, pkt.frames, 1)
+			ccf, ok := pkt.frames[0].Frame.(*wire.ConnectionCloseFrame)
+			require.True(t, ok)
+			require.False(t, ccf.IsApplicationError)
+			require.Equal(t, uint64(qerr.VersionNegotiationErrorErrorCode), ccf.ErrorCode)
+		}
+	})
 }
 
 func TestConnectionHandshakeServer(t *testing.T) {

@@ -3509,8 +3509,8 @@ func (c *Conn) checkVersionInformation(vi wire.VersionInformation) error {
 		// A client that reacted to a Version Negotiation packet must close the connection,
 		// unless it negotiated QUIC v1 (RFC 9368, Sections 4 and 8).
 		if c.perspective == protocol.PerspectiveClient && c.versionNegotiated && c.version != protocol.Version1 {
-			// Deferred follow-up: enforcing this would break interoperability with deployed
-			// servers that do not yet send version_information (matching upstream quic-go#6451).
+			// Deferred follow-up (#1862, matching upstream quic-go#6451): enforcing this would break
+			// interoperability with deployed servers that do not yet send version_information.
 			return nil
 		}
 		return nil
@@ -3525,9 +3525,12 @@ func (c *Conn) checkVersionInformation(vi wire.VersionInformation) error {
 	}
 	// The server's Available Versions must not be empty, and the client must have selected the same
 	// version from a Version Negotiation packet listing them plus the Negotiated Version.
+	if len(vi.AvailableVersions) == 0 {
+		return errors.New("version downgrade detected: server sent no available versions")
+	}
 	v, _ := protocol.ChooseSupportedVersion(c.config.Versions, append(slices.Clip(vi.AvailableVersions), c.version))
-	if len(vi.AvailableVersions) == 0 || v != c.version {
-		return fmt.Errorf("version downgrade detected (server's available versions: %s)", vi.AvailableVersions)
+	if v != c.version {
+		return fmt.Errorf("version downgrade detected: negotiated %s, preferred %s", c.version, v)
 	}
 	return nil
 }
