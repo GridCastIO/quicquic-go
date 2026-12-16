@@ -297,6 +297,7 @@ type Conn struct {
 	// local endpoint definitively expires the staged packet before submission.
 	keepAlivePingSent   bool
 	keepAlivePending    bool   // true from queueing a keep-alive PING until a local packet claims it
+	keepAliveRearmed    bool   // true after a local non-submission re-arms keep-alive until peer activity
 	keepAliveGeneration uint64 // monotonically incremented for each queued keep-alive PING
 	keepAliveInterval   time.Duration
 
@@ -1176,7 +1177,7 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 
 func (c *Conn) maybeQueueKeepAlive(now monotime.Time) bool {
 	keepAliveTime := c.nextKeepAliveTime()
-	if keepAliveTime.IsZero() || now.Before(keepAliveTime) || (c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
+	if keepAliveTime.IsZero() || now.Before(keepAliveTime) || (c.keepAliveRearmed && c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
 		return false
 	}
 	// send a PING frame since there is no activity in the connection
@@ -1200,6 +1201,7 @@ func (c *Conn) rearmUnsubmittedKeepAlive(gen uint64) { //nolint:unused,nolintlin
 	if gen != 0 && c.keepAlivePingSent && c.keepAliveGeneration == gen {
 		c.keepAlivePingSent = false
 		c.keepAlivePending = false
+		c.keepAliveRearmed = true
 	}
 }
 
@@ -1314,6 +1316,7 @@ func (c *Conn) recordReceiveActivity(rcvTime monotime.Time) {
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
 	c.keepAlivePingSent = false
 	c.keepAlivePending = false
+	c.keepAliveRearmed = false
 }
 
 func (c *Conn) idleTimeoutStartTime() monotime.Time {
