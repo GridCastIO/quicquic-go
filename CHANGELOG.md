@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.65.2 — planned
+
+[Patch scope and upgrade guidance](docs/releases/v0.65.2.md). The Go minimum remains 1.26.0.
+
+- **Ordinary 1-RTT sender performance.** Recover the sender-side `Conn.run` CPU regression on ordinary single-path (`local == nil`, `PathID == 0`, 1-RTT) bulk streams introduced between `v0.62.1-fast.9` and `v0.65.1` without changing public APIs, wire format, or multipath, native, jumbo, ECN, or ACK-frequency semantics. Reduces per-opportunity planning and GSO buffer overhead, eliminates intermediate short-header payload stack copies, adds lock-free empty fast paths for framing and DATAGRAM queues, and consolidates short-header packet registration and BBR delivery-record lookup ([Issue #1843](https://github.com/GridCastIO/quicquic-go/issues/1843), [PR #1844](https://github.com/GridCastIO/quicquic-go/pull/1844)).
+- **Documentation and onboarding.** Restructure README and package documentation for QUIC and HTTP/3 discoverability, clarify native multipath toolchain evidence, and record maintained testing conventions ([PR #1836](https://github.com/GridCastIO/quicquic-go/pull/1836), [PR #1837](https://github.com/GridCastIO/quicquic-go/pull/1837), [PR #1838](https://github.com/GridCastIO/quicquic-go/pull/1838), [PR #1842](https://github.com/GridCastIO/quicquic-go/pull/1842)).
+
 ## v0.65.1 — 2026-12-13
 
 Published [v0.65.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.65.1) at 04:31 UTC. [Patch scope and upgrade guidance](docs/releases/v0.65.1.md). The Go minimum remains 1.26.0.
