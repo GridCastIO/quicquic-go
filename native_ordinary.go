@@ -30,9 +30,10 @@ var errLocalPacketRoute = errors.New("quic: operation excluded from private ordi
 const nativeProbeLane = 2
 
 type ordinaryLocalPacket struct {
-	token    ackhandler.LocalCompletionToken
-	datagram bool
-	mtu      *mtuFinderAckHandler
+	token        ackhandler.LocalCompletionToken
+	datagram     bool
+	mtu          *mtuFinderAckHandler
+	keepAliveGen uint64
 }
 
 type ordinaryLocalState uint8
@@ -407,6 +408,12 @@ func (s *nativeOrdinarySender) registerMTUProbe(handler *mtuFinderAckHandler) {
 	s.pending.packets[s.pending.count-1].mtu = handler
 }
 
+func (s *nativeOrdinarySender) registerKeepAlive() {
+	if s.connection != nil {
+		s.pending.packets[s.pending.count-1].keepAliveGen = s.connection.claimKeepAliveGeneration()
+	}
+}
+
 func (s *nativeOrdinarySender) Send(buffer *packetBuffer, segment uint16, ecn protocol.ECN, metadata sendMetadata) {
 	s.sendProtected(buffer, segment, ecn, metadata, nil)
 }
@@ -722,6 +729,9 @@ func (s *nativeOrdinarySender) completePacket(packet ordinaryLocalPacket, outcom
 		} else if outcome == ackhandler.LocalPacketUnsubmitted && !sizeRejected {
 			packet.mtu.disposeLocal()
 		}
+	}
+	if outcome == ackhandler.LocalPacketUnsubmitted && packet.keepAliveGen != 0 && s.connection != nil {
+		s.connection.rearmUnsubmittedKeepAlive(packet.keepAliveGen)
 	}
 	if err := s.recovery.CompleteLocalPacket(packet.token, outcome, returnedAt); err != nil {
 		s.err = errors.Join(s.err, err)

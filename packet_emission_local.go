@@ -6,6 +6,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
 // localBufferReservation reports only this synchronous reservation's action.
@@ -19,6 +20,7 @@ type localPacketSender interface {
 	sender
 	register(ackhandler.LocalCompletionToken, bool)
 	registerMTUProbe(*mtuFinderAckHandler)
+	registerKeepAlive()
 	probeTargetReady(*Transport) (bool, error)
 	sendProbe(*packetBuffer, *Transport, net.Addr, packetInfo, *responseEpoch) error
 	probesPending(*Transport, *responseEpoch) bool
@@ -77,7 +79,19 @@ func (e *packetEmission) register(context ackhandler.PacketContext, now monotime
 		return err
 	}
 	e.local.register(token, carriesDatagram(frames))
+	if level == protocol.Encryption1RTT && carriesUnownedPing(frames) {
+		e.local.registerKeepAlive()
+	}
 	return nil
+}
+
+func carriesUnownedPing(frames []ackhandler.Frame) bool {
+	for _, f := range frames {
+		if _, ok := f.Frame.(*wire.PingFrame); ok && f.Handler == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *packetEmission) localWakeup() <-chan struct{} {

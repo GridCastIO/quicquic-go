@@ -293,9 +293,12 @@ type Conn struct {
 	// deadline (Linux only; see pacingKick).
 	pacingKick *pacingKick
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
-	// It is reset as soon as we receive a packet from the peer.
-	keepAlivePingSent bool
-	keepAliveInterval time.Duration
+	// It is reset as soon as we receive a packet from the peer, or if the
+	// local endpoint definitively expires the staged packet before submission.
+	keepAlivePingSent   bool
+	keepAlivePending    bool   // true from queueing a keep-alive PING until a local packet claims it
+	keepAliveGeneration uint64 // monotonically incremented for each queued keep-alive PING
+	keepAliveInterval   time.Duration
 
 	datagramQueue *datagramQueue
 
@@ -895,15 +898,11 @@ runLoop:
 			}
 		}
 
-		if keepAliveTime := c.nextKeepAliveTime(); !keepAliveTime.IsZero() && !now.Before(keepAliveTime) {
-			// send a PING frame since there is no activity in the connection
-			c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
-			c.framer.QueueControlFrame(&wire.PingFrame{})
-			c.keepAlivePingSent = true
-		} else if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
-			c.expireDeadline(qerr.ErrHandshakeTimeout)
-			break runLoop
-		} else {
+		if !c.maybeQueueKeepAlive(now) {
+			if !c.handshakeComplete && now.Sub(c.creationTime) >= c.config.handshakeTimeout() {
+				c.expireDeadline(qerr.ErrHandshakeTimeout)
+				break runLoop
+			}
 			idleTimeoutStartTime := c.idleTimeoutStartTime()
 			if (!c.handshakeComplete && now.Sub(idleTimeoutStartTime) >= c.config.HandshakeIdleTimeout) ||
 				(c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
@@ -1175,6 +1174,35 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 	return c.lastPacketReceivedTime.Add(keepAliveInterval)
 }
 
+func (c *Conn) maybeQueueKeepAlive(now monotime.Time) bool {
+	keepAliveTime := c.nextKeepAliveTime()
+	if keepAliveTime.IsZero() || now.Before(keepAliveTime) || (c.handshakeComplete && !now.Before(c.nextIdleTimeoutTime())) {
+		return false
+	}
+	// send a PING frame since there is no activity in the connection
+	c.logger.Debugf("Sending a keep-alive PING to keep the connection alive.")
+	c.framer.QueueControlFrame(&wire.PingFrame{})
+	c.keepAlivePingSent = true
+	c.keepAlivePending = true
+	c.keepAliveGeneration++
+	return true
+}
+
+func (c *Conn) claimKeepAliveGeneration() uint64 { //nolint:unused,nolintlint // Ordinary native callers are limited to darwin, linux and freebsd.
+	if !c.keepAlivePending {
+		return 0
+	}
+	c.keepAlivePending = false
+	return c.keepAliveGeneration
+}
+
+func (c *Conn) rearmUnsubmittedKeepAlive(gen uint64) { //nolint:unused,nolintlint // Ordinary native callers are limited to darwin, linux and freebsd.
+	if gen != 0 && c.keepAlivePingSent && c.keepAliveGeneration == gen {
+		c.keepAlivePingSent = false
+		c.keepAlivePending = false
+	}
+}
+
 func (c *Conn) maybeResetTimer() {
 	var deadline monotime.Time
 	if !c.handshakeComplete {
@@ -1285,6 +1313,7 @@ func (c *Conn) recordReceiveActivity(rcvTime monotime.Time) {
 	c.lastPacketReceivedTime = rcvTime
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
 	c.keepAlivePingSent = false
+	c.keepAlivePending = false
 }
 
 func (c *Conn) idleTimeoutStartTime() monotime.Time {
