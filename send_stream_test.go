@@ -2971,7 +2971,7 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 		sender := NewMockStreamSender(ctrl)
 		connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
 		connFC.UpdateSendWindow(100)
-		fr := newFramer(connFC)
+		fr := newFramer(connFC, nil)
 
 		oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
 		oldStr := newSendStream(context.Background(), streamID, sender, oldFC, true)
@@ -3387,7 +3387,7 @@ func TestSendStreamReplacementResetAfter0RTTRejection(t *testing.T) {
 			sender := NewMockStreamSender(ctrl)
 			connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
 			connFC.UpdateSendWindow(100)
-			fr := newFramer(connFC)
+			fr := newFramer(connFC, nil)
 
 			oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
 			oldStr := newSendStream(context.Background(), streamID, sender, oldFC, true)

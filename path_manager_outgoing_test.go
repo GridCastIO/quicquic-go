@@ -779,13 +779,11 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 	t.Cleanup(func() { compatTarget.Close() })
 
 	synctest.Test(t, func(t *testing.T) {
-		var frameQueue []wire.Frame
 		var addedTokens, removedTokens []protocol.StatelessResetToken
 		cidMgr := newConnIDManager(
 			protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}),
 			func(token protocol.StatelessResetToken) { addedTokens = append(addedTokens, token) },
 			func(token protocol.StatelessResetToken) { removedTokens = append(removedTokens, token) },
-			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
 			nil,
 		)
 		spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
@@ -859,7 +857,7 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		default:
 			t.Fatal("closing target Probe did not return net.ErrClosed")
 		}
-		require.Empty(t, frameQueue, "unused spare CID must not be retired")
+		require.False(t, cidMgr.HasRetireConnectionIDFrame(), "unused spare CID must not be retired")
 		require.Empty(t, addedTokens, "unused spare CID reset token must not be armed on failed enrollment")
 		require.Empty(t, removedTokens)
 		require.False(t, cidMgr.IsActiveStatelessResetToken(spareToken))
@@ -899,7 +897,7 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		require.Equal(t, spareCID, gotCID)
 		require.Same(t, compatTarget, tr)
 		require.IsType(t, &wire.PathChallengeFrame{}, frame.Frame)
-		require.Empty(t, frameQueue, "sole spare CID must not be retired")
+		require.False(t, cidMgr.HasRetireConnectionIDFrame(), "sole spare CID must not be retired")
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
 		require.Empty(t, removedTokens)
 		require.True(t, cidMgr.IsActiveStatelessResetToken(spareToken))
@@ -911,7 +909,7 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 		require.NoError(t, compatPath.Close())
 		synctest.Wait()
 		require.ErrorIs(t, <-compatErrCh, ErrPathClosed)
-		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, frameQueue)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, sendAndAckRetireFrames(cidMgr))
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
 		require.False(t, cidMgr.IsActiveStatelessResetToken(spareToken))
 
@@ -921,12 +919,10 @@ func TestPathManagerOutgoingPreservesSpareCIDOnLateTargetClose(t *testing.T) {
 
 func TestPathManagerOutgoingSkipsEnablePathWithoutSpareCID(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var frameQueue []wire.Frame
 		cidMgr := newConnIDManager(
 			protocol.ParseConnectionID([]byte{0x01, 0x02, 0x03, 0x04}),
 			func(protocol.StatelessResetToken) {},
 			func(protocol.StatelessResetToken) {},
-			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
 			nil,
 		)
 		pm := newPathManagerOutgoing(
@@ -951,7 +947,7 @@ func TestPathManagerOutgoingSkipsEnablePathWithoutSpareCID(t *testing.T) {
 		_, _, _, ok := pm.NextPathToProbe()
 		require.False(t, ok)
 		require.Zero(t, enableCalls, "candidate must not enroll routes when no spare peer CID is available")
-		require.Empty(t, frameQueue)
+		require.False(t, cidMgr.HasRetireConnectionIDFrame())
 
 		spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
 		require.NoError(t, cidMgr.Add(&wire.NewConnectionIDFrame{

@@ -1355,7 +1355,7 @@ func TestKeepAlivePreservedWhenMultipathPathZeroReclaimed(t *testing.T) {
 		// Simulate a multipath connection whose path-0 CID records have been reclaimed:
 		// hasActiveDestConnID() is false, yet keep-alive on surviving paths must stay active.
 		tc.conn.pathCredit = &pathCreditRegistry{}
-		tc.conn.connIDManager.enablePathCIDs()
+		tc.conn.connIDManager.enablePathCIDs(nil)
 		delete(tc.conn.connIDManager.pathCIDs, 0)
 		require.False(t, tc.conn.hasActiveDestConnID(), "reclaimed path 0 reports no path-0 active CID")
 		require.True(t, tc.conn.activeCIDUnavailableTime().IsZero(), "multipath must not arm ordinary withdrawal deadline")

@@ -316,6 +316,214 @@ func TestConnectionHandleConnectionFlowControlFrames(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestConnectionRetireConnectionID(t *testing.T) {
+	t.Run("emits RETIRE_CONNECTION_ID on wire, clears on ACK, and retransmits on loss", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptHandshakeConfirmed())
+			useSchedulingPacketPacker(t, mockCtrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			tc.conn.sentFirstPacket = true
+			tc.conn.connIDManager.SetHandshakeComplete()
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).Times(2)
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any())
+
+			originQueue := tc.conn.emission.queue.(*sendQueue).queue
+			drainRetireSeqs := func(dcid protocol.ConnectionID) []uint64 {
+				var seqs []uint64
+				for len(originQueue) > 0 {
+					entry := <-originQueue
+					data := append([]byte(nil), entry.buf.Data...)
+					entry.release()
+					require.Equal(t, dcid, protocol.ParseConnectionID(data[1:1+dcid.Len()]))
+					frames, err := decodeSchedulingFrames(data, dcid.Len())
+					require.NoError(t, err)
+					for _, f := range frames {
+						if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+							seqs = append(seqs, r.SequenceNumber)
+						}
+					}
+				}
+				return seqs
+			}
+
+			newCID1 := protocol.ParseConnectionID([]byte{1, 2, 3, 4})
+			now := monotime.Now()
+			_, err := tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+				SequenceNumber: 1,
+				RetirePriorTo:  1,
+				ConnectionID:   newCID1,
+			}, protocol.Encryption1RTT, tc.destConnID, now)
+			require.NoError(t, err)
+			require.True(t, tc.conn.framer.HasData())
+
+			res := tc.conn.triggerSending(now)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Equal(t, []uint64{0}, drainRetireSeqs(newCID1))
+			require.False(t, tc.conn.framer.HasData())
+			require.Equal(t, []uint64{0}, tc.conn.connIDManager.retireInFlight)
+
+			// Acknowledge the emitted packet and confirm retireInFlight is cleared.
+			_, err = tc.conn.sentPacketHandler.ReceivedAck(
+				&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: 0, Largest: 0}}},
+				protocol.Encryption1RTT,
+				now,
+			)
+			require.NoError(t, err)
+			require.Empty(t, tc.conn.connIDManager.retireInFlight)
+
+			// Retire seq 1, emit RETIRE_CONNECTION_ID(1), then trigger packet loss via PTO and verify wire retransmission.
+			newCID2 := protocol.ParseConnectionID([]byte{5, 6, 7, 8})
+			_, err = tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+				SequenceNumber: 2,
+				RetirePriorTo:  2,
+				ConnectionID:   newCID2,
+			}, protocol.Encryption1RTT, newCID1, now)
+			require.NoError(t, err)
+
+			res = tc.conn.triggerSending(now)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			require.Equal(t, []uint64{1}, drainRetireSeqs(newCID2))
+			require.Equal(t, []uint64{1}, tc.conn.connIDManager.retireInFlight)
+
+			// Trigger PTO timeout to mark the probe packet for retransmission via OnLost,
+			// verifying RETIRE_CONNECTION_ID(1) is re-emitted on the wire.
+			lossTime := tc.conn.sentPacketHandler.GetLossDetectionTimeout()
+			require.False(t, lossTime.IsZero())
+			time.Sleep(lossTime.Sub(now) + time.Millisecond)
+			now = monotime.Now()
+			_, err = tc.conn.sentPacketHandler.OnLossDetectionTimeout(now)
+			require.NoError(t, err)
+			res = tc.conn.triggerSending(now)
+			require.NoError(t, res.err)
+			require.True(t, res.progress)
+			retransmitted := drainRetireSeqs(newCID2)
+			require.NotEmpty(t, retransmitted)
+			for _, seq := range retransmitted {
+				require.EqualValues(t, 1, seq)
+			}
+		})
+	})
+
+	t.Run("undecryptable packet with NEW_CONNECTION_ID wakes run loop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			cs := mocks.NewMockCryptoSetup(mockCtrl)
+			u := NewMockUnpacker(mockCtrl)
+			tc := newClientTestConnection(
+				t,
+				mockCtrl,
+				&Config{DisablePathMTUDiscovery: true},
+				false,
+				connectionOptHandshakeConfirmed(),
+				connectionOptCryptoSetup(cs),
+				connectionOptUnpacker(u),
+			)
+			useSchedulingPacketPacker(t, mockCtrl, tc, nil)
+			tc.conn.droppedInitialKeys = true
+			tc.conn.sentFirstPacket = true
+			tc.conn.connIDManager.SetHandshakeComplete()
+
+			newCID := protocol.ParseConnectionID([]byte{9, 8, 7, 6})
+			pingPayload, err := (&wire.PingFrame{}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+			ncidPayload, err := (&wire.NewConnectionIDFrame{
+				SequenceNumber: 1,
+				RetirePriorTo:  1,
+				ConnectionID:   newCID,
+			}).Append(nil, protocol.Version1)
+			require.NoError(t, err)
+
+			makePacket := func(pn protocol.PacketNumber) receivedPacket {
+				hdr, err := wire.AppendShortHeader(nil, tc.srcConnID, pn, protocol.PacketNumberLen1, protocol.KeyPhaseZero)
+				require.NoError(t, err)
+				buf := getPacketBuffer()
+				buf.Data = append(buf.Data[:0], hdr...)
+				buf.Data = append(buf.Data, byte(pn))
+				return receivedPacket{
+					rcvTime:    monotime.Now(),
+					remoteAddr: tc.conn.RemoteAddr(),
+					buffer:     buf,
+					data:       buf.Data,
+				}
+			}
+			// Two ack-eliciting buffered packets trigger immediate ackQueued with ackAlarm == 0,
+			// so no ACK timer or loss timer is armed when undecryptablePacketsToProcess hits continue.
+			tc.conn.undecryptablePacketsToProcess = []receivedPacketWithChecksum{
+				{receivedPacket: makePacket(1)},
+				{receivedPacket: makePacket(2)},
+			}
+
+			var writtenMu sync.Mutex
+			var written [][]byte
+			tc.sendConn.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(b []byte, _ uint16, _ protocol.ECN) error {
+					writtenMu.Lock()
+					written = append(written, append([]byte(nil), b...))
+					writtenMu.Unlock()
+					return nil
+				},
+			).AnyTimes()
+
+			cs.EXPECT().StartHandshake(gomock.Any())
+			cs.EXPECT().NextEvent().Return(handshake.Event{Kind: handshake.EventNoEvent})
+			cs.EXPECT().Close()
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any())
+			tc.connRunner.EXPECT().Remove(gomock.Any())
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any())
+			var drainedStartupSignal atomic.Bool
+			gomock.InOrder(
+				u.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(protocol.PathID, monotime.Time, []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
+						// Drain the client-startup scheduleSending() signal placed by run() before runLoop,
+						// so only the post-undecryptable wakeup can schedule sending.
+						select {
+						case <-tc.conn.sendingScheduled:
+							drainedStartupSignal.Store(true)
+						default:
+						}
+						return protocol.PacketNumber(1), protocol.PacketNumberLen1, protocol.KeyPhaseZero, pingPayload, nil
+					},
+				),
+				u.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+					protocol.PacketNumber(2), protocol.PacketNumberLen1, protocol.KeyPhaseZero, ncidPayload, nil,
+				),
+			)
+
+			runDone := make(chan error, 1)
+			go func() {
+				runDone <- tc.conn.run()
+			}()
+			defer func() {
+				tc.conn.destroy(nil)
+				<-runDone
+			}()
+			synctest.Wait()
+			require.True(t, drainedStartupSignal.Load(), "expected client startup signal to be drained before NEW_CONNECTION_ID")
+
+			writtenMu.Lock()
+			packets := append([][]byte(nil), written...)
+			writtenMu.Unlock()
+
+			var sawRetire bool
+			for _, data := range packets {
+				if len(data) >= 1+newCID.Len() && protocol.ParseConnectionID(data[1:1+newCID.Len()]) == newCID {
+					frames, err := decodeSchedulingFrames(data, newCID.Len())
+					require.NoError(t, err)
+					for _, f := range frames {
+						if r, ok := f.(*wire.RetireConnectionIDFrame); ok && r.SequenceNumber == 0 {
+							sawRetire = true
+						}
+					}
+				}
+			}
+			require.True(t, sawRetire, "RETIRE_CONNECTION_ID(0) must be emitted immediately after undecryptablePacketsToProcess")
+		})
+	})
+}
+
 func TestConnectionServerInvalidFrames(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	tc := newServerTestConnection(t, mockCtrl, nil, false)
@@ -8679,15 +8887,11 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		tc.conn.connIDManager.SetHandshakeComplete()
 
 		var addedTokens, removedTokens []protocol.StatelessResetToken
-		var controlFrames []wire.Frame
 		tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 			addedTokens = append(addedTokens, tok)
 		}
 		tc.conn.connIDManager.removeStatelessResetToken = func(tok protocol.StatelessResetToken) {
 			removedTokens = append(removedTokens, tok)
-		}
-		tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-			controlFrames = append(controlFrames, f)
 		}
 
 		// Sequence 0 is active and handshake is complete; supply exactly one spare CID.
@@ -8756,7 +8960,7 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		closingTarget.mutex.Lock()
 		require.Empty(t, closingTarget.handlers)
 		closingTarget.mutex.Unlock()
-		require.Empty(t, controlFrames, "sole spare CID must not be retired or rotated onto origin")
+		require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "sole spare CID must not be retired or rotated onto origin")
 		require.Zero(t, tc.conn.connIDManager.activeSequenceNumber, "origin must stay on sequence 0")
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens, "reset token must be armed once for the compatible target only")
 		require.Empty(t, removedTokens)
@@ -8775,7 +8979,7 @@ func TestAddPathProbeReusesSoleSpareInSameSendAttemptOnLateTargetClose(t *testin
 		require.NoError(t, compatPath.Close())
 		synctest.Wait()
 		require.ErrorIs(t, <-compatErr, ErrPathClosed)
-		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, controlFrames)
+		require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, sendAndAckRetireFrames(tc.conn.connIDManager))
 		require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
 	})
 }
@@ -8798,19 +9002,11 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			var addedTokens, removedTokens []protocol.StatelessResetToken
-			var controlFrames []wire.Frame
-			origQueueControlFrame := tc.conn.connIDManager.queueControlFrame
 			tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				addedTokens = append(addedTokens, tok)
 			}
 			tc.conn.connIDManager.removeStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				removedTokens = append(removedTokens, tok)
-			}
-			// Forward to the real Conn.queueControlFrame so an eager rotation would also
-			// enqueue RETIRE_CONNECTION_ID(0) into framer and emit an origin packet.
-			tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-				controlFrames = append(controlFrames, f)
-				origQueueControlFrame(f)
 			}
 
 			// Sequence 0 is active and handshake is complete; supply exactly one spare CID.
@@ -8874,7 +9070,7 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			require.Empty(t, originQueue, "no origin packet may be queued")
 			require.Zero(t, tc.conn.connIDManager.activeSequenceNumber, "origin must stay on sequence 0")
 			require.True(t, tc.conn.connIDManager.HasConnIDForPath(2), "sole spare CID must remain available")
-			require.Empty(t, controlFrames, "sole spare CID must not be retired")
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "sole spare CID must not be retired")
 			require.Empty(t, addedTokens, "spare stateless reset token must not be armed")
 			require.Empty(t, removedTokens)
 
@@ -8905,13 +9101,13 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			require.Empty(t, originQueue, "no origin packet should be emitted for the probe turn")
 			require.Zero(t, tc.conn.connIDManager.activeSequenceNumber)
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
-			require.Empty(t, controlFrames)
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame())
 
 			// Abandoning compatPath after sending its probe still retires seq 1 and disarms its token.
 			require.NoError(t, compatPath.Close())
 			synctest.Wait()
 			require.ErrorIs(t, <-compatErr, ErrPathClosed)
-			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, controlFrames)
+			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 1}}, sendAndAckRetireFrames(tc.conn.connIDManager))
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, removedTokens)
 		})
 	})
@@ -8933,14 +9129,8 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			var addedTokens []protocol.StatelessResetToken
-			var controlFrames []wire.Frame
-			origQueueControlFrame := tc.conn.connIDManager.queueControlFrame
 			tc.conn.connIDManager.addStatelessResetToken = func(tok protocol.StatelessResetToken) {
 				addedTokens = append(addedTokens, tok)
-			}
-			tc.conn.connIDManager.queueControlFrame = func(f wire.Frame) {
-				controlFrames = append(controlFrames, f)
-				origQueueControlFrame(f)
 			}
 
 			spareCID := protocol.ParseConnectionID([]byte{0xaa, 0xbb, 0xcc, 0xdd})
@@ -8977,20 +9167,20 @@ func TestAddPathProbePreservesSoleSpareAfterSoloLateTargetClose(t *testing.T) {
 			// Rotation state and RETIRE_CONNECTION_ID(0) must be committed and emitted on seq 1.
 			require.EqualValues(t, 1, tc.conn.connIDManager.activeSequenceNumber)
 			require.Equal(t, []protocol.StatelessResetToken{spareToken}, addedTokens)
-			require.Equal(t, []wire.Frame{&wire.RetireConnectionIDFrame{SequenceNumber: 0}}, controlFrames)
+			require.False(t, tc.conn.connIDManager.HasRetireConnectionIDFrame(), "RETIRE_CONNECTION_ID(0) should have been drained into emitted packets")
 
-			var sawRetire bool
+			var retiredSeqs []uint64
 			for _, pkt := range packets {
 				require.Equal(t, spareCID, protocol.ParseConnectionID(pkt[1:1+spareCID.Len()]))
 				frames, err := decodeSchedulingFrames(pkt, spareCID.Len())
 				require.NoError(t, err)
 				for _, f := range frames {
-					if r, ok := f.(*wire.RetireConnectionIDFrame); ok && r.SequenceNumber == 0 {
-						sawRetire = true
+					if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+						retiredSeqs = append(retiredSeqs, r.SequenceNumber)
 					}
 				}
 			}
-			require.True(t, sawRetire, "RETIRE_CONNECTION_ID(0) must be emitted on the rotated CID")
+			require.Equal(t, []uint64{0}, retiredSeqs, "exactly one RETIRE_CONNECTION_ID(0) must be emitted on the rotated CID")
 		})
 	})
 }

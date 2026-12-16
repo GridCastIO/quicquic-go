@@ -571,7 +571,7 @@ func TestDeliveryLimitationPendingMaxStreams(t *testing.T) {
 		{name: "bidi", typ: protocol.StreamTypeBidi},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+			f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
 			f.enableDeliveryObservations()
 			require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
 
@@ -583,4 +583,28 @@ func TestDeliveryLimitationPendingMaxStreams(t *testing.T) {
 			require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
 		})
 	}
+}
+
+func TestDeliveryLimitationPendingRetireConnectionID(t *testing.T) {
+	m := newConnIDManager(
+		protocol.ParseConnectionID([]byte{1, 2, 3, 4}),
+		func(protocol.StatelessResetToken) {},
+		func(protocol.StatelessResetToken) {},
+		nil,
+	)
+	f := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), m)
+	f.enableDeliveryObservations()
+	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
+
+	require.NoError(t, m.Add(&wire.NewConnectionIDFrame{
+		SequenceNumber: 1,
+		RetirePriorTo:  1,
+		ConnectionID:   protocol.ParseConnectionID([]byte{5, 6, 7, 8}),
+	}))
+	require.Equal(t, congestion.SendUnknown, f.deliveryLimitation())
+
+	frames, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 0}, frames[0].Frame)
+	require.Equal(t, congestion.SendApplicationLimited, f.deliveryLimitation())
 }

@@ -75,11 +75,12 @@ type framer struct {
 	hasQueuedStreamEntries atomic.Bool // true iff streamQueued+retransmissionQueued > 0; written under mutex
 
 	controlFrameMutex   sync.Mutex
-	hasControlFrames    atomic.Bool // true iff any control frame source is non-empty; written under controlFrameMutex
+	hasControlFrames    atomic.Bool // true iff any controlFrameMutex-guarded control frame source is non-empty; written under controlFrameMutex (connIDManager tracks hasRetireFrames separately)
 	controlFramesClosed bool
 	controlFrames       []wire.Frame
 	pathResponses       []*wire.PathResponseFrame
 	connFlowController  *connectionFlowController
+	connIDManager       *connIDManager
 
 	maxStreamsUni        protocol.StreamNum // the latest MAX_STREAMS limit
 	maxStreamsBidi       protocol.StreamNum // the latest MAX_STREAMS limit
@@ -89,12 +90,13 @@ type framer struct {
 	queuedTooManyControlFrames bool
 }
 
-func newFramer(connFlowController *connectionFlowController) *framer {
+func newFramer(connFlowController *connectionFlowController, connIDManager *connIDManager) *framer {
 	return &framer{
 		activeStreams:            make(map[protocol.StreamID]queuedStream),
 		retransmissionStreams:    make(map[protocol.StreamID]streamFrameGetter),
 		streamsWithControlFrames: make(map[streamControlFrameGetter]struct{}),
 		connFlowController:       connFlowController,
+		connIDManager:            connIDManager,
 	}
 }
 
@@ -112,7 +114,8 @@ func (f *framer) syncQueuedStreamEntriesLocked() {
 }
 
 func (f *framer) HasData() bool {
-	return f.hasControlFrames.Load() || f.hasQueuedStreamEntries.Load()
+	return f.hasControlFrames.Load() || f.hasQueuedStreamEntries.Load() ||
+		(f.connIDManager != nil && f.connIDManager.HasRetireConnectionIDFrame())
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {
@@ -168,11 +171,11 @@ func (f *framer) AppendControlFrames(
 	now monotime.Time,
 	v protocol.Version,
 ) ([]ackhandler.Frame, protocol.ByteCount) {
-	if !f.hasControlFrames.Load() {
+	if !f.hasControlFrames.Load() && (f.connIDManager == nil || !f.connIDManager.HasRetireConnectionIDFrame()) {
 		return frames, 0
 	}
 	f.controlFrameMutex.Lock()
-	if !f.hasControlFramesLocked() {
+	if !f.hasControlFramesLocked() && (f.connIDManager == nil || !f.connIDManager.HasRetireConnectionIDFrame()) {
 		f.hasControlFrames.Store(false)
 		f.controlFrameMutex.Unlock()
 		return frames, 0
@@ -352,6 +355,16 @@ func (f *framer) appendControlFrames(
 			frames = append(frames, ackhandler.Frame{Frame: &msf, Handler: (*framerMaxStreamsHandler)(f)})
 			length += frameLen
 			f.maxStreamsBidiQueued = false
+		}
+	}
+	if f.connIDManager != nil && f.connIDManager.HasRetireConnectionIDFrame() {
+		for {
+			frame, ok := f.connIDManager.GetRetireConnectionIDFrame(maxLen-length, v)
+			if !ok {
+				break
+			}
+			frames = append(frames, frame)
+			length += frame.Frame.Length(v)
 		}
 	}
 

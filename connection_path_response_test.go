@@ -1017,6 +1017,9 @@ func configureServerDestConnIDs(
 		}))
 	}
 	require.Equal(t, activeCID, tc.conn.connIDManager.Get())
+	// Drain and acknowledge the synthetic seq-0 retirement from setup so callers start
+	// from a clean post-handshake state without a pending setup RETIRE_CONNECTION_ID(0).
+	sendAndAckRetireFrames(tc.conn.connIDManager)
 }
 
 func TestServerPathResponseLegacyCandidateAndPromotedCID(t *testing.T) {
@@ -2346,9 +2349,9 @@ func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) 
 				protocol.ConnectionID{},
 				func(protocol.StatelessResetToken) {},
 				func(protocol.StatelessResetToken) {},
-				tc.conn.queueControlFrame,
 				nil,
 			)
+			tc.conn.framer.connIDManager = tc.conn.connIDManager
 			tc.conn.connIDManager.SetHandshakeComplete()
 
 			errChan := make(chan error, 1)

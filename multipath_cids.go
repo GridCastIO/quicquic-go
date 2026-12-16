@@ -31,7 +31,8 @@ type receivedPathCIDs struct {
 	terminal    bool
 }
 
-func (h *connIDManager) enablePathCIDs() {
+func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
+	h.queuePathControlFrame = queueControlFrame
 	initial := receivedPathCID{used: h.activeConnectionIDUsed, newConnID: newConnID{SequenceNumber: h.activeSequenceNumber, ConnectionID: h.activeConnectionID}}
 	if h.activeStatelessResetToken != nil {
 		initial.StatelessResetToken, initial.hasToken = *h.activeStatelessResetToken, true
@@ -102,12 +103,12 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			}
 			entry.retired, entry.expiry = true, expiry
 			set.records[seq] = entry
-			h.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: seq})
+			h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: seq})
 		}
 	}
 	set.retirePrior = floor
 	if f.SequenceNumber < floor {
-		h.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: f.SequenceNumber})
+		h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: f.SequenceNumber})
 	}
 	if entry, ok := set.records[set.active]; !ok || entry.retired {
 		set.active = f.SequenceNumber
@@ -177,7 +178,7 @@ func (h *connIDManager) retirePathDestination(id protocol.PathID, cid protocol.C
 			}
 			entry.retired, entry.expiry = true, expiry
 			set.records[seq] = entry
-			h.queueControlFrame(&wire.PathRetireConnectionIDFrame{PathID: id, SequenceNumber: seq})
+			h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: id, SequenceNumber: seq})
 			return
 		}
 	}

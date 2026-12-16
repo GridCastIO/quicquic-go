@@ -57,7 +57,7 @@ func TestStreamResetStreamAtFlowControl(t *testing.T) {
 	connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
 	connFC.UpdateSendWindow(100)
 	streamFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
-	fr := newFramer(connFC)
+	fr := newFramer(connFC, nil)
 	str := newStream(context.Background(), streamID, mockSender, streamFC, true)
 
 	mockSender.EXPECT().onHasStreamData(streamID, gomock.Any()).Times(2)
@@ -234,7 +234,7 @@ func TestStreamReplacementControlFrameAfter0RTTRejection(t *testing.T) {
 			sender := NewMockStreamSender(ctrl)
 			connFC := newConnectionFlowController(protocol.MaxByteCount, protocol.MaxByteCount, nil, utils.NewRTTStats(), utils.DefaultLogger)
 			connFC.UpdateSendWindow(100)
-			fr := newFramer(connFC)
+			fr := newFramer(connFC, nil)
 
 			oldFC := newStreamFlowController(streamID, connFC, protocol.MaxByteCount, protocol.MaxByteCount, 3, utils.NewRTTStats(), utils.DefaultLogger)
 			oldStr := newStream(context.Background(), streamID, sender, oldFC, true)
