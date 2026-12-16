@@ -208,3 +208,22 @@ func TestPacketCeilingStreamParser(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectivePacketCeilingWithDefaultPeerMaxUDPPayloadSize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ceiling packetCeiling
+		want    protocol.ByteCount
+	}{
+		{name: "standard", want: protocol.MaxPacketBufferSize},
+		{name: "jumbo", ceiling: 8972, want: 8972},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Conn{
+				packetCeiling: tc.ceiling,
+				peerParams:    &wire.TransportParameters{MaxUDPPayloadSize: 65527},
+			}
+			require.Equal(t, tc.want, c.effectivePacketCeiling())
+		})
+	}
+}

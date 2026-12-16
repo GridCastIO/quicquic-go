@@ -237,15 +237,64 @@ func TestTransportParameterNoAckDelayExponentIfDefault(t *testing.T) {
 }
 
 func TestTransportParameterSetsDefaultValuesWhenNotSent(t *testing.T) {
-	data := (&TransportParameters{
+	explicitData := (&TransportParameters{
+		MaxIdleTimeout:          10 * time.Second,
+		MaxUDPPayloadSize:       1200,
 		AckDelayExponent:        protocol.DefaultAckDelayExponent,
 		StatelessResetToken:     &protocol.StatelessResetToken{},
 		ActiveConnectionIDLimit: protocol.DefaultActiveConnectionIDLimit,
 	}).Marshal(protocol.PerspectiveServer)
+	// Construct a server parameter block with only the required connection IDs so
+	// max_idle_timeout, max_udp_payload_size, ack_delay_exponent, and
+	// active_connection_id_limit are genuinely omitted on the wire.
+	omittedData := quicvarint.Append(nil, uint64(originalDestinationConnectionIDParameterID))
+	omittedData = quicvarint.Append(omittedData, 0)
+	omittedData = appendInitialSourceConnectionID(omittedData)
+
 	p := &TransportParameters{}
-	require.NoError(t, p.Unmarshal(data, protocol.PerspectiveServer))
+	require.NoError(t, p.Unmarshal(explicitData, protocol.PerspectiveServer))
+	require.Equal(t, protocol.ByteCount(1200), p.MaxUDPPayloadSize)
+	require.Equal(t, 10*time.Second, p.MaxIdleTimeout)
+
+	// Reusing the receiver must still apply the RFC 9000 defaults when omitted.
+	require.NoError(t, p.Unmarshal(omittedData, protocol.PerspectiveServer))
 	require.EqualValues(t, protocol.DefaultAckDelayExponent, p.AckDelayExponent)
 	require.EqualValues(t, protocol.DefaultActiveConnectionIDLimit, p.ActiveConnectionIDLimit)
+	require.Equal(t, protocol.ByteCount(65527), p.MaxUDPPayloadSize)
+	require.Zero(t, p.MaxIdleTimeout)
+
+	// Session ticket decoding preserves omission (MaxUDPPayloadSize == 0) even on a reused receiver.
+	require.NoError(t, p.Unmarshal(explicitData, protocol.PerspectiveServer))
+	require.Equal(t, protocol.ByteCount(1200), p.MaxUDPPayloadSize)
+	ticketData := (&TransportParameters{ActiveConnectionIDLimit: 2}).MarshalForSessionTicket(nil)
+	require.NoError(t, p.UnmarshalFromSessionTicket(ticketData))
+	require.Zero(t, p.MaxUDPPayloadSize)
+	require.Zero(t, p.MaxIdleTimeout)
+}
+
+func TestTransportParameterMaxIdleTimeout(t *testing.T) {
+	const maxDurationMS = uint64(math.MaxInt64 / time.Millisecond)
+	for _, tc := range []struct {
+		ms   uint64
+		want time.Duration
+	}{
+		{ms: 0, want: 0},
+		{ms: 500, want: 500 * time.Millisecond},
+		{ms: maxDurationMS, want: time.Duration(maxDurationMS) * time.Millisecond},
+		{ms: maxDurationMS + 1, want: time.Duration(maxDurationMS) * time.Millisecond},
+		{ms: quicvarint.Max, want: time.Duration(maxDurationMS) * time.Millisecond},
+	} {
+		b := quicvarint.Append(nil, uint64(maxIdleTimeoutParameterID))
+		b = quicvarint.Append(b, uint64(quicvarint.Len(tc.ms)))
+		b = quicvarint.Append(b, tc.ms)
+		var p TransportParameters
+		require.NoError(t, p.Unmarshal(appendInitialSourceConnectionID(b), protocol.PerspectiveClient))
+		require.Equal(t, tc.want, p.MaxIdleTimeout, "wire ms: %d", tc.ms)
+
+		var roundTrip TransportParameters
+		require.NoError(t, roundTrip.Unmarshal(p.Marshal(protocol.PerspectiveClient), protocol.PerspectiveClient))
+		require.Equal(t, tc.want, roundTrip.MaxIdleTimeout, "round-trip wire ms: %d", tc.ms)
+	}
 }
 
 func TestTransportParameterErrors(t *testing.T) {

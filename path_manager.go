@@ -58,7 +58,7 @@ type path struct {
 
 // Saturate policy times instead of wrapping a duration or monotonic deadline.
 func pathDeadline(now monotime.Time, delay time.Duration) monotime.Time {
-	if int64(now) > math.MaxInt64-int64(delay) {
+	if delay > 0 && int64(now) > math.MaxInt64-int64(delay) {
 		return monotime.Time(math.MaxInt64)
 	}
 	return now.Add(delay)

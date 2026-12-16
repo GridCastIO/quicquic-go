@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"slices"
 	"time"
@@ -123,6 +124,12 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 
 	p.AckDelayExponent = protocol.DefaultAckDelayExponent
 	p.MaxAckDelay = protocol.DefaultMaxAckDelay
+	p.MaxIdleTimeout = 0
+	if fromSessionTicket {
+		p.MaxUDPPayloadSize = 0
+	} else {
+		p.MaxUDPPayloadSize = 65527 // RFC 9000, Section 18.2
+	}
 	p.MaxDatagramFrameSize = protocol.InvalidByteCount
 	p.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
 	p.InitialMaxPathID = nil
@@ -254,9 +261,6 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 		if sentBy == protocol.PerspectiveServer && !readOriginalDestinationConnectionID {
 			return errors.New("missing original_destination_connection_id")
 		}
-		if p.MaxUDPPayloadSize == 0 {
-			p.MaxUDPPayloadSize = protocol.MaxByteCount
-		}
 		if !readInitialSourceConnectionID {
 			return errors.New("missing initial_source_connection_id")
 		}
@@ -341,7 +345,8 @@ func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID tr
 			return fmt.Errorf("initial_max_streams_uni too large: %d (maximum %d)", p.MaxUniStreamNum, protocol.MaxStreamCount)
 		}
 	case maxIdleTimeoutParameterID:
-		p.MaxIdleTimeout = max(protocol.MinRemoteIdleTimeout, time.Duration(val)*time.Millisecond)
+		// Limit the value before converting to a time.Duration to avoid overflow.
+		p.MaxIdleTimeout = time.Duration(min(val, uint64(math.MaxInt64/time.Millisecond))) * time.Millisecond
 	case maxUDPPayloadSizeParameterID:
 		if val < 1200 {
 			return fmt.Errorf("invalid value for max_udp_payload_size: %d (minimum 1200)", val)

@@ -303,6 +303,7 @@ func TestSentTransportParameters(t *testing.T) {
 	require.Equal(t, float64(321), ev["max_idle_timeout"])
 	require.Equal(t, float64(1234), ev["max_udp_payload_size"])
 	require.Equal(t, float64(12), ev["ack_delay_exponent"])
+	require.Equal(t, float64(123), ev["max_ack_delay"])
 	require.Equal(t, float64(7), ev["active_connection_id_limit"])
 	require.Equal(t, float64(4000), ev["initial_max_data"])
 	require.Equal(t, float64(1000), ev["initial_max_stream_data_bidi_local"])
@@ -411,6 +412,7 @@ func TestReceivedTransportParameters(t *testing.T) {
 
 	require.Equal(t, "transport:parameters_set", name)
 	require.Equal(t, "remote", ev["initiator"])
+	require.Equal(t, float64(0), ev["max_ack_delay"])
 	require.NotContains(t, ev, "original_destination_connection_id")
 	require.NotContains(t, ev, "min_ack_delay")
 }
