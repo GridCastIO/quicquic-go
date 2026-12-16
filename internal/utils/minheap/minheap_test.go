@@ -77,14 +77,21 @@ func TestHeapDeleteFunc(t *testing.T) {
 		require.True(t, h.Empty())
 	})
 
-	t.Run("delete none and delete all", func(t *testing.T) {
+	t.Run("delete none, partial slot zeroing, and delete all", func(t *testing.T) {
 		var h Heap[int, *int]
-		for i := range 4 {
+		for i := range 6 {
 			v := i
-			h.Push(3-i, &v)
+			h.Push(5-i, &v)
 		}
 		h.DeleteFunc(func(int, *int) bool { return false })
-		require.Equal(t, 4, h.Len())
+		require.Equal(t, 6, h.Len())
+
+		// Partial deletion must zero vacated tail slots while preserving remaining entries.
+		h.DeleteFunc(func(k int, _ *int) bool { return k%2 == 0 })
+		require.Equal(t, 3, h.Len())
+		for _, e := range h[h.Len():cap(h)] {
+			require.Nil(t, e.value, "vacated tail slots after partial delete must be zeroed")
+		}
 
 		h.DeleteFunc(func(int, *int) bool { return true })
 		require.True(t, h.Empty())

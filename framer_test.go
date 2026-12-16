@@ -897,21 +897,26 @@ func TestFramerCompactsStaleQueueEntries(t *testing.T) {
 		framer := newTestFramerWithSendCredit()
 		str := newLiveMockStreamFrameGetter(gomock.NewController(t))
 		var generation uint32
-		var calls int
 		str.EXPECT().priority().DoAndReturn(func() (int8, bool, uint32) {
-			calls++
 			return defaultUrgency, generation%2 == 0, generation
 		}).AnyTimes()
 		str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(
 			ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: id}}, nil, false,
 		).AnyTimes()
-		// AppendStreamFrames loops once per queued entry, checking stream 4's priority each time
-		countChecks := func() int {
-			calls = 0
+		assertBoundedAndDrain := func() {
+			t.Helper()
+			maxPerQueue := 2*len(framer.activeStreams) + 1
+			incLen := framer.incrementalStreams[defaultUrgency].Len()
+			nonIncLen := framer.nonIncrementalStreams[defaultUrgency].Len()
+			require.LessOrEqual(t, incLen, maxPerQueue)
+			require.LessOrEqual(t, nonIncLen, maxPerQueue)
+			require.Equal(t, incLen+nonIncLen, framer.streamQueued)
+
 			_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MaxByteCount, protocol.Version1)
-			require.NotEmpty(t, frames)
+			require.Len(t, frames, 1)
+			require.Equal(t, id, frames[0].Frame.StreamID)
+			require.Zero(t, framer.streamQueued)
 			require.False(t, framer.HasData(), "draining all active streams must clear HasData")
-			return calls
 		}
 		framer.AddActiveStream(id, str)
 
@@ -920,14 +925,14 @@ func TestFramerCompactsStaleQueueEntries(t *testing.T) {
 			generation++
 			framer.UpdateStreamPriority(id)
 		}
-		require.Less(t, countChecks(), 10)
+		assertBoundedAndDrain()
 
 		// re-adding a stream with a new priority leaves its old entry behind
 		for range 1000 {
 			generation++
 			framer.AddActiveStream(id, str)
 		}
-		require.Less(t, countChecks(), 10)
+		assertBoundedAndDrain()
 
 		// completed streams leave their entries behind
 		for i := protocol.StreamID(8); i < 800; i += 4 {
@@ -935,7 +940,74 @@ func TestFramerCompactsStaleQueueEntries(t *testing.T) {
 			framer.RemoveActiveStream(i)
 		}
 		framer.AddActiveStream(id, str)
-		require.Less(t, countChecks(), 10)
+		assertBoundedAndDrain()
+	})
+
+	t.Run("preserves live entries and exact streamQueued in compacted queue", func(t *testing.T) {
+		for _, incremental := range []bool{true, false} {
+			name := "non-incremental"
+			if incremental {
+				name = "incremental"
+			}
+			t.Run(name, func(t *testing.T) {
+				const liveID = protocol.StreamID(4)
+				const triggerID = protocol.StreamID(8)
+				framer := newTestFramerWithSendCredit()
+				ctrl := gomock.NewController(t)
+
+				liveStr := newLiveMockStreamFrameGetter(ctrl)
+				liveStr.EXPECT().priority().Return(defaultUrgency, incremental, uint32(0)).AnyTimes()
+				liveStr.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(
+					func(_ protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
+						f := &wire.StreamFrame{StreamID: liveID, DataLenPresent: true}
+						f.Data = make([]byte, f.MaxDataLen(protocol.MinStreamFrameSize, v))
+						return ackhandler.StreamFrame{Frame: f}, nil, false
+					},
+				)
+				framer.AddActiveStream(liveID, liveStr)
+
+				// Churn stale entries in the exact same urgency queue while liveID remains queued.
+				// Use an even number of iterations so the queue holds 3 entries (> 2*len(activeStreams))
+				// right before triggerID is added, guaranteeing compaction runs with liveID in the queue.
+				churnStr := newLiveMockStreamFrameGetter(ctrl)
+				churnStr.EXPECT().priority().Return(defaultUrgency, incremental, uint32(0)).AnyTimes()
+				for i := protocol.StreamID(12); i < 84; i += 4 {
+					framer.AddActiveStream(i, churnStr)
+					framer.RemoveActiveStream(i)
+				}
+
+				triggerStr := newLiveMockStreamFrameGetter(ctrl)
+				triggerStr.EXPECT().priority().Return(defaultUrgency, incremental, uint32(0)).AnyTimes()
+				triggerStr.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).Return(
+					ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: triggerID}}, nil, false,
+				)
+				framer.AddActiveStream(triggerID, triggerStr)
+
+				var qLen int
+				if incremental {
+					qLen = framer.incrementalStreams[defaultUrgency].Len()
+				} else {
+					qLen = framer.nonIncrementalStreams[defaultUrgency].Len()
+				}
+				// Compaction must retain liveID and add triggerID (2 live entries), never clearing liveID.
+				require.Equal(t, 2, qLen)
+				require.Equal(t, 2, framer.streamQueued)
+				require.True(t, framer.HasData())
+
+				// Drain one stream at a time to verify HasData stays true while the second live stream remains.
+				_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MinStreamFrameSize, protocol.Version1)
+				require.Len(t, frames, 1)
+				require.Equal(t, liveID, frames[0].Frame.StreamID)
+				require.Equal(t, 1, framer.streamQueued)
+				require.True(t, framer.HasData())
+
+				_, frames, _ = framer.AppendStreamFrames(nil, nil, protocol.MinStreamFrameSize, protocol.Version1)
+				require.Len(t, frames, 1)
+				require.Equal(t, triggerID, frames[0].Frame.StreamID)
+				require.Zero(t, framer.streamQueued)
+				require.False(t, framer.HasData())
+			})
+		}
 	})
 
 	t.Run("higher-urgency stream saturates packets while lower-urgency queue churns", func(t *testing.T) {
@@ -982,6 +1054,7 @@ func TestFramerCompactsStaleQueueEntries(t *testing.T) {
 		framer.RemoveActiveStream(highID)
 		_, frames, _ := framer.AppendStreamFrames(nil, nil, protocol.MaxByteCount, protocol.Version1)
 		require.Empty(t, frames)
+		require.Zero(t, framer.streamQueued)
 		require.False(t, framer.HasData())
 	})
 }
