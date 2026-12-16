@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -221,4 +222,105 @@ func TestVersionNegotiationWithGetConfigForClient(t *testing.T) {
 
 	require.Equal(t, quic.Version2, conn.ConnectionState().Version)
 	require.Equal(t, quic.Version2, sconn.ConnectionState().Version)
+}
+
+func TestVersionNegotiationDuplicateListenerVersions(t *testing.T) {
+	t.Run("oversized duplicate list", func(t *testing.T) {
+		versions := make([]quic.Version, 16383)
+		for i := range versions {
+			versions[i] = quic.Version1
+		}
+		orig := slices.Clone(versions)
+		serverConfig := &quic.Config{Versions: versions}
+
+		server, err := quic.ListenAddr("localhost:0", getTLSConfig(), serverConfig)
+		require.NoError(t, err)
+		defer server.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var clientEventTracer events.Recorder
+		conn, err := quic.DialAddr(
+			ctx,
+			fmt.Sprintf("localhost:%d", server.Addr().(*net.UDPAddr).Port),
+			getTLSClientConfig(),
+			maybeAddQLOGTracer(&quic.Config{
+				Versions: []quic.Version{quic.Version1},
+				Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: &clientEventTracer}
+				},
+			}),
+		)
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+
+		sconn, err := server.Accept(ctx)
+		require.NoError(t, err)
+		defer sconn.CloseWithError(0, "")
+
+		require.Equal(t, quic.Version1, conn.ConnectionState().Version)
+		require.Equal(t, quic.Version1, sconn.ConnectionState().Version)
+		require.Equal(t, orig, versions)
+		require.Equal(t, orig, serverConfig.Versions)
+
+		var remoteVI *qlog.VersionInformationParameter
+		for _, ev := range clientEventTracer.Events(qlog.ParametersSet{}) {
+			ps := ev.(qlog.ParametersSet)
+			if ps.Initiator == qlog.InitiatorRemote {
+				remoteVI = ps.VersionInformation
+			}
+		}
+		require.Equal(t, &qlog.VersionInformationParameter{
+			ChosenVersion:     quic.Version1,
+			AvailableVersions: []quic.Version{quic.Version1},
+		}, remoteVI)
+	})
+
+	t.Run("mixed order preserves first occurrence", func(t *testing.T) {
+		versions := []quic.Version{quic.Version2, quic.Version1, quic.Version2}
+		orig := slices.Clone(versions)
+		serverConfig := &quic.Config{Versions: versions}
+
+		server, err := quic.ListenAddr("localhost:0", getTLSConfig(), serverConfig)
+		require.NoError(t, err)
+		defer server.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var clientEventTracer events.Recorder
+		conn, err := quic.DialAddr(
+			ctx,
+			fmt.Sprintf("localhost:%d", server.Addr().(*net.UDPAddr).Port),
+			getTLSClientConfig(),
+			maybeAddQLOGTracer(&quic.Config{
+				Versions: []quic.Version{quic.Version1},
+				Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+					return &events.Trace{Recorder: &clientEventTracer}
+				},
+			}),
+		)
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+
+		sconn, err := server.Accept(ctx)
+		require.NoError(t, err)
+		defer sconn.CloseWithError(0, "")
+
+		require.Equal(t, quic.Version1, conn.ConnectionState().Version)
+		require.Equal(t, quic.Version1, sconn.ConnectionState().Version)
+		require.Equal(t, orig, versions)
+		require.Equal(t, orig, serverConfig.Versions)
+
+		var remoteVI *qlog.VersionInformationParameter
+		for _, ev := range clientEventTracer.Events(qlog.ParametersSet{}) {
+			ps := ev.(qlog.ParametersSet)
+			if ps.Initiator == qlog.InitiatorRemote {
+				remoteVI = ps.VersionInformation
+			}
+		}
+		require.Equal(t, &qlog.VersionInformationParameter{
+			ChosenVersion:     quic.Version1,
+			AvailableVersions: []quic.Version{quic.Version2, quic.Version1},
+		}, remoteVI)
+	})
 }

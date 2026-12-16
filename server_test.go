@@ -1557,3 +1557,14 @@ func TestServerFixtureStopsTransport(t *testing.T) {
 		t.Fatal("server fixture returned before its transport listener stopped")
 	}
 }
+
+func TestServerDeduplicatesListenerVersions(t *testing.T) {
+	versions := []Version{protocol.Version2, protocol.Version1, protocol.Version2}
+	orig := slices.Clone(versions)
+	callerConf := &Config{Versions: versions}
+	server := newTestServer(t, &serverOpts{config: callerConf})
+
+	require.Equal(t, []Version{protocol.Version2, protocol.Version1}, server.config.Versions)
+	require.Equal(t, orig, versions)
+	require.Equal(t, orig, callerConf.Versions)
+}
