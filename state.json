@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "last_checked_at": "2026-12-17T04:27:58Z",
-  "last_changed_at": "2026-12-12T04:33:19Z",
+  "last_checked_at": "2026-12-18T04:28:10Z",
+  "last_changed_at": "2026-12-18T04:28:10Z",
   "upstream_advisories": {
     "GHSA-3q6m-v84f-6p9h": {
       "ghsa_id": "GHSA-3q6m-v84f-6p9h",
@@ -3603,6 +3603,11 @@
     "go1.27rc3": {
       "version": "go1.27rc3",
       "stable": false
+    },
+    "go1.28rc1": {
+      "version": "go1.28rc1",
+      "stable": false,
+      "is_first_rc": true
     },
     "go1.3": {
       "version": "go1.3",
