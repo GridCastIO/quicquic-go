@@ -67,7 +67,7 @@ Multipath V1 is disabled by default. It supports draft-21 over QUIC v1 on Linux 
 
 | Policy | Controller | How to select it |
 | --- | --- | --- |
-| Primary/backup | Reno (default) or BBRv3 | Call `Config.ConfigureMultipathV1(true, 2, "primary-backup")`. |
+| Primary/backup | Reno (default) or BBRv3 | Call `Config.ConfigureMultipathV1(true, 2, "primary-backup")`. For BBRv3, also call `Config.SetCongestionControlV1("bbrv3")`. |
 | Aggregate | BBRv3 only | Call `Config.SetCongestionControlV1("bbrv3")` and `Config.ConfigureMultipathV1(true, 2, "aggregate")` in either order. |
 
 BBRv3 is experimental and unqualified. Review the [platform evidence and accepted costs](#platform-evidence) before adoption.
@@ -76,18 +76,24 @@ When enabling multipath, specify one or two paths and one of the two policies ab
 
 ### Configuration and socket lifetime
 
-Configure multipath before dialing or listening. Unsupported platforms, a `Config.Versions` list containing QUIC v2, fixed-peer or network admission, candidate groups, send-thread QoS, packet ceilings and external or managed packet I/O cause `ErrMultipathUnsupportedV1` before advertisement.
+Configure multipath before dialing or listening. Direct QUIC admission returns `ErrMultipathUnsupportedV1` for unsupported platforms, an explicit `Config.Versions` list containing QUIC v2, fixed-peer or network admission, candidate groups, send-thread QoS, packet ceilings and external or managed packet I/O. The HTTP/3 client rejects a list of multiple versions before QUIC admission. If `GetConfigForClient` selects an unsupported configuration, the server refuses the connection.
 
 - The `Addr` helpers and the default HTTP/3 client grant the sockets they own.
-- For your own socket, use an explicit `Transport` with an exact, unconnected `*net.UDPConn`. Call `Transport.ConfigureMultipathIOV1` before initialization. Plain `Dial`, `Listen` and HTTP/3 `Server.Serve` refuse multipath on caller-supplied sockets.
+- For your own socket, use an explicit `Transport` with an exact, unconnected `*net.UDPConn`. Before initialization, call `Transport.ConfigureMultipathIOV1(maxWriteDuration)` with a duration from 1 ms to 1 s inclusive. Check that the grant succeeds. Plain `Dial`, `Listen` and HTTP/3 `Server.Serve` refuse multipath on caller-supplied sockets.
 
-Before closing a transport while other paths survive, wait for `Conn.WaitTransportDetachedV1` to succeed for each affected connection. The wait does not retire or migrate paths. After `Transport.Close`, wait for `Transport.WaitMultipathIOStoppedV1` to succeed before resuming control of socket writes and write deadlines. A context timeout only stops the wait.
+Follow these steps to close a transport while preserving connections on other paths.
+
+1. Prevent new path opens, migrations and retries onto that transport through the end of `Transport.Close`. A canceled attempt can still be cleaning up.
+2. Abandon the paths using that transport or, on the client, migrate them to another granted transport. For each multipath connection you want to preserve, wait for `Conn.WaitTransportDetachedV1(ctx, t)` to succeed. This observes detachment without initiating it. Account for other connections and listeners before closing the transport.
+3. Call `Transport.Close`. For a socket you own, wait for `Transport.WaitMultipathIOStoppedV1(ctx)` to succeed before resuming control of writes and write deadlines. A timeout on either wait only stops waiting.
 
 ### Qualification and path selection
 
-After the handshake, check `Conn.MultipathNegotiatedV1`. A connection that negotiates QUIC v2 or whose peer does not negotiate multipath stays ordinary.
+After the handshake, check `Conn.MultipathNegotiatedV1`. A connection that negotiates QUIC v2 or whose peer does not negotiate multipath stays ordinary. Successful negotiation starts with path zero. To use a second path, configure both endpoints for two paths.
 
-Additional validated paths start as local backups. To use paths concurrently with aggregate scheduling, each sending endpoint must call `Path.SetLocalUseV1("active")` on each additional path it intends to use. Check `Path.StateV1` for local use. While an active path is eligible, backups do not carry ordinary aggregate traffic. Probe timeouts retain precedence.
+1. **Client.** Call `client.OpenPathV1(ctx, secondTransport, serverAddr)` with a granted transport whose effective local connection ID length matches the connection and a known server `*net.UDPAddr`. Success returns a validated `*Path`. Only the client can open a path. `Conn.AddPath` is for ordinary migration.
+2. **Server.** Find the peer-created path in `server.PathsV1()`. Check `Path.StateV1()` for a live, validated path. Refresh the snapshot when `server.PathChangesV1()` signals a change.
+3. **Each sender.** Additional validated paths start as local backups. For aggregate scheduling, call `path.SetLocalUseV1("active")` on each additional path you intend to use concurrently. Check the returned error and inspect `Path.StateV1()` for local use. While an active path is eligible, backups do not carry ordinary aggregate traffic. Probe timeouts retain precedence.
 
 Isolate these project-specific calls in an integration adapter.
 

@@ -4,6 +4,8 @@ This [example dashboard](./quic-go.json) comes from upstream quic-go. It queries
 
 ## Expose and check the metrics
 
+[Prometheus](./prometheus.yml) scrapes `http://host.docker.internal:5001/prometheus` every 15 seconds. The container must be able to resolve that hostname and reach the listener. If your Docker setup cannot reach a host loopback listener, configure a reachable private address and matching scrape target. Adjust the listener, the check URL below and the scrape target together.
+
 Register the collectors with the default Prometheus registry before using this example. The handler serves the registered metrics.
 
 ```go
@@ -15,17 +17,23 @@ go func() {
 }()
 ```
 
-Generate some QUIC traffic, then check for counters used by the dashboard.
+Generate QUIC traffic and inspect the samples the application exposes.
 
 ```sh
-curl -fsS http://localhost:5001/prometheus | grep -E '^quicgo_connections_(started|closed)_total'
+curl -fsS http://localhost:5001/prometheus | grep '^quicgo_'
 ```
 
-If the counters are missing, check the collector registration and metric names before importing the dashboard.
+Before starting the stack, compare the exact names and grouping labels for the panels you need. Connection counters alone cover only part of the dashboard. Some collectors emit a series only after the corresponding event, such as a rejection or a dropped packet. Check the collector definitions if a series is missing.
+
+| Metric names | Grouping labels |
+| --- | --- |
+| `quicgo_connections_started_total` | `dir` |
+| `quicgo_connections_closed_total` | `dir`, `reason` |
+| `quicgo_server_received_packets_dropped_total`, `quicgo_server_connections_rejected_total` | `reason` |
+| `quicgo_handshake_duration_seconds_bucket`, `quicgo_connection_duration_seconds_bucket` | `le` |
+| `quicgo_packets_received_total`, `quicgo_packets_sent_total` | `type` |
 
 ## Start the dashboard stack
-
-[Prometheus](./prometheus.yml) scrapes `http://host.docker.internal:5001/prometheus` every 15 seconds. The container must be able to resolve that hostname and reach the listener. If your Docker setup cannot reach a host loopback listener, configure a reachable private address and matching scrape target.
 
 Run this command from the directory containing [docker-compose.yml](./docker-compose.yml).
 
@@ -33,4 +41,4 @@ Run this command from the directory containing [docker-compose.yml](./docker-com
 docker compose up
 ```
 
-Open [Grafana](http://localhost:3000), select the provisioned Prometheus data source in Explore and query `quicgo_connections_started_total`. Once you see samples, import [quic-go.json](./quic-go.json).
+Open [Grafana](http://localhost:3000), select the provisioned Prometheus data source in Explore and query `quicgo_connections_started_total`. Samples confirm that Prometheus can scrape that series. Import [quic-go.json](./quic-go.json).
