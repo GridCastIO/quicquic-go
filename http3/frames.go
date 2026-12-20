@@ -208,6 +208,26 @@ type settingsFrame struct {
 	Other           map[uint64]uint64 // all settings that we don't explicitly recognize
 }
 
+type settingsError struct{ error }
+
+// Only the initial control frame can supply peer settings. Other streams and
+// later frames retain their own frame-ordering errors.
+func (p *frameParser) parseInitialSettings(qlogger qlogwriter.Recorder) (frame, error) {
+	f, err := p.ParseNext(qlogger)
+	if err != nil {
+		return nil, err
+	}
+	if sf, ok := f.(*settingsFrame); ok {
+		// RFC 9114, Sections 7.2.4.1 and 11.2.2.
+		for id := uint64(0x2); id <= 0x5; id++ {
+			if _, found := sf.Other[id]; found {
+				return nil, &settingsError{fmt.Errorf("reserved HTTP/2 setting: %d", id)}
+			}
+		}
+	}
+	return f, nil
+}
+
 const maxSettingsFrameSize = 8 << 10
 
 func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*settingsFrame, error) {
@@ -238,18 +258,18 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 		switch id {
 		case settingMaxFieldSectionSize:
 			if readMaxFieldSectionSize {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, &settingsError{fmt.Errorf("duplicate setting: %d", id)}
 			}
 			readMaxFieldSectionSize = true
 			frame.MaxFieldSectionSize = int64(val)
 			settingsFrame.MaxFieldSectionSize = int64(val)
 		case settingExtendedConnect:
 			if readExtendedConnect {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, &settingsError{fmt.Errorf("duplicate setting: %d", id)}
 			}
 			readExtendedConnect = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)
+				return nil, &settingsError{fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)}
 			}
 			frame.ExtendedConnect = val == 1
 			if qlogger != nil {
@@ -257,11 +277,11 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 			}
 		case settingDatagram:
 			if readDatagram {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, &settingsError{fmt.Errorf("duplicate setting: %d", id)}
 			}
 			readDatagram = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)
+				return nil, &settingsError{fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)}
 			}
 			frame.Datagram = val == 1
 			if qlogger != nil {
@@ -269,7 +289,7 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 			}
 		default:
 			if _, ok := frame.Other[id]; ok {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, &settingsError{fmt.Errorf("duplicate setting: %d", id)}
 			}
 			if frame.Other == nil {
 				frame.Other = make(map[uint64]uint64)
