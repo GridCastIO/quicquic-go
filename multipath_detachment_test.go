@@ -30,6 +30,33 @@ func (g *validationDeadlineGate) Deadline() (time.Time, bool) {
 	return g.Context.Deadline()
 }
 
+// Sample the fresh endpoint synchronously. A busy endpoint must neither hold
+// up the timeout nor leave a polling goroutine running during teardown.
+func waitForTargetReservation(t *testing.T, endpoint *nativeEndpoint) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-timeout.C:
+			t.Fatal("waiting for target reservation")
+		case <-ticker.C:
+			if !endpoint.mutex.TryLock() {
+				continue
+			}
+			for _, participant := range endpoint.state.participants[:endpointParticipants] {
+				if participant != nil {
+					endpoint.mutex.Unlock()
+					return
+				}
+			}
+			endpoint.mutex.Unlock()
+		}
+	}
+}
+
 func TestMultipathCanceledTargetDetachment(t *testing.T) {
 	for _, operation := range []string{"open", "migrate"} {
 		t.Run(operation, func(t *testing.T) {
@@ -63,18 +90,7 @@ func TestMultipathCanceledTargetDetachment(t *testing.T) {
 				}
 			})
 			endpoint := nativeTransportEndpoint(target)
-			require.Eventually(t, func() bool {
-				reserved := false
-				endpoint.do(func(s *endpointState) {
-					for _, participant := range s.participants[:endpointParticipants] {
-						if participant != nil {
-							reserved = true
-							break
-						}
-					}
-				})
-				return reserved
-			}, 5*time.Second, time.Millisecond, "waiting for target reservation")
+			waitForTargetReservation(t, endpoint)
 			cancel()
 			select {
 			case err := <-result:
