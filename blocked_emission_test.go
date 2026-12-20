@@ -91,7 +91,6 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 				require.EqualValues(t, 2, p.streamFrames[0].Frame.DataLen())
 			}
 			require.False(t, c.framer.HasData())
-
 		})
 	}
 }
