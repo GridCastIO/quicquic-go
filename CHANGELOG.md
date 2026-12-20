@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.66.1 — in preparation
 
+Stable patch of v0.66.0. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.66.1.md).
+
+- **Multipath cleanup.** After a canceled path open or migration, a successful `WaitTransportDetachedV1` now rules out a later attachment by that attempt ([PR #1879](https://github.com/GridCastIO/quicquic-go/pull/1879)).
+- **Connection IDs.** A late acknowledgment of a lost `RETIRE_CONNECTION_ID` packet can now release the outstanding retirement before a retransmission is acknowledged ([PR #1874](https://github.com/GridCastIO/quicquic-go/pull/1874)).
+- **HTTP/3.** Reject reserved HTTP/2 settings, duplicate settings and invalid boolean values in initial SETTINGS with `H3_SETTINGS_ERROR` ([PR #1883](https://github.com/GridCastIO/quicquic-go/pull/1883)).
+- **Flow control and tracing.** Suppress obsolete BLOCKED frames after credit advances ([PR #1886](https://github.com/GridCastIO/quicquic-go/pull/1886)) and log the received destination connection ID for accepted Retry packets ([PR #1887](https://github.com/GridCastIO/quicquic-go/pull/1887)).
+- **Dependencies.** Update `golang.org/x/crypto` to v0.62.0, `x/net` to v0.65.0, `x/sys` to v0.51.0, `x/text` to v0.45.0, `x/mod` to v0.44.0, `x/tools` to v0.54.0 and `go.yaml.in/yaml/v3` to v3.0.6.
 - **Connection loss statistics.** `ConnectionStats().PacketsLost` and `BytesLost` now count recovery losses with both Reno and BBRv3. A late acknowledgment can lower both values. ECN alone and known local send failures no longer inflate loss. Older BBRv3 measurements remain unavailable. [Issue #1871](https://github.com/GridCastIO/quicquic-go/issues/1871)
 
 ## v0.66.0 — 2026-12-17
