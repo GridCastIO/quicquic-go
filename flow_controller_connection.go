@@ -8,16 +8,17 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 )
 
 type connectionFlowController struct {
 	receiveFlowController
 
 	// Protects send-side state, which TryWriteAll can access from application goroutines.
-	sendMutex     sync.Mutex
-	bytesSent     protocol.ByteCount
-	sendWindow    protocol.ByteCount
-	lastBlockedAt protocol.ByteCount
+	sendMutex  sync.Mutex
+	bytesSent  protocol.ByteCount
+	sendWindow protocol.ByteCount
+	blocked    *blockedReport
 }
 
 // newConnectionFlowController gets a new flow controller for the connection.
@@ -30,7 +31,6 @@ func newConnectionFlowController(
 	logger utils.Logger,
 ) *connectionFlowController {
 	return &connectionFlowController{
-		lastBlockedAt: protocol.InvalidByteCount,
 		receiveFlowController: receiveFlowController{
 			rttStats:             rttStats,
 			receiveWindow:        receiveWindow,
@@ -108,6 +108,8 @@ func (c *connectionFlowController) UpdateSendWindow(offset protocol.ByteCount) (
 	defer c.sendMutex.Unlock()
 
 	if offset > c.sendWindow {
+		c.blocked.invalidate()
+		c.blocked = nil
 		c.sendWindow = offset
 		return true
 	}
@@ -121,18 +123,15 @@ func (c *connectionFlowController) SendWindowSize() protocol.ByteCount {
 	return c.sendWindow - c.bytesSent
 }
 
-// IsNewlyBlocked says if it is newly blocked by connection flow control.
-// For every offset, it only returns true once.
-// If it is blocked, the offset is returned.
-func (c *connectionFlowController) IsNewlyBlocked() (bool, protocol.ByteCount) {
+// newBlockedReport returns one report per exhausted send window.
+func (c *connectionFlowController) newBlockedReport() *blockedReport {
 	c.sendMutex.Lock()
 	defer c.sendMutex.Unlock()
-
-	if c.bytesSent < c.sendWindow || c.sendWindow == c.lastBlockedAt {
-		return false, 0
+	if c.bytesSent < c.sendWindow || c.blocked != nil {
+		return nil
 	}
-	c.lastBlockedAt = c.sendWindow
-	return true, c.sendWindow
+	c.blocked = &blockedReport{frame: &wire.DataBlockedFrame{MaximumData: c.sendWindow}}
+	return c.blocked
 }
 
 func (c *connectionFlowController) GetWindowUpdate(now monotime.Time) protocol.ByteCount {
@@ -174,6 +173,7 @@ func (c *connectionFlowController) Reset() {
 	defer c.sendMutex.Unlock()
 
 	c.bytesSent = 0
-	c.lastBlockedAt = protocol.InvalidByteCount
+	c.blocked.invalidate()
+	c.blocked = nil
 	c.sendWindow = 0
 }

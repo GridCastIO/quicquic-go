@@ -8,6 +8,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
 )
@@ -74,9 +75,13 @@ func TestConnectionFlowControllerBlockedOffsets(t *testing.T) {
 	fc := newConnectionFlowController(0, 0, nil, utils.NewRTTStats(), utils.DefaultLogger)
 	check := func(wantBlocked bool, wantOffset protocol.ByteCount) {
 		t.Helper()
-		blocked, offset := fc.IsNewlyBlocked()
-		require.Equal(t, wantBlocked, blocked)
-		require.Equal(t, wantOffset, offset)
+		r := fc.newBlockedReport()
+		if !wantBlocked {
+			require.Nil(t, r)
+			return
+		}
+		require.NotNil(t, r)
+		require.Equal(t, &wire.DataBlockedFrame{MaximumData: wantOffset}, r.frame)
 	}
 
 	check(true, 0)

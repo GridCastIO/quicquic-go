@@ -74,9 +74,7 @@ func TestEmissionDropsBlockedReportsOn0RTTRejection(t *testing.T) {
 
 	packet = compose()
 	require.Empty(t, packet.streamFrames)
-	require.Len(t, packet.frames, 2)
-	require.Equal(t, &wire.StreamDataBlockedFrame{StreamID: str.StreamID(), MaximumStreamData: 0}, packet.frames[0].Frame)
-	require.Equal(t, &wire.DataBlockedFrame{MaximumData: 0}, packet.frames[1].Frame)
+	checkBlockedReports(t, packet, []wire.Frame{&wire.StreamDataBlockedFrame{StreamID: str.StreamID()}, &wire.DataBlockedFrame{}})
 
 	packet = compose()
 	require.Empty(t, packet.frames)
@@ -124,8 +122,8 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 	}
 
 	// Pack the 0-RTT packet through the real packer so it attaches frame-specific
-	// handlers to STOP_SENDING and MAX_DATA, the shared retransmission handler to
-	// STREAMS_BLOCKED and NEW_CONNECTION_ID, and no retransmission handler to PING.
+	// handlers to STOP_SENDING, MAX_DATA and STREAMS_BLOCKED, the shared handler to
+	// NEW_CONNECTION_ID, and no retransmission handler to PING.
 	earlyPacket := compose(false)
 	var sawStopSending, sawStreamsBlocked, sawMaxData, sawPing, sawNCID bool
 	var preservedNonStream []wire.Frame
@@ -159,8 +157,8 @@ func TestEmissionDiscards0RTTStreamAndFlowControlFramesOnRejection(t *testing.T)
 	require.True(t, sawNCID, "expected 0-RTT packet to pack NEW_CONNECTION_ID")
 
 	// Register the 0-RTT packet and trigger Retry so recovery dispatches each frame's
-	// loss handler (requeueing STREAMS_BLOCKED/NEW_CONNECTION_ID into retransmissionQueue,
-	// STOP_SENDING onto the 0-RTT stream, MAX_DATA onto framer, and dropping PING).
+	// loss handler (requeueing NEW_CONNECTION_ID into retransmissionQueue,
+	// STOP_SENDING onto the 0-RTT stream, MAX_DATA and STREAMS_BLOCKED onto framer, and dropping PING).
 	pn := c.sentPacketHandler.PopPacketNumber(protocol.Encryption0RTT)
 	c.sentPacketHandler.SentPacket(now, pn, protocol.InvalidPacketNumber, earlyPacket.streamFrames, earlyPacket.frames, protocol.Encryption0RTT, protocol.ECNNon, 100, false, false)
 	c.sentPacketHandler.ResetForRetry(now)

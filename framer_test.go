@@ -332,8 +332,8 @@ func TestFramerStreamControlFrames(t *testing.T) {
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
 	framer.AddStreamWithControlFrames(str)
 	now := monotime.Now()
-	str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: mdf1}, true, true)
-	str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: mdf2}, true, false)
+	str.EXPECT().popControlFrame(now, gomock.Any(), protocol.Version1).Return(ackhandler.Frame{Frame: mdf1}, true, true)
+	str.EXPECT().popControlFrame(now, gomock.Any(), protocol.Version1).Return(ackhandler.Frame{Frame: mdf2}, true, false)
 	frames, streamFrames, l := appendFramerFrames(framer, nil, nil, protocol.MaxByteCount, now, protocol.Version1)
 	require.Len(t, frames, 3)
 	require.Empty(t, streamFrames)
@@ -343,19 +343,32 @@ func TestFramerStreamControlFrames(t *testing.T) {
 	require.Equal(t, ping.Length(protocol.Version1)+mdf1.Length(protocol.Version1)+mdf2.Length(protocol.Version1), l)
 }
 
-// If there are less than 25 bytes left, no more stream-related control frames are enqueued.
-// This avoids dequeueing a frame from the stream that would be too large to fit into the packet.
 func TestFramerStreamControlFramesSizing(t *testing.T) {
-	mdf1 := &wire.MaxStreamDataFrame{MaximumStreamData: 1337}
+	f := newTestFramerWithSendCredit()
+	fc := newStreamFlowController(4, f.connFlowController, 0, 0, 100, nil, nil)
+	str := newStream(t.Context(), 4, noopAckStreamSender{}, fc, false)
+	str.CancelWrite(7)
+	str.CancelRead(64)
+	f.AddStreamWithControlFrames(str)
 
-	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
-	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil), nil)
-	framer.AddStreamWithControlFrames(str)
-	str.EXPECT().getControlFrame(gomock.Any()).Return(ackhandler.Frame{Frame: mdf1}, true, true).AnyTimes()
-	frames, _, l := appendFramerFrames(framer, nil, nil, 100, monotime.Now(), protocol.Version1)
-	require.Equal(t, protocol.ByteCount(len(frames))*mdf1.Length(protocol.Version1), l)
-	require.Greater(t, l, protocol.ByteCount(100-maxStreamControlFrameSize))
-	require.LessOrEqual(t, l, protocol.ByteCount(100))
+	// Ordinary controls still wait at 25 bytes, even when the frame itself fits.
+	now := monotime.Now()
+	frames, n := f.AppendControlFrames(nil, 25, now, protocol.Version1)
+	require.Empty(t, frames)
+	require.Zero(t, n)
+
+	// Either four-byte control leaves 25 bytes, so the other has to wait.
+	first, n := f.AppendControlFrames(nil, 29, now, protocol.Version1)
+	require.Len(t, first, 1)
+	require.EqualValues(t, 4, n)
+	next, n := f.AppendControlFrames(nil, 26, now, protocol.Version1)
+	require.Len(t, next, 1)
+	require.EqualValues(t, 4, n)
+	require.ElementsMatch(t, []wire.Frame{
+		&wire.ResetStreamFrame{StreamID: 4, ErrorCode: 7},
+		&wire.StopSendingFrame{StreamID: 4, ErrorCode: 64},
+	}, []wire.Frame{first[0].Frame, next[0].Frame})
+	require.False(t, f.HasData())
 }
 
 func TestFramerStreamDataBlocked(t *testing.T) {
@@ -372,31 +385,16 @@ func TestFramerStreamDataBlocked(t *testing.T) {
 // into the same packet.
 // However, there's the pathological case, where the STREAM frame and the STREAM_DATA_BLOCKED frame
 // don't fit into the same packet. In that case, the STREAM_DATA_BLOCKED frame is queued and sent
-// in the next packet.
+// in the next packet with enough room.
 func testFramerStreamDataBlocked(t *testing.T, fits bool) {
-	const streamID = 5
-	str := newLiveMockStreamFrameGetter(gomock.NewController(t))
-	str.EXPECT().priority().Return(defaultUrgency, true, uint32(0)).AnyTimes()
-	framer := newTestFramerWithSendCredit()
-	framer.AddActiveStream(streamID, str)
-	str.EXPECT().popStreamFrame(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(size protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
-			data := []byte("foobar")
-			if !fits {
-				// Leave 3 bytes in the packet.
-				// This is not enough to fit in the STREAM_DATA_BLOCKED frame.
-				data = make([]byte, size-3)
-			}
-			f := &wire.StreamFrame{StreamID: streamID, DataLenPresent: true, Data: data}
-			blocked := &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: f.DataLen()}
-			if !fits {
-				require.Greater(t, blocked.Length(protocol.Version1), protocol.ByteCount(3))
-			}
-			return ackhandler.StreamFrame{Frame: f}, blocked, false
-		},
-	)
-
+	const streamID protocol.StreamID = 5
 	const maxSize protocol.ByteCount = 1000
+	limit := protocol.ByteCount(6)
+	if !fits {
+		limit = 998
+	}
+	framer := newTestFramerWithSendCredit()
+	queueBlockedStream(t, framer, streamID, limit, !fits)
 	frames, streamFrames, l := appendFramerFrames(framer, nil, nil, maxSize, monotime.Now(), protocol.Version1)
 	require.Len(t, streamFrames, 1)
 	dataLen := streamFrames[0].Frame.DataLen()
@@ -406,6 +404,10 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 	} else {
 		require.Equal(t, streamFrames[0].Frame.Length(protocol.Version1), l)
 		require.Empty(t, frames)
+		// No other control keeps this stream scheduled if the four-byte report can't fit.
+		short, used := framer.AppendControlFrames(nil, 3, monotime.Now(), protocol.Version1)
+		require.Empty(t, short)
+		require.Zero(t, used)
 		frames, streamFrames, l2 := appendFramerFrames(framer, nil, nil, maxSize, monotime.Now(), protocol.Version1)
 		require.Greater(t, l+l2, maxSize)
 		require.Empty(t, streamFrames)
@@ -486,7 +488,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			str := writeNewStream()
 			frames, payload = appendFrames()
 			require.Empty(t, payload)
-			require.Equal(t, tc.want, frames)
+			requireBlockedFrames(t, tc.want, frames)
 			frames, payload = appendFrames()
 			require.Empty(t, frames)
 			require.Empty(t, payload)
@@ -505,7 +507,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			frames, payload = appendFrames()
 			require.Len(t, payload, 1)
 			require.Equal(t, []byte("ab"), payload[0].Frame.Data)
-			require.Equal(t, nextBlocked, frames)
+			requireBlockedFrames(t, nextBlocked, frames)
 			frames, payload = appendFrames()
 			require.Empty(t, frames)
 			require.Empty(t, payload)
@@ -516,7 +518,7 @@ func TestFramerReportsZeroSendCredit(t *testing.T) {
 			writeNewStream()
 			frames, payload = appendFrames()
 			require.Empty(t, payload)
-			require.Equal(t, tc.want, frames)
+			requireBlockedFrames(t, tc.want, frames)
 		})
 	}
 }
@@ -1429,14 +1431,7 @@ func TestFramerAppendStreamFramesControlMutexOnlyOnOverflow(t *testing.T) {
 	require.Equal(t, sf.Length(protocol.Version1), length)
 
 	// When a blocked frame overflows, AppendStreamFrames queues it for the next AppendControlFrames call.
-	f.AddActiveStream(streamID, str)
-	str.EXPECT().popStreamFrame(gomock.Any(), protocol.Version1).DoAndReturn(
-		func(size protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, bool) {
-			data := make([]byte, size-3)
-			frame := &wire.StreamFrame{StreamID: streamID, Data: data, DataLenPresent: true}
-			return ackhandler.StreamFrame{Frame: frame}, &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: frame.DataLen()}, false
-		},
-	)
+	queueBlockedStream(t, f, streamID, 998, true)
 	frames, streamFrames, _ = f.AppendStreamFrames(nil, nil, 1000, protocol.Version1)
 	require.Empty(t, frames)
 	require.Len(t, streamFrames, 1)
@@ -1459,7 +1454,7 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 		require.Len(t, f.streamsWithControlFrames, 1)
 
 		now := monotime.Now()
-		str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: rsf}, true, false)
+		str.EXPECT().popControlFrame(now, gomock.Any(), protocol.Version1).Return(ackhandler.Frame{Frame: rsf}, true, false)
 		frames, _ := f.AppendControlFrames(nil, protocol.MaxByteCount, now, protocol.Version1)
 		require.Equal(t, []ackhandler.Frame{{Frame: rsf}}, frames)
 		require.Empty(t, f.streamsWithControlFrames)
@@ -1472,24 +1467,22 @@ func TestFramerStreamControlFramesDistinctInstancesAndDedup(t *testing.T) {
 		live := NewMockStreamControlFrameGetter(ctrl)
 		rsf := &wire.ResetStreamFrame{StreamID: 4, FinalSize: 0, ErrorCode: 77}
 		frameLen := rsf.Length(protocol.Version1)
-		// Tight budget: enough room to start polling (> maxStreamControlFrameSize),
-		// but once the live frame is packed remainingLen <= maxStreamControlFrameSize.
-		tightMaxLen := maxStreamControlFrameSize + frameLen
+		// Leave exactly the ordinary control threshold after packing the live frame.
+		tightMaxLen := maxOrdinaryStreamControlFrameSize + frameLen
 
 		f.AddStreamWithControlFrames(retired)
 		f.AddStreamWithControlFrames(live)
 		require.Len(t, f.streamsWithControlFrames, 2)
 
 		now := monotime.Now()
-		retired.EXPECT().getControlFrame(now).Return(ackhandler.Frame{}, false, false)
-		live.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: rsf}, true, false)
+		retired.EXPECT().popControlFrame(now, gomock.Any(), protocol.Version1).Return(ackhandler.Frame{}, false, false)
+		live.EXPECT().popControlFrame(now, gomock.Any(), protocol.Version1).Return(ackhandler.Frame{Frame: rsf}, true, false)
 
 		frames, l := f.AppendControlFrames(nil, tightMaxLen, now, protocol.Version1)
 		require.Equal(t, []ackhandler.Frame{{Frame: rsf}}, frames)
 		require.Equal(t, frameLen, l)
 
-		// If the live getter was visited first under random map iteration, the retired
-		// getter remains until the next poll and evicts cleanly without emitting anything.
+		// A deferred retired getter must evict cleanly without emitting anything.
 		if f.HasData() {
 			frames, l = f.AppendControlFrames(nil, tightMaxLen, now, protocol.Version1)
 			require.Empty(t, frames)
@@ -1631,4 +1624,68 @@ func TestFramerReprioritizationReadinessAndDelayedAck(t *testing.T) {
 			require.False(t, f.HasData())
 		})
 	}
+}
+
+func queueBlockedStream(t *testing.T, framer *framer, streamID protocol.StreamID, limit protocol.ByteCount, overflow bool) {
+	t.Helper()
+	sender := NewMockStreamSender(gomock.NewController(t))
+	str := newSendStream(context.Background(), streamID, sender, newStreamFlowController(streamID, framer.connFlowController, 0, 0, limit, nil, nil), false)
+	sender.EXPECT().onHasStreamData(streamID, str).Do(func(id protocol.StreamID, s *SendStream) { framer.AddActiveStream(id, s) })
+	if overflow {
+		sender.EXPECT().onHasStreamControlFrame(streamID, str).Do(func(_ protocol.StreamID, g streamControlFrameGetter) { framer.AddStreamWithControlFrames(g) })
+	}
+	_, err := str.Write(make([]byte, limit+1))
+	require.NoError(t, err)
+}
+
+func TestFramerBlockedWithReliableReset(t *testing.T) {
+	f := newTestFramerWithSendCredit()
+	reset := &wire.ResetStreamFrame{StreamID: 64, ErrorCode: 1 << 30, FinalSize: 1 << 30, ReliableSize: 1 << 30}
+	// Model all but one byte of the reliable prefix already sent. Packing
+	// the reset needs to reserve the last byte only once the frame fits.
+	fc := newStreamFlowController(reset.StreamID, f.connFlowController, 0, 0, reset.FinalSize, nil, nil)
+	require.True(t, fc.TryAddBytesSent(reset.FinalSize-1))
+	str := newStream(t.Context(), reset.StreamID, noopAckStreamSender{}, fc, true)
+	str.sendStr.writeOffset = reset.FinalSize - 1
+	_, err := str.Write([]byte("x"))
+	require.NoError(t, err)
+	str.SetReliableBoundary()
+	str.CancelWrite(1 << 30)
+	f.AddStreamWithControlFrames(str)
+	// A two-byte MAX_STREAMS leaves only 26 of the original 28 bytes.
+	f.QueueMaxStreams(protocol.StreamTypeBidi, 1)
+	prefix, used := f.AppendControlFrames(nil, 28, monotime.Now(), protocol.Version1)
+	require.EqualValues(t, 2, used)
+	require.Len(t, prefix, 1)
+	require.Equal(t, &wire.MaxStreamsFrame{Type: protocol.StreamTypeBidi, MaxStreamNum: 1}, prefix[0].Frame)
+	require.EqualValues(t, 1, fc.SendWindowSize())
+
+	r := &blockedReport{frame: &wire.StreamsBlockedFrame{Type: protocol.StreamTypeUni}, framer: f}
+	f.queueBlocked(r)
+	// The 27-byte reset alone exceeds the 26-byte budget, regardless of order.
+	frames, n := f.AppendControlFrames(nil, 26, monotime.Now(), protocol.Version1)
+	require.EqualValues(t, 1, fc.SendWindowSize())
+	more, m := f.AppendControlFrames(nil, 27, monotime.Now(), protocol.Version1)
+	require.Zero(t, fc.SendWindowSize())
+	require.LessOrEqual(t, n, protocol.ByteCount(26))
+	require.EqualValues(t, 29, n+m)
+	var got []wire.Frame
+	for _, fr := range append(frames, more...) {
+		got = append(got, fr.Frame)
+	}
+	require.ElementsMatch(t, []wire.Frame{reset, r.frame}, got)
+}
+
+// Stream lifecycle tests poll without packet-size pressure. Framer tests
+// exercise the actual remaining payload budget.
+func (s *SendStream) getControlFrame(now monotime.Time) (ackhandler.Frame, bool, bool) {
+	return s.popControlFrame(now, protocol.MaxByteCount, protocol.Version1)
+}
+
+func (s *ReceiveStream) getControlFrame(now monotime.Time) (ackhandler.Frame, bool, bool) {
+	return s.popControlFrame(now, protocol.MaxByteCount, protocol.Version1)
+}
+
+func (s *Stream) getControlFrame(now monotime.Time) (ackhandler.Frame, bool, bool) {
+	return s.popControlFrame(now, protocol.MaxByteCount, protocol.Version1)
 }
