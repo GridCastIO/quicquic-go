@@ -105,16 +105,13 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
 	defer cancel()
-	// fill up the accept queue
-	conns := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
-	for range protocol.MaxAcceptQueueSize {
-		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-		require.NoError(t, err)
-		conns = append(conns, conn)
-	}
-	time.Sleep(scaleDuration(25 * time.Millisecond)) // wait for connections to be queued
+	conns := fillAcceptQueue(t, ctx, dialer, server, protocol.MaxAcceptQueueSize)
+	require.NoError(t, server.Close())
+	requireAcceptQueueDrains(t, ctx, server, conns)
+}
 
-	server.Close()
+func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *quic.Listener, conns []*quic.Conn) {
+	t.Helper()
 	// The accept queue isn't ordered by dial order: accept all connections before closing any of them.
 	accepted := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
 	for range protocol.MaxAcceptQueueSize {
@@ -132,7 +129,7 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 	for _, c := range accepted {
 		c.CloseWithError(0, "")
 	}
-	_, err = server.Accept(ctx)
+	_, err := server.Accept(ctx)
 	require.ErrorIs(t, err, quic.ErrServerClosed)
 }
 

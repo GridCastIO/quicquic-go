@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
@@ -1066,89 +1067,74 @@ func TestServerReceiveQueue(t *testing.T) {
 
 func TestServerAccept(t *testing.T) {
 	t.Run("without accept early", func(t *testing.T) {
-		testServerAccept(t, false)
+		testServerHandshakeAdmission(t, false, false)
 	})
 	t.Run("with accept early", func(t *testing.T) {
-		testServerAccept(t, true)
+		testServerHandshakeAdmission(t, true, false)
 	})
-}
-
-func testServerAccept(t *testing.T, acceptEarly bool) {
-	ready := make(chan struct{})
-	hooks := &connTestHooks{}
-	if acceptEarly {
-		hooks.earlyConnReady = func() <-chan struct{} { return ready }
-	} else {
-		hooks.handshakeComplete = func() <-chan struct{} { return ready }
-	}
-	recorder := newConnConstructorRecorder(hooks)
-	server := newTestServer(t, &serverOpts{
-		acceptEarly: acceptEarly,
-		newConn:     recorder.NewConn,
-	})
-
-	// Accept should respect the context
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := server.Accept(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-
-	// establish a new connection, which then starts handshaking
-	server.handlePacket(getValidInitialPacket(t,
-		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42},
-		randConnID(6),
-		randConnID(8),
-	))
-
-	accepted := make(chan error, 1)
-	go func() {
-		_, err := server.Accept(context.Background())
-		accepted <- err
-	}()
-
-	select {
-	case <-accepted:
-		t.Fatal("server accepted the connection too early")
-	case <-time.After(scaleDuration(5 * time.Millisecond)):
-	}
-	// now complete the handshake
-	close(ready)
-
-	select {
-	case err := <-accepted:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
-	}
 }
 
 func TestServerAcceptHandshakeFailure(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	recorder := newConnConstructorRecorder(&connTestHooks{
-		context:           func() context.Context { return ctx },
-		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
+	testServerHandshakeAdmission(t, false, true)
+}
+
+func testServerHandshakeAdmission(t *testing.T, acceptEarly, failHandshake bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		_, socket, closeLink := newSimnetLink(t, time.Millisecond)
+		defer closeLink()
+		tr := &Transport{Conn: socket}
+		defer tr.Close()
+		server, err := tr.createServer(&tls.Config{}, nil, acceptEarly)
+		require.NoError(t, err)
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready := make(chan struct{})
+		entered := false
+		readiness := func() <-chan struct{} {
+			entered = true
+			return ready
+		}
+		hooks := &connTestHooks{context: func() context.Context { return ctx }}
+		if acceptEarly {
+			hooks.earlyConnReady = readiness
+		} else {
+			hooks.handshakeComplete = readiness
+		}
+		server.newConn = newConnConstructorRecorder(hooks).NewConn
+
+		canceled, stop := context.WithCancel(t.Context())
+		stop()
+		_, err = server.Accept(canceled)
+		require.ErrorIs(t, err, context.Canceled)
+
+		server.handlePacket(getValidInitialPacket(t,
+			&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42},
+			randConnID(6), randConnID(8),
+		))
+		accepted := make(chan error, 1)
+		go func() {
+			_, err := server.Accept(t.Context())
+			accepted <- err
+		}()
+		synctest.Wait()
+		require.True(t, entered, "server did not reach handshake readiness")
+		require.Empty(t, accepted, "server accepted before readiness")
+
+		if failHandshake {
+			cancel()
+			server.handshakingCount.Wait()
+			require.NoError(t, server.Close())
+			require.ErrorIs(t, <-accepted, ErrServerClosed)
+			return
+		}
+		close(ready)
+		synctest.Wait()
+		require.Len(t, accepted, 1, "server failed to accept after readiness")
+		require.NoError(t, <-accepted)
 	})
-	server := newTestServer(t, &serverOpts{newConn: recorder.NewConn})
-
-	// establish a new connection, which then starts handshaking
-	server.handlePacket(getValidInitialPacket(t,
-		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42},
-		randConnID(6),
-		randConnID(8),
-	))
-
-	accepted := make(chan error, 1)
-	go func() {
-		_, err := server.Accept(context.Background())
-		accepted <- err
-	}()
-
-	cancel()
-	select {
-	case <-accepted:
-		t.Fatal("server should not have accepted the connection")
-	case <-time.After(scaleDuration(5 * time.Millisecond)):
-	}
 }
 
 func TestServerAcceptQueue(t *testing.T) {
@@ -1185,8 +1171,14 @@ func TestServerAcceptQueue(t *testing.T) {
 			t.Fatal("timeout")
 		}
 	}
-	// wait for the connection to be enqueued
-	time.Sleep(scaleDuration(10 * time.Millisecond))
+	// Constructor notifications precede the asynchronous handshake workers.
+	requireFull := func() {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return len(server.connQueue) == protocol.MaxAcceptQueueSize
+		}, time.Second, time.Millisecond)
+	}
+	requireFull()
 
 	server.handlePacket(
 		getValidInitialPacket(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42}, randConnID(6), randConnID(8)),
@@ -1223,6 +1215,7 @@ func TestServerAcceptQueue(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
+	requireFull()
 }
 
 func TestServer0RTTReordering(t *testing.T) {

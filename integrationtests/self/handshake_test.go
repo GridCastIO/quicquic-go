@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -425,38 +426,45 @@ func TestServerAcceptQueueOverflow(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
 	defer cancel()
-	// fill up the accept queue
-	for range protocol.MaxAcceptQueueSize {
+	conns := fillAcceptQueue(t, ctx, dialer, server, protocol.MaxAcceptQueueSize)
+	first, err := server.Accept(ctx)
+	require.NoError(t, err)
+	defer first.CloseWithError(0, "")
+
+	// Freeing one slot must admit exactly one of two new handshakes.
+	conns = append(conns, fillAcceptQueue(t, ctx, dialer, server, 1)...)
+	require.NoError(t, server.Close())
+	requireAcceptQueueDrains(t, ctx, server, conns)
+}
+
+// A successful Dial can precede server-side enqueue. With no Accept in progress,
+// a post-handshake refusal witnesses saturation. Any of these dials can finish last.
+func fillAcceptQueue(t *testing.T, ctx context.Context, dialer *quic.Transport, server *quic.Listener, slots int) []*quic.Conn {
+	t.Helper()
+	conns := make([]*quic.Conn, 0, slots+1)
+	for range slots + 1 {
 		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
 		require.NoError(t, err)
-		defer conn.CloseWithError(0, "")
+		conns = append(conns, conn)
 	}
-	time.Sleep(scaleDuration(25 * time.Millisecond)) // wait for connections to be queued
-
-	// next connection should be rejected
-	conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-	require.NoError(t, err)
-	_, err = conn.AcceptStream(ctx)
-	var transportErr *quic.TransportError
-	require.ErrorAs(t, err, &transportErr)
-	require.Equal(t, quic.ConnectionRefused, transportErr.ErrorCode)
-
-	// accept one connection to free up a spot
-	_, err = server.Accept(ctx)
-	require.NoError(t, err)
-
-	// should be able to dial again
-	conn2, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-	require.NoError(t, err)
-	defer conn2.CloseWithError(0, "")
-	time.Sleep(scaleDuration(25 * time.Millisecond))
-
-	// but next connection should be rejected again
-	conn3, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-	require.NoError(t, err)
-	_, err = conn3.AcceptStream(ctx)
-	require.ErrorAs(t, err, &transportErr)
-	require.Equal(t, quic.ConnectionRefused, transportErr.ErrorCode)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		for i, c := range conns {
+			if err := context.Cause(c.Context()); err != nil {
+				var refusal *quic.TransportError
+				require.ErrorAs(t, err, &refusal)
+				require.True(t, refusal.Remote)
+				require.Equal(t, quic.ConnectionRefused, refusal.ErrorCode)
+				return slices.Delete(conns, i, i+1)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for accept queue overflow with %d slots: %v", slots, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func TestHandshakeCloseListener(t *testing.T) {
