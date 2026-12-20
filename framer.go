@@ -19,9 +19,9 @@ const (
 	maxControlFrames = 16 << 10
 )
 
-// RESET_STREAM_AT has a one-byte type and up to four eight-byte
-// varints (stream ID, error code, final size and reliable size).
-const maxStreamControlFrameSize = 1 + 4*8
+// Ordinary stream controls fit in one type byte and three varints.
+// RESET_STREAM_AT has a fourth varint and checks its exact size before dequeue.
+const maxOrdinaryStreamControlFrameSize = 1 + 3*8
 
 type streamFrameGetter interface {
 	blockedHandler() ackhandler.FrameHandler
@@ -35,7 +35,7 @@ type streamFrameGetter interface {
 // because the framer deduplicates pending stream control-frame registrations
 // by getter instance rather than stream ID across 0-RTT rejection.
 type streamControlFrameGetter interface {
-	getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, hasMore bool)
+	popControlFrame(monotime.Time, protocol.ByteCount, protocol.Version) (_ ackhandler.Frame, ok, hasMore bool)
 }
 
 // streamQueueEntry captures the stream's generation when it is queued.
@@ -387,10 +387,10 @@ func (f *framer) appendControlFrames(
 		for str := range f.streamsWithControlFrames {
 		start:
 			remainingLen := maxLen - length
-			if remainingLen <= maxStreamControlFrameSize {
+			if remainingLen <= maxOrdinaryStreamControlFrameSize {
 				break
 			}
-			fr, ok, hasMore := str.getControlFrame(now)
+			fr, ok, hasMore := str.popControlFrame(now, remainingLen, v)
 			if !hasMore {
 				delete(f.streamsWithControlFrames, str)
 			}

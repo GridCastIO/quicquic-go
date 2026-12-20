@@ -902,7 +902,7 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	s.sender.onHasStreamControlFrame(s.streamID, s)
 }
 
-func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, hasMore bool) {
+func (s *SendStream) popControlFrame(_ monotime.Time, remaining protocol.ByteCount, v protocol.Version) (_ ackhandler.Frame, ok, hasMore bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
@@ -915,6 +915,10 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 	}
 	if s.closedForShutdown || s.queuedResetStreamFrame == nil {
 		return ackhandler.Frame{}, false, false
+	}
+	// A deferred reset must not consume credit or count as outstanding.
+	if s.queuedResetStreamFrame.Length(v) > remaining {
+		return ackhandler.Frame{}, false, true
 	}
 	// The Final Size of a RESET_STREAM_AT frame must not exceed the peer's flow control limits.
 	// It includes any unsent data up to the reliable size.
@@ -1185,6 +1189,10 @@ func (s *SendStream) blockedHandler() ackhandler.FrameHandler { return (*sendStr
 // Called under the stream mutex. A reliable reset may still need credit
 // to send its prefix, even after application writes have stopped.
 func (s *SendStream) blockedAt(b *wire.StreamDataBlockedFrame) bool {
+	// Controls are polled before the standalone FIN is packed. It needs no credit.
+	if s.finishedWriting && s.resetErr == nil && s.nextFrame == nil && len(s.dataForWriting) == 0 {
+		return false
+	}
 	return !s.completed && !s.closedForShutdown && !s.finSent &&
 		(s.resetErr == nil || s.writeOffset < s.reliableOffset()) &&
 		s.flowController.sendWindow == b.MaximumStreamData && !s.nextFrameReserved

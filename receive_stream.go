@@ -682,7 +682,7 @@ func (s *ReceiveStream) takeReceiveFinalSizeCallback() (int64, func(int64)) {
 	return int64(s.finalOffset), callback
 }
 
-func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, ok, hasMore bool) {
+func (s *ReceiveStream) popControlFrame(now monotime.Time, _ protocol.ByteCount, _ protocol.Version) (_ ackhandler.Frame, ok, hasMore bool) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 

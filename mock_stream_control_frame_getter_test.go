@@ -14,6 +14,7 @@ import (
 
 	ackhandler "github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	monotime "github.com/GridCastIO/quicquic-go/internal/monotime"
+	protocol "github.com/GridCastIO/quicquic-go/internal/protocol"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -41,42 +42,42 @@ func (m *MockStreamControlFrameGetter) EXPECT() *MockStreamControlFrameGetterMoc
 	return m.recorder
 }
 
-// getControlFrame mocks base method.
-func (m *MockStreamControlFrameGetter) getControlFrame(arg0 monotime.Time) (ackhandler.Frame, bool, bool) {
+// popControlFrame mocks base method.
+func (m *MockStreamControlFrameGetter) popControlFrame(arg0 monotime.Time, arg1 protocol.ByteCount, arg2 protocol.Version) (ackhandler.Frame, bool, bool) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "getControlFrame", arg0)
+	ret := m.ctrl.Call(m, "popControlFrame", arg0, arg1, arg2)
 	ret0, _ := ret[0].(ackhandler.Frame)
 	ret1, _ := ret[1].(bool)
 	ret2, _ := ret[2].(bool)
 	return ret0, ret1, ret2
 }
 
-// getControlFrame indicates an expected call of getControlFrame.
-func (mr *MockStreamControlFrameGetterMockRecorder) getControlFrame(arg0 any) *MockStreamControlFrameGettergetControlFrameCall {
+// popControlFrame indicates an expected call of popControlFrame.
+func (mr *MockStreamControlFrameGetterMockRecorder) popControlFrame(arg0, arg1, arg2 any) *MockStreamControlFrameGetterpopControlFrameCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "getControlFrame", reflect.TypeOf((*MockStreamControlFrameGetter)(nil).getControlFrame), arg0)
-	return &MockStreamControlFrameGettergetControlFrameCall{Call: call}
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "popControlFrame", reflect.TypeOf((*MockStreamControlFrameGetter)(nil).popControlFrame), arg0, arg1, arg2)
+	return &MockStreamControlFrameGetterpopControlFrameCall{Call: call}
 }
 
-// MockStreamControlFrameGettergetControlFrameCall wrap *gomock.Call
-type MockStreamControlFrameGettergetControlFrameCall struct {
+// MockStreamControlFrameGetterpopControlFrameCall wrap *gomock.Call
+type MockStreamControlFrameGetterpopControlFrameCall struct {
 	*gomock.Call
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockStreamControlFrameGettergetControlFrameCall) Return(arg0 ackhandler.Frame, ok, hasMore bool) *MockStreamControlFrameGettergetControlFrameCall {
+func (c *MockStreamControlFrameGetterpopControlFrameCall) Return(arg0 ackhandler.Frame, ok, hasMore bool) *MockStreamControlFrameGetterpopControlFrameCall {
 	c.Call = c.Call.Return(arg0, ok, hasMore)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockStreamControlFrameGettergetControlFrameCall) Do(f func(monotime.Time) (ackhandler.Frame, bool, bool)) *MockStreamControlFrameGettergetControlFrameCall {
+func (c *MockStreamControlFrameGetterpopControlFrameCall) Do(f func(monotime.Time, protocol.ByteCount, protocol.Version) (ackhandler.Frame, bool, bool)) *MockStreamControlFrameGetterpopControlFrameCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockStreamControlFrameGettergetControlFrameCall) DoAndReturn(f func(monotime.Time) (ackhandler.Frame, bool, bool)) *MockStreamControlFrameGettergetControlFrameCall {
+func (c *MockStreamControlFrameGetterpopControlFrameCall) DoAndReturn(f func(monotime.Time, protocol.ByteCount, protocol.Version) (ackhandler.Frame, bool, bool)) *MockStreamControlFrameGetterpopControlFrameCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

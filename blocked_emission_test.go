@@ -236,3 +236,63 @@ func TestEmissionBlockedIndependentStreams(t *testing.T) {
 	require.Equal(t, []byte("pending"), next.streamFrames[0].Frame.Data)
 	require.False(t, c.framer.HasData())
 }
+
+func TestEmissionBlockedStandaloneFIN(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		budget  protocol.ByteCount
+		written int
+	}{
+		{"overflow", 1000, 998}, {"loss", 1200, 998}, {"buffered", 1200, 999},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newEmissionTestConnection(t, false).conn
+			c.peerParams = &wire.TransportParameters{InitialMaxStreamDataUni: 998}
+			c.connFlowController.UpdateSendWindow(2000)
+			c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 1})
+			s, err := c.OpenUniStream()
+			require.NoError(t, err)
+			_, err = s.Write(make([]byte, tc.written))
+			require.NoError(t, err)
+			first := composeBlockedPayload(c, tc.budget)
+			require.Len(t, first.streamFrames, 1)
+			require.EqualValues(t, 998, first.streamFrames[0].Frame.DataLen())
+			require.False(t, first.streamFrames[0].Frame.Fin)
+			require.NoError(t, s.Close())
+			want := []wire.Frame{&wire.StreamDataBlockedFrame{StreamID: s.StreamID(), MaximumStreamData: 998}}
+			if tc.budget == 1000 {
+				require.Empty(t, first.frames)
+			} else {
+				checkBlockedReports(t, first, want)
+				loseBlockedReports(first)
+			}
+			next := composeBlockedPayload(c, 1200)
+			if tc.written > 998 {
+				checkBlockedReports(t, next, want)
+				require.Empty(t, next.streamFrames)
+				return
+			}
+			require.Empty(t, next.frames)
+			require.Len(t, next.streamFrames, 1)
+			fin := next.streamFrames[0].Frame
+			require.True(t, fin.Fin)
+			require.Zero(t, fin.DataLen())
+			require.EqualValues(t, 998, fin.Offset)
+		})
+	}
+}
+
+func TestEmissionBlockedSmallResetAfterDatagram(t *testing.T) {
+	c := newEmissionTestConnection(t, false).conn
+	c.peerParams = &wire.TransportParameters{}
+	c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 1})
+	s, err := c.OpenUniStream()
+	require.NoError(t, err)
+	s.CancelWrite(7)
+	dg := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 1167)}
+	require.EqualValues(t, 1170, dg.Length(protocol.Version1))
+	require.NoError(t, c.datagramQueue.Add(dg))
+	p := composeBlockedPayload(c, 1200)
+	require.Len(t, p.frames, 2)
+	require.ElementsMatch(t, []wire.Frame{dg, &wire.ResetStreamFrame{StreamID: s.StreamID(), ErrorCode: 7}}, []wire.Frame{p.frames[0].Frame, p.frames[1].Frame})
+}
