@@ -3,6 +3,7 @@ package quic
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 	"testing/synctest"
 
@@ -13,6 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
+
+// Every two-byte word identifies its original position, including across
+// the 8,900-byte packet and 4,000-byte retransmission boundaries.
+func jumboStreamPayload(size int) []byte {
+	data := make([]byte, size)
+	for i := 0; i < size; i += 2 {
+		binary.BigEndian.PutUint16(data[i:], uint16(i/2))
+	}
+	return data
+}
 
 type jumboWrite struct {
 	done               chan struct{}
@@ -66,8 +77,10 @@ func TestSendStreamJumboWrite(t *testing.T) {
 		sender := NewMockStreamSender(gomock.NewController(t))
 		str := newSendStream(context.Background(), streamID, sender, newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount), false)
 		sender.EXPECT().onHasStreamData(streamID, str).AnyTimes()
-		data := bytes.Repeat([]byte("jumbo"), 3580) // two 8,900-byte payloads and a 100-byte tail
-		write := startJumboWrite(str, data)
+		data := jumboStreamPayload(17900)
+		require.False(t, bytes.Equal(data[:8900], data[8900:17800]))
+		require.False(t, bytes.Equal(data[:100], data[17800:]))
+		write := startJumboWrite(str, bytes.Clone(data))
 		defer write.stop(str)
 		write.requireBlocked(t)
 
@@ -107,8 +120,10 @@ func TestSendStreamJumboTryWriteAll(t *testing.T) {
 	sender := NewMockStreamSender(gomock.NewController(t))
 	str := newSendStream(context.Background(), streamID, sender, newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount), false)
 	sender.EXPECT().onHasStreamData(streamID, str).AnyTimes()
-	data := bytes.Repeat([]byte("jumbo"), 3580)
-	require.NoError(t, str.TryWriteAll(data))
+	data := jumboStreamPayload(17900)
+	require.False(t, bytes.Equal(data[:8900], data[8900:17800]))
+	require.False(t, bytes.Equal(data[:100], data[17800:]))
+	require.NoError(t, str.TryWriteAll(bytes.Clone(data)))
 	require.NoError(t, str.Close())
 
 	for i := range 2 {
@@ -166,18 +181,19 @@ func TestSendStreamJumboRetransmission(t *testing.T) {
 				sender.EXPECT().onHasStreamData(streamID, str).AnyTimes()
 				sender.EXPECT().onHasStreamRetransmission(streamID, str).AnyTimes()
 				sender.EXPECT().onStreamCompleted(streamID).AnyTimes()
-				data := bytes.Repeat([]byte("jumbo"), 1780)
+				data := jumboStreamPayload(8900)
+				require.False(t, bytes.Equal(data[:4000], data[4000:8000]))
 				var write *jumboWrite
 				if queued {
-					require.NoError(t, str.TryWriteAll(data))
+					require.NoError(t, str.TryWriteAll(bytes.Clone(data)))
 					require.NoError(t, str.Close())
 				} else {
-					write = startJumboWrite(str, data)
+					write = startJumboWrite(str, bytes.Clone(data))
 					defer write.stop(str)
 					write.requireBlocked(t)
 				}
 				original, _, _ := str.popStreamFrame(8904, protocol.Version1)
-				require.Len(t, original.Frame.Data, 8900)
+				require.Equal(t, data, original.Frame.Data)
 				synctest.Wait()
 				if write != nil {
 					write.requireSuccess(t, len(data))
