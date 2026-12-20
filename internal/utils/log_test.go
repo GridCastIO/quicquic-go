@@ -76,6 +76,11 @@ func TestNoTimestampWithEmptyFormat(t *testing.T) {
 	logger, b := captureLogger(t)
 
 	logger.SetLogLevel(LogLevelDebug)
+	logger.SetLogTimeFormat("2006")
+	logger.Debugf("debug")
+	require.Regexp(t, `^[0-9]{4} debug\n$`, b.String())
+
+	b.Reset()
 	logger.SetLogTimeFormat("")
 	logger.Debugf("debug")
 	require.Equal(t, "debug\n", b.String())
