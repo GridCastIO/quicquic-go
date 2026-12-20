@@ -178,7 +178,10 @@ func TestConnControlStreamFailures(t *testing.T) {
 		name string
 		data []byte
 	}{
-		{"reserved HTTP/2 after valid setting", []byte{4, 4, 13, 1, 2, 0}},
+		{"reserved 0x2 after valid setting", []byte{4, 4, 13, 1, 2, 0}},
+		{"reserved 0x3", []byte{4, 2, 3, 1}},
+		{"reserved 0x4", []byte{4, 2, 4, 1}},
+		{"reserved 0x5", []byte{4, 2, 5, 1}},
 		{"duplicate known", []byte{4, 4, 6, 1, 6, 2}},
 		{"duplicate unknown", []byte{4, 4, 13, 1, 13, 1}},
 		{"invalid Extended CONNECT", []byte{4, 2, 8, 2}},
@@ -192,7 +195,7 @@ func TestConnControlStreamFailures(t *testing.T) {
 		testConnControlStreamFailures(t, nil, io.EOF, ErrCodeClosedCriticalStream)
 	})
 	t.Run("control stream reset before SETTINGS", func(t *testing.T) {
-		testConnControlStreamFailures(t,
+		checkControlStreamFailure(t, false,
 			nil,
 			&quic.StreamError{Remote: true, ErrorCode: 42},
 			ErrCodeClosedCriticalStream,
