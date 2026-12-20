@@ -234,6 +234,10 @@ func TestPathAdmissionRefusalWakesDetachmentWaiter(t *testing.T) {
 				waited := make(chan error, 1)
 				var retired <-chan struct{}
 				f.c.emission.local = reservationObserver{localPacketSender: sender, observe: func() {
+					// No other observer is running yet. A waiter stuck on this
+					// mutex would prevent synctest.Wait from returning.
+					require.True(t, f.c.pathCredit.attachMu.TryLock(), "attachment lock held during endpoint reservation")
+					f.c.pathCredit.attachMu.Unlock()
 					go func() { waited <- f.c.waitTransportDetachedPrivate(ctx, target) }()
 					synctest.Wait()
 					require.Empty(t, waited, "waiter returned during reservation")
