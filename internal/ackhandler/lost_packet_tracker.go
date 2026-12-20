@@ -151,9 +151,10 @@ func (r *localRegistration) acknowledgeRetiredCarrier() bool {
 }
 
 type ackCarrierHistory struct {
-	carriers []retiredAckCarrier
-	limit    int
-	epoch    uint64 // distinguishes replacement populations during callbacks
+	retirements []retirementCarrier
+	carriers    []retiredAckCarrier
+	limit       int
+	epoch       uint64 // distinguishes replacement populations during callbacks
 }
 
 const maxRetiredAckCarriers = 64
@@ -175,10 +176,14 @@ func (h *ackCarrierHistory) add(pn protocol.PacketNumber, expires monotime.Time,
 // reset invalidates an in-progress traversal while preserving the configured cap.
 func (h *ackCarrierHistory) reset() {
 	h.carriers = nil
+	h.retirements = nil
 	h.epoch++
 }
 
 func (h *ackCarrierHistory) acknowledge(ack *wire.AckFrame, now monotime.Time, apply func(protocol.PathID, protocol.PacketNumber)) {
+	if len(h.retirements) > 0 {
+		h.acknowledgeRetirements(ack, now)
+	}
 	if len(h.carriers) == 0 {
 		return
 	}
@@ -209,4 +214,71 @@ func (h *ackCarrierHistory) acknowledgeRetained(ack *wire.AckFrame, now monotime
 			c.targets.apply(apply)
 		}
 	}
+}
+
+// Only RETIRE_CONNECTION_ID opts into late acknowledgment. The identity
+// survives retransmission without retaining the lost frame or packet.
+type retirementReceipt interface {
+	AcknowledgeRetirement()
+}
+
+type retirementCarrier struct {
+	pn       protocol.PacketNumber
+	expires  monotime.Time
+	local    *localRegistration
+	receipts []retirementReceipt
+}
+
+// Keep retirement-only packets out of the ACK watermark history, whose
+// occupancy also controls admission of additional paths.
+func (h *ackCarrierHistory) retainRetirements(pn protocol.PacketNumber, now, expires monotime.Time, p *packet) {
+	var receipts []retirementReceipt
+	for _, f := range p.Frames {
+		if _, ok := f.Frame.(*wire.RetireConnectionIDFrame); !ok {
+			continue
+		}
+		if r, ok := f.Handler.(retirementReceipt); ok {
+			receipts = append(receipts, r)
+		}
+	}
+	if len(receipts) == 0 {
+		return
+	}
+	h.retirements = append(h.retirements, retirementCarrier{pn: pn, expires: expires, local: p.local, receipts: receipts})
+	h.trimRetirements(now)
+}
+
+func (h *ackCarrierHistory) trimRetirements(now monotime.Time) {
+	limit := h.limit
+	if limit == 0 {
+		limit = maxRetiredAckCarriers
+	}
+	// Without capacity pressure, leave expiry to the ACK's receive time.
+	// An ACK already queued can predate this insertion or path admission.
+	if len(h.retirements) <= limit {
+		return
+	}
+	// PTO snapshots can shrink, so expiration order can differ from FIFO order.
+	h.retirements = slices.DeleteFunc(h.retirements, func(c retirementCarrier) bool { return !now.Before(c.expires) })
+	if excess := len(h.retirements) - limit; excess > 0 {
+		h.retirements = slices.Delete(h.retirements, 0, excess)
+	}
+}
+
+func (h *ackCarrierHistory) acknowledgeRetirements(ack *wire.AckFrame, now monotime.Time) {
+	// Retirement callbacks only update the CID manager under its lock.
+	h.retirements = slices.DeleteFunc(h.retirements, func(c retirementCarrier) bool {
+		if !now.Before(c.expires) {
+			return true
+		}
+		if !ack.AcksPacket(c.pn) {
+			return false
+		}
+		if c.local.acknowledgeRetiredCarrier() {
+			for _, r := range c.receipts {
+				r.AcknowledgeRetirement()
+			}
+		}
+		return true
+	})
 }

@@ -1792,6 +1792,7 @@ func (h *sentPacketHandler) retainAckCarrier(pn protocol.PacketNumber, p *packet
 	if expires.Before(now) {
 		expires = monotime.Time(1<<63 - 1)
 	}
+	h.ackCarriers.retainRetirements(pn, now, expires, p)
 	h.ackCarriers.add(pn, expires, p.ackTargets, p.local)
 	p.ackTargets = ackTargets{}
 }
