@@ -2,6 +2,7 @@ package ackhandler
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -138,5 +139,53 @@ func TestRetirementReceiptLocalCompletion(t *testing.T) {
 		} else {
 			require.Zero(t, r.late)
 		}
+	}
+}
+
+func TestRetirementReceiptsReclaimExpiredBeforeEviction(t *testing.T) {
+	for _, scenario := range []string{"insertion", "path admission"} {
+		t.Run(scenario, func(t *testing.T) {
+			admit := scenario == "path admission"
+			synctest.Test(t, func(t *testing.T) {
+				const level = protocol.Encryption1RTT
+				rtt := utils.NewRTTStats()
+				h := NewSentPacketHandler(0, 1200, rtt, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+				h.DropPackets(protocol.EncryptionInitial, monotime.Now())
+				h.DropPackets(protocol.EncryptionHandshake, monotime.Now())
+				retire := func(pn protocol.PacketNumber, r *retirementTracker) {
+					t.Helper()
+					now := monotime.Now()
+					h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{r.frame(uint64(pn))}, level, protocol.ECNNon, 100, false, false)
+					require.True(t, h.QueueProbePacketAt(level, now))
+				}
+				var oldest, newer retirementTracker
+				retire(0, &oldest)
+				// The first RTT sample shortens subsequent deadlines. No intervening ACK
+				// visits the history before insertion or path admission needs capacity.
+				originalPTO := rtt.PTO(true)
+				rtt.UpdateRTT(time.Millisecond, 0)
+				delay := 4 * rtt.PTO(true)
+				require.Less(t, delay, 3*originalPTO)
+				n := protocol.PacketNumber(63)
+				if admit {
+					n = 32
+				}
+				for pn := protocol.PacketNumber(1); pn <= n; pn++ {
+					retire(pn, &newer)
+				}
+				time.Sleep(delay)
+				if admit {
+					require.NoError(t, h.AddPath(17, 1200))
+				} else {
+					retire(n+1, &newer)
+				}
+				for range 2 {
+					_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(0, 1)}, level, monotime.Now())
+					require.NoError(t, err)
+					require.Equal(t, 1, oldest.late)
+					require.Zero(t, newer.late)
+				}
+			})
+		})
 	}
 }

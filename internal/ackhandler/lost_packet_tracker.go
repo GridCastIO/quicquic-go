@@ -182,7 +182,7 @@ type retirementCarrier struct {
 
 // Keep retirement-only packets out of the ACK watermark history, whose
 // occupancy also controls admission of additional paths.
-func (h *ackCarrierHistory) retainRetirements(pn protocol.PacketNumber, expires monotime.Time, p *packet) {
+func (h *ackCarrierHistory) retainRetirements(pn protocol.PacketNumber, now, expires monotime.Time, p *packet) {
 	var receipts []retirementReceipt
 	for _, f := range p.Frames {
 		if _, ok := f.Frame.(*wire.RetireConnectionIDFrame); !ok {
@@ -196,10 +196,12 @@ func (h *ackCarrierHistory) retainRetirements(pn protocol.PacketNumber, expires 
 		return
 	}
 	h.retirements = append(h.retirements, retirementCarrier{pn: pn, expires: expires, local: p.local, receipts: receipts})
-	h.trimRetirements()
+	h.trimRetirements(now)
 }
 
-func (h *ackCarrierHistory) trimRetirements() {
+func (h *ackCarrierHistory) trimRetirements(now monotime.Time) {
+	// PTO snapshots can shrink, so expiration order can differ from FIFO order.
+	h.retirements = slices.DeleteFunc(h.retirements, func(c retirementCarrier) bool { return !now.Before(c.expires) })
 	limit := h.limit
 	if limit == 0 {
 		limit = maxRetiredAckCarriers
