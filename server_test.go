@@ -1149,7 +1149,11 @@ func TestSingleUseListenerQueuedConnection(t *testing.T) {
 	for _, version := range []Version{Version1, Version2} {
 		t.Run(version.String(), func(t *testing.T) {
 			conf := &Config{Versions: []Version{version}}
-			ln, err := Listen(newUDPConnLocalhost(t), testdata.GetTLSConfig(), conf)
+			serverTLS := testdata.GetTLSConfig()
+			serverTLS.NextProtos = []string{"queue-test"}
+			clientTLS := candidateClientTLS()
+			clientTLS.NextProtos = serverTLS.NextProtos
+			ln, err := Listen(newUDPConnLocalhost(t), serverTLS, conf)
 			require.NoError(t, err)
 			defer (*Transport)(ln.baseServer.tr).Close()
 			defer ln.Close()
@@ -1158,7 +1162,7 @@ func TestSingleUseListenerQueuedConnection(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
 			defer cancel()
-			client, err := dialer.Dial(ctx, ln.Addr(), candidateClientTLS(), conf)
+			client, err := dialer.Dial(ctx, ln.Addr(), clientTLS, conf)
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return len(ln.baseServer.connQueue) == 1 }, scaleDuration(time.Second), time.Millisecond)
 			require.NoError(t, ln.Close())
