@@ -1,6 +1,6 @@
 # quic-go Prometheus / Grafana Local Development Setup
 
-This [example dashboard](./quic-go.json) comes from upstream quic-go. It queries `quicgo_*` metrics. This repository supplies the dashboard and scrape configuration. Your application must supply compatible collectors and register them with Prometheus. The [upstream metrics guide](https://quic-go.net/docs/quic/metrics/) describes upstream instrumentation.
+This [example dashboard](./quic-go.json) comes from upstream quic-go. It queries `quicgo_*` metrics. quicquic-go supplies the dashboard and scrape configuration but ships no Prometheus collectors. Register compatible collectors in your application.
 
 ## Expose and check the metrics
 
@@ -33,6 +33,8 @@ Before starting the stack, compare the exact names and grouping labels for the p
 | `quicgo_server_received_packets_dropped_total`, `quicgo_server_connections_rejected_total` | `reason` |
 | `quicgo_handshake_duration_seconds_bucket`, `quicgo_connection_duration_seconds_bucket` | `le` |
 | `quicgo_packets_received_total`, `quicgo_packets_sent_total` | `type` |
+
+The **Currently Active Connections** panel subtracts closes from starts by direction. Each `dir` value must appear on both counters for that direction to show up. If the collector creates a close series on demand, the direction can remain absent until its first close. A zero-valued close series also supplies the match.
 
 ## Start the dashboard stack
 
