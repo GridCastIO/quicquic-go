@@ -233,6 +233,10 @@ func buildClientTestConnection(
 	sendConn.EXPECT().LocalAddr().Return(localAddr).AnyTimes()
 	b := make([]byte, 12)
 	rand.Read(b)
+	// A Retry is addressed to the client source ID, distinct from the original destination in this fixture.
+	if bytes.Equal(b[:6], b[6:]) {
+		b[6] ^= 1
+	}
 	destConnID := protocol.ParseConnectionID(b[:6])
 	srcConnID := protocol.ParseConnectionID(b[6:12])
 	if config == nil {
@@ -4250,13 +4254,13 @@ func testConnectionConnectionIDChanges(t *testing.T, sendRetry bool) {
 			require.Equal(t, retryConnID, initialHeaders[len(initialHeaders)-1].DestConnectionID)
 			require.Equal(t, []byte("foobar"), initialHeaders[len(initialHeaders)-1].Token)
 
-			require.Equal(t,
+			assert.Equal(t,
 				[]qlogwriter.Event{
 					qlog.PacketReceived{
 						Header: qlog.PacketHeader{
 							PacketType:       qlog.PacketTypeRetry,
 							SrcConnectionID:  retryConnID,
-							DestConnectionID: dstConnID,
+							DestConnectionID: tc.srcConnID,
 							Version:          protocol.Version1,
 							Token:            &qlog.Token{Raw: []byte("foobar")},
 						},
