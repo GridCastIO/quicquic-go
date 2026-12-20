@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "last_checked_at": "2026-12-19T04:26:07Z",
-  "last_changed_at": "2026-12-18T04:28:10Z",
+  "last_checked_at": "2026-12-20T04:27:01Z",
+  "last_changed_at": "2026-12-20T04:27:01Z",
   "upstream_advisories": {
     "GHSA-3q6m-v84f-6p9h": {
       "ghsa_id": "GHSA-3q6m-v84f-6p9h",
@@ -772,6 +772,14 @@
       "prerelease": false,
       "body_sha256": "fb6444f760f9e2e54c870a113340e8619d1882e62a8d7114923283b05bc6d637",
       "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.22.1"
+    },
+    "489664842": {
+      "id": 489664842,
+      "tag_name": "v0.67.0",
+      "published_at": "2026-12-20T03:14:45Z",
+      "prerelease": false,
+      "body_sha256": "6964e38e88b809f7fb9249b54444b85d5829325d093bb485aa4c979ce325795b",
+      "html_url": "https://github.com/quic-go/quic-go/releases/tag/v0.67.0"
     },
     "49815085": {
       "id": 49815085,
