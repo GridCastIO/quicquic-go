@@ -192,3 +192,31 @@ func TestRetirementReceiptsReclaimExpiredBeforeEviction(t *testing.T) {
 		})
 	}
 }
+
+func TestRetirementReceiptQueuedAckBeforeExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const level = protocol.Encryption1RTT
+		rtt := utils.NewRTTStats()
+		h := NewSentPacketHandler(0, 1200, rtt, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
+		now := monotime.Now()
+		h.DropPackets(protocol.EncryptionInitial, now)
+		h.DropPackets(protocol.EncryptionHandshake, now)
+		var r retirementTracker
+		for pn := protocol.PacketNumber(0); pn <= 1; pn++ {
+			h.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{r.frame(1)}, level, protocol.ECNNon, 100, false, false)
+			if pn == 0 {
+				require.True(t, h.QueueProbePacketAt(level, now))
+			}
+		}
+		// A receive batch can leave the original ACK queued across a later loss scan.
+		time.Sleep(3*rtt.PTO(true) - time.Nanosecond)
+		received := monotime.Now()
+		time.Sleep(2 * time.Nanosecond)
+		require.True(t, h.QueueProbePacketAt(level, monotime.Now()))
+		for range 2 {
+			_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(0)}, level, received)
+			require.NoError(t, err)
+			require.Equal(t, 1, r.late)
+		}
+	})
+}

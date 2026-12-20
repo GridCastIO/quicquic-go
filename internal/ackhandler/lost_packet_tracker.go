@@ -200,12 +200,17 @@ func (h *ackCarrierHistory) retainRetirements(pn protocol.PacketNumber, now, exp
 }
 
 func (h *ackCarrierHistory) trimRetirements(now monotime.Time) {
-	// PTO snapshots can shrink, so expiration order can differ from FIFO order.
-	h.retirements = slices.DeleteFunc(h.retirements, func(c retirementCarrier) bool { return !now.Before(c.expires) })
 	limit := h.limit
 	if limit == 0 {
 		limit = maxRetiredAckCarriers
 	}
+	// Without capacity pressure, leave expiry to the ACK's receive time.
+	// An ACK already queued can predate this insertion or path admission.
+	if len(h.retirements) <= limit {
+		return
+	}
+	// PTO snapshots can shrink, so expiration order can differ from FIFO order.
+	h.retirements = slices.DeleteFunc(h.retirements, func(c retirementCarrier) bool { return !now.Before(c.expires) })
 	if excess := len(h.retirements) - limit; excess > 0 {
 		h.retirements = slices.Delete(h.retirements, 0, excess)
 	}
