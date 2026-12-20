@@ -39,9 +39,9 @@ type connIDManager struct {
 	pathProbing     map[pathID]newConnID               // initialized lazily
 	nextDisplacedID displacedCIDID                     // monotonic lease IDs for displaced active CIDs
 	displaced       map[displacedCIDID]displacedConnID // initialized lazily
-	retireQueue     []uint64                           // sequence numbers whose RETIRE_CONNECTION_ID frame needs to be sent
-	retireInFlight  []uint64                           // sequence numbers whose RETIRE_CONNECTION_ID frame wasn't acknowledged yet
-	hasRetireFrames atomic.Bool                        // true iff len(retireQueue) > 0; written under pathMx
+	retireQueue     []*connIDRetirement
+	retireInFlight  []*connIDRetirement
+	hasRetireFrames atomic.Bool // true iff len(retireQueue) > 0; written under pathMx
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
@@ -405,10 +405,11 @@ func (h *connIDManager) SentPacket() {
 // which happens when the peer retransmits a NEW_CONNECTION_ID frame for a retired connection ID.
 // Callers must hold h.pathMx.
 func (h *connIDManager) retireLocked(seq uint64) {
-	if slices.Contains(h.retireQueue, seq) || slices.Contains(h.retireInFlight, seq) {
+	matches := func(r *connIDRetirement) bool { return r.seq == seq }
+	if slices.ContainsFunc(h.retireQueue, matches) || slices.ContainsFunc(h.retireInFlight, matches) {
 		return
 	}
-	h.retireQueue = append(h.retireQueue, seq)
+	h.retireQueue = append(h.retireQueue, &connIDRetirement{manager: h, seq: seq})
 	h.hasRetireFrames.Store(true)
 }
 
@@ -423,14 +424,16 @@ func (h *connIDManager) GetRetireConnectionIDFrame(maxLen protocol.ByteCount, v 
 	if len(h.retireQueue) == 0 {
 		return ackhandler.Frame{}, false
 	}
-	f := &wire.RetireConnectionIDFrame{SequenceNumber: h.retireQueue[0]}
+	r := h.retireQueue[0]
+	f := &wire.RetireConnectionIDFrame{SequenceNumber: r.seq}
 	if f.Length(v) > maxLen {
 		return ackhandler.Frame{}, false
 	}
 	h.retireQueue = slices.Delete(h.retireQueue, 0, 1)
 	h.hasRetireFrames.Store(len(h.retireQueue) > 0)
-	h.retireInFlight = append(h.retireInFlight, f.SequenceNumber)
-	return ackhandler.Frame{Frame: f, Handler: (*connIDManagerRetireHandler)(h)}, true
+	r.current = f
+	h.retireInFlight = append(h.retireInFlight, r)
+	return ackhandler.Frame{Frame: f, Handler: r}, true
 }
 
 func (h *connIDManager) shouldUpdateConnID() bool {
@@ -778,21 +781,39 @@ func (h *connIDManager) assertNotClosed() {
 	}
 }
 
-type connIDManagerRetireHandler connIDManager
-
-var _ ackhandler.FrameHandler = &connIDManagerRetireHandler{}
-
-func (h *connIDManagerRetireHandler) OnAcked(f wire.Frame) {
-	seq := f.(*wire.RetireConnectionIDFrame).SequenceNumber
-	h.pathMx.Lock()
-	defer h.pathMx.Unlock()
-	h.retireInFlight = slices.DeleteFunc(h.retireInFlight, func(s uint64) bool { return s == seq })
+// A retirement is shared by retransmissions. A later NEW_CONNECTION_ID for
+// the same sequence after acknowledgment creates a distinct retirement.
+type connIDRetirement struct {
+	manager *connIDManager
+	seq     uint64
+	current *wire.RetireConnectionIDFrame // only this transmission can requeue the retirement
 }
 
-func (h *connIDManagerRetireHandler) OnLost(f wire.Frame) {
-	seq := f.(*wire.RetireConnectionIDFrame).SequenceNumber
+func (r *connIDRetirement) OnAcked(wire.Frame) { r.AcknowledgeRetirement() }
+
+func (r *connIDRetirement) AcknowledgeRetirement() {
+	h := r.manager
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
-	h.retireInFlight = slices.DeleteFunc(h.retireInFlight, func(s uint64) bool { return s == seq })
-	(*connIDManager)(h).retireLocked(seq)
+	if i := slices.Index(h.retireInFlight, r); i >= 0 {
+		h.retireInFlight = slices.Delete(h.retireInFlight, i, i+1)
+		r.current = nil
+	} else if i := slices.Index(h.retireQueue, r); i >= 0 {
+		h.retireQueue = slices.Delete(h.retireQueue, i, i+1)
+		h.hasRetireFrames.Store(len(h.retireQueue) > 0)
+	}
+}
+
+func (r *connIDRetirement) OnLost(f wire.Frame) {
+	h := r.manager
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	if r.current == nil || r.current != f {
+		return
+	}
+	r.current = nil
+	i := slices.Index(h.retireInFlight, r)
+	h.retireInFlight = slices.Delete(h.retireInFlight, i, i+1)
+	h.retireQueue = append(h.retireQueue, r)
+	h.hasRetireFrames.Store(true)
 }

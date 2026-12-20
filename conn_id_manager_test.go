@@ -1663,3 +1663,43 @@ func TestConnIDManagerConcurrentRetireAndFramer(t *testing.T) {
 		require.False(t, m.HasRetireConnectionIDFrame())
 	})
 }
+
+func TestConnIDManagerRetirementGenerations(t *testing.T) {
+	m := newConnIDManager(protocol.ParseConnectionID([]byte{1}), func(protocol.StatelessResetToken) {}, func(protocol.StatelessResetToken) {}, nil)
+	add := func(seq uint64) {
+		t.Helper()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: seq, ConnectionID: protocol.ParseConnectionID([]byte{byte(seq + 1)})}))
+	}
+	next := func() ackhandler.Frame {
+		t.Helper()
+		f, ok := m.GetRetireConnectionIDFrame(protocol.MaxByteCount, protocol.Version1)
+		require.True(t, ok)
+		return f
+	}
+	add(1)
+	first := next()
+	first.Handler.OnLost(first.Frame)
+	add(2)
+	first.Handler.OnAcked(first.Frame)
+	require.True(t, m.HasRetireConnectionIDFrame())
+	old := next()
+	require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: 1}, old.Frame)
+	require.False(t, m.HasRetireConnectionIDFrame())
+	old.Handler.OnLost(old.Frame)
+	retry := next()
+	old.Handler.OnLost(old.Frame)
+	require.False(t, m.HasRetireConnectionIDFrame(), "only the current transmission may requeue")
+	old.Handler.OnAcked(old.Frame)
+	add(1)
+	retry.Handler.OnAcked(retry.Frame)
+	fresh := next()
+	require.Equal(t, old.Frame, fresh.Frame)
+	retry.Handler.OnLost(retry.Frame)
+	old.Handler.OnAcked(old.Frame)
+	require.False(t, m.HasRetireConnectionIDFrame())
+	fresh.Handler.OnLost(fresh.Frame)
+	require.True(t, m.HasRetireConnectionIDFrame())
+	fresh.Handler.OnAcked(fresh.Frame)
+	require.False(t, m.HasRetireConnectionIDFrame())
+	require.Empty(t, sendAndAckRetireFrames(m))
+}

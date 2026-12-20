@@ -98,6 +98,7 @@ func (h *sentPacketHandler) admitPath(id protocol.PathID, size protocol.ByteCoun
 	// Path zero keeps half, and the nonzero contexts share the other half.
 	h.lostPackets.maxLength, path.lostPackets.maxLength = 32, 32/maxRecoveryPaths
 	h.ackCarriers.limit, path.ackCarriers.limit = maxRetiredAckCarriers/2, maxRetiredAckCarriers/2/maxRecoveryPaths
+	h.ackCarriers.trimRetirements(monotime.Now())
 	if h.paths == nil {
 		h.paths = make(map[protocol.PathID]*sentPacketHandler, 1)
 	}
@@ -148,14 +149,16 @@ func (h *sentPacketHandler) PathQuiescent(id protocol.PathID) bool {
 
 // RemovePath ends a retired context at its final reclamation. A later ACK for the
 // ID is ignored, because ReceivedAck can't tell it from any other absent lower ID.
-// The root stays for its aggregation, and only releases path zero's retained span,
+// The root stays for aggregation. Release its retirement receipts and packet span,
 // which would otherwise charge every survivor's share of the tracking ceiling.
 func (h *sentPacketHandler) RemovePath(id protocol.PathID) {
 	if id == h.pathID {
+		h.ackCarriers.retirements = nil
 		h.appDataPackets.history.releaseRetained()
 		return
 	}
 	if path := h.paths[id]; path != nil {
+		path.ackCarriers.retirements = nil
 		path.CloseDelivery()
 	}
 	delete(h.paths, id)
