@@ -826,6 +826,11 @@ class MetricRecordTests(unittest.TestCase):
         ordinary, background = record["server"]["connections"]
         background["packets_lost"] = background["packets_lost_metric"]["value"] = 9
         driver.check_observation(record)
+        for index, value in enumerate((0, 1)):
+            altered = copy.deepcopy(record)
+            altered["server"]["connections"][index]["multipath_negotiated"] = value
+            with self.assertRaisesRegex(ValueError, "multipath_negotiated"):
+                driver.check_observation(altered)
         ordinary["label"], background["label"] = "background", "ordinary"
         with self.assertRaisesRegex(ValueError, "multipath_negotiated"):
             driver.check_observation(record)

@@ -790,3 +790,39 @@ func TestLocalECNEnabledAfterLoss(t *testing.T) {
 	require.Zero(t, h.connStats.PacketsLost.Load())
 	require.Zero(t, h.connStats.BytesLost.Load())
 }
+
+// Nine uncorrected losses overflow the eight-slot nonzero path. The next
+// two oldest packets then distinguish equality from strict expiration.
+func TestLocalECNPathLossCorrectionLimits(t *testing.T) {
+	h, _ := newLocalECNTestHandler(t, false)
+	start := monotime.Time(time.Second)
+	h.DropPackets(protocol.EncryptionInitial, start)
+	h.DropPackets(protocol.EncryptionHandshake, start)
+	require.NoError(t, h.AddPath(17, 1200))
+	path := h.path(17)
+	const level = protocol.Encryption1RTT
+	path.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
+	var tracker packetTracker
+	for range 12 {
+		pn := path.PopPacketNumber(level)
+		token, err := h.RegisterLocalPacket(PacketContext{PathID: 17}, start, pn, protocol.InvalidPacketNumber, nil, []Frame{tracker.NewPingFrame(pn)}, level, path.ECNMode(true), 1200)
+		require.NoError(t, err)
+		require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, start))
+	}
+	ecnPathAck(t, h, 17, 17, start.Add(100*time.Millisecond), 3, 0, 9, 10, 11)
+	require.Equal(t, []protocol.PacketNumber{0, 1, 2, 3, 4, 5, 6, 7, 8}, tracker.Lost)
+	require.EqualValues(t, 9, h.connStats.PacketsLost.Load())
+	expiry := start.Add(3 * path.rttStats.PTO(false))
+	for i, tc := range []struct {
+		at   monotime.Time
+		want uint64
+	}{
+		{start.Add(101 * time.Millisecond), 9},
+		{expiry, 8},
+		{expiry.Add(time.Nanosecond), 8},
+	} {
+		ecnPathAck(t, h, 17, 17, tc.at, uint64(i+4), 0, protocol.PacketNumber(i))
+		require.Equal(t, tc.want, h.connStats.PacketsLost.Load(), "ACK %d", i)
+		require.Equal(t, tc.want*1200, h.connStats.BytesLost.Load(), "ACK %d", i)
+	}
+}
