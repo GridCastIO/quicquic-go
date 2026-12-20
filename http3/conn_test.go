@@ -242,8 +242,8 @@ func checkControlStreamFailure(t *testing.T, isServer bool, data []byte, readErr
 		require.NoError(t, err)
 		require.NoError(t, controlStr.Close())
 	default:
-		// make sure the stream type is received
-		time.Sleep(scaleDuration(10 * time.Millisecond))
+		require.Eventually(t, conn.rcvdControlStr.Load, time.Second, time.Millisecond,
+			"receiver did not recognize the control stream before SETTINGS")
 		controlStr.CancelWrite(1337)
 	}
 
