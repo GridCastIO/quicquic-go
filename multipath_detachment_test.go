@@ -186,12 +186,18 @@ func TestPathAdmissionExpiredBeforeAttachment(t *testing.T) {
 // refuse the attempt. It must wait for rollback and then observe detachment.
 type reservationObserver struct {
 	localPacketSender
-	observe func()
+	observe       func()
+	beforeRelease func()
 }
 
 func (s reservationObserver) reserveTarget(target *Transport) error {
 	s.observe()
 	return s.localPacketSender.reserveTarget(target)
+}
+
+func (s reservationObserver) detachTransport(target *Transport) {
+	s.beforeRelease()
+	s.localPacketSender.detachTransport(target)
 }
 
 func TestPathAdmissionRefusalWakesDetachmentWaiter(t *testing.T) {
@@ -210,13 +216,21 @@ func TestPathAdmissionRefusalWakesDetachmentWaiter(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				waited := make(chan error, 1)
-				f.c.emission.local = reservationObserver{sender, func() {
+				var retired <-chan struct{}
+				f.c.emission.local = reservationObserver{localPacketSender: sender, observe: func() {
 					go func() { waited <- f.c.waitTransportDetachedPrivate(ctx, target) }()
 					synctest.Wait()
 					require.Empty(t, waited, "waiter returned during reservation")
 					if refusal == "endpoint" {
 						nativeTransportEndpoint(target).seal()
 					}
+				}, beforeRelease: func() {
+					participant := sender.(*nativeOrdinarySender).transportParticipant(target)
+					require.NotNil(t, participant)
+					retired = participant.retired
+					synctest.Wait()
+					require.Empty(t, waited, "waiter returned before rollback")
+					require.Contains(t, f.c.pathCredit.attachments, target)
 				}}
 				result := migrateAsync(ctx, f, 0, target)
 				require.NoError(t, f.c.pathCredit.serviceRequest(monotime.Now()))
@@ -227,6 +241,11 @@ func TestPathAdmissionRefusalWakesDetachmentWaiter(t *testing.T) {
 					require.ErrorIs(t, <-result, ErrMultipathInvalidConfigV1)
 					require.Len(t, target.handlers, 1)
 					require.Same(t, other, target.handlers[id].handler)
+					select {
+					case <-retired:
+					default:
+						t.Fatal("refused target still holds the endpoint slot")
+					}
 				}
 				require.NoError(t, <-waited)
 				require.Nil(t, sender.(*nativeOrdinarySender).transportParticipant(target))
