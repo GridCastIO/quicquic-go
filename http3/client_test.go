@@ -1087,7 +1087,7 @@ func TestClientConnGoAwayFailures(t *testing.T) {
 func testClientConnGoAwayFailures(t *testing.T, data []byte, readErr error, expectedErr ErrCode) {
 	localConn, peerConn := newConnPair(t)
 
-	(&Transport{}).NewClientConn(localConn)
+	cc := (&Transport{}).NewClientConn(localConn)
 
 	controlStr, err := peerConn.OpenUniStream()
 	require.NoError(t, err)
@@ -1103,8 +1103,15 @@ func testClientConnGoAwayFailures(t *testing.T, data []byte, readErr error, expe
 		require.NoError(t, err)
 		require.NoError(t, controlStr.Close())
 	default:
-		// make sure the stream type is received
-		time.Sleep(scaleDuration(10 * time.Millisecond))
+		_, err = controlStr.Write(data)
+		require.NoError(t, err)
+		select {
+		case <-cc.ReceivedSettings():
+		case <-peerConn.Context().Done():
+			t.Fatalf("connection closed before SETTINGS: %v", context.Cause(peerConn.Context()))
+		case <-time.After(time.Second):
+			t.Fatal("timeout waiting for SETTINGS before control stream reset")
+		}
 		controlStr.CancelWrite(1337)
 	}
 
