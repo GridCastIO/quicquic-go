@@ -1108,7 +1108,7 @@ func testClientConnGoAwayFailures(t *testing.T, data []byte, readErr error, expe
 		select {
 		case <-cc.ReceivedSettings():
 		case <-peerConn.Context().Done():
-			t.Fatalf("connection closed before SETTINGS: %v", context.Cause(peerConn.Context()))
+			t.Fatalf("peer connection closed while waiting for SETTINGS: %v", context.Cause(peerConn.Context()))
 		case <-time.After(time.Second):
 			t.Fatal("timeout waiting for SETTINGS before control stream reset")
 		}
