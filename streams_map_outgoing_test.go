@@ -521,6 +521,8 @@ func TestStreamsMapOutgoingRandomizedWithCancellation(t *testing.T) {
 
 		synctest.Wait()
 		cancel()
+		// Observe final demand before comparing the generation history.
+		synctest.Wait()
 
 		limit := firstStream - 4
 		maxStream := firstStream + 4*(n-1)
@@ -623,4 +625,27 @@ func testStreamsMapConcurrent(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStreamsMapOutgoingSignaledWaiterCredit(t *testing.T) {
+	for _, limit := range []protocol.StreamNum{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			var got []wire.Frame
+			m := newOutgoingStreamsMap(protocol.StreamTypeUni, func(id protocol.StreamID) *mockStream { return &mockStream{id: id} }, func(r *blockedReport) { got = append(got, r.frame) }, protocol.PerspectiveClient)
+			// Hold the first waiter's notification without racing a goroutine to
+			// the lock. The second open must respect FIFO even with spare credit.
+			waiter := make(chan struct{}, 1)
+			m.openQueue = append(m.openQueue, waiter)
+			m.SetMaxStream(limit.StreamID(protocol.StreamTypeUni, protocol.PerspectiveClient))
+			require.Len(t, waiter, 1)
+			require.Empty(t, got)
+			_, err := m.OpenStream()
+			require.ErrorIs(t, err, &StreamLimitReachedError{})
+			if limit == 1 {
+				require.Equal(t, []wire.Frame{&wire.StreamsBlockedFrame{Type: protocol.StreamTypeUni, StreamLimit: 1}}, got)
+			} else {
+				require.Empty(t, got)
+			}
+		})
+	}
 }

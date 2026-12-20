@@ -1631,10 +1631,10 @@ func TestFramerBlockedWithReliableReset(t *testing.T) {
 	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
 	str.EXPECT().getControlFrame(gomock.Any()).Return(ackhandler.Frame{Frame: reset}, true, false)
 	f.AddStreamWithControlFrames(str)
-	// The 27-byte reset and 2-byte report cannot both fit.
-	frames, n := f.AppendControlFrames(nil, 28, monotime.Now(), protocol.Version1)
+	// The 27-byte reset alone exceeds the first budget, regardless of order.
+	frames, n := f.AppendControlFrames(nil, 26, monotime.Now(), protocol.Version1)
 	more, m := f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
-	require.LessOrEqual(t, n, protocol.ByteCount(28))
+	require.LessOrEqual(t, n, protocol.ByteCount(26))
 	require.EqualValues(t, 29, n+m)
 	var got []wire.Frame
 	for _, fr := range append(frames, more...) {
