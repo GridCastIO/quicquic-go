@@ -389,7 +389,7 @@ func TestSendQueueGSOScalarLossProgress(t *testing.T) {
 	q := c.emission.queue.(*sendQueue)
 	require.Len(t, q.queue, 1)
 	entry := <-q.queue
-	defer entry.release()
+
 	require.Len(t, decodeGSOTestWrite(t, c, entry).packets, 5)
 	segment := int(entry.gsoSize)
 	_, fourth, _, _, err := wire.ParseShortHeader(entry.buf.Data[3*segment:], c.connIDManager.Get().Len())
@@ -409,7 +409,9 @@ func TestSendQueueGSOScalarLossProgress(t *testing.T) {
 			return 0, unix.EMSGSIZE
 		}),
 	)
-	require.NoError(t, writer.writeEntry(entry))
+	err = writer.writeEntry(entry)
+	entry.release()
+	require.NoError(t, err)
 	require.EqualValues(t, 1, c.ConnectionStats().PacketsLost)
 
 	// A newer ACK crosses the time threshold for every remaining packet

@@ -188,3 +188,52 @@ func TestConnectionStatsBatchLoss(t *testing.T) {
 		})
 	}
 }
+
+func TestConnectionStatsCoalescedLoss(t *testing.T) {
+	for _, disposition := range []string{"submitted", "discarded"} {
+		t.Run(disposition, func(t *testing.T) {
+			c := newSizedHandshakeEmissionConnection(t, false, 1200).conn
+			now := monotime.Now()
+			q := c.emission.queue.(*sendQueue)
+			writer := newSendQueue(&fakeBatchSendConn{}, nil).(*sendQueue)
+			var original uint64
+			var first [2]protocol.PacketNumber
+			for i := range 4 {
+				c.retransmissionQueue.addInitial(&wire.PingFrame{})
+				c.cryptoStreamManager.handshakeStream.Write([]byte("handshake payload"))
+				require.NoError(t, c.triggerSending(now.Add(time.Duration(i)*20*time.Millisecond)).err)
+				require.Len(t, q.queue, 1)
+				entry := <-q.queue
+				hdrs, more := parsePacket(t, entry.buf.Data)
+				require.Len(t, hdrs, 2)
+				require.Empty(t, more)
+				require.Equal(t, protocol.PacketTypeInitial, hdrs[0].Type)
+				require.Equal(t, protocol.PacketTypeHandshake, hdrs[1].Type)
+				if i == 0 {
+					original = uint64(entry.buf.Len())
+					first = [2]protocol.PacketNumber{hdrs[0].PacketNumber, hdrs[1].PacketNumber}
+					if disposition == "discarded" {
+						entry.release()
+						continue
+					}
+				}
+				err := writer.writeEntry(entry)
+				entry.release()
+				require.NoError(t, err)
+			}
+			for i, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
+				_, err := c.sentPacketHandler.ReceivedAck(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: first[i] + 1, Largest: first[i] + 3}}}, level, now.Add(time.Second))
+				require.NoError(t, err)
+				require.False(t, c.sentPacketHandler.QueueProbePacket(level))
+			}
+			got := c.ConnectionStats()
+			if disposition == "submitted" {
+				require.EqualValues(t, 2, got.PacketsLost)
+				require.Equal(t, original, got.BytesLost)
+			} else {
+				require.Zero(t, got.PacketsLost)
+				require.Zero(t, got.BytesLost)
+			}
+		})
+	}
+}
