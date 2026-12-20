@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	mrand "math/rand/v2"
 	"slices"
 	"testing"
 
@@ -102,52 +103,56 @@ func TestVersionGreasing(t *testing.T) {
 	require.Len(t, greased, 1)
 	require.True(t, isReservedVersion(greased[0]))
 
-	// make sure that the greased versions are distinct,
-	// allowing for a small number of duplicates
+	// Repeated insertion must preserve all previously inserted versions,
+	// including legitimate duplicates.
 	var versions []Version
 	for range 25 {
-		versions = GetGreasedVersions(versions)
-	}
-	slices.Sort(versions)
-	var numDuplicates int
-	for i, v := range versions {
-		require.True(t, isReservedVersion(v))
-		if i > 0 && versions[i-1] == v {
-			numDuplicates++
+		before := slices.Clone(versions)
+		next := GetGreasedVersions(versions)
+		require.Equal(t, before, versions)
+		versions = next
+		require.Len(t, versions, len(before)+1)
+		for _, v := range versions {
+			require.True(t, isReservedVersion(v))
 		}
-	}
-	require.LessOrEqual(t, numDuplicates, 3)
-
-	// adding it somewhere in a slice of supported versions
-	supported := []Version{10, 18, 29}
-	for _, v := range supported {
-		require.False(t, isReservedVersion(v))
-	}
-
-	var greasedVersionFirst, greasedVersionLast, greasedVersionMiddle int
-	for range 100 {
-		greased := GetGreasedVersions(supported)
-		require.Len(t, greased, 4)
-
-		var j int
-		for i, v := range greased {
-			if isReservedVersion(v) {
-				if i == 0 {
-					greasedVersionFirst++
-				}
-				if i == len(greased)-1 {
-					greasedVersionLast++
-				}
-				if i > 0 && i < len(greased)-1 {
-					greasedVersionMiddle++
-				}
-				continue
+		j := 0
+		for _, v := range versions {
+			if j < len(before) && v == before[j] {
+				j++
 			}
-			require.Equal(t, supported[j], v)
-			j++
 		}
+		require.Equal(t, len(before), j)
 	}
-	require.NotZero(t, greasedVersionFirst)
-	require.NotZero(t, greasedVersionLast)
-	require.NotZero(t, greasedVersionMiddle)
+}
+
+func TestVersionGreasingPositions(t *testing.T) {
+	// All tests in this package are sequential. Limit the fixed source to
+	// this test so the coverage of insertion positions is reproducible.
+	versionNegotiationMx.Lock()
+	original := versionNegotiationRand
+	versionNegotiationRand = *mrand.New(mrand.NewPCG(1, 2))
+	versionNegotiationMx.Unlock()
+	t.Cleanup(func() {
+		versionNegotiationMx.Lock()
+		versionNegotiationRand = original
+		versionNegotiationMx.Unlock()
+	})
+
+	want := []Version{10, 18, 29}
+	var seen [4]bool
+	reserved := make(map[Version]bool)
+	for range 100 {
+		supported := slices.Clone(want)
+		greased := GetGreasedVersions(supported)
+		require.Equal(t, want, supported)
+		require.Len(t, greased, 4)
+		i := slices.IndexFunc(greased, isReservedVersion)
+		require.GreaterOrEqual(t, i, 0)
+		seen[i] = true
+		reserved[greased[i]] = true
+		require.Equal(t, want[:i], greased[:i])
+		require.Equal(t, want[i:], greased[i+1:])
+	}
+	require.Equal(t, [4]bool{true, true, true, true}, seen)
+	require.GreaterOrEqual(t, len(reserved), 22, "fixed corpus must exercise distinct reserved values")
 }

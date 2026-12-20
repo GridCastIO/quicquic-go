@@ -3,95 +3,102 @@ package utils
 import (
 	"bytes"
 	"log"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestLogLevelNothing(t *testing.T) {
+// Keep these tests sequential: SetLogTimeFormat changes the standard logger.
+func captureLogger(t *testing.T) (*defaultLogger, *bytes.Buffer) {
+	t.Helper()
+	writer, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
 	b := &bytes.Buffer{}
 	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	return &defaultLogger{logLevel: LogLevelNothing}, b
+}
 
-	DefaultLogger.SetLogLevel(LogLevelNothing)
-	DefaultLogger.Debugf("debug")
-	DefaultLogger.Infof("info")
-	DefaultLogger.Errorf("err")
+func TestLogLevelNothing(t *testing.T) {
+	logger, b := captureLogger(t)
+
+	logger.SetLogLevel(LogLevelDebug)
+	require.True(t, logger.Debug())
+	logger.SetLogLevel(LogLevelNothing)
+	logger.Debugf("debug")
+	logger.Infof("info")
+	logger.Errorf("err")
 	require.Empty(t, b.String())
 }
 
 func TestLogLevelError(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	logger, b := captureLogger(t)
 
-	DefaultLogger.SetLogLevel(LogLevelError)
-	DefaultLogger.Debugf("debug")
-	DefaultLogger.Infof("info")
-	DefaultLogger.Errorf("err")
+	logger.SetLogLevel(LogLevelError)
+	logger.Debugf("debug")
+	logger.Infof("info")
+	logger.Errorf("err")
 	require.Contains(t, b.String(), "err\n")
 	require.NotContains(t, b.String(), "info")
 	require.NotContains(t, b.String(), "debug")
 }
 
 func TestLogLevelInfo(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	logger, b := captureLogger(t)
 
-	DefaultLogger.SetLogLevel(LogLevelInfo)
-	DefaultLogger.Debugf("debug")
-	DefaultLogger.Infof("info")
-	DefaultLogger.Errorf("err")
+	logger.SetLogLevel(LogLevelInfo)
+	logger.Debugf("debug")
+	logger.Infof("info")
+	logger.Errorf("err")
 	require.Contains(t, b.String(), "err\n")
 	require.Contains(t, b.String(), "info\n")
 	require.NotContains(t, b.String(), "debug")
 }
 
 func TestLogLevelDebug(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	logger, b := captureLogger(t)
 
-	require.False(t, DefaultLogger.Debug())
-	DefaultLogger.SetLogLevel(LogLevelDebug)
-	require.True(t, DefaultLogger.Debug())
-	DefaultLogger.Debugf("debug")
-	DefaultLogger.Infof("info")
-	DefaultLogger.Errorf("err")
+	require.False(t, logger.Debug())
+	logger.SetLogLevel(LogLevelDebug)
+	require.True(t, logger.Debug())
+	logger.Debugf("debug")
+	logger.Infof("info")
+	logger.Errorf("err")
 	require.Contains(t, b.String(), "err\n")
 	require.Contains(t, b.String(), "info\n")
 	require.Contains(t, b.String(), "debug\n")
 }
 
 func TestNoTimestampWithEmptyFormat(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	for _, initial := range []string{"standard", "custom"} {
+		t.Run(initial, func(t *testing.T) {
+			logger, b := captureLogger(t)
+			logger.SetLogLevel(LogLevelDebug)
+			log.SetFlags(log.LstdFlags)
+			if initial == "custom" {
+				logger.SetLogTimeFormat("2006")
+				logger.Debugf("debug")
+				require.Regexp(t, `^[0-9]{4} debug\n$`, b.String())
+				b.Reset()
+			}
 
-	DefaultLogger.SetLogLevel(LogLevelDebug)
-	DefaultLogger.SetLogTimeFormat("")
-	DefaultLogger.Debugf("debug")
-	require.Equal(t, "debug\n", b.String())
+			logger.SetLogTimeFormat("")
+			logger.Debugf("debug")
+			require.Equal(t, "debug\n", b.String())
+		})
+	}
 }
 
 func TestAddTimestamp(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	logger, b := captureLogger(t)
 
 	format := "Jan 2, 2006"
-	DefaultLogger.SetLogTimeFormat(format)
-	DefaultLogger.SetLogLevel(LogLevelInfo)
-	DefaultLogger.Infof("info")
+	logger.SetLogTimeFormat(format)
+	logger.SetLogLevel(LogLevelInfo)
+	logger.Infof("info")
 	timestamp := b.String()[:b.Len()-6]
 	parsedTime, err := time.ParseInLocation(format, timestamp, time.Local)
 	require.NoError(t, err)
@@ -99,22 +106,19 @@ func TestAddTimestamp(t *testing.T) {
 }
 
 func TestLogAddPrefixes(t *testing.T) {
-	b := &bytes.Buffer{}
-	log.SetOutput(b)
-	defer log.SetOutput(os.Stdout)
-	defer DefaultLogger.SetLogLevel(LogLevelNothing)
+	logger, b := captureLogger(t)
 
-	DefaultLogger.SetLogLevel(LogLevelDebug)
+	logger.SetLogLevel(LogLevelDebug)
 
 	// single prefix
-	prefixLogger := DefaultLogger.WithPrefix("prefix")
+	prefixLogger := logger.WithPrefix("prefix")
 	prefixLogger.Debugf("debug1")
 	require.Contains(t, b.String(), "prefix")
 	require.Contains(t, b.String(), "debug1")
 
 	// multiple prefixes
 	b.Reset()
-	prefixLogger1 := DefaultLogger.WithPrefix("prefix1")
+	prefixLogger1 := logger.WithPrefix("prefix1")
 	prefixLogger2 := prefixLogger1.WithPrefix("prefix2")
 	prefixLogger2.Debugf("debug2")
 	require.Contains(t, b.String(), "prefix1")
