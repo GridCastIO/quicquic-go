@@ -72,7 +72,7 @@ func (m *outgoingStreamsMap[T]) OpenStream() (T, error) {
 
 	// if there are OpenStreamSync calls waiting, return an error here
 	if len(m.openQueue) > 0 || m.nextStream > m.maxStream {
-		m.maybeSendBlockedFrame()
+		m.maybeSendBlockedFrame(len(m.openQueue) + 1)
 		return *new(T), &StreamLimitReachedError{}
 	}
 	return m.openStream(), nil
@@ -94,19 +94,14 @@ func (m *outgoingStreamsMap[T]) OpenStreamSync(ctx context.Context) (T, error) {
 
 	waitChan := make(chan struct{}, 1)
 	m.openQueue = append(m.openQueue, waitChan)
-	m.maybeSendBlockedFrame()
+	m.maybeSendBlockedFrame(len(m.openQueue))
 
 	for {
 		m.mutex.Unlock()
 		select {
 		case <-ctx.Done():
 			m.mutex.Lock()
-			m.openQueue = slices.DeleteFunc(m.openQueue, func(c chan struct{}) bool {
-				return c == waitChan
-			})
-			// If we just received a MAX_STREAMS frame, this might have been the next stream
-			// that could be opened. Make sure we unblock the next OpenStreamSync call.
-			m.maybeUnblockOpenSync()
+			m.cancelOpen(waitChan)
 			return *new(T), ctx.Err()
 		case <-waitChan:
 		}
@@ -116,10 +111,7 @@ func (m *outgoingStreamsMap[T]) OpenStreamSync(ctx context.Context) (T, error) {
 			return *new(T), m.closeErr
 		}
 		if err := ctx.Err(); err != nil {
-			m.openQueue = slices.DeleteFunc(m.openQueue, func(c chan struct{}) bool {
-				return c == waitChan
-			})
-			m.maybeUnblockOpenSync()
+			m.cancelOpen(waitChan)
 			return *new(T), err
 		}
 		if m.nextStream > m.maxStream {
@@ -133,6 +125,22 @@ func (m *outgoingStreamsMap[T]) OpenStreamSync(ctx context.Context) (T, error) {
 	}
 }
 
+// A signaled opener can still be waiting for the mutex. Count its grant
+// when deciding whether a later opener actually exceeds the peer limit.
+func (m *outgoingStreamsMap[T]) hasOpenCredit(demand int) bool {
+	return m.nextStream+4*protocol.StreamID(demand-1) <= m.maxStream
+}
+
+func (m *outgoingStreamsMap[T]) cancelOpen(wait chan struct{}) {
+	m.openQueue = slices.DeleteFunc(m.openQueue, func(c chan struct{}) bool { return c == wait })
+	if m.hasOpenCredit(max(1, len(m.openQueue))) {
+		m.blocked.invalidate()
+		m.blocked = nil
+	}
+	// The canceled waiter may have been next to consume a grant.
+	m.maybeUnblockOpenSync()
+}
+
 func (m *outgoingStreamsMap[T]) openStream() T {
 	s := m.newStream(m.nextStream)
 	m.streams[m.nextStream] = s
@@ -142,8 +150,8 @@ func (m *outgoingStreamsMap[T]) openStream() T {
 
 // maybeSendBlockedFrame queues a STREAMS_BLOCKED frame for the current stream offset,
 // if we haven't sent one for this offset yet
-func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
-	if m.blocked != nil {
+func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame(demand int) {
+	if m.blocked != nil || m.hasOpenCredit(demand) {
 		return
 	}
 
@@ -199,8 +207,8 @@ func (m *outgoingStreamsMap[T]) SetMaxStream(id protocol.StreamID) {
 	m.maxStream = id
 	m.blocked.invalidate()
 	m.blocked = nil
-	if m.maxStream < m.nextStream-4+4*protocol.StreamID(len(m.openQueue)) {
-		m.maybeSendBlockedFrame()
+	if len(m.openQueue) > 0 {
+		m.maybeSendBlockedFrame(len(m.openQueue))
 	}
 	m.maybeUnblockOpenSync()
 }

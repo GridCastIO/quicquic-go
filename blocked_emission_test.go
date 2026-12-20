@@ -1,7 +1,9 @@
 package quic
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 
 	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
@@ -11,7 +13,7 @@ import (
 )
 
 func TestEmissionBlockedCreditChanges(t *testing.T) {
-	for _, stage := range []string{"queued", "beforeLoss", "afterLoss", "unchanged", "uniOnly", "lateLoss"} {
+	for _, stage := range []string{"queued", "beforeLoss", "afterLoss", "unchanged", "uniOnly", "lateLoss", "oldLossOnly"} {
 		t.Run(stage, func(t *testing.T) {
 			c := newEmissionTestConnection(t, false).conn
 			c.peerParams = &wire.TransportParameters{InitialMaxStreamDataUni: 998}
@@ -36,6 +38,7 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 			_, err = c.OpenStream()
 			require.ErrorAs(t, err, &limit)
 			advance := func() {
+				t.Helper()
 				c.connFlowController.UpdateSendWindow(2000)
 				require.NoError(t, c.streamsMap.HandleMaxStreamDataFrame(&wire.MaxStreamDataFrame{StreamID: s.StreamID(), MaximumStreamData: 2000}))
 				setStreams(protocol.StreamTypeUni, 2)
@@ -50,7 +53,7 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 			if stage != "queued" {
 				p = compose(1200)
 				checkBlockedReports(t, p, want)
-				if stage == "lateLoss" {
+				if stage == "lateLoss" || stage == "oldLossOnly" {
 					c.connFlowController.UpdateSendWindow(999)
 					s.updateSendWindow(999)
 					setStreams(protocol.StreamTypeUni, 2)
@@ -63,8 +66,11 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 					want[1] = &wire.StreamDataBlockedFrame{StreamID: s.StreamID(), MaximumStreamData: 999}
 					want[3] = &wire.StreamsBlockedFrame{Type: protocol.StreamTypeUni, StreamLimit: 2}
 					checkBlockedReports(t, newer, []wire.Frame{want[0], want[1], want[3]})
-					for _, f := range newer.frames {
-						f.Handler.OnLost(f.Frame)
+					if stage == "oldLossOnly" {
+						// Only the unchanged bidi limit can retry while the new reports are in flight.
+						want = want[2:3]
+					} else {
+						loseBlockedReports(newer)
 					}
 				}
 				if stage == "uniOnly" {
@@ -74,16 +80,14 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 				if stage == "beforeLoss" {
 					advance()
 				}
-				for _, f := range p.frames {
-					f.Handler.OnLost(f.Frame)
-				}
+				loseBlockedReports(p)
 			}
 			if stage == "queued" || stage == "afterLoss" {
 				advance()
 			}
 			p = compose(1200)
 			switch stage {
-			case "unchanged", "uniOnly", "lateLoss":
+			case "unchanged", "uniOnly", "lateLoss", "oldLossOnly":
 				checkBlockedReports(t, p, want)
 			default:
 				require.Empty(t, p.frames)
@@ -95,13 +99,19 @@ func TestEmissionBlockedCreditChanges(t *testing.T) {
 	}
 }
 
+func loseBlockedReports(p payload) {
+	for _, f := range p.frames {
+		f.Handler.OnLost(f.Frame)
+	}
+}
+
 func requireBlockedFrames(t *testing.T, want, got []ackhandler.Frame) {
 	t.Helper()
-	require.Len(t, got, len(want))
+	expected := make([]wire.Frame, len(want))
 	for i, f := range want {
-		require.NotNil(t, got[i].Handler)
-		require.Equal(t, f.Frame, got[i].Frame)
+		expected[i] = f.Frame
 	}
+	checkBlockedReports(t, payload{frames: got}, expected)
 }
 
 func composeBlockedPayload(c *Conn, size protocol.ByteCount) payload {
@@ -144,13 +154,9 @@ func TestEmissionBlockedReplacement(t *testing.T) {
 	require.Equal(t, old.StreamID(), fresh.StreamID())
 	next := composeBlockedPayload(c, 1200)
 	checkBlockedReports(t, next, want)
-	for _, f := range early.frames {
-		f.Handler.OnLost(f.Frame)
-	}
+	loseBlockedReports(early)
 	require.Empty(t, composeBlockedPayload(c, 1200).frames)
-	for _, f := range next.frames {
-		f.Handler.OnLost(f.Frame)
-	}
+	loseBlockedReports(next)
 	fresh.CancelWrite(7)
 	p := composeBlockedPayload(c, 1200)
 	require.Len(t, p.frames, 3)
@@ -161,4 +167,45 @@ func TestEmissionBlockedReplacement(t *testing.T) {
 		}
 	}
 	require.ElementsMatch(t, []wire.Frame{want[0], want[2]}, got)
+}
+
+func TestStreamsMapCancelledBlockedReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f := newTestFramerWithSendCredit()
+		var lost ackhandler.Frame
+		m := newOutgoingStreamsMap(protocol.StreamTypeUni, func(id protocol.StreamID) *mockStream { return &mockStream{id: id} }, func(r *blockedReport) {
+			r.framer = f
+			f.queueBlocked(r)
+			if r.frame.(*wire.StreamsBlockedFrame).StreamLimit == 1 && ctx.Err() == nil {
+				// SetMaxStream still owns the map lock. Cancel both waiters before
+				// either can consume the grant, with its report already in flight.
+				frames, _ := f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+				require.Len(t, frames, 1)
+				lost = frames[0]
+				cancel()
+			}
+		}, protocol.PerspectiveClient)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { _, err := m.OpenStreamSync(ctx); results <- err }()
+		}
+		synctest.Wait()
+		m.SetMaxStream(protocol.FirstOutgoingUniStreamClient)
+		for range 2 {
+			require.ErrorIs(t, <-results, context.Canceled)
+		}
+		require.NotNil(t, lost.Handler)
+		lost.Handler.OnLost(lost.Frame)
+		frames, _ := f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+		require.Empty(t, frames)
+		_, err := m.OpenStream()
+		require.NoError(t, err)
+		_, err = m.OpenStream()
+		require.ErrorIs(t, err, &StreamLimitReachedError{})
+		frames, _ = f.AppendControlFrames(nil, 1200, monotime.Now(), protocol.Version1)
+		require.Len(t, frames, 1)
+		require.Equal(t, lost.Frame, frames[0].Frame)
+	})
 }

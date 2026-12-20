@@ -19,9 +19,9 @@ const (
 	maxControlFrames = 16 << 10
 )
 
-// This is the largest possible size of a stream-related control frame
-// (which is the RESET_STREAM frame).
-const maxStreamControlFrameSize = 25
+// RESET_STREAM_AT has a one-byte type and up to four eight-byte
+// varints (stream ID, error code, final size and reliable size).
+const maxStreamControlFrameSize = 1 + 4*8
 
 type streamFrameGetter interface {
 	blockedHandler() ackhandler.FrameHandler
@@ -363,13 +363,6 @@ func (f *framer) appendControlFrames(
 			f.maxStreamsBidiQueued = false
 		}
 	}
-	var n protocol.ByteCount
-	frames, n = appendBlocked(frames, &f.dataBlocked, maxLen-length, v)
-	length += n
-	for i := range f.streamsBlocked {
-		frames, n = appendBlocked(frames, &f.streamsBlocked[i], maxLen-length, v)
-		length += n
-	}
 	if f.maxDataQueued {
 		frame := &wire.MaxDataFrame{MaximumData: f.connFlowController.ReceiveWindow()}
 		if frameLen := frame.Length(v); length+frameLen <= maxLen {
@@ -412,6 +405,14 @@ func (f *framer) appendControlFrames(
 				goto start
 			}
 		}
+	}
+
+	var n protocol.ByteCount
+	frames, n = appendBlocked(frames, &f.dataBlocked, maxLen-length, v)
+	length += n
+	for i := range f.streamsBlocked {
+		frames, n = appendBlocked(frames, &f.streamsBlocked[i], maxLen-length, v)
+		length += n
 	}
 
 	for len(f.controlFrames) > 0 {

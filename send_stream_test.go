@@ -2733,12 +2733,20 @@ func TestSendStreamResetStreamAtFlowControlAccounting(t *testing.T) {
 		require.Equal(t, connWin, connFC.SendWindowSize())
 
 		// Partial reliable prefix can still be popped within the 3-byte window.
-		f1, _, hasMoreData := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		f1, blocked, hasMoreData := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 		require.NotNil(t, f1.Frame)
 		require.Equal(t, []byte("foo"), f1.Frame.Data)
 		require.False(t, hasMoreData)
 		require.Zero(t, streamFC.SendWindowSize())
 		require.Equal(t, connWin-3, connFC.SendWindowSize())
+
+		require.NotNil(t, blocked)
+		sender.EXPECT().onHasStreamControlFrame(streamID, str)
+		str.blockedHandler().OnLost(blocked)
+		retry, ok, hasMore := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		require.Equal(t, blocked, retry.Frame)
+		require.True(t, hasMore, "the reliable reset must remain scheduled")
 
 		// Still blocked until the remaining 3 bytes have credit.
 		_, ok, hasMore = str.getControlFrame(monotime.Now())

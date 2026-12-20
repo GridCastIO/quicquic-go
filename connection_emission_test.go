@@ -74,9 +74,7 @@ func TestEmissionDropsBlockedReportsOn0RTTRejection(t *testing.T) {
 
 	packet = compose()
 	require.Empty(t, packet.streamFrames)
-	require.Len(t, packet.frames, 2)
-	require.Equal(t, &wire.StreamDataBlockedFrame{StreamID: str.StreamID(), MaximumStreamData: 0}, packet.frames[0].Frame)
-	require.Equal(t, &wire.DataBlockedFrame{MaximumData: 0}, packet.frames[1].Frame)
+	checkBlockedReports(t, packet, []wire.Frame{&wire.StreamDataBlockedFrame{StreamID: str.StreamID()}, &wire.DataBlockedFrame{}})
 
 	packet = compose()
 	require.Empty(t, packet.frames)
