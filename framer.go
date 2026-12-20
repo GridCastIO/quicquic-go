@@ -17,6 +17,9 @@ import (
 const (
 	maxPathResponses = 256
 	maxControlFrames = 16 << 10
+
+	// Type, stream ID and stream data limit, each encoded in one byte.
+	minStreamDataBlockedFrameSize = 3
 )
 
 // Ordinary stream controls fit in one type byte and three varints.
@@ -387,7 +390,9 @@ func (f *framer) appendControlFrames(
 		for str := range f.streamsWithControlFrames {
 		start:
 			remainingLen := maxLen - length
-			if remainingLen <= maxOrdinaryStreamControlFrameSize {
+			// A pending STREAM_DATA_BLOCKED can use a short remainder.
+			// The stream reserves space for ordinary controls before dequeue.
+			if remainingLen < minStreamDataBlockedFrameSize {
 				break
 			}
 			fr, ok, hasMore := str.popControlFrame(now, remainingLen, v)

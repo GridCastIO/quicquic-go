@@ -908,8 +908,12 @@ func (s *SendStream) popControlFrame(_ monotime.Time, remaining protocol.ByteCou
 
 	if s.pendingBlocked {
 		b := &wire.StreamDataBlockedFrame{StreamID: s.streamID, MaximumStreamData: s.flowController.lastBlockedAt}
+		eligible := s.blockedAt(b)
+		if eligible && b.Length(v) > remaining {
+			return ackhandler.Frame{}, false, true
+		}
 		s.pendingBlocked = false
-		if s.blockedAt(b) {
+		if eligible {
 			return ackhandler.Frame{Frame: b, Handler: s.blockedHandler()}, true, s.queuedResetStreamFrame != nil
 		}
 	}
@@ -917,7 +921,7 @@ func (s *SendStream) popControlFrame(_ monotime.Time, remaining protocol.ByteCou
 		return ackhandler.Frame{}, false, false
 	}
 	// A deferred reset must not consume credit or count as outstanding.
-	if s.queuedResetStreamFrame.Length(v) > remaining {
+	if remaining <= maxOrdinaryStreamControlFrameSize || s.queuedResetStreamFrame.Length(v) > remaining {
 		return ackhandler.Frame{}, false, true
 	}
 	// The Final Size of a RESET_STREAM_AT frame must not exceed the peer's flow control limits.

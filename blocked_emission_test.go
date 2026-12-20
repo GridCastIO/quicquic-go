@@ -296,3 +296,67 @@ func TestEmissionBlockedSmallResetAfterDatagram(t *testing.T) {
 	require.Len(t, p.frames, 2)
 	require.ElementsMatch(t, []wire.Frame{dg, &wire.ResetStreamFrame{StreamID: s.StreamID(), ErrorCode: 7}}, []wire.Frame{p.frames[0].Frame, p.frames[1].Frame})
 }
+
+func TestEmissionBlockedAfterDatagram(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		typ   protocol.StreamType
+		space int
+	}{
+		{"uni", protocol.StreamTypeUni, 24},
+		{"bidiExactFit", protocol.StreamTypeBidi, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newEmissionTestConnection(t, false).conn
+			c.peerParams = &wire.TransportParameters{InitialMaxStreamDataUni: 998, InitialMaxStreamDataBidiRemote: 998}
+			c.connFlowController.UpdateSendWindow(2000)
+			c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: tc.typ, MaxStreamNum: 1})
+			var s *SendStream
+			var bidi *Stream
+			var err error
+			if tc.typ == protocol.StreamTypeUni {
+				s, err = c.OpenUniStream()
+				require.NoError(t, err)
+			} else {
+				bidi, err = c.OpenStream()
+				require.NoError(t, err)
+				s = bidi.sendStr
+			}
+			_, err = s.Write(make([]byte, 1000))
+			require.NoError(t, err)
+			first := composeBlockedPayload(c, 1000)
+			require.Len(t, first.streamFrames, 1)
+			require.EqualValues(t, 998, first.streamFrames[0].Frame.DataLen())
+			require.Empty(t, first.frames)
+
+			// The low stream ID and two-byte limit make this a four-byte report.
+			report := &wire.StreamDataBlockedFrame{StreamID: s.StreamID(), MaximumStreamData: 998}
+			require.EqualValues(t, 4, report.Length(protocol.Version1))
+			pack := func(space int, extra ...wire.Frame) {
+				t.Helper()
+				dg := &wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 1200-space-3)}
+				require.EqualValues(t, 1200-space, dg.Length(protocol.Version1))
+				require.NoError(t, c.datagramQueue.Add(dg))
+				p := composeBlockedPayload(c, 1200)
+				var got []wire.Frame
+				for _, f := range p.frames {
+					got = append(got, f.Frame)
+				}
+				require.ElementsMatch(t, append([]wire.Frame{dg}, extra...), got)
+			}
+			if bidi != nil {
+				// The receive half's STOP_SENDING still waits for ordinary control space.
+				bidi.CancelRead(7)
+				pack(3)
+			}
+			pack(tc.space, report)
+			next := composeBlockedPayload(c, 1200)
+			if bidi != nil {
+				require.Len(t, next.frames, 1)
+				require.Equal(t, &wire.StopSendingFrame{StreamID: s.StreamID(), ErrorCode: 7}, next.frames[0].Frame)
+			} else {
+				require.Empty(t, next.frames)
+			}
+		})
+	}
+}
