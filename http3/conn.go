@@ -246,8 +246,12 @@ func (c *rawConn) handleUnidirectionalStream(str *quic.ReceiveStream, isServer b
 
 func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 	fp := &frameParser{closeConn: c.conn.CloseWithError, r: str, streamID: str.StreamID()}
-	f, err := fp.ParseNext(c.qlogger)
+	f, err := fp.parseInitialSettings(c.qlogger)
 	if err != nil {
+		if _, ok := errors.AsType[*settingsError](err); ok {
+			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeSettingsError), "")
+			return
+		}
 		if errors.Is(err, errPriorityUpdateForPush) {
 			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeMissingSettings), "")
 			return

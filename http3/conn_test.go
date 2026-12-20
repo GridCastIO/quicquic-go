@@ -171,14 +171,23 @@ func TestConnControlStreamFailures(t *testing.T) {
 	t.Run("missing SETTINGS", func(t *testing.T) {
 		testConnControlStreamFailures(t, (&dataFrame{}).Append(nil), nil, ErrCodeMissingSettings)
 	})
-	t.Run("frame error", func(t *testing.T) {
-		testConnControlStreamFailures(t,
-			// 1337 is invalid value for the Extended CONNECT setting
-			(&settingsFrame{Other: map[uint64]uint64{settingExtendedConnect: 1337}}).Append(nil),
-			nil,
-			ErrCodeFrameError,
-		)
+	t.Run("truncated SETTINGS", func(t *testing.T) {
+		testConnControlStreamFailures(t, []byte{4, 2, 8}, io.EOF, ErrCodeFrameError)
 	})
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"reserved HTTP/2 after valid setting", []byte{4, 4, 13, 1, 2, 0}},
+		{"duplicate known", []byte{4, 4, 6, 1, 6, 2}},
+		{"duplicate unknown", []byte{4, 4, 13, 1, 13, 1}},
+		{"invalid Extended CONNECT", []byte{4, 2, 8, 2}},
+		{"invalid Datagram", []byte{4, 2, 0x33, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testConnControlStreamFailures(t, tc.data, nil, ErrCodeSettingsError)
+		})
+	}
 	t.Run("control stream closed before SETTINGS", func(t *testing.T) {
 		testConnControlStreamFailures(t, nil, io.EOF, ErrCodeClosedCriticalStream)
 	})
@@ -192,23 +201,33 @@ func TestConnControlStreamFailures(t *testing.T) {
 }
 
 func testConnControlStreamFailures(t *testing.T, data []byte, readErr error, expectedErr ErrCode) {
-	clientConn, serverConn := newConnPair(t)
+	t.Helper()
+	t.Run("client", func(t *testing.T) { checkControlStreamFailure(t, false, data, readErr, expectedErr) })
+	t.Run("server", func(t *testing.T) { checkControlStreamFailure(t, true, data, readErr, expectedErr) })
+}
 
-	conn := newRawConn(clientConn, false, nil, nopControlStrHandler, nil, nil)
-	controlStr, err := serverConn.OpenUniStream()
+func checkControlStreamFailure(t *testing.T, isServer bool, data []byte, readErr error, expectedErr ErrCode) {
+	t.Helper()
+	receiver, peer := newConnPair(t)
+	if isServer {
+		receiver, peer = peer, receiver
+	}
+
+	conn := newRawConn(receiver, false, nil, nopControlStrHandler, nil, nil)
+	controlStr, err := peer.OpenUniStream()
 	require.NoError(t, err)
 	_, err = controlStr.Write(quicvarint.Append(nil, streamTypeControlStream))
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	clientStr, err := clientConn.AcceptUniStream(ctx)
+	str, err := receiver.AcceptUniStream(ctx)
 	require.NoError(t, err)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		conn.handleUnidirectionalStream(clientStr, false)
+		conn.handleUnidirectionalStream(str, isServer)
 	}()
 
 	switch readErr {
@@ -226,18 +245,24 @@ func testConnControlStreamFailures(t *testing.T, data []byte, readErr error, exp
 	}
 
 	select {
-	case <-serverConn.Context().Done():
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+	// The handler has returned, so it can no longer publish partial settings.
+	select {
+	case <-conn.ReceivedSettings():
+		t.Fatal("published settings from an invalid control stream")
+	default:
+	}
+	select {
+	case <-peer.Context().Done():
 		require.ErrorIs(t,
-			context.Cause(serverConn.Context()),
+			context.Cause(peer.Context()),
 			&quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(expectedErr)},
 		)
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for close")
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
 	}
 }
 
