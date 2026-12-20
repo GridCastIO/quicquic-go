@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.66.1 — in preparation
+## v0.66.1 — 2026-12-20
 
-Stable patch of v0.66.0. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.66.1.md).
+Published [v0.66.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.66.1) at 09:55 UTC as a stable patch of v0.66.0. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.66.1.md).
 
 - **Multipath cleanup.** After a canceled path open or migration, a successful `WaitTransportDetachedV1` now rules out a later attachment by that attempt ([PR #1879](https://github.com/GridCastIO/quicquic-go/pull/1879)).
 - **Connection IDs.** A late acknowledgment of a lost `RETIRE_CONNECTION_ID` packet can now release the outstanding retirement before a retransmission is acknowledged ([PR #1874](https://github.com/GridCastIO/quicquic-go/pull/1874)).
