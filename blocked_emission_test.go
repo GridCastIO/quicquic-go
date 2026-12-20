@@ -209,3 +209,30 @@ func TestStreamsMapCancelledBlockedReport(t *testing.T) {
 		require.Equal(t, lost.Frame, frames[0].Frame)
 	})
 }
+
+func TestEmissionBlockedIndependentStreams(t *testing.T) {
+	c := newEmissionTestConnection(t, false).conn
+	c.peerParams = &wire.TransportParameters{}
+	c.connFlowController.UpdateSendWindow(100)
+	c.streamsMap.HandleMaxStreamsFrame(&wire.MaxStreamsFrame{Type: protocol.StreamTypeUni, MaxStreamNum: 2})
+	open := func() *SendStream {
+		t.Helper()
+		s, err := c.OpenUniStream()
+		require.NoError(t, err)
+		_, err = s.Write([]byte("pending"))
+		require.NoError(t, err)
+		return s
+	}
+	first, second := open(), open()
+	want := []wire.Frame{&wire.StreamDataBlockedFrame{StreamID: first.StreamID()}, &wire.StreamDataBlockedFrame{StreamID: second.StreamID()}}
+	initial := composeBlockedPayload(c, 1200)
+	checkBlockedReports(t, initial, want)
+	loseBlockedReports(initial)
+	require.NoError(t, c.streamsMap.HandleMaxStreamDataFrame(&wire.MaxStreamDataFrame{StreamID: first.StreamID(), MaximumStreamData: 100}))
+	next := composeBlockedPayload(c, 1200)
+	checkBlockedReports(t, next, want[1:])
+	require.Len(t, next.streamFrames, 1)
+	require.Equal(t, first.StreamID(), next.streamFrames[0].Frame.StreamID)
+	require.Equal(t, []byte("pending"), next.streamFrames[0].Frame.Data)
+	require.False(t, c.framer.HasData())
+}
