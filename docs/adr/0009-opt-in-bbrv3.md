@@ -27,3 +27,9 @@ The [qualification-plan amendment](2026-09-24-bbrv3-qualification-plan.md#owner-
 ## Draft-07 authority amendment — 2026-12-09
 
 The owner moved the behavior authority from draft-06 to [BBR draft-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html) after the [pinned comparison](../audits/2026-12-09-bbr-draft07-comparison.md) ([#1806](https://github.com/GridCastIO/quicquic-go/issues/1806), implemented under [#1809](https://github.com/GridCastIO/quicquic-go/issues/1809)). Draft-07 now contains the saved ProbeRTT cap this decision added, so the design follows its single ten-second filter and `min(current, saved)` cap, and counts Startup loss events per lost packet; the remaining deviations stay recorded in the design. The controller identity becomes `bbrv3-draft07-classic-ecn-v1`. Reno remains the default and selection remains explicit; ownership, ECN, protocol and API obligations are unchanged.
+
+## Current adoption and qualification
+
+[ADR 0014](0014-independent-module-identity.md) supersedes the module replacement requirement above. Applications and libraries import `github.com/GridCastIO/quicquic-go` directly. See the [migration guide](../usage.md#migrate-to-quicquic-go).
+
+The [full Q2 qualification campaign (#599)](https://github.com/GridCastIO/quicquic-go/issues/599#issuecomment-7440220400) was retired after the October deferral. BBRv3 remains experimental, opt-in and unqualified. Reno remains the default. Earlier measurements and exceptions apply only to the recorded candidates and workloads.
