@@ -101,11 +101,13 @@ func TestLocalBBRCompletionPreservesLossAndSpuriousRecovery(t *testing.T) {
 		}
 		ackBBRECNAt(t, h, now.Add(10*time.Millisecond), ackRanges(high), 1, 0)
 		require.NotNil(t, pending.registration.packet, "pending native work is not network loss")
+		previous := h.connStats.PacketsLost.Load()
 		before := len(r.feedback)
 		completeLocalBBRTest(t, h, pending, LocalPacketAccepted, now.Add(11*time.Millisecond), arm == 0)
 		require.Len(t, r.feedback, before+1)
 		require.Len(t, r.feedback[before].Lost, 1)
 		require.Equal(t, low, r.feedback[before].Lost[0].PacketNumber)
+		require.Equal(t, previous+1, h.connStats.PacketsLost.Load())
 		require.True(t, h.congestion.InRecovery())
 		// A subsequent empty completion must retain the active episode; later
 		// real receipts still settle its spurious loss and boundary crossing.

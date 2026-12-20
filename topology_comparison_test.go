@@ -299,11 +299,11 @@ func topologyRefusals(t *testing.T, run topologySmokeRun) {
 				return slices.Equal(c.Labels, []string{focal})
 			})
 		},
-		"BBR loss claimed": func(r *topologySmokeRun) {
+		"legacy loss source": func(r *topologySmokeRun) {
 			r.client.Flows[0].Lost = ordinaryCostObserved(0, "packets", "ConnectionStats().PacketsLost")
 		},
 		"Reno loss withheld": func(r *topologySmokeRun) {
-			r.client.Flows[1].Lost = ordinaryCostUnavailable("packets", "ConnectionStats().PacketsLost", "test")
+			r.client.Flows[1].Lost = ordinaryCostUnavailable("packets", ordinaryCostLostSource, "test")
 		},
 	} {
 		mutated := run.clone(t)
@@ -336,7 +336,7 @@ func topologyRefusals(t *testing.T, run topologySmokeRun) {
 	spec.ServerResult = write("server2.json", run.server)
 
 	// A field the producer never wrote is refused, not read as its zero value: an omitted
-	// availability would pass for BBR's unavailable loss metric, an omitted seed for seed 0.
+	// seed would otherwise pass for seed 0.
 	omit := func(name string, v any, drop func(map[string]any)) string {
 		var doc map[string]any
 		b, err := json.Marshal(v)
@@ -345,7 +345,7 @@ func topologyRefusals(t *testing.T, run topologySmokeRun) {
 		drop(doc)
 		return write(name, doc)
 	}
-	require.Equal(t, "bbrv3", run.spec.Controller, "the shared run's loss metric is unavailable")
+	require.Equal(t, "bbrv3", run.spec.Controller)
 	spec.ClientResult = omit("client-lost.json", run.client, func(doc map[string]any) {
 		delete(doc["flows"].([]any)[0].(map[string]any)["packets_lost_metric"].(map[string]any), "available")
 	})

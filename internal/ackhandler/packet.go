@@ -22,6 +22,7 @@ type PacketContext struct {
 
 // A Packet is a packet
 type packet struct {
+	position        lossPosition
 	Context         PacketContext
 	local           *localRegistration
 	SendTime        monotime.Time
@@ -54,6 +55,7 @@ func getPacket() *packet { return acquirePacket(false) }
 func acquirePacket(reuseStreams bool) *packet {
 	p := packetPool.Get().(*packet)
 	streams := p.StreamFrames
+	p.position = lossPosition{}
 	p.Context = PacketContext{}
 	p.local = nil
 	p.StreamFrames = nil
@@ -79,6 +81,7 @@ func acquirePacket(reuseStreams bool) *packet {
 // Discard also returns never-registered construction metadata. Both paths clear
 // retained frame references before reuse.
 func putPacket(p *packet) {
+	p.position = lossPosition{}
 	p.local = nil
 	p.Frames = nil
 	if p.reusableStreamFrames && cap(p.StreamFrames) == 1 {

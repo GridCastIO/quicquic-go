@@ -3,6 +3,7 @@ package ackhandler
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/congestion"
@@ -36,9 +37,12 @@ const pathProbePacketLossTimeout = time.Second
 const maxOutstandingPathProbes = 32
 
 type packetNumberSpace struct {
-	localEpoch *localRegistrationEpoch
-	history    sentPacketHistory
-	pns        packetNumberGenerator
+	// Only Initial and Handshake need separate correction history. Its lifetime
+	// ends with the keys, and it never trains application recovery.
+	handshakeLosses *lostPacketTracker
+	localEpoch      *localRegistrationEpoch
+	history         sentPacketHistory
+	pns             packetNumberGenerator
 	// A private producer retains this consumed PN until registration succeeds.
 	localUnregisteredPN protocol.PacketNumber
 
@@ -198,7 +202,6 @@ func newSentPacketHandler(
 	sender := congestion.NewCubicSender(
 		congestion.DefaultClock{},
 		rttStats,
-		connStats,
 		initialMaxDatagramSize,
 		true, // use Reno
 		qlogger,
@@ -602,6 +605,19 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	if err != nil {
 		return protocol.ApplicationKeyReceipt{}, err
 	}
+	if history := pnSpace.handshakeLosses; history != nil {
+		cutoff := rcvTime.Add(-3 * h.rttStats.PTO(false))
+		history.lostPackets = slices.DeleteFunc(history.lostPackets, func(p lostPacket) bool {
+			if p.SendTime.Before(cutoff) {
+				return true
+			}
+			if !ack.AcksPacket(p.PacketNumber) {
+				return false
+			}
+			p.position.adjust(h.connStats, -p.length)
+			return true
+		})
+	}
 	// A rich multipath context trains RTT and delivery rate only from an ACK
 	// carried on its own path. Any other still settles delivery, flight and loss.
 	timingExcluded := h.congestionEvents != nil && (h.pathRoot != nil || h.richPaths) && (!carrier.known || carrier.path != h.pathID)
@@ -785,6 +801,19 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 	ackRangeIdx := len(ack.AckRanges) - 1
 	var spuriousLosses []lostPacket
 	retainUndo := h.localRenoECN() != nil
+	if retainUndo && (len(h.lostPackets.lostPackets) > 0 || len(h.lostPackets.localCharges) > 0) {
+		h.lostPackets.splitLocalCharges()
+		// Release public capacity before this ACK can declare more losses.
+		h.lostPackets.localCharges = slices.DeleteFunc(h.lostPackets.localCharges, func(c localLossCharge) bool {
+			if !ack.AcksPacket(c.pn) {
+				return false
+			}
+			if !c.sent.Before(cutoff) {
+				lossPosition{}.adjust(h.connStats, -c.length)
+			}
+			return true
+		})
+	}
 	for i := range h.lostPackets.lostPackets {
 		p := &h.lostPackets.lostPackets[i]
 		if p.received {
@@ -820,6 +849,9 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 			// Diagnostics keep their consumption-before-cleanup order. Only
 			// surviving evidence may train policy or restore congestion state.
 			if !sendTime.Before(cutoff) {
+				if !retainUndo {
+					p.position.adjust(h.connStats, -p.length)
+				}
 				h.packetThresholdDisabled = true
 				if h.minPNToRelaxReordering != protocol.InvalidPacketNumber && pn >= h.minPNToRelaxReordering {
 					maxTimeReordering = max(maxTimeReordering, timeReordering)
@@ -848,6 +880,10 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 
 func (h *sentPacketHandler) finishSpuriousLosses(packets []lostPacket, now monotime.Time) {
 	if h.localRenoECN() != nil {
+		if len(h.lostPackets.localCharges) > 0 {
+			cutoff := now.Add(-3 * h.rttStats.PTO(false))
+			h.lostPackets.localCharges = slices.DeleteFunc(h.lostPackets.localCharges, func(c localLossCharge) bool { return c.sent.Before(cutoff) })
+		}
 		h.settleLocalUndo(now)
 		return
 	}
@@ -1232,8 +1268,19 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 		if packetLost {
 			h.reportMTULoss(p, now)
 			h.captureCongestionLoss(encLevel, pn, p)
-			if p.Outstanding() && (encLevel == protocol.Encryption0RTT || encLevel == protocol.Encryption1RTT) {
-				h.lostPackets.Add(pn, p.recoveryTime())
+			if p.Outstanding() {
+				p.position.adjust(h.connStats, p.Length)
+				if pnSpace == h.appDataPackets {
+					if h.localRenoECN() != nil {
+						h.lostPackets.splitLocalCharges()
+					}
+					h.lostPackets.Add(pn, p.recoveryTime(), p.Length, p.position)
+				} else {
+					if pnSpace.handshakeLosses == nil {
+						pnSpace.handshakeLosses = newLostPacketTracker(64)
+					}
+					pnSpace.handshakeLosses.Add(pn, p.recoveryTime(), p.Length, p.position)
+				}
 			}
 			h.retainAckCarrier(pn, p, now)
 			h.retireLocal(p, false)
@@ -1723,7 +1770,6 @@ func (h *sentPacketHandler) resetForPacketSize(now monotime.Time, initialMaxData
 		h.congestion = congestion.NewCubicSender(
 			congestion.DefaultClock{},
 			h.rttStats,
-			h.connStats,
 			initialMaxDatagramSize,
 			true, // use Reno
 			h.qlogger,

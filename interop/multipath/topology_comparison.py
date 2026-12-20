@@ -191,6 +191,19 @@ def check_observation(observation, expected, platform_profile, expected_go=None)
         raise ValueError("peak_rss_end is unavailable")
     if c1.check_metric("useful_bytes", server.get("useful_bytes"), "bytes") is None:
         raise ValueError("useful_bytes is unavailable")
+    # Match the Go verifier's ordered population even on saved attempts.
+    planned = [("focal-1", expected["controller"])]
+    if expected["arm"] == "pair":
+        planned.append(("focal-2", expected["controller"]))
+    if expected["topology"] == "shared":
+        planned.append(("competitor", "reno"))
+    flows = client.get("flows")
+    if not isinstance(flows, list) or len(flows) != len(planned):
+        raise ValueError("missing or unexpected client flows for loss measurement")
+    for flow, (label, controller) in zip(flows, planned):
+        if not isinstance(flow, dict) or flow.get("label") != label or flow.get("controller") != controller:
+            raise ValueError(f"expected {label} with {controller} for loss measurement")
+        c1.check_loss(flow, platform_profile)
     for label, flow in (server.get("flows") or {}).items():
         for key in ("datagram_latency", "object_completion"):
             check_latency(f"{label} {key}", flow.get(key) if isinstance(flow, dict) else None)

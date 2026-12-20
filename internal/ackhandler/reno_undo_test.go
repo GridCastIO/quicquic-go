@@ -51,6 +51,11 @@ func TestRenoUndoExpiredReceipt(t *testing.T) {
 			// No intervening ACK has cleaned the history; age still fences undo.
 			lifetime := 3 * f.h.rttStats.PTO(false)
 			f.ack(t, lifetime+extra, pns[0], pns[1])
+			if extra == 0 {
+				require.Zero(t, f.h.connStats.BytesLost.Load())
+			} else {
+				require.EqualValues(t, 1200, f.h.connStats.BytesLost.Load())
+			}
 			want := protocol.ByteCount(26880)
 			if extra == 0 {
 				want = 38400 // exact equality survives the strict cleanup cutoff
@@ -165,6 +170,8 @@ func TestRenoUndoValidatedCE(t *testing.T) {
 			_, err = h.ReceivedAck(proof, protocol.Encryption1RTT, at.Add(43*time.Millisecond))
 			require.NoError(t, err)
 			_, err = h.ReceivedAck(ce, protocol.Encryption1RTT, at.Add(44*time.Millisecond))
+			require.Zero(t, h.connStats.PacketsLost.Load())
+			require.Zero(t, h.connStats.BytesLost.Load())
 			require.NoError(t, err)
 			require.Equal(t, want, h.congestion.GetCongestionWindow())
 		})

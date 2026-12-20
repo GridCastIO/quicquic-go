@@ -16,7 +16,7 @@ func TestRecoveryEligibleFrontier(t *testing.T) {
 	for _, path := range []bool{false, true} {
 		for _, before := range []bool{false, true} {
 			t.Run(fmt.Sprintf("path=%t/before=%t", path, before), func(t *testing.T) {
-				c := NewCubicSender(DefaultClock{}, utils.NewRTTStats(), &utils.ConnectionStats{}, 1200, true, nil)
+				c := NewCubicSender(DefaultClock{}, utils.NewRTTStats(), 1200, true, nil)
 				now := monotime.Time(time.Second)
 				excluded := NewPacketKey(protocol.Encryption1RTT, 0)
 				eligible := NewPacketKey(protocol.EncryptionHandshake, 0)

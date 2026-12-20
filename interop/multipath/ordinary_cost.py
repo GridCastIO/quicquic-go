@@ -99,7 +99,7 @@ ELF_MACHINES = {LINUX: 62, LINUX_ARM64: 183}
 # The collectors of the C1 metrics, as the Go producers name them. Readback admits no other
 # source for these fields; consumers that add metrics pin their own producers' sources.
 CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
-LOST_SOURCE = "ConnectionStats().PacketsLost"
+LOST_SOURCE = "ConnectionStats().PacketsLost (recovery v1)"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
 # A platform profile owns its inventory, host tuple, RSS unit and collectors, and what it can claim.
 # linux-amd64, linux-arm64 and darwin-arm64 all admit multipath publicly.
@@ -267,6 +267,15 @@ def check_identity(record, platform_profile):
             raise ValueError(f"{role}: native identity {record[role].get('platform')} is not {expected}")
 
 
+def check_loss(connection, platform_profile):
+    metric = connection.get("packets_lost_metric") if isinstance(connection, dict) else None
+    lost = check_metric("packets_lost_metric", metric, "packets")
+    check_source("packets_lost_metric", metric, platform_profile, "packets_lost_metric")
+    if lost is None or metric.get("bytes") is not None or metric.get("reason", "") != "":
+        raise ValueError("packets lost must be an observed count")
+    return lost
+
+
 def check_metrics(record, platform_profile, controller):
     server, client = record["server"], record["client"]
     for role in (server, client):
@@ -286,16 +295,25 @@ def check_metrics(record, platform_profile, controller):
         for legacy, field in (("rss_kb_at_20s", "peak_rss_at_sample"), ("rss_kb_end", "peak_rss_end")):
             if server.get(legacy) != server[field]["value"]:
                 raise ValueError(f"{legacy}: RSS alias does not match its {field} reading")
-    for connection in server["connections"]:
-        lost = check_metric("packets_lost_metric", connection.get("packets_lost_metric"), "packets")
-        check_source("packets_lost_metric", connection["packets_lost_metric"], platform_profile, "packets_lost_metric")
+    # One server observation per dial, regardless of accept order or useful delivery.
+    background = 0
+    if record["cell"] == "mixed-bulk":
+        background = 2 if record["profile"] == CONTROL else 1
+    connections = server.get("connections")
+    if not isinstance(connections, list) or len(connections) != 1 + background:
+        raise ValueError("server connections do not cover the workload")
+    labels = [row.get("label") for row in connections if isinstance(row, dict)]
+    if labels.count("ordinary") != 1 or labels.count("background") != background:
+        raise ValueError("server connections do not match the expected ordinary and background flows")
+    for connection in connections:
+        negotiated = record["profile"] == OPTED_IN and connection["label"] == "background"
+        if connection.get("multipath_negotiated") is not negotiated:
+            raise ValueError("server connections must record multipath_negotiated consistently with their role")
+        lost = check_loss(connection, platform_profile)
         if connection.get("controller") != controller:
             raise ValueError("a server connection ran another controller")
-        if controller == "reno":
-            if lost is None or connection.get("packets_lost") != lost:
-                raise ValueError("Reno packets lost must be counted")
-        elif lost is not None or "packets_lost" in connection:
-            raise ValueError(f"{controller} packets lost has no producer and must stay unavailable")
+        if type(connection.get("packets_lost")) is not int or connection["packets_lost"] != lost:
+            raise ValueError(f"{controller} packets lost must match the observed count")
     delivered = check_metric("useful_bytes", client.get("useful_bytes"), "bytes")
     check_source("useful_bytes", client["useful_bytes"], platform_profile, "useful_bytes")
     if delivered != sum(flow["useful_bytes"] for flow in client["flows"]):
@@ -337,8 +355,6 @@ def check_observation(record, expected_go=GO_VERSION):
     if server.get("multipath_advertised") != (negotiated and profile == OPTED_IN):
         raise ValueError(f"{cell}/{profile}: multipath advertisement does not match the platform profile")
     if not negotiated:
-        if any(conn.get("multipath_negotiated") is not False for conn in server["connections"]):
-            raise ValueError(f"{cell}/{profile}: {platform_profile} server connections must record multipath_negotiated false")
         if any(flow.get("multipath_negotiated") is not False for flow in client["flows"]):
             raise ValueError(f"{cell}/{profile}: {platform_profile} client flows must record multipath_negotiated false")
     closes = client["flows"] + server["connections"]
