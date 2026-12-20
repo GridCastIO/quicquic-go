@@ -8,9 +8,9 @@ import "fmt"
 // Configure selection before Dial, Listen, or returning from GetConfigForClient;
 // concurrent mutation is unsupported. Existing connections retain their selection.
 //
-// BBRv3 is experimental and unqualified while its full qualification (#599) is
-// deferred. Multipath V1 admits experimental BBR primary/backup and BBR-only
-// aggregate in the supported profile; see [Config.ConfigureMultipathV1] for its limits.
+// BBRv3 is experimental and unqualified. Multipath V1 admits experimental
+// BBR primary/backup and BBR-only aggregate in the supported profile.
+// See [Config.ConfigureMultipathV1] for its limits.
 func (c *Config) SetCongestionControlV1(name string) error {
 	if c == nil {
 		return fmt.Errorf("quic: nil congestion control configuration")
