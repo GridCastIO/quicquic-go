@@ -25,6 +25,8 @@ func captureLogger(t *testing.T) (*defaultLogger, *bytes.Buffer) {
 func TestLogLevelNothing(t *testing.T) {
 	logger, b := captureLogger(t)
 
+	logger.SetLogLevel(LogLevelDebug)
+	require.True(t, logger.Debug())
 	logger.SetLogLevel(LogLevelNothing)
 	logger.Debugf("debug")
 	logger.Infof("info")
