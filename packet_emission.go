@@ -453,6 +453,7 @@ func (e *packetEmission) sendActivePathResponse(idx int, now monotime.Time) emis
 		buf.Release()
 		return emissionResult{err: err}
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.removePendingPathResponse(idx)
 	if e.bbr != nil && e.paceReservation {
 		e.pacingBytes = buf.Len()
@@ -677,6 +678,7 @@ func (e *packetEmission) appendPacketProtected(buf *packetBuffer, maxSize protoc
 	if err := e.registerShortHeaderPacket(&p, ecn, now); err != nil {
 		return nativePacketReceipt{}, err
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.bindOrdinaryAck(buf, &p)
 	return nativePacketReceipt{frames: p.Frames, size: size}, nil
 }
@@ -968,6 +970,7 @@ func (e *packetEmission) maybeSendAckOnlyPacket(now monotime.Time, confirmed boo
 		buf.Release()
 		return false, err
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.bindOrdinaryAck(buf, &p)
 	e.handoff(buf, 0, ecn, sendMetadata{}, nil)
 	return true, nil
@@ -1078,6 +1081,7 @@ func (e *packetEmission) sendCoalesced(packet *coalescedPacket, ecn protocol.ECN
 		); err != nil {
 			return err
 		}
+		e.trackSubmission(packet.buffer, p.context, p.EncryptionLevel(), p.header.PacketNumber)
 		e.policy.noteCoalescedRegistration(p.EncryptionLevel(), now)
 	}
 	if p := packet.shortHdrPacket; p != nil {
@@ -1102,6 +1106,7 @@ func (e *packetEmission) sendCoalesced(packet *coalescedPacket, ecn protocol.ECN
 		); err != nil {
 			return err
 		}
+		e.trackSubmission(packet.buffer, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 		e.bindOrdinaryAck(packet.buffer, p)
 	}
 	if p := packet.shortHdrPacket; p != nil && p.Context.PathID != 0 {
@@ -1404,4 +1409,10 @@ func (e *packetEmission) close(cause error) ([]byte, error) {
 		return retained, err
 	}
 	return retained, (*e.conn).Write(packet.buffer.Data, 0, ecn)
+}
+
+func (e *packetEmission) trackSubmission(buf *packetBuffer, context ackhandler.PacketContext, level protocol.EncryptionLevel, pn protocol.PacketNumber) {
+	if e.local == nil {
+		ackhandler.TrackSubmission(*e.recovery, context.PathID, level, pn, len(buf.Data), &buf.lossSubmission)
+	}
 }

@@ -110,6 +110,7 @@ func (e *packetEmission) ackTurnOn(id protocol.PathID, now monotime.Time) (bool,
 		buf.Release()
 		return false, err
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.handoff(buf, 0, ecn, sendMetadata{}, nil)
 	e.ackTurnSent = true
 	return true, nil

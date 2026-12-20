@@ -11,7 +11,7 @@ import (
 )
 
 func newRenoUndoSender() *cubicSender {
-	return NewCubicSender(DefaultClock{}, utils.NewRTTStats(), &utils.ConnectionStats{}, 1200, true, nil)
+	return NewCubicSender(DefaultClock{}, utils.NewRTTStats(), 1200, true, nil)
 }
 
 func undoKey(pn protocol.PacketNumber) PacketKey { return NewPacketKey(protocol.Encryption1RTT, pn) }

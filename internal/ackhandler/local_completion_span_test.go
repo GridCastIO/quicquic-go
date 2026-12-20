@@ -94,7 +94,7 @@ func TestLocalAcceptedSpanDeclinesAtomically(t *testing.T) {
 			case "pending ECN":
 				h.local.ecn.pending = true
 			case "lost queue":
-				h.lostPackets.Add(100, at)
+				h.lostPackets.Add(100, at, 1200, lossPosition{})
 			case "MTU":
 				tokens[2].registration.packet.IsPathMTUProbePacket = true
 			case "handshake":

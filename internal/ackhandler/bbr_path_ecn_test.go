@@ -166,10 +166,12 @@ func TestBBRPathLossThenLateAck(t *testing.T) {
 	ecnPathAck(t, h, 17, 17, now.Add(50*time.Millisecond), 3, 0, pns[2:]...)
 	require.Equal(t, pns[:2], tracker.Lost)
 	require.Len(t, lastFeedback(t, &path.congestionRecorder).Lost, 2)
+	require.EqualValues(t, 2, h.connStats.PacketsLost.Load())
 	require.Zero(t, ctx.bytesInFlight)
 
 	ecnPathAck(t, h, 17, 0, now.Add(60*time.Millisecond), 5, 0, pns...)
 	require.Equal(t, pns[:2], tracker.Lost, "each loss is declared once")
+	require.Zero(t, h.connStats.BytesLost.Load())
 	require.Equal(t, pns[2:], tracker.Acked, "a late receipt does not deliver requeued frames again")
 	require.Empty(t, lastFeedback(t, &path.congestionRecorder).Lost)
 	require.Zero(t, ctx.bytesInFlight)

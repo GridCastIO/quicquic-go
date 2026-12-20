@@ -96,7 +96,8 @@ func (h *sentPacketHandler) admitPath(id protocol.PathID, size protocol.ByteCoun
 	// Optional late-receipt stores share their existing aggregate ceilings. A
 	// missing receipt cannot discharge Reno undo or create a delivery callback.
 	// Path zero keeps half, and the nonzero contexts share the other half.
-	h.lostPackets.maxLength, path.lostPackets.maxLength = 32, 32/maxRecoveryPaths
+	h.lostPackets.setLimit(32)
+	path.lostPackets.setLimit(32 / maxRecoveryPaths)
 	h.ackCarriers.limit, path.ackCarriers.limit = maxRetiredAckCarriers/2, maxRetiredAckCarriers/2/maxRecoveryPaths
 	h.ackCarriers.trimRetirements(monotime.Now())
 	if h.paths == nil {

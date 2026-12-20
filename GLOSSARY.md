@@ -26,7 +26,7 @@ Language for QUIC transport behavior and the fork's transmission work.
 
 **Reno cutback**: A congestion-window reduction accepted for a flight of transmissions. Further congestion feedback from that flight can support the same cutback without causing another reduction.
 
-**Spurious-loss receipt**: An admitted acknowledgment of a transmission previously declared lost. It confirms the transmission arrived, without reversing its historical loss or retransmission actions.
+**Spurious-loss receipt**: An admitted acknowledgment of a transmission previously declared lost. It confirms the transmission arrived, without reversing congestion history or retransmission actions. An unexpired receipt corrects the public loss counters.
 
 **Adaptive application loss policy**: Path-local recovery classification trained only by surviving ordinary application-loss receipts. It suppresses application packet-distance loss and permits one fresh-send-gated time-threshold increase per ACK, capped at 2 RTT; Initial and Handshake keep their defaults. Greater reordering tolerance can delay genuine loss. See [ADR 0013](docs/adr/0013-adaptive-loss-thresholds.md).
 

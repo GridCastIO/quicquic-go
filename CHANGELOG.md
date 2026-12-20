@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Connection loss statistics.** `ConnectionStats().PacketsLost` and `BytesLost` now count recovery losses with both Reno and BBRv3. A late acknowledgment can lower both values. ECN alone and known local send failures no longer inflate loss. Older BBRv3 measurements remain unavailable. [Issue #1871](https://github.com/GridCastIO/quicquic-go/issues/1871)
+
 ## v0.66.0 — 2026-12-17
 
 Published [v0.66.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.66.0) at 00:14 UTC. [Minor scope, upstream provenance, and migration guidance](docs/releases/v0.66.0.md). The Go minimum remains 1.26.0, `go.mod` dependencies are unchanged from `v0.65.2`, and `retract [v0.0.0, v0.62.99]` is retained.

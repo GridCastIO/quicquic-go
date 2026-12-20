@@ -201,7 +201,7 @@ func ordinaryCostUnavailable(unit, source, reason string) ordinaryCostMetric {
 // these strings, and its tests read them from these declarations.
 const ordinaryCostCPUSource = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
 
-const ordinaryCostLostSource = "ConnectionStats().PacketsLost"
+const ordinaryCostLostSource = "ConnectionStats().PacketsLost (recovery v1)"
 
 const ordinaryCostUsefulSource = "receiver-counted application bytes in the window, every flow"
 
@@ -234,12 +234,8 @@ func ordinaryCostRSSMetric(raw uint64, unit, source string) (ordinaryCostMetric,
 	return metric, nil
 }
 
-// ordinaryCostLostMetric reports ConnectionStats().PacketsLost only where its producer is:
-// the Reno/CUBIC sender increments it, and BBR never does.
-func ordinaryCostLostMetric(controller string, lost uint64) ordinaryCostMetric {
-	if controller != "reno" {
-		return ordinaryCostUnavailable("packets", ordinaryCostLostSource, "only the Reno/CUBIC sender counts lost packets; "+controller+" leaves the counter at zero")
-	}
+// Separate recovery counts from measurements made by the legacy Reno sender.
+func ordinaryCostLostMetric(lost uint64) ordinaryCostMetric {
 	return ordinaryCostObserved(lost, "packets", ordinaryCostLostSource)
 }
 
@@ -683,7 +679,7 @@ type ordinaryCostServerConnResult struct {
 	// Controller is the connection's own congestion controller.
 	Controller  string `json:"controller"`
 	PacketsSent uint64 `json:"packets_sent"`
-	// PacketsLost is the legacy Reno field; Lost says whether the counter has a producer.
+	// PacketsLost mirrors the observed metric for both controllers.
 	PacketsLost  *uint64            `json:"packets_lost,omitempty"`
 	Lost         ordinaryCostMetric `json:"packets_lost_metric"`
 	BytesSent    uint64             `json:"bytes_sent"`
@@ -741,7 +737,7 @@ func ordinaryCostCollectServerConns(t testing.TB, s *ordinaryCostServer, control
 		if !entry.conn.ConnectionState().GSO {
 			gsoCapable = false
 		}
-		lost := ordinaryCostLostMetric(entry.conn.CongestionControlV1(), stats.PacketsLost)
+		lost := ordinaryCostLostMetric(stats.PacketsLost)
 		results = append(results, ordinaryCostServerConnResult{
 			Label: label, Multipath: negotiated, Controller: entry.conn.CongestionControlV1(),
 			PacketsSent: stats.PacketsSent, PacketsLost: lost.Value, Lost: lost, BytesSent: stats.BytesSent,
@@ -1270,23 +1266,19 @@ func TestOrdinaryCostMetrics(t *testing.T) {
 	_, err = ordinaryCostRSSMetric(math.MaxUint64/1000, "kB", "VmHWM")
 	require.Error(t, err, "a reading too large to normalize is refused, not wrapped")
 
-	zero := ordinaryCostLostMetric("reno", 0)
-	require.True(t, zero.Available, "Reno's zero is a counted zero")
-	require.Equal(t, uint64(0), *zero.Value)
-	require.Equal(t, ordinaryCostLostSource, zero.Source)
 	for _, lost := range []uint64{0, 9} {
-		bbr := ordinaryCostLostMetric("bbrv3", lost)
-		require.False(t, bbr.Available, "BBR never increments the counter")
-		require.Nil(t, bbr.Value)
-		require.NotEmpty(t, bbr.Reason)
-		require.Equal(t, ordinaryCostLostSource, bbr.Source)
+		metric := ordinaryCostLostMetric(lost)
+		require.True(t, metric.Available)
+		require.Equal(t, lost, *metric.Value)
+		require.Empty(t, metric.Reason)
+		require.Equal(t, ordinaryCostLostSource, metric.Source)
 	}
 	peak, err := ordinaryCostPeakRSS()
 	require.NoError(t, err)
 	require.Equal(t, ordinaryCostRSSSource, peak.Source, "the host profile's collector")
-	encoded, err := json.Marshal(ordinaryCostLostMetric("bbrv3", 0))
+	encoded, err := json.Marshal(ordinaryCostLostMetric(0))
 	require.NoError(t, err)
-	require.Contains(t, string(encoded), `"value":null`, "unavailable is not zero")
+	require.Contains(t, string(encoded), `"value":0`)
 }
 
 func TestOrdinaryCostHistogram(t *testing.T) {
@@ -1499,7 +1491,7 @@ func ordinaryCostSmoke(t *testing.T, spec ordinaryCostSpec, off bool) {
 	for _, conn := range server.Connections {
 		require.Empty(t, conn.CloseCause)
 		require.Equal(t, controller, conn.Controller)
-		require.Equal(t, controller == "reno", conn.Lost.Available, "only Reno's counter has a producer")
+		require.True(t, conn.Lost.Available)
 		require.Equal(t, ordinaryCostLostSource, conn.Lost.Source)
 		require.Equal(t, conn.Lost.Value, conn.PacketsLost)
 		require.Equal(t, granted && cell == "mixed-bulk" && conn.Label == ordinaryCostBackground, conn.Multipath)

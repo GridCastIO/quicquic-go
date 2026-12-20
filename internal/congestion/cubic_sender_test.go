@@ -48,7 +48,6 @@ func newTestCubicSender(cubic bool) *testCubicSender {
 		sender: newCubicSender(
 			&clock,
 			&rttStats,
-			&utils.ConnectionStats{},
 			!cubic,
 			protocol.InitialPacketSize,
 			initialCongestionWindowPackets*maxDatagramSize,
@@ -141,7 +140,7 @@ func TestRenoInitialPacketSizePacing(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			rtt := utils.NewRTTStats()
 			rtt.UpdateRTT(time.Second, 0)
-			sender := NewCubicSender(DefaultClock{}, rtt, &utils.ConnectionStats{}, size, true, nil)
+			sender := NewCubicSender(DefaultClock{}, rtt, size, true, nil)
 			now := monotime.Time(1)
 			// The 32-packet window and 5/4 pacing gain allow 40 packets/s.
 			// The ten-packet floor therefore determines the initial burst.
@@ -520,7 +519,6 @@ func TestCubicSenderSlowStartsUpToMaximumCongestionWindow(t *testing.T) {
 	sender := newCubicSender(
 		&clock,
 		&rttStats,
-		&utils.ConnectionStats{},
 		true,
 		protocol.InitialPacketSize,
 		initialCongestionWindowPackets*maxDatagramSize,
@@ -547,7 +545,6 @@ func TestCubicSenderSlowStartsPacketSizeIncrease(t *testing.T) {
 	sender := newCubicSender(
 		&clock,
 		&rttStats,
-		&utils.ConnectionStats{},
 		true,
 		protocol.InitialPacketSize,
 		initialCongestionWindowPackets*maxDatagramSize,
@@ -571,7 +568,6 @@ func TestCubicSenderLimitCwndIncreaseInCongestionAvoidance(t *testing.T) {
 	sender := newCubicSender(
 		&clock,
 		&rttStats,
-		&utils.ConnectionStats{},
 		false,
 		protocol.InitialPacketSize,
 		initialCongestionWindowPackets*maxDatagramSize,
