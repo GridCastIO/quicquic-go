@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -83,20 +84,23 @@ func sampleState() *WatchState {
 func TestStateSaveAndLoadRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
-	want := sampleState()
+	// Keep the oracle independent of the maps and slices passed to SaveState.
+	input, want := sampleState(), sampleState()
+	input.LastChangedAt = "2026-11-27T03:00:00Z"
+	want.LastChangedAt = input.LastChangedAt
 
-	if err := SaveState(path, want); err != nil {
+	if err := SaveState(path, input); err != nil {
 		t.Fatalf("SaveState failed: %v", err)
+	}
+	if !reflect.DeepEqual(input, want) {
+		t.Fatalf("SaveState changed caller state: got %+v want %+v", input, want)
 	}
 	got, err := LoadState(path)
 	if err != nil {
 		t.Fatalf("LoadState failed: %v", err)
 	}
-	if got.SchemaVersion != want.SchemaVersion || got.LastCheckedAt != want.LastCheckedAt {
-		t.Fatalf("round-trip metadata mismatch: got %+v want %+v", got, want)
-	}
-	if len(got.UpstreamAdvisories) != 1 || len(got.UpstreamReleases) != 1 || len(got.GoVulnEntries) != 3 {
-		t.Fatalf("round-trip counts mismatch: %+v", got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round-trip state mismatch: got %+v want %+v", got, want)
 	}
 }
 
