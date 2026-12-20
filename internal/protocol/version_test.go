@@ -108,7 +108,9 @@ func TestVersionGreasing(t *testing.T) {
 	var versions []Version
 	for range 25 {
 		before := slices.Clone(versions)
-		versions = GetGreasedVersions(versions)
+		next := GetGreasedVersions(versions)
+		require.Equal(t, before, versions)
+		versions = next
 		require.Len(t, versions, len(before)+1)
 		for _, v := range versions {
 			require.True(t, isReservedVersion(v))

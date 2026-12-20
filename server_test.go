@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
+	"github.com/GridCastIO/quicquic-go/internal/testdata"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 	"github.com/GridCastIO/quicquic-go/qlog"
@@ -1141,6 +1143,45 @@ func testServerHandshakeAdmission(t *testing.T, acceptEarly, failHandshake bool)
 	})
 }
 
+// Listen owns a single-use transport. Closing its listener must keep the
+// receive loop routing packets to connections that were still queued.
+func TestSingleUseListenerQueuedConnection(t *testing.T) {
+	for _, version := range []Version{Version1, Version2} {
+		t.Run(version.String(), func(t *testing.T) {
+			conf := &Config{Versions: []Version{version}}
+			ln, err := Listen(newUDPConnLocalhost(t), testdata.GetTLSConfig(), conf)
+			require.NoError(t, err)
+			defer (*Transport)(ln.baseServer.tr).Close()
+			defer ln.Close()
+			dialer := &Transport{Conn: newUDPConnLocalhost(t)}
+			defer dialer.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+			defer cancel()
+			client, err := dialer.Dial(ctx, ln.Addr(), candidateClientTLS(), conf)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return len(ln.baseServer.connQueue) == 1 }, scaleDuration(time.Second), time.Millisecond)
+			require.NoError(t, ln.Close())
+			server, err := ln.Accept(ctx)
+			require.NoError(t, err)
+			defer server.CloseWithError(0, "")
+
+			str, err := client.OpenUniStreamSync(ctx)
+			require.NoError(t, err)
+			_, err = str.Write([]byte{42})
+			require.NoError(t, err)
+			require.NoError(t, str.Close())
+			recv, err := server.AcceptUniStream(ctx)
+			require.NoError(t, err)
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, recv.SetReadDeadline(deadline))
+			data, err := io.ReadAll(recv)
+			require.NoError(t, err)
+			require.Equal(t, []byte{42}, data)
+		})
+	}
+}
+
 func TestServerAcceptQueue(t *testing.T) {
 	var conns []*connTestHooks
 	rejectedCloseError := make(chan TransportErrorCode, 1)
@@ -1204,6 +1245,8 @@ func TestServerAcceptQueue(t *testing.T) {
 	defer cancel()
 	_, err := server.Accept(ctx)
 	require.NoError(t, err)
+
+	require.Len(t, server.connQueue, protocol.MaxAcceptQueueSize-1)
 
 	// it's now possible to enqueue a new connection
 	server.handlePacket(

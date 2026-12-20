@@ -108,7 +108,7 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 	requireAcceptQueueDrains(t, ctx, server, conns)
 }
 
-func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *quic.Listener, conns []*quic.Conn, accepted ...*quic.Conn) {
+func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *acceptQueueListener, conns []*quic.Conn, accepted ...*quic.Conn) {
 	t.Helper()
 	// The accept queue isn't ordered by dial order: accept all connections before closing any of them.
 	for range protocol.MaxAcceptQueueSize {
@@ -116,6 +116,12 @@ func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *quic.Li
 		require.NoError(t, err)
 		accepted = append(accepted, c)
 	}
+	// Check the terminal result independently of the traffic deadline.
+	terminal, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+	defer cancel()
+	_, err := server.Accept(terminal)
+	require.ErrorIs(t, err, quic.ErrServerClosed)
+
 	// An open context alone would miss a listener that stopped routing packets.
 	// Include the connection accepted before refill, whose client is also in conns.
 	require.Len(t, accepted, len(conns))
@@ -145,8 +151,6 @@ func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *quic.Li
 	for _, c := range accepted {
 		require.NoError(t, c.CloseWithError(0, ""))
 	}
-	_, err := server.Accept(ctx)
-	require.ErrorIs(t, err, quic.ErrServerClosed)
 }
 
 type brokenConn struct {
