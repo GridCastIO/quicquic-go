@@ -110,6 +110,10 @@ def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform
             record["client"]["flows"].append(background)
         else:
             record["client"]["flows"] += [flow("background"), flow("background")]
+        for background in record["client"]["flows"][1:]:
+            row = copy.deepcopy(connection)
+            row.update(label="background", multipath_negotiated=background["multipath_negotiated"])
+            record["server"]["connections"].append(row)
     if cell == "stateless-pressure":
         record["client"]["flood"] = {"sent": 600000, "resets": 300000}
     record["client"]["useful_bytes"] = metric(sum(f["useful_bytes"] for f in record["client"]["flows"]), "bytes", USEFUL_SOURCE)
@@ -800,6 +804,22 @@ class MetricRecordTests(unittest.TestCase):
         record["server"]["connections"] = []
         with self.assertRaisesRegex(ValueError, "connections"):
             driver.check_observation(record)
+
+    def test_loss_requires_the_complete_connection_population(self):
+        for profile in (driver.CONTROL, driver.OPTED_IN):
+            record = observation("mixed-bulk", profile)
+            rows = record["server"]["connections"]
+            rows.reverse()  # Accept order need not match the order of client dials.
+            rows[0]["packets_lost"] = rows[0]["packets_lost_metric"]["value"] = 9
+            driver.check_observation(record)
+            for name, edit in (("missing positive row", lambda r: r.pop(0)),
+                               ("wrong label", lambda r: r[0].update(label="ordinary")),
+                               ("extra row", lambda r: r.append(r[0]))):
+                with self.subTest(profile=profile, case=name):
+                    altered = copy.deepcopy(record)
+                    edit(altered["server"]["connections"])
+                    with self.assertRaisesRegex(ValueError, "connections"):
+                        driver.check_observation(altered)
 
     def test_reno_zero_is_a_counted_zero(self):
         record = observation()

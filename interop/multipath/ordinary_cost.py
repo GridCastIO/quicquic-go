@@ -295,9 +295,17 @@ def check_metrics(record, platform_profile, controller):
         for legacy, field in (("rss_kb_at_20s", "peak_rss_at_sample"), ("rss_kb_end", "peak_rss_end")):
             if server.get(legacy) != server[field]["value"]:
                 raise ValueError(f"{legacy}: RSS alias does not match its {field} reading")
-    if not isinstance(server.get("connections"), list) or not server["connections"]:
-        raise ValueError("server connections must supply packet loss evidence")
-    for connection in server["connections"]:
+    # One server observation per dial, regardless of accept order or useful delivery.
+    background = 0
+    if record["cell"] == "mixed-bulk":
+        background = 2 if record["profile"] == CONTROL else 1
+    connections = server.get("connections")
+    if not isinstance(connections, list) or len(connections) != 1 + background:
+        raise ValueError("server connections do not cover the workload")
+    labels = [row.get("label") for row in connections if isinstance(row, dict)]
+    if labels.count("ordinary") != 1 or labels.count("background") != background:
+        raise ValueError("server connections do not match the expected ordinary and background flows")
+    for connection in connections:
         lost = check_loss(connection, platform_profile)
         if connection.get("controller") != controller:
             raise ValueError("a server connection ran another controller")

@@ -99,8 +99,8 @@ func TestLossSubmissionCorrectedBeforePublication(t *testing.T) {
 		var stats utils.ConnectionStats
 		// Coalesced packets share an end offset. Only one has been corrected.
 		shared, tail := r.position(1200), r.position(2400)
-		shared.adjust(&stats, 500)
 		shared.adjust(&stats, 700)
+		shared.adjust(&stats, 500)
 		tail.adjust(&stats, 1200)
 		shared.adjust(&stats, -500)
 		// A snapshot can race each atomic addition. A final sum of zero cannot
