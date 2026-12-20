@@ -888,6 +888,13 @@ func TestPathDetachAuthority(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			require.ErrorIs(t, f.c.waitTransportDetachedPrivate(ctx, origin), context.DeadlineExceeded)
+			waited := make(chan error, 1)
+			go func() { waited <- f.c.waitTransportDetachedPrivate(t.Context(), origin) }()
+			synctest.Wait()
+			require.Empty(t, waited)
+			cause := &errTransportClosed{}
+			f.c.ctxCancel(cause)
+			require.Same(t, cause, <-waited)
 		})
 	})
 	t.Run("a captured reset holds publication", func(t *testing.T) {
