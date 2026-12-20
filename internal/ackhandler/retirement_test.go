@@ -23,7 +23,7 @@ func (r *retirementTracker) frame(seq uint64) Frame {
 func TestRetirementReceipts(t *testing.T) {
 	const level = protocol.Encryption1RTT
 	now := monotime.Now()
-	for _, scenario := range []string{"loss", "expiry", "eviction", "path admission"} {
+	for _, scenario := range []string{"loss", "expiry", "before expiry", "eviction", "path admission", "close", "reclaim"} {
 		t.Run(scenario, func(t *testing.T) {
 			rtt := utils.NewRTTStats()
 			h := NewSentPacketHandler(0, 1200, rtt, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger).(*sentPacketHandler)
@@ -49,38 +49,73 @@ func TestRetirementReceipts(t *testing.T) {
 				require.Error(t, ack(now, 0, 4))
 				require.Zero(t, first.late)
 				require.NoError(t, ack(now, 0, 1))
+				check := func() {
+					t.Helper()
+					require.Equal(t, retirementTracker{late: 1, lost: 1}, first)
+					require.Equal(t, first, second)
+					require.Equal(t, retirementTracker{lost: 1}, unrelated)
+				}
+				check()
 				require.NoError(t, ack(now, 0))
-				require.Equal(t, retirementTracker{late: 1, lost: 1}, first)
-				require.Equal(t, first, second)
-				require.Equal(t, retirementTracker{lost: 1}, unrelated)
+				check()
 				return
 			}
 			require.True(t, h.QueueProbePacketAt(level, now))
-			if scenario == "expiry" {
-				require.NoError(t, ack(now.Add(4*rtt.PTO(true)), 0))
-				require.Zero(t, first.late)
+			switch scenario {
+			case "close", "reclaim":
+				require.NotEmpty(t, h.ackCarriers.retirements)
+				if scenario == "close" {
+					h.Close()
+				} else {
+					require.NoError(t, h.AddPath(17, 1200))
+					h.RetirePath(0)
+					h.RemovePath(0)
+				}
+				require.Empty(t, h.ackCarriers.retirements)
+				return
+			case "expiry", "before expiry":
+				at := now.Add(3 * rtt.PTO(true))
+				want := 0
+				if scenario == "before expiry" {
+					at = at.Add(-time.Nanosecond)
+					want = 1
+				}
+				require.NoError(t, ack(at, 0))
+				require.Equal(t, want, first.late)
 				return
 			}
+			var oldest retirementTracker
 			var last retirementTracker
 			n := protocol.PacketNumber(64)
 			if scenario == "path admission" {
 				n = 32
 			}
 			for pn := protocol.PacketNumber(1); pn <= n; pn++ {
-				send(pn, last.frame(uint64(pn)))
+				if pn == 1 {
+					send(pn, oldest.frame(3))
+				} else {
+					send(pn, last.frame(uint64(pn+2)))
+				}
 				require.True(t, h.QueueProbePacketAt(level, now))
 			}
 			if scenario == "path admission" {
 				require.NoError(t, h.AddPath(17, 1200))
+				var child retirementTracker
 				for pn := protocol.PacketNumber(0); pn <= 1; pn++ {
-					h.SentPacketWithContext(PacketContext{PathID: 17}, now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, level, protocol.ECNNon, 100, false, false)
+					h.SentPacketWithContext(PacketContext{PathID: 17}, now, pn, protocol.InvalidPacketNumber, nil, []Frame{child.frame(uint64(pn + 100))}, level, protocol.ECNNon, 100, false, false)
 				}
+				path := h.RecoveryOnPath(17)
+				require.True(t, path.QueueProbePacket(level))
+				require.True(t, path.QueueProbePacket(level))
 				_, err := h.ReceivedAck(&wire.AckFrame{HasPathID: true, PathID: 17, AckRanges: ackRanges(1)}, level, now)
 				require.NoError(t, err)
+				require.Equal(t, 1, child.late)
+				require.Zero(t, oldest.late)
 			}
-			require.NoError(t, ack(now, 0, n))
+			require.NoError(t, ack(now, 0, 1, n))
 			require.Zero(t, first.late)
 			require.Equal(t, 1, last.late)
+			require.Equal(t, 1, oldest.late)
 		})
 	}
 }

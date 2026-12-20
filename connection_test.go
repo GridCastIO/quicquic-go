@@ -331,6 +331,7 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			originQueue := tc.conn.emission.queue.(*sendQueue).queue
 			var carrier protocol.PacketNumber
 			drainRetireSeqs := func(dcid protocol.ConnectionID) []uint64 {
+				t.Helper()
 				var seqs []uint64
 				for len(originQueue) > 0 {
 					entry := <-originQueue
