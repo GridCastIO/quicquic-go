@@ -240,6 +240,8 @@ func TestLocalECNSnapshotSupersession(t *testing.T) {
 				}
 				ackBBRECNAt(t, h, now.Add(10*time.Millisecond), ackRanges(pns...), counts, ce)
 				require.Equal(t, protocol.ECT0, h.ECNMode(true))
+				require.Zero(t, h.connStats.PacketsLost.Load(), "pending CE must not delay a confirmed public correction")
+				require.Zero(t, h.connStats.BytesLost.Load())
 				expected := protocol.ByteCount(18816)
 				if tc.outcome != localPacketPending {
 					require.Equal(t, protocol.ByteCount(26880), h.congestion.GetCongestionWindow(), "pending CE must resolve before undo can restore the window")
@@ -722,4 +724,69 @@ func TestTargetECNAllCEAfterRestart(t *testing.T) {
 			require.Equal(t, protocol.ECNNon, h.ECNMode(true), "all current tests were CE-marked, so failure survives restart")
 		})
 	}
+}
+
+// A received loss can still occupy Reno's undo history when the same ACK
+// declares a new loss. Public correction capacity must already be free.
+func TestLocalECNFullPathLossCorrection(t *testing.T) {
+	for _, bbr := range []bool{false, true} {
+		t.Run(fmt.Sprintf("BBR=%t", bbr), func(t *testing.T) {
+			h, _ := newLocalECNTestHandler(t, bbr)
+			start := monotime.Time(time.Second)
+			h.DropPackets(protocol.EncryptionInitial, start)
+			h.DropPackets(protocol.EncryptionHandshake, start)
+			if bbr {
+				addTestBBRPath(t, h, 17, &testECNAuthority{drained: true, capable: true})
+			} else {
+				require.NoError(t, h.AddPath(17, 1200))
+			}
+			path := h.path(17)
+			path.appDataPackets.pns = newSequentialPacketNumberGenerator(0)
+			var tracker packetTracker
+			send := func(at monotime.Time) {
+				t.Helper()
+				pn := path.PopPacketNumber(protocol.Encryption1RTT)
+				token, err := h.RegisterLocalPacket(PacketContext{PathID: 17}, at, pn, protocol.InvalidPacketNumber, nil, []Frame{tracker.NewPingFrame(pn)}, protocol.Encryption1RTT, path.ECNMode(true), 1200)
+				require.NoError(t, err)
+				require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, at))
+			}
+			check := func(count uint64) {
+				t.Helper()
+				require.Equal(t, count, h.connStats.PacketsLost.Load())
+				require.Equal(t, count*1200, h.connStats.BytesLost.Load())
+			}
+			for range 11 {
+				send(start)
+			}
+			ecnPathAck(t, h, 17, 17, start.Add(100*time.Millisecond), 1, 0, 10)
+			require.Equal(t, []protocol.PacketNumber{0, 1, 2, 3, 4, 5, 6, 7}, tracker.Lost)
+			check(8)
+			send(start.Add(105 * time.Millisecond))
+			ecnPathAck(t, h, 17, 17, start.Add(112*time.Millisecond), 4, 0, 7, 9, 10, 11)
+			require.Equal(t, []protocol.PacketNumber{0, 1, 2, 3, 4, 5, 6, 7, 8}, tracker.Lost)
+			check(8)
+			for _, ms := range []int{113, 114} {
+				ecnPathAck(t, h, 17, 17, start.Add(time.Duration(ms)*time.Millisecond), 5, 0, 0)
+				check(7)
+			}
+		})
+	}
+}
+
+func TestLocalECNEnabledAfterLoss(t *testing.T) {
+	h := newLocalTestHandler(t).(*sentPacketHandler)
+	start := monotime.Time(time.Second)
+	const level = protocol.Encryption1RTT
+	var pns []protocol.PacketNumber
+	for range 4 {
+		pn, token := registerLocalTestPacket(t, h, start, level, []Frame{{Frame: &wire.PingFrame{}}})
+		require.NoError(t, h.CompleteLocalPacket(token, LocalPacketAccepted, start))
+		pns = append(pns, pn)
+	}
+	ackBBRECNAt(t, h, start.Add(100*time.Millisecond), ackRanges(pns[1:]...), 0, 0)
+	require.EqualValues(t, 1, h.connStats.PacketsLost.Load())
+	h.SetPathECN(PathECN{Capable: true})
+	ackBBRECNAt(t, h, start.Add(101*time.Millisecond), ackRanges(pns[0]), 0, 0)
+	require.Zero(t, h.connStats.PacketsLost.Load())
+	require.Zero(t, h.connStats.BytesLost.Load())
 }

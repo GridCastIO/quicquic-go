@@ -801,6 +801,19 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 	ackRangeIdx := len(ack.AckRanges) - 1
 	var spuriousLosses []lostPacket
 	retainUndo := h.localRenoECN() != nil
+	if retainUndo && (len(h.lostPackets.lostPackets) > 0 || len(h.lostPackets.localCharges) > 0) {
+		h.lostPackets.splitLocalCharges()
+		// Release public capacity before this ACK can declare more losses.
+		h.lostPackets.localCharges = slices.DeleteFunc(h.lostPackets.localCharges, func(c localLossCharge) bool {
+			if !ack.AcksPacket(c.pn) {
+				return false
+			}
+			if !c.sent.Before(cutoff) {
+				lossPosition{}.adjust(h.connStats, -c.length)
+			}
+			return true
+		})
+	}
 	for i := range h.lostPackets.lostPackets {
 		p := &h.lostPackets.lostPackets[i]
 		if p.received {
@@ -836,7 +849,9 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 			// Diagnostics keep their consumption-before-cleanup order. Only
 			// surviving evidence may train policy or restore congestion state.
 			if !sendTime.Before(cutoff) {
-				p.position.adjust(h.connStats, -p.length)
+				if !retainUndo {
+					p.position.adjust(h.connStats, -p.length)
+				}
 				h.packetThresholdDisabled = true
 				if h.minPNToRelaxReordering != protocol.InvalidPacketNumber && pn >= h.minPNToRelaxReordering {
 					maxTimeReordering = max(maxTimeReordering, timeReordering)
@@ -865,6 +880,10 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, rcvTime mon
 
 func (h *sentPacketHandler) finishSpuriousLosses(packets []lostPacket, now monotime.Time) {
 	if h.localRenoECN() != nil {
+		if len(h.lostPackets.localCharges) > 0 {
+			cutoff := now.Add(-3 * h.rttStats.PTO(false))
+			h.lostPackets.localCharges = slices.DeleteFunc(h.lostPackets.localCharges, func(c localLossCharge) bool { return c.sent.Before(cutoff) })
+		}
 		h.settleLocalUndo(now)
 		return
 	}
@@ -1252,6 +1271,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			if p.Outstanding() {
 				p.position.adjust(h.connStats, p.Length)
 				if pnSpace == h.appDataPackets {
+					if h.localRenoECN() != nil {
+						h.lostPackets.splitLocalCharges()
+					}
 					h.lostPackets.Add(pn, p.recoveryTime(), p.Length, p.position)
 				} else {
 					if pnSpace.handshakeLosses == nil {

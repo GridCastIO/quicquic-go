@@ -821,6 +821,19 @@ class MetricRecordTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "connections"):
                         driver.check_observation(altered)
 
+    def test_mixed_role_must_match_server_negotiation(self):
+        record = observation("mixed-bulk", driver.OPTED_IN)
+        ordinary, background = record["server"]["connections"]
+        background["packets_lost"] = background["packets_lost_metric"]["value"] = 9
+        driver.check_observation(record)
+        ordinary["label"], background["label"] = "background", "ordinary"
+        with self.assertRaisesRegex(ValueError, "multipath_negotiated"):
+            driver.check_observation(record)
+        ordinary["label"] = "ordinary"
+        record["server"]["connections"][1] = dict(ordinary, label="background")
+        with self.assertRaisesRegex(ValueError, "multipath_negotiated"):
+            driver.check_observation(record)
+
     def test_reno_zero_is_a_counted_zero(self):
         record = observation()
         driver.check_observation(record)

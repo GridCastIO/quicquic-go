@@ -17,9 +17,19 @@ type lostPacket struct {
 	received     bool // local Reno receipt held while a possible CE delta is unresolved
 }
 
+// Native Reno can retain a received packet for CE arbitration after its
+// public charge has been reversed. Keep only the facts needed for correction.
+// Native completion has already established submission eligibility.
+type localLossCharge struct {
+	pn     protocol.PacketNumber
+	sent   monotime.Time
+	length protocol.ByteCount
+}
+
 type lostPacketTracker struct {
-	maxLength   int
-	lostPackets []lostPacket
+	localCharges []localLossCharge
+	maxLength    int
+	lostPackets  []lostPacket
 }
 
 func newLostPacketTracker(maxLength int) *lostPacketTracker {
@@ -31,7 +41,39 @@ func newLostPacketTracker(maxLength int) *lostPacketTracker {
 	}
 }
 
+// The correction history follows the same path budget as policy history,
+// but never affects path admission, loss detection or congestion response.
+func (t *lostPacketTracker) setLimit(limit int) {
+	t.maxLength = limit
+	if len(t.localCharges) > limit {
+		t.localCharges = t.localCharges[len(t.localCharges)-limit:]
+	}
+}
+
+// ECN can first become available with losses already outstanding. Split
+// the histories before the first loss or ACK with local Reno ECN enabled.
+// An empty non-nil slice stays independent until the next history reset.
+func (t *lostPacketTracker) splitLocalCharges() {
+	if t.localCharges != nil {
+		return
+	}
+	t.localCharges = make([]localLossCharge, 0, max(4, len(t.lostPackets)))
+	for _, p := range t.lostPackets {
+		t.chargeLocal(p.PacketNumber, p.SendTime, p.length)
+	}
+}
+
+func (t *lostPacketTracker) chargeLocal(pn protocol.PacketNumber, sent monotime.Time, length protocol.ByteCount) {
+	if len(t.localCharges) == t.maxLength {
+		t.localCharges = t.localCharges[1:]
+	}
+	t.localCharges = append(t.localCharges, localLossCharge{pn, sent, length})
+}
+
 func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time, length protocol.ByteCount, pos lossPosition) {
+	if t.localCharges != nil {
+		t.chargeLocal(p, sendTime, length)
+	}
 	if len(t.lostPackets) == t.maxLength {
 		t.lostPackets[0] = lostPacket{}
 		t.lostPackets = t.lostPackets[1:]
@@ -80,6 +122,7 @@ func (t *lostPacketTracker) DeleteBefore(ti monotime.Time) {
 }
 
 func (t *lostPacketTracker) Reset() {
+	t.localCharges = nil
 	clear(t.lostPackets)
 	t.lostPackets = t.lostPackets[:0]
 }

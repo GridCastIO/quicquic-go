@@ -306,6 +306,9 @@ def check_metrics(record, platform_profile, controller):
     if labels.count("ordinary") != 1 or labels.count("background") != background:
         raise ValueError("server connections do not match the expected ordinary and background flows")
     for connection in connections:
+        negotiated = record["profile"] == OPTED_IN and connection["label"] == "background"
+        if connection.get("multipath_negotiated") is not negotiated:
+            raise ValueError("server connections must record multipath_negotiated consistently with their role")
         lost = check_loss(connection, platform_profile)
         if connection.get("controller") != controller:
             raise ValueError("a server connection ran another controller")
@@ -352,8 +355,6 @@ def check_observation(record, expected_go=GO_VERSION):
     if server.get("multipath_advertised") != (negotiated and profile == OPTED_IN):
         raise ValueError(f"{cell}/{profile}: multipath advertisement does not match the platform profile")
     if not negotiated:
-        if any(conn.get("multipath_negotiated") is not False for conn in server["connections"]):
-            raise ValueError(f"{cell}/{profile}: {platform_profile} server connections must record multipath_negotiated false")
         if any(flow.get("multipath_negotiated") is not False for flow in client["flows"]):
             raise ValueError(f"{cell}/{profile}: {platform_profile} client flows must record multipath_negotiated false")
     closes = client["flows"] + server["connections"]
