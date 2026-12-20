@@ -73,17 +73,23 @@ func TestLogLevelDebug(t *testing.T) {
 }
 
 func TestNoTimestampWithEmptyFormat(t *testing.T) {
-	logger, b := captureLogger(t)
+	for _, initial := range []string{"standard", "custom"} {
+		t.Run(initial, func(t *testing.T) {
+			logger, b := captureLogger(t)
+			logger.SetLogLevel(LogLevelDebug)
+			log.SetFlags(log.LstdFlags)
+			if initial == "custom" {
+				logger.SetLogTimeFormat("2006")
+				logger.Debugf("debug")
+				require.Regexp(t, `^[0-9]{4} debug\n$`, b.String())
+				b.Reset()
+			}
 
-	logger.SetLogLevel(LogLevelDebug)
-	logger.SetLogTimeFormat("2006")
-	logger.Debugf("debug")
-	require.Regexp(t, `^[0-9]{4} debug\n$`, b.String())
-
-	b.Reset()
-	logger.SetLogTimeFormat("")
-	logger.Debugf("debug")
-	require.Equal(t, "debug\n", b.String())
+			logger.SetLogTimeFormat("")
+			logger.Debugf("debug")
+			require.Equal(t, "debug\n", b.String())
+		})
+	}
 }
 
 func TestAddTimestamp(t *testing.T) {
