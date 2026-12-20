@@ -795,6 +795,12 @@ class RevalidationTests(unittest.TestCase):
 class MetricRecordTests(unittest.TestCase):
     """Every metric names its unit and producer, and an unavailable one has no value."""
 
+    def test_empty_server_cannot_supply_a_zero_loss_count(self):
+        record = observation()
+        record["server"]["connections"] = []
+        with self.assertRaisesRegex(ValueError, "connections"):
+            driver.check_observation(record)
+
     def test_reno_zero_is_a_counted_zero(self):
         record = observation()
         driver.check_observation(record)

@@ -77,6 +77,12 @@ elif role == "verify":
         "client": {"go": os.environ.get("FAKE_GO", "go1.27.4"), "self_cpu": metric(4, "ns")},
         "workload_failures": [],
     }
+    labels = ["focal-1", "focal-2"] if spec["arm"] == "pair" else ["focal-1"]
+    if spec["topology"] == "shared":
+        labels.append("competitor")
+    result["client"]["flows"] = [{"label": label, "controller": "reno" if label == "competitor" else spec["controller"],
+                                  "packets_lost_metric": dict(metric(0, "packets"), source="ConnectionStats().PacketsLost (recovery v1)")}
+                                 for label in labels]
     if spec["topology"] == "shared":
         empty = {"count": 0, "p50_us": 0, "p99_us": 0, "max_us": 0}
         result["server"]["flows"]["competitor"] = {"stream_useful_bytes": 300, "datagram_useful_bytes": 0, "max_receive_gap_ns": 9,
@@ -357,6 +363,15 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(identity["evidence_class"], driver.EVIDENCE_CLASS[c1.DARWIN])
 
 
+def loss_flows(topology, arm, controller):
+    labels = ["focal-1", "focal-2"] if arm == "pair" else ["focal-1"]
+    if topology == "shared":
+        labels.append("competitor")
+    return [{"label": label, "controller": "reno" if label == "competitor" else controller,
+             "packets_lost_metric": {"value": i, "unit": "packets", "source": c1.LOST_SOURCE, "available": True}}
+            for i, label in enumerate(labels)]
+
+
 def observation(profile=c1.LINUX):
     goos, goarch = c1.PROFILES[profile]["identity"]
     metric = lambda value, unit: {"value": value, "unit": unit, "source": "fixture producer", "available": True}
@@ -369,7 +384,7 @@ def observation(profile=c1.LINUX):
                    "useful_bytes": metric(3, "bytes"),
                    "flows": {"focal-1": {"datagram_latency": {"count": 2, "p50_us": 1.0, "p99_us": 2.0, "max_us": 2.0},
                                          "object_completion": {"count": 0, "p50_us": 0, "p99_us": 0, "max_us": 0}}}},
-        "client": {"self_cpu": metric(1, "ns")},
+        "client": {"self_cpu": metric(1, "ns"), "flows": loss_flows("shared", "pair", "bbrv3")},
         "workload_failures": [],
     }
 
@@ -518,7 +533,7 @@ def run_record(topology, arm, controller, seed, useful, competitor=300):
         "relay": {"config": {"kind": topology}, "routes": [
             {"name": route, "forward": {"dropped": 0, "overflow": 0}, "reverse": {"overflow": 0}} for route in routes]},
         "server": {"self_cpu": cpu, "peak_rss_end": rss, "useful_bytes": {**cpu, "value": useful, "unit": "bytes"}, "flows": flows},
-        "client": {"self_cpu": cpu}, "workload_failures": [],
+        "client": {"self_cpu": cpu, "flows": loss_flows(topology, arm, controller)}, "workload_failures": [],
     }
     return {"launched": {}, "status": "succeeded", "topology": topology, "arm": arm, "controller": controller, "seed": seed,
             "platform_profile": c1.DARWIN, "occupied_s": 80.0, "process_cpu_s": {}, "exit": {},
@@ -568,6 +583,24 @@ class DarwinVerdictTests(unittest.TestCase):
         (directory / "summary.json").write_text(json.dumps(summary))
         (directory / "observations.jsonl").write_text(json.dumps(record) + "\n")
         return directory
+
+    def test_saved_loss_evidence(self):
+        key = "shared/pair/2"
+        directory = self.run_directory(key)
+        path = directory / "observations.jsonl"
+        original = path.read_text()
+        driver.read_run(driver.verdict_key(key), directory)
+        for edit in (lambda flows: flows.clear(),
+                     lambda flows: flows[1].pop("packets_lost_metric"),
+                     lambda flows: flows[0]["packets_lost_metric"].update(source="ConnectionStats().PacketsLost"),
+                     lambda flows: flows[0]["packets_lost_metric"].update(available=False, value=None, reason="legacy"),
+                     lambda flows: flows[2].pop("packets_lost_metric"),
+                     lambda flows: flows[2].update(controller="bbrv3")):
+            record = json.loads(original)
+            edit(record["observation"]["client"]["flows"])
+            path.write_text(json.dumps(record) + "\n")
+            with self.assertRaises(ValueError):
+                driver.read_run(driver.verdict_key(key), directory)
 
     def inventory(self, useful=None, competitor=None, changes=None, unequal=False, reno=False):
         """Every judged run; useful and competitor map (topology, arm) to per-N values."""

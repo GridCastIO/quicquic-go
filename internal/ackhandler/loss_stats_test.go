@@ -92,3 +92,27 @@ func TestLossSubmissionScalarProgress(t *testing.T) {
 	third.adjust(&stats, -1200)
 	require.EqualValues(t, 2400, stats.BytesLost.Load())
 }
+
+func TestLossSubmissionCorrectedBeforePublication(t *testing.T) {
+	for _, prefix := range []bool{false, true} {
+		var r LossSubmission
+		var stats utils.ConnectionStats
+		// Coalesced packets share an end offset. Only one has been corrected.
+		shared, tail := r.position(1200), r.position(2400)
+		shared.adjust(&stats, 500)
+		shared.adjust(&stats, 700)
+		tail.adjust(&stats, 1200)
+		shared.adjust(&stats, -500)
+		// A snapshot can race each atomic addition. A final sum of zero cannot
+		// establish that no corrected charge was ever visible during a drain.
+		require.ElementsMatch(t, []pendingLoss{{&stats, 1200, 700}, {&stats, 2400, 1200}}, r.state.pending)
+		if prefix {
+			r.SubmittedPrefix(1200)
+			require.EqualValues(t, 1, stats.PacketsLost.Load())
+			require.EqualValues(t, 700, stats.BytesLost.Load())
+		}
+		r.Complete(2400)
+		require.EqualValues(t, 2, stats.PacketsLost.Load())
+		require.EqualValues(t, 1900, stats.BytesLost.Load())
+	}
+}

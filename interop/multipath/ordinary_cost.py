@@ -267,6 +267,15 @@ def check_identity(record, platform_profile):
             raise ValueError(f"{role}: native identity {record[role].get('platform')} is not {expected}")
 
 
+def check_loss(connection, platform_profile):
+    metric = connection.get("packets_lost_metric") if isinstance(connection, dict) else None
+    lost = check_metric("packets_lost_metric", metric, "packets")
+    check_source("packets_lost_metric", metric, platform_profile, "packets_lost_metric")
+    if lost is None or metric.get("bytes") is not None or metric.get("reason", "") != "":
+        raise ValueError("packets lost must be an observed count")
+    return lost
+
+
 def check_metrics(record, platform_profile, controller):
     server, client = record["server"], record["client"]
     for role in (server, client):
@@ -286,12 +295,13 @@ def check_metrics(record, platform_profile, controller):
         for legacy, field in (("rss_kb_at_20s", "peak_rss_at_sample"), ("rss_kb_end", "peak_rss_end")):
             if server.get(legacy) != server[field]["value"]:
                 raise ValueError(f"{legacy}: RSS alias does not match its {field} reading")
+    if not isinstance(server.get("connections"), list) or not server["connections"]:
+        raise ValueError("server connections must supply packet loss evidence")
     for connection in server["connections"]:
-        lost = check_metric("packets_lost_metric", connection.get("packets_lost_metric"), "packets")
-        check_source("packets_lost_metric", connection["packets_lost_metric"], platform_profile, "packets_lost_metric")
+        lost = check_loss(connection, platform_profile)
         if connection.get("controller") != controller:
             raise ValueError("a server connection ran another controller")
-        if lost is None or type(connection.get("packets_lost")) is not int or connection["packets_lost"] != lost:
+        if type(connection.get("packets_lost")) is not int or connection["packets_lost"] != lost:
             raise ValueError(f"{controller} packets lost must match the observed count")
     delivered = check_metric("useful_bytes", client.get("useful_bytes"), "bytes")
     check_source("useful_bytes", client["useful_bytes"], platform_profile, "useful_bytes")

@@ -1,6 +1,7 @@
 package ackhandler
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -140,6 +141,16 @@ func (pos lossPosition) adjust(stats *utils.ConnectionStats, length protocol.Byt
 			return
 		}
 		if !s.done && int(pos.end) > s.through {
+			// A correction arriving before publication cancels one charge.
+			// Equal lengths at the same offset share a disposition, so their
+			// contributions are interchangeable even for coalesced packets.
+			if length < 0 {
+				charge := pendingLoss{stats, int(pos.end), -length}
+				if i := slices.Index(s.pending, charge); i >= 0 {
+					s.pending = slices.Delete(s.pending, i, i+1)
+				}
+				return
+			}
 			s.pending = append(s.pending, loss)
 			return
 		}
