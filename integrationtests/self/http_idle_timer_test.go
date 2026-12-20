@@ -3,11 +3,13 @@ package self_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -141,31 +143,45 @@ func TestHTTPServerIdleTimerRestartsWithPendingHeaders(t *testing.T) {
 			close(entered)
 			<-release
 		}), 100*time.Millisecond)
-		defer func() {
-			close(release)
-			closeServer()
-		}()
+		defer closeServer()
+		unblock := sync.OnceFunc(func() { close(release) })
 		var conn *quic.Conn
 		tr := newSimnetHTTPTransport(clientTransport, serverPC, getTLSClientConfig(), func(c *quic.Conn) { conn = c })
 		defer tr.Close()
+		req := newRequest(t, http.MethodGet, "https://localhost/")
+		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
+		var exchangeErr error
 		go func() {
 			defer close(done)
-			resp, err := tr.RoundTrip(newRequest(t, http.MethodGet, "https://localhost/"))
-			require.NoError(t, err)
+			resp, err := tr.RoundTrip(req.WithContext(ctx))
+			if err != nil {
+				exchangeErr = err
+				return
+			}
 			_, err = io.Copy(io.Discard, resp.Body)
-			require.NoError(t, err)
-			require.NoError(t, resp.Body.Close())
+			exchangeErr = errors.Join(err, resp.Body.Close())
 		}()
-		<-entered
+		defer func() {
+			unblock()
+			cancel()
+			<-done
+		}()
+		select {
+		case <-entered:
+		case <-done:
+			require.NoError(t, exchangeErr)
+			t.Fatal("exchange completed before handler entry")
+		}
 		str, err := conn.OpenStream()
 		require.NoError(t, err)
 		_, err = str.Write(quicvarint.Append([]byte{0x1}, http.DefaultMaxHeaderBytes))
 		require.NoError(t, err)
 		time.Sleep(200 * time.Millisecond)
 		require.NoError(t, conn.Context().Err(), "complete active headers must suspend idle enforcement")
-		release <- struct{}{}
+		unblock()
 		<-done
+		require.NoError(t, exchangeErr)
 		requireHTTPIdleTimeoutClose(t, conn)
 	})
 }

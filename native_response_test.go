@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -23,29 +24,42 @@ import (
 func TestEndpointPublicWriteBorrowsUntilReturn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
 		payload := []byte("public payload")
+		entered := make(chan []byte, 1)
 		endpoint := startNativeEndpoint(endpointTestNative{send: func(data []byte) (int, error) {
-			require.Same(t, &payload[0], &data[0])
+			entered <- data
 			<-release
 			return len(data), nil
 		}}, time.Second, nil)
 		defer func() { <-endpoint.stop() }()
 		transport := &Transport{responses: newEndpointResponses(endpoint)}
 		returned := make(chan struct{})
+		var written int
+		var err error
 		go func() {
-			written, err := transport.WriteTo(payload, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234})
-			require.NoError(t, err)
-			require.Equal(t, len(payload), written)
-			close(returned)
+			defer close(returned)
+			written, err = transport.WriteTo(payload, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234})
+		}()
+		defer func() {
+			unblock()
+			<-returned
 		}()
 		synctest.Wait()
 		select {
 		case <-returned:
-			t.Fatal("public write returned while native still borrowed its bytes")
+			require.NoError(t, err)
+			t.Fatal("public write returned before native release")
 		default:
 		}
-		close(release)
+		require.Len(t, entered, 1, "native writer never borrowed the payload")
+		data := <-entered
+		require.Len(t, data, len(payload))
+		require.Same(t, &payload[0], &data[0])
+		unblock()
 		<-returned
+		require.NoError(t, err)
+		require.Equal(t, len(payload), written)
 	})
 }
 

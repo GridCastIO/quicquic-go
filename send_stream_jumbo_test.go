@@ -14,6 +14,52 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+type jumboWrite struct {
+	done               chan struct{}
+	n                  int
+	writeErr, closeErr error
+}
+
+func startJumboWrite(str *SendStream, data []byte) *jumboWrite {
+	w := &jumboWrite{done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		w.n, w.writeErr = str.Write(data)
+		if w.writeErr == nil {
+			w.closeErr = str.Close()
+		}
+	}()
+	return w
+}
+
+func (w *jumboWrite) stop(str *SendStream) {
+	select {
+	case <-w.done:
+	default:
+		str.closeForShutdown(context.Canceled)
+		<-w.done
+	}
+}
+
+func (w *jumboWrite) requireBlocked(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case <-w.done:
+		require.NoError(t, w.writeErr)
+		t.Fatal("Write returned with more than 1,452 bytes still queued")
+	default:
+	}
+}
+
+func (w *jumboWrite) requireSuccess(t *testing.T, size int) {
+	t.Helper()
+	<-w.done
+	require.NoError(t, w.writeErr)
+	require.Equal(t, size, w.n)
+	require.NoError(t, w.closeErr)
+}
+
 func TestSendStreamJumboWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const streamID protocol.StreamID = 42
@@ -21,15 +67,9 @@ func TestSendStreamJumboWrite(t *testing.T) {
 		str := newSendStream(context.Background(), streamID, sender, newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount), false)
 		sender.EXPECT().onHasStreamData(streamID, str).AnyTimes()
 		data := bytes.Repeat([]byte("jumbo"), 3580) // two 8,900-byte payloads and a 100-byte tail
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			n, err := str.Write(data)
-			require.NoError(t, err)
-			require.Equal(t, len(data), n)
-			require.NoError(t, str.Close())
-		}()
-		synctest.Wait()
+		write := startJumboWrite(str, data)
+		defer write.stop(str)
+		write.requireBlocked(t)
 
 		for i := range 2 {
 			maxBytes := protocol.ByteCount(8904)
@@ -45,16 +85,11 @@ func TestSendStreamJumboWrite(t *testing.T) {
 			require.Equal(t, 8972, cap(frame.Frame.Data))
 			requireJumboStreamFrameRoundTrip(t, frame.Frame)
 			frame.Frame.PutBack()
-			synctest.Wait()
 			if i == 0 {
-				select {
-				case <-done:
-					t.Fatal("Write returned with more than 1,452 bytes still queued")
-				default:
-				}
+				write.requireBlocked(t)
 			}
 		}
-		<-done
+		write.requireSuccess(t, len(data))
 		frame, blocked, more := str.popStreamFrame(8972, protocol.Version1)
 		require.Nil(t, blocked)
 		require.False(t, more)
@@ -132,21 +167,21 @@ func TestSendStreamJumboRetransmission(t *testing.T) {
 				sender.EXPECT().onHasStreamRetransmission(streamID, str).AnyTimes()
 				sender.EXPECT().onStreamCompleted(streamID).AnyTimes()
 				data := bytes.Repeat([]byte("jumbo"), 1780)
+				var write *jumboWrite
 				if queued {
 					require.NoError(t, str.TryWriteAll(data))
 					require.NoError(t, str.Close())
 				} else {
-					go func() {
-						n, err := str.Write(data)
-						require.NoError(t, err)
-						require.Equal(t, len(data), n)
-						require.NoError(t, str.Close())
-					}()
-					synctest.Wait()
+					write = startJumboWrite(str, data)
+					defer write.stop(str)
+					write.requireBlocked(t)
 				}
 				original, _, _ := str.popStreamFrame(8904, protocol.Version1)
 				require.Len(t, original.Frame.Data, 8900)
 				synctest.Wait()
+				if write != nil {
+					write.requireSuccess(t, len(data))
+				}
 				original.Handler.OnLost(original.Frame)
 
 				prefix, more := str.popRetransmissionFrame(4004, protocol.Version1)
