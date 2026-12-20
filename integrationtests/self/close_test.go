@@ -3,6 +3,7 @@ package self_test
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -96,44 +97,60 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 }
 
 func TestDrainServerAcceptQueue(t *testing.T) {
-	server, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
-	require.NoError(t, err)
-	defer server.Close()
-
+	server := newAcceptQueueListener(t)
 	dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
 	defer dialer.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
 	defer cancel()
-	// fill up the accept queue
-	conns := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
-	for range protocol.MaxAcceptQueueSize {
-		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-		require.NoError(t, err)
-		conns = append(conns, conn)
-	}
-	time.Sleep(scaleDuration(25 * time.Millisecond)) // wait for connections to be queued
+	conns := fillAcceptQueue(t, ctx, dialer, server, protocol.MaxAcceptQueueSize)
+	require.NoError(t, server.Close())
+	requireAcceptQueueDrains(t, ctx, server, conns)
+}
 
-	server.Close()
+func requireAcceptQueueDrains(t *testing.T, ctx context.Context, server *acceptQueueListener, conns []*quic.Conn, accepted ...*quic.Conn) {
+	t.Helper()
 	// The accept queue isn't ordered by dial order: accept all connections before closing any of them.
-	accepted := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
 	for range protocol.MaxAcceptQueueSize {
 		c, err := server.Accept(ctx)
 		require.NoError(t, err)
 		accepted = append(accepted, c)
 	}
-	// make sure the connections are not closed
-	for _, conn := range conns {
-		require.NoError(t, context.Cause(conn.Context()), "client connection closed")
-	}
-	for _, c := range accepted {
-		require.NoError(t, context.Cause(c.Context()), "server connection closed")
-	}
-	for _, c := range accepted {
-		c.CloseWithError(0, "")
-	}
-	_, err = server.Accept(ctx)
+	// Check the terminal result independently of the traffic deadline.
+	terminal, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+	defer cancel()
+	_, err := server.Accept(terminal)
 	require.ErrorIs(t, err, quic.ErrServerClosed)
+
+	// An open context alone would miss a listener that stopped routing packets.
+	// Include the connection accepted before refill, whose client is also in conns.
+	require.Len(t, accepted, len(conns))
+	deadline, ok := ctx.Deadline()
+	require.True(t, ok)
+	want := make([]byte, len(conns))
+	for i, conn := range conns {
+		require.NoError(t, context.Cause(conn.Context()), "client connection closed")
+		str, err := conn.OpenUniStreamSync(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str.SetWriteDeadline(deadline))
+		want[i] = byte(i)
+		_, err = str.Write(want[i : i+1])
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+	}
+	got := make([]byte, len(accepted))
+	for i, c := range accepted {
+		require.NoError(t, context.Cause(c.Context()), "server connection closed")
+		str, err := c.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		require.NoError(t, str.SetReadDeadline(deadline))
+		_, err = io.ReadFull(str, got[i:i+1])
+		require.NoError(t, err)
+	}
+	require.ElementsMatch(t, want, got)
+	for _, c := range accepted {
+		require.NoError(t, c.CloseWithError(0, ""))
+	}
 }
 
 type brokenConn struct {
