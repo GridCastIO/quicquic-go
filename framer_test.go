@@ -385,7 +385,7 @@ func TestFramerStreamDataBlocked(t *testing.T) {
 // into the same packet.
 // However, there's the pathological case, where the STREAM frame and the STREAM_DATA_BLOCKED frame
 // don't fit into the same packet. In that case, the STREAM_DATA_BLOCKED frame is queued and sent
-// in the next packet.
+// in the next packet with enough room.
 func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 	const streamID protocol.StreamID = 5
 	const maxSize protocol.ByteCount = 1000
@@ -404,6 +404,10 @@ func testFramerStreamDataBlocked(t *testing.T, fits bool) {
 	} else {
 		require.Equal(t, streamFrames[0].Frame.Length(protocol.Version1), l)
 		require.Empty(t, frames)
+		// No other control keeps this stream scheduled if the four-byte report can't fit.
+		short, used := framer.AppendControlFrames(nil, 3, monotime.Now(), protocol.Version1)
+		require.Empty(t, short)
+		require.Zero(t, used)
 		frames, streamFrames, l2 := appendFramerFrames(framer, nil, nil, maxSize, monotime.Now(), protocol.Version1)
 		require.Greater(t, l+l2, maxSize)
 		require.Empty(t, streamFrames)
