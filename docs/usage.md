@@ -81,7 +81,7 @@ Configure multipath before dialing or listening. Direct QUIC admission returns `
 - The `Addr` helpers and the default HTTP/3 client grant the sockets they own.
 - For your own socket, use an explicit `Transport` with an exact, unconnected `*net.UDPConn`. Before initialization, call `Transport.ConfigureMultipathIOV1(maxWriteDuration)` with a duration from 1 ms to 1 s inclusive. Check that the grant succeeds. Plain `Dial`, `Listen` and HTTP/3 `Server.Serve` refuse multipath on caller-supplied sockets.
 
-To preserve connections on other paths, use this shutdown sequence only when no earlier open or migration can still attach to the transport. A context error from `OpenPathV1` or `MigrateV1` can return before cleanup finishes. If an earlier attempt could still attach, keep the transport open while the connection must survive. A successful detachment wait alone cannot rule out that pending work.
+A context error from `OpenPathV1` or `MigrateV1` can return before cleanup finishes. Once the call returns, a successful `Conn.WaitTransportDetachedV1` covers any remaining work from that attempt. To preserve connections on other paths, follow this shutdown sequence.
 
 1. Prevent new path opens, migrations and retries onto that transport through the end of `Transport.Close`.
 2. Abandon the paths using that transport or, on the client, migrate them to another granted transport. For each multipath connection you want to preserve, wait for `Conn.WaitTransportDetachedV1(ctx, t)` to succeed. This observes detachment without initiating it. Account for other connections and listeners before closing the transport.

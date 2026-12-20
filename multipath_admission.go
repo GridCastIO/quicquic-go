@@ -871,7 +871,7 @@ func (p *pathCreditRegistry) serviceRequest(now monotime.Time) error {
 	}
 	if target != nil {
 		// The ID stays unconsumed unless the target can route.
-		if err := p.attach(target); err != nil {
+		if err := p.attach(target, request); err != nil {
 			return p.refuseRequest(request, err)
 		}
 	}

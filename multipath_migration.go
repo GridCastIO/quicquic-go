@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -21,8 +22,9 @@ var (
 	errPathTargetFailed        = fmt.Errorf("%w: the target's endpoint has failed", net.ErrClosed)
 )
 
-// pathAttachment charges one transport's routing to this connection. References are
-// members, candidates and retained entries. At zero it can detach.
+// A pathAttachment covers one transport from the start of admission through
+// detachment. The initial reference belongs to admission until it passes to a
+// member or candidate. Retained entries can keep the attachment alive.
 type pathAttachment struct {
 	refs     int
 	detached chan struct{} // closed at publication
@@ -92,26 +94,38 @@ func (p *pathCreditRegistry) fanOutResetTokens() {
 
 // attach takes a reference on target, registering its routes on the first one. A
 // refusal costs nothing, and leaves the connection and the target as they were.
-func (p *pathCreditRegistry) attach(target *Transport) error {
+func (p *pathCreditRegistry) attach(target *Transport, request *pathOpenRequest) error {
+	// A waiter following cancellation must either see our reference or be
+	// certain we won't acquire one. Order this last check and publication
+	// together against detachmentOf, without locking across endpoint work.
+	p.attachMu.Lock()
+	if request.canceled() {
+		p.attachMu.Unlock()
+		return context.Canceled // the caller already owns the result
+	}
 	if attachment := p.attachments[target]; attachment != nil {
 		attachment.refs++
+		p.attachMu.Unlock()
 		return nil
 	}
 	if len(p.attachments) >= maxPathAttachments {
+		p.attachMu.Unlock()
 		return fmt.Errorf("%w: transport attachments are full", ErrMultipathResourceLimitV1)
 	}
-	// The endpoint's participant comes first, so a refused target has no routes.
+	attachment := &pathAttachment{refs: 1, detached: make(chan struct{})}
+	p.attachments[target] = attachment
+	p.attachMu.Unlock()
+
 	if err := p.conn.emission.local.reserveTarget(target); err != nil {
+		p.publishDetached(target, attachment)
 		return err
 	}
 	runner := (*packetHandlerMap)(target)
 	if err := p.conn.connIDGenerator.addPathRunner(runner, connectionRunnerCallbacks(runner, p.conn), p.conn.connIDManager.armedResetTokens(), p.conn); err != nil {
 		p.conn.emission.local.detachTransport(target)
+		p.publishDetached(target, attachment)
 		return err
 	}
-	p.attachMu.Lock()
-	p.attachments[target] = &pathAttachment{refs: 1, detached: make(chan struct{})}
-	p.attachMu.Unlock()
 	return nil
 }
 
@@ -171,6 +185,12 @@ func (p *pathCreditRegistry) detach(key *Transport, attachment *pathAttachment) 
 		generator.ownRunner = nil
 	}
 	p.conn.emission.local.detachTransport(key)
+	p.publishDetached(key, attachment)
+}
+
+// publishDetached wakes observers only after normal detachment or complete
+// rollback of a refused first attachment.
+func (p *pathCreditRegistry) publishDetached(key *Transport, attachment *pathAttachment) {
 	p.attachMu.Lock()
 	delete(p.attachments, key)
 	if key == nil {
@@ -239,7 +259,7 @@ func (p *pathCreditRegistry) serviceMigration(request *pathOpenRequest, now mono
 	if !ok {
 		return nil // no spare CID yet; a later control frame wakes this pass
 	}
-	if err := p.attach(target); err != nil {
+	if err := p.attach(target, request); err != nil {
 		return p.refuseRequest(request, err)
 	}
 	p.reserveHistory()

@@ -509,7 +509,7 @@ func TestPathReplacementSharedCharges(t *testing.T) {
 		}
 		p.releaseHistory()
 		fresh := &Transport{}
-		require.ErrorIs(t, p.attach(fresh), ErrMultipathResourceLimitV1, "zero references still hold the attachment charge")
+		require.ErrorIs(t, p.attach(fresh, &pathOpenRequest{transport: fresh}), ErrMultipathResourceLimitV1, "zero references still hold the attachment charge")
 		_, attached := p.attachments[departed]
 		require.True(t, attached)
 	})

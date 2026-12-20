@@ -36,8 +36,8 @@ func (c *Conn) migratePathPrivate(ctx context.Context, id protocol.PathID, targe
 	return c.awaitPathOperation(ctx, &pathOpenRequest{ctx: ctx, transport: target, migrate: true, id: id, done: make(chan error, 1)})
 }
 
-// waitTransportDetachedPrivate is the private driver behind WaitTransportDetachedV1. It observes publication and changes nothing. A connection
-// that ends first reports its cause, since that is what a winning close looks like.
+// waitTransportDetachedPrivate observes admission through detachment, including
+// rollback of a refused target. A connection that ends first reports its cause.
 func (c *Conn) waitTransportDetachedPrivate(ctx context.Context, t *Transport) error {
 	if t == nil {
 		return fmt.Errorf("%w: a nil transport", ErrMultipathInvalidConfigV1)
