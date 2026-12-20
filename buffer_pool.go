@@ -3,12 +3,14 @@ package quic
 import (
 	"sync"
 
+	"github.com/GridCastIO/quicquic-go/internal/ackhandler"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 )
 
 type packetBuffer struct {
-	Data []byte
+	Data           []byte
+	lossSubmission ackhandler.LossSubmission
 	// Only an ordinary send buffer carrying a protected ACK owns a receipt.
 	ackReport *queuedAckReport
 
@@ -56,7 +58,15 @@ func (b *packetBuffer) Release() {
 func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(b.Data)) }
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
+func (b *packetBuffer) finishLossSubmission(through int) {
+	if b != nil {
+		b.lossSubmission.Complete(through)
+	}
+}
+
 func (b *packetBuffer) putBack() {
+	b.finishLossSubmission(0) // never submitted
+
 	if report := b.ackReport; report != nil {
 		if !report.failedAt.IsZero() {
 			b.publishFailedAck()

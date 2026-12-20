@@ -46,7 +46,7 @@ def unavailable(unit, reason="no producer", source="fixture producer"):
 
 # The collector strings the C1 Go producers emit, written out independently of the driver.
 CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
-LOST_SOURCE = "ConnectionStats().PacketsLost"
+LOST_SOURCE = "ConnectionStats().PacketsLost (recovery v1)"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
 RSS_SOURCE = {
     "linux-amd64": "/proc/self/status VmHWM",
@@ -60,12 +60,6 @@ def identity(platform):
     return {"profile": platform, "goos": goos, "goarch": goarch}
 
 
-def lost(controller):
-    if controller == "reno":
-        return metric(0, "packets", LOST_SOURCE)
-    return unavailable("packets", "only Reno/CUBIC counts lost packets", LOST_SOURCE)
-
-
 def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform="linux-amd64", controller="reno", **changes):
     linux = platform in ("linux-amd64", "linux-arm64")
     amd64 = platform == "linux-amd64"
@@ -73,9 +67,7 @@ def observation(cell="stream-gso-on", profile="unregistered", round_=0, platform
     rss_unit, scale = ("kB", 1024) if linux else ("bytes", 1)
     rss = 1000 if linux else 1024000
     connection = {"label": "ordinary", "timeout_close": False, "close_cause": "", "controller": controller,
-                  "multipath_negotiated": False, "packets_lost_metric": lost(controller)}
-    if controller == "reno":
-        connection["packets_lost"] = 0
+                  "multipath_negotiated": False, "packets_lost_metric": metric(0, "packets", LOST_SOURCE), "packets_lost": 0}
     cells = list(driver.PROFILES[platform]["cells"])
     record = {
         "cell": cell,
@@ -697,8 +689,8 @@ class ExecutionTests(unittest.TestCase):
                 records = [json.loads(line) for line in (root / "output" / "smoke.jsonl").read_text().splitlines()]
                 for record in records:
                     for connection in record["server"]["connections"]:
-                        self.assertFalse(connection["packets_lost_metric"]["available"])
-                self.assertEqual(summary["observations"]["packets_lost"], {"unregistered": [None], "opted-in": [None]})
+                        self.assertTrue(connection["packets_lost_metric"]["available"])
+                self.assertEqual(summary["observations"]["packets_lost"], {"unregistered": [0], "opted-in": [0]})
 
     def test_only_reno_and_the_historical_bbr_diagnostic_are_judged(self):
         def slow(record):
@@ -809,20 +801,20 @@ class MetricRecordTests(unittest.TestCase):
         rounds = pair_rounds()
         self.assertEqual(driver.judge_cell("stream-gso-on", rounds)["packets_lost"]["opted-in"], [0, 0, 0])
 
-    def test_bbr_loss_stays_unavailable(self):
+    def test_bbr_loss_is_measured(self):
         record = observation(cell="stateless-pressure", controller="bbrv3")
         driver.check_observation(record)
-        self.assertNotIn("packets_lost", record["server"]["connections"][0])
+        self.assertIn("packets_lost", record["server"]["connections"][0])
         verdict = driver.judge_cell("stateless-pressure", [(record, observation("stateless-pressure", "opted-in", controller="bbrv3"))])
-        self.assertEqual(verdict["packets_lost"], {"unregistered": [None], "opted-in": [None]})
+        self.assertEqual(verdict["packets_lost"], {"unregistered": [0], "opted-in": [0]})
 
     def test_fabricated_or_missing_loss_fails(self):
         record = observation(controller="bbrv3")
-        record["server"]["connections"][0]["packets_lost_metric"] = metric(0, "packets", LOST_SOURCE)
+        record["server"]["connections"][0]["packets_lost_metric"] = metric(0, "packets", "ConnectionStats().PacketsLost")
         with self.assertRaisesRegex(ValueError, "lost"):
             driver.check_observation(record)
         record = observation(controller="bbrv3")
-        record["server"]["connections"][0]["packets_lost"] = 0
+        record["server"]["connections"][0]["packets_lost"] = 1
         with self.assertRaisesRegex(ValueError, "lost"):
             driver.check_observation(record)
         record = observation()
@@ -922,7 +914,6 @@ class MetricRecordTests(unittest.TestCase):
             "useful_bytes": (lambda r: r["client"]["useful_bytes"], "useful_bytes", USEFUL_SOURCE),
         }
         for platform in ("linux-amd64", "darwin-arm64"):
-            # BBR's loss metric is unavailable, and is pinned all the same.
             for controller in ("reno", "bbrv3"):
                 for name, (get, field, expected) in fields.items():
                     record = observation(first_cell(platform), platform=platform, controller=controller)

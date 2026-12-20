@@ -1077,14 +1077,19 @@ type ConnectionStats struct {
 	// PacketsReceived is the number of total packets received on the underlying
 	// connection, including packets that were not processable.
 	PacketsReceived uint64
-	// BytesLost is the number of bytes lost on the underlying connection (does
-	// not monotonically increase, because packets that are declared lost can
-	// subsequently be received). Does not include UDP or any other outer
-	// framing.
+	// BytesLost sums the original QUIC lengths of packets counted by
+	// PacketsLost, including QUIC headers and padding but excluding UDP and
+	// other outer framing. It can decrease after a late acknowledgment.
 	BytesLost uint64
-	// PacketsLost is the number of packets lost on the underlying connection
-	// (does not monotonically increase, because packets that are declared lost
-	// can subsequently be received).
+	// PacketsLost counts ordinary ACK-eliciting packets declared lost by
+	// recovery across all paths and packet number spaces. It excludes path
+	// validation and MTU probes, ECN signals alone, administrative retirement
+	// and known local non-submission. Pending writes count only once resolved
+	// as submitted or possibly submitted.
+	//
+	// Both loss counters decrease if the original packet is acknowledged
+	// while recovery still retains unexpired evidence. Acknowledging the
+	// same data in another packet does not correct the original loss.
 	PacketsLost uint64
 }
 

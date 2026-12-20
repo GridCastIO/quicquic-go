@@ -10,8 +10,10 @@ import (
 )
 
 type lostPacket struct {
+	position     lossPosition
 	PacketNumber protocol.PacketNumber
 	SendTime     monotime.Time
+	length       protocol.ByteCount
 	received     bool // local Reno receipt held while a possible CE delta is unresolved
 }
 
@@ -29,13 +31,16 @@ func newLostPacketTracker(maxLength int) *lostPacketTracker {
 	}
 }
 
-func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time) {
+func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time, length protocol.ByteCount, pos lossPosition) {
 	if len(t.lostPackets) == t.maxLength {
+		t.lostPackets[0] = lostPacket{}
 		t.lostPackets = t.lostPackets[1:]
 	}
 	t.lostPackets = append(t.lostPackets, lostPacket{
 		PacketNumber: p,
 		SendTime:     sendTime,
+		length:       length,
+		position:     pos,
 	})
 }
 
@@ -75,6 +80,7 @@ func (t *lostPacketTracker) DeleteBefore(ti monotime.Time) {
 }
 
 func (t *lostPacketTracker) Reset() {
+	clear(t.lostPackets)
 	t.lostPackets = t.lostPackets[:0]
 }
 

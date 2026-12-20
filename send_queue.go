@@ -373,6 +373,9 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 		} else {
 			err = h.conn.WriteTo(e.buf.Data, target.addr, target.info)
 		}
+		if err == nil {
+			e.buf.finishLossSubmission(len(e.buf.Data))
+		}
 		if errors.Is(err, errNetworkAdmissionDenied) {
 			return err
 		}
@@ -396,6 +399,7 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 		}
 	}
 	if err == nil {
+		e.buf.finishLossSubmission(len(e.buf.Data))
 		for _, receipt := range e.metadata.terminalReceipts {
 			if receipt != nil {
 				receipt.publish(monotime.Now())
@@ -533,6 +537,15 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 			clear(bufs)
 			h.bufsScratch = bufs[:0]
 			valid := accepted >= 0 && accepted <= len(batch)
+			// An indeterminate suffix remains network-eligible. A clean
+			// short count leaves the tail pending for scalar retry.
+			through := accepted
+			if !valid || (err != nil && !errors.Is(err, errNetworkAdmissionDenied)) {
+				through = len(batch)
+			}
+			for _, entry := range batch[:through] {
+				entry.buf.finishLossSubmission(len(entry.buf.Data))
+			}
 			if ackIndex >= 0 && (!valid || (err != nil && ackIndex >= accepted)) {
 				batch[ackIndex].buf.finishAckReport(false)
 			}

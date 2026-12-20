@@ -233,6 +233,8 @@ func TestSpuriousLossHistoryBound(t *testing.T) {
 	f.ack(t, 105*time.Millisecond, pns...)
 	reports := f.events.Events(qlog.SpuriousLoss{})
 	require.Len(t, reports, 64)
+	require.EqualValues(t, 13, f.h.connStats.PacketsLost.Load())
+	require.EqualValues(t, 13*1200, f.h.connStats.BytesLost.Load())
 	for i, report := range reports {
 		require.Equal(t, pns[13+i], report.(qlog.SpuriousLoss).PacketNumber)
 	}
@@ -435,4 +437,22 @@ func TestSpuriousLossDoesNotRevisitRetiredDatagram(t *testing.T) {
 	f.ack(t, 106*time.Millisecond, pn, pns[3])
 	require.Empty(t, f.events.Events(qlog.SpuriousLoss{}))
 	require.Equal(t, flight, f.h.bytesInFlight)
+}
+
+func TestLossStatsAcrossSpaces(t *testing.T) {
+	f := newSpuriousLossFixture(false)
+	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
+		for range 4 {
+			f.send(0, level)
+		}
+		orderingAck(t, f.h, f.start.Add(100*time.Millisecond), level, 1, 3, 0, 0)
+	}
+	require.EqualValues(t, 2, f.h.connStats.PacketsLost.Load())
+	for i, level := range []protocol.EncryptionLevel{protocol.EncryptionHandshake, protocol.EncryptionInitial} {
+		for range 2 {
+			orderingAck(t, f.h, f.start.Add(101*time.Millisecond), level, 0, 0, 0, 0)
+			require.EqualValues(t, 1-i, f.h.connStats.PacketsLost.Load())
+			require.EqualValues(t, 1200*(1-i), f.h.connStats.BytesLost.Load())
+		}
+	}
 }

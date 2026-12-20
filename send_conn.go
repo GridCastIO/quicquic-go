@@ -142,12 +142,21 @@ func (c *sconn) writeAuthorizedTarget(p []byte, addr net.Addr, oob []byte, gsoSi
 			// reaching the carrier. A later scalar result can still settle it.
 			carrier.failAckWrite(0, len(p), gsoSize, false, err)
 		}
+		// The initial attempt may already have submitted the whole train.
+		if !noProgress && carrier != nil {
+			carrier.finishLossSubmission(len(p))
+		}
 		// send out the packets one by one
 		for len(p) > 0 {
 			l := min(len(p), int(gsoSize))
 			n, scalarNoProgress, err := c.writePacket(p[:l], addr, oob, 0, ecn, permit)
 			if err != nil {
 				if carrier != nil {
+					through := len(carrier.Data) - len(p)
+					if !scalarNoProgress {
+						through += l
+					}
+					carrier.finishLossSubmission(through)
 					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, noProgress && scalarNoProgress, err)
 				}
 				return protocol.ByteCount(l), err
@@ -165,6 +174,9 @@ func (c *sconn) writeAuthorizedTarget(p []byte, addr net.Addr, oob []byte, gsoSi
 		return 0, nil
 	}
 	if err != nil {
+		if !noProgress {
+			carrier.finishLossSubmission(len(p))
+		}
 		carrier.failAckWrite(0, len(p), gsoSize, noProgress, err)
 		if gsoSize != 0 {
 			return protocol.ByteCount(gsoSize), err

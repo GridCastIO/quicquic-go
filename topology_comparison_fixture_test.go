@@ -855,7 +855,7 @@ func topologyRunClient(t testing.TB, spec topologySpec) *topologyClientResult {
 		f.Remotes, f.Paths = topologyRemotes(f.conn)
 		stats := f.conn.ConnectionStats()
 		f.PacketsSent = stats.PacketsSent
-		f.Lost = ordinaryCostLostMetric(f.Controller, stats.PacketsLost)
+		f.Lost = ordinaryCostLostMetric(stats.PacketsLost)
 		f.CloseCause, f.TimeoutClose = ordinaryCostCloseCause(f.conn)
 		f.ObjectsStarted, f.StreamBytesWritten = f.started.Load(), f.written.Load()
 		f.DatagramsOffered, f.DatagramErrors = f.offered.Load(), f.failed.Load()
@@ -907,7 +907,7 @@ func topologyDecode(r io.Reader, v any) error {
 // topologyDecodeFile reads a role record strictly and completely: no unknown field, no
 // trailing data, and every field the record encodes stated in the file. Decoding fills an
 // omitted field with its zero value, which would otherwise pass a zero seed or an
-// unavailable BBR loss metric the producer never wrote.
+// metric availability flag the producer never wrote.
 func topologyDecodeFile(path string, v any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1206,16 +1206,13 @@ func topologyCheck(spec topologySpec, platform ordinaryCostPlatformProfile, rec 
 	return nil
 }
 
-// topologyCheckLost requires C1's packet-loss representation for controller: an observed
-// count from the Reno/CUBIC sender, and an explicit unavailable metric for BBR, which
-// has no producer.
 func topologyCheckLost(m ordinaryCostMetric, controller string) error {
-	want := ordinaryCostLostMetric(controller, 0)
+	want := ordinaryCostLostMetric(0)
 	if m.Unit != want.Unit || m.Source != want.Source || m.Available != want.Available || m.Bytes != nil {
 		return fmt.Errorf("packets-lost metric %+v is not %s's representation", m, controller)
 	}
-	if m.Available && m.Value == nil || !m.Available && (m.Value != nil || m.Reason == "") {
-		return fmt.Errorf("packets-lost metric %+v needs a count when observed and a reason otherwise", m)
+	if m.Value == nil || m.Reason != "" {
+		return fmt.Errorf("packets-lost metric %+v needs an observed count", m)
 	}
 	return nil
 }

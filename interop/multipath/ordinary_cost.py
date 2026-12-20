@@ -99,7 +99,7 @@ ELF_MACHINES = {LINUX: 62, LINUX_ARM64: 183}
 # The collectors of the C1 metrics, as the Go producers name them. Readback admits no other
 # source for these fields; consumers that add metrics pin their own producers' sources.
 CPU_SOURCE = "getrusage(RUSAGE_SELF) user+system time, window end minus start"
-LOST_SOURCE = "ConnectionStats().PacketsLost"
+LOST_SOURCE = "ConnectionStats().PacketsLost (recovery v1)"
 USEFUL_SOURCE = "receiver-counted application bytes in the window, every flow"
 # A platform profile owns its inventory, host tuple, RSS unit and collectors, and what it can claim.
 # linux-amd64, linux-arm64 and darwin-arm64 all admit multipath publicly.
@@ -291,11 +291,8 @@ def check_metrics(record, platform_profile, controller):
         check_source("packets_lost_metric", connection["packets_lost_metric"], platform_profile, "packets_lost_metric")
         if connection.get("controller") != controller:
             raise ValueError("a server connection ran another controller")
-        if controller == "reno":
-            if lost is None or connection.get("packets_lost") != lost:
-                raise ValueError("Reno packets lost must be counted")
-        elif lost is not None or "packets_lost" in connection:
-            raise ValueError(f"{controller} packets lost has no producer and must stay unavailable")
+        if lost is None or type(connection.get("packets_lost")) is not int or connection["packets_lost"] != lost:
+            raise ValueError(f"{controller} packets lost must match the observed count")
     delivered = check_metric("useful_bytes", client.get("useful_bytes"), "bytes")
     check_source("useful_bytes", client["useful_bytes"], platform_profile, "useful_bytes")
     if delivered != sum(flow["useful_bytes"] for flow in client["flows"]):
