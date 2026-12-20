@@ -1101,6 +1101,10 @@ func testServerHandshakeAdmission(t *testing.T, acceptEarly, failHandshake bool)
 		if acceptEarly {
 			hooks.earlyConnReady = readiness
 		} else {
+			// Transport parameters may arrive before the ordinary handshake finishes.
+			early := make(chan struct{})
+			close(early)
+			hooks.earlyConnReady = func() <-chan struct{} { return early }
 			hooks.handshakeComplete = readiness
 		}
 		server.newConn = newConnConstructorRecorder(hooks).NewConn

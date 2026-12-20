@@ -25,6 +25,8 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/qtls"
+	"github.com/GridCastIO/quicquic-go/qlog"
+	"github.com/GridCastIO/quicquic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
 )
@@ -416,11 +418,18 @@ func TestClosedConnectionsInAcceptQueue(t *testing.T) {
 	require.Equal(t, appErrCode, appErr.ErrorCode)
 }
 
-func TestServerAcceptQueueOverflow(t *testing.T) {
-	server, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
+func newAcceptQueueListener(t *testing.T) *quic.Listener {
+	t.Helper()
+	tr := &quic.Transport{Conn: newUDPConnLocalhost(t)}
+	t.Cleanup(func() { require.NoError(t, tr.Close()) })
+	server, err := tr.Listen(getTLSConfig(), getQuicConfig(nil))
 	require.NoError(t, err)
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
+	return server
+}
 
+func TestServerAcceptQueueOverflow(t *testing.T) {
+	server := newAcceptQueueListener(t)
 	dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
 	defer dialer.Close()
 
@@ -429,12 +438,11 @@ func TestServerAcceptQueueOverflow(t *testing.T) {
 	conns := fillAcceptQueue(t, ctx, dialer, server, protocol.MaxAcceptQueueSize)
 	first, err := server.Accept(ctx)
 	require.NoError(t, err)
-	defer first.CloseWithError(0, "")
 
 	// Freeing one slot must admit exactly one of two new handshakes.
 	conns = append(conns, fillAcceptQueue(t, ctx, dialer, server, 1)...)
 	require.NoError(t, server.Close())
-	requireAcceptQueueDrains(t, ctx, server, conns)
+	requireAcceptQueueDrains(t, ctx, server, conns, first)
 }
 
 // A successful Dial can precede server-side enqueue. With no Accept in progress,
@@ -442,9 +450,25 @@ func TestServerAcceptQueueOverflow(t *testing.T) {
 func fillAcceptQueue(t *testing.T, ctx context.Context, dialer *quic.Transport, server *quic.Listener, slots int) []*quic.Conn {
 	t.Helper()
 	conns := make([]*quic.Conn, 0, slots+1)
+	requireRefused := func(err error) {
+		t.Helper()
+		var refusal *quic.TransportError
+		require.ErrorAs(t, err, &refusal)
+		require.True(t, refusal.Remote)
+		require.Equal(t, quic.ConnectionRefused, refusal.ErrorCode)
+	}
 	for range slots + 1 {
-		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-		require.NoError(t, err)
+		var recorder events.Recorder
+		conf := getQuicConfig(&quic.Config{Tracer: newTracer(&recorder)})
+		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), conf)
+		if err != nil {
+			// Dial can observe the close before returning the completed handshake.
+			// An Initial refusal has no negotiated ALPN and cannot prove saturation.
+			requireRefused(err)
+			require.NotEmpty(t, recorder.Events(qlog.ALPNInformation{}), "refused before handshake completion")
+			require.Len(t, conns, slots)
+			return conns
+		}
 		conns = append(conns, conn)
 	}
 	ticker := time.NewTicker(time.Millisecond)
@@ -452,10 +476,7 @@ func fillAcceptQueue(t *testing.T, ctx context.Context, dialer *quic.Transport, 
 	for {
 		for i, c := range conns {
 			if err := context.Cause(c.Context()); err != nil {
-				var refusal *quic.TransportError
-				require.ErrorAs(t, err, &refusal)
-				require.True(t, refusal.Remote)
-				require.Equal(t, quic.ConnectionRefused, refusal.ErrorCode)
+				requireRefused(err)
 				return slices.Delete(conns, i, i+1)
 			}
 		}

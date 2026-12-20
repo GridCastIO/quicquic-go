@@ -1,5 +1,7 @@
 # Deterministic packet-loss CI
 
+After the [PR #144 investigation](https://github.com/the-sarge/quic-go-fast/blob/3db9121a2c91bce8acb7b6f871adfcaf51bc560b/docs/audits/issue-44-captured-loss/README.md), the operator approved deterministic loss cases for mandatory CI and opt-in random stress, preserving transport recovery and deadlines.
+
 ## Conditions
 
 [Handshake loss tests](../../integrationtests/self/handshake_drop_test.go) exercise production QUIC recovery on a simulated network with a 5,000-byte payload, a 20 ms RTT and a two-minute deadline. Mandatory `TestHandshakeWithPacketLoss` cases cross five schedules with three directions (to client, to server, both), five TLS/Retry configurations and three speaking orders, yielding 225 cases per QUIC version. Each leaf identifies the direction, schedule, Retry setting, post-quantum setting, certificate-chain length and speaking order.
@@ -33,6 +35,6 @@ Use typed qlog snapshots taken before simulated socket enqueue. In this fixture 
 - **ACK blackout** requires a stream deadline error at the deadline, exactly the contiguous prefix preceding the gap, receipt of a suffix and FIN, repeated attempts at the gap, no gap or application ACK receipt and PTO backoff.
 - **Deliver gap** forwards the first transmission of the missing range. Verify that release and complete delivery despite receiving no application ACKs.
 - **Restore ACKs** permits standalone ACK feedback. Each released datagram must contain a single ACK-only packet. Verify release, ACK receipt and retransmission of the missing range.
-- **Delayed ACK feedback** applies the same ACK control after at least three PTOs. Verify the threshold was reached.
+- **Delayed ACK feedback** applies the same ACK control after at least three PTOs. Verify the threshold was reached. To reproduce the short first DATA frame observed on Windows, write 1,136 bytes, call `synctest.Wait()` and then write the remainder.
 
-All three successful controls require full payload equality and EOF before the deadline. Each changes only its release rule. The examples cover the observed mechanism without promising recovery from arbitrary loss sequences.
+All three successful controls require full payload equality and EOF before the deadline. The gap-delivery and immediate ACK controls change only the release rule. The examples cover the observed mechanism without promising recovery from arbitrary loss sequences.

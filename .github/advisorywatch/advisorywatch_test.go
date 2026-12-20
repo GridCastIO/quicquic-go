@@ -85,9 +85,25 @@ func TestStateSaveAndLoadRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 	// Keep the oracle independent of the maps and slices passed to SaveState.
-	input, want := sampleState(), sampleState()
-	input.LastChangedAt = "2026-11-27T03:00:00Z"
-	want.LastChangedAt = input.LastChangedAt
+	roundTripState := func() *WatchState {
+		s := sampleState()
+		s.LastChangedAt = "2026-11-27T03:00:00Z"
+		const id = "GHSA-1111-2222-3333"
+		adv := s.UpstreamAdvisories[id]
+		adv.UpdatedAt = "2026-06-01T09:00:00Z"
+		s.UpstreamAdvisories[id] = adv
+		s.UpstreamReleases["101"] = ReleaseRecord{
+			ID: 101, TagName: "v0.67.0-rc.1", Prerelease: true,
+			PublishedAt: "2026-11-26T12:00:00Z",
+			BodySHA256:  sha256Hex("release candidate notes"),
+			HTMLURL:     "https://github.com/quic-go/quic-go/releases/tag/v0.67.0-rc.1",
+		}
+		s.GoReleases["go1.28rc1"] = GoReleaseRecord{Version: "go1.28rc1", IsFirstRC: true}
+		s.GoSupportWindow.RepoFamilies = []string{"go1.27", "go1.25"}
+		s.GoSupportWindow.OutOfWindowFamilies = []string{"go1.25"}
+		return s
+	}
+	input, want := roundTripState(), roundTripState()
 
 	if err := SaveState(path, input); err != nil {
 		t.Fatalf("SaveState failed: %v", err)

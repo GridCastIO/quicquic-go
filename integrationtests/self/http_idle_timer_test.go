@@ -150,27 +150,31 @@ func TestHTTPServerIdleTimerRestartsWithPendingHeaders(t *testing.T) {
 		defer tr.Close()
 		req := newRequest(t, http.MethodGet, "https://localhost/")
 		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
-		var exchangeErr error
+		done := make(chan error, 1)
 		go func() {
 			defer close(done)
 			resp, err := tr.RoundTrip(req.WithContext(ctx))
 			if err != nil {
-				exchangeErr = err
+				done <- err
 				return
 			}
 			_, err = io.Copy(io.Discard, resp.Body)
-			exchangeErr = errors.Join(err, resp.Body.Close())
+			done <- errors.Join(err, resp.Body.Close())
 		}()
 		defer func() {
 			unblock()
 			cancel()
-			<-done
+			// An intermediate assertion may have failed before consuming the result.
+			for err := range done {
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("HTTP exchange failed: %v", err)
+				}
+			}
 		}()
 		select {
 		case <-entered:
-		case <-done:
-			require.NoError(t, exchangeErr)
+		case err := <-done:
+			require.NoError(t, err)
 			t.Fatal("exchange completed before handler entry")
 		}
 		str, err := conn.OpenStream()
@@ -178,10 +182,9 @@ func TestHTTPServerIdleTimerRestartsWithPendingHeaders(t *testing.T) {
 		_, err = str.Write(quicvarint.Append([]byte{0x1}, http.DefaultMaxHeaderBytes))
 		require.NoError(t, err)
 		time.Sleep(200 * time.Millisecond)
-		require.NoError(t, conn.Context().Err(), "complete active headers must suspend idle enforcement")
+		require.NoError(t, context.Cause(conn.Context()), "complete active headers must suspend idle enforcement")
 		unblock()
-		<-done
-		require.NoError(t, exchangeErr)
+		require.NoError(t, <-done)
 		requireHTTPIdleTimeoutClose(t, conn)
 	})
 }
