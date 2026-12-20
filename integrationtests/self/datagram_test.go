@@ -279,7 +279,18 @@ func TestDatagramLoss(t *testing.T) {
 
 		clientAddr := &net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}
 		serverAddr := &net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002}
-		var droppedToClient, droppedToServer, total atomic.Int32
+		// Choose one loss per group in each direction. Every draw exercises
+		// both loss and delivery, with at most two adjacent drops.
+		type schedule struct {
+			drop          [numDatagrams]bool
+			seen, dropped atomic.Int32
+		}
+		var toClient, toServer schedule
+		for _, path := range []*schedule{&toClient, &toServer} {
+			for i := 0; i < numDatagrams; i += 5 {
+				path.drop[i+mrand.IntN(5)] = true
+			}
+		}
 		n := &simnet.Simnet{
 			Router: &directionAwareDroppingRouter{
 				ClientAddr: clientAddr,
@@ -291,15 +302,15 @@ func TestDatagramLoss(t *testing.T) {
 					if len(p.Data) < datagramSize { // don't drop ACK-only packets
 						return false
 					}
-					total.Add(1)
-					// drop about 20% of Short Header packets with DATAGRAM frames
-					if mrand.Int()%5 == 0 {
-						switch d {
-						case directionToClient:
-							droppedToClient.Add(1)
-						case directionToServer:
-							droppedToServer.Add(1)
-						}
+					path := &toClient
+					if d == directionToServer {
+						path = &toServer
+					} else if d != directionToClient {
+						return false
+					}
+					i := path.seen.Add(1) - 1
+					if i < numDatagrams && path.drop[i] {
+						path.dropped.Add(1)
 						return true
 					}
 					return false
@@ -384,11 +395,10 @@ func TestDatagramLoss(t *testing.T) {
 			t.Fatal("timeout")
 		}
 
-		numDroppedToClient := droppedToClient.Load()
-		numDroppedToServer := droppedToServer.Load()
-		t.Logf("dropped %d to client and %d to server out of %d packets", numDroppedToClient, numDroppedToServer, total.Load())
-		assert.NotZero(t, numDroppedToClient)
-		assert.NotZero(t, numDroppedToServer)
+		numDroppedToClient := toClient.dropped.Load()
+		numDroppedToServer := toServer.dropped.Load()
+		assert.EqualValues(t, numDatagrams/5, numDroppedToClient, "drops toward client")
+		assert.EqualValues(t, numDatagrams/5, numDroppedToServer, "drops toward server")
 		t.Logf("server received %d out of %d sent datagrams", serverDatagrams, numDatagrams)
 		assert.EqualValues(t, numDatagrams-numDroppedToServer, serverDatagrams, "datagrams received by the server")
 		t.Logf("client received %d out of %d sent datagrams", clientDatagrams, numDatagrams)
