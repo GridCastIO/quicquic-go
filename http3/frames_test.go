@@ -266,6 +266,22 @@ func TestParserSettingsFrame(t *testing.T) {
 	require.Equal(t, sf.Other, sf2.Other)
 }
 
+func TestParserSettingsFrameReservedIDs(t *testing.T) {
+	for _, id := range []byte{0x2, 0x3, 0x4, 0x5} {
+		data := []byte{4, 2, id, 0}
+		fp := frameParser{r: bytes.NewReader(data)}
+		_, err := fp.parseInitialSettings(nil)
+		require.ErrorAs(t, err, new(*settingsError), "setting %#x", id)
+
+		// Outside the initial control frame the caller must still see
+		// a SETTINGS frame to enforce frame ordering.
+		fp = frameParser{r: bytes.NewReader(data)}
+		f, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		require.IsType(t, &settingsFrame{}, f)
+	}
+}
+
 func TestParserSettingsFrameDuplicateSettings(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -301,7 +317,7 @@ func TestParserSettingsFrameDuplicateSettings(t *testing.T) {
 			data = append(data, settings...)
 			fp := frameParser{r: bytes.NewReader(data)}
 			_, err := fp.ParseNext(nil)
-			require.Error(t, err)
+			require.ErrorAs(t, err, new(*settingsError))
 			require.EqualError(t, err, fmt.Sprintf("duplicate setting: %d", tc.num))
 		})
 	}
@@ -385,6 +401,7 @@ func TestParserSettingsFrameDatagramInvalidValue(t *testing.T) {
 	data = append(data, settings...)
 	fp := frameParser{r: bytes.NewReader(data)}
 	_, err := fp.ParseNext(nil)
+	require.ErrorAs(t, err, new(*settingsError))
 	require.EqualError(t, err, "invalid value for SETTINGS_H3_DATAGRAM: 1337")
 }
 
@@ -430,6 +447,7 @@ func TestParserSettingsFrameExtendedConnectInvalidValue(t *testing.T) {
 	data = append(data, settings...)
 	fp := frameParser{r: bytes.NewReader(data)}
 	_, err := fp.ParseNext(nil)
+	require.ErrorAs(t, err, new(*settingsError))
 	require.EqualError(t, err, "invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: 1337")
 }
 
