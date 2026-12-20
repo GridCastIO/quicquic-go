@@ -1630,8 +1630,8 @@ func TestFramerBlockedWithReliableReset(t *testing.T) {
 	// the reset needs to reserve the last byte only once the frame fits.
 	fc := newStreamFlowController(reset.StreamID, f.connFlowController, 0, 0, reset.FinalSize, nil, nil)
 	require.True(t, fc.TryAddBytesSent(reset.FinalSize-1))
-	str := newSendStream(t.Context(), reset.StreamID, noopAckStreamSender{}, fc, true)
-	str.writeOffset = reset.FinalSize - 1
+	str := newStream(t.Context(), reset.StreamID, noopAckStreamSender{}, fc, true)
+	str.sendStr.writeOffset = reset.FinalSize - 1
 	_, err := str.Write([]byte("x"))
 	require.NoError(t, err)
 	str.SetReliableBoundary()
