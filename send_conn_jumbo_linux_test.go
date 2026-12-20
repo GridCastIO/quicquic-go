@@ -411,4 +411,20 @@ func TestSendQueueGSOScalarLossProgress(t *testing.T) {
 	)
 	require.NoError(t, writer.writeEntry(entry))
 	require.EqualValues(t, 1, c.ConnectionStats().PacketsLost)
+
+	// A newer ACK crosses the time threshold for every remaining packet
+	// in the train. The refused fifth packet retires without a charge.
+	queueGSOTestDatagrams(t, c, gsoTestPayloads(size))
+	require.NoError(t, c.triggerSending(now.Add(200*time.Millisecond)).err)
+	require.Len(t, q.queue, 1)
+	later := <-q.queue
+	defer later.release()
+	_, pn, _, _, err := wire.ParseShortHeader(later.buf.Data, c.connIDManager.Get().Len())
+	require.NoError(t, err)
+	require.NoError(t, newSendQueue(&fakeBatchSendConn{}, nil).(*sendQueue).writeEntry(later))
+	_, err = c.sentPacketHandler.ReceivedAck(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: pn, Largest: pn}}}, protocol.Encryption1RTT, now.Add(300*time.Millisecond))
+	require.NoError(t, err)
+	require.False(t, c.sentPacketHandler.QueueProbePacket(protocol.Encryption1RTT))
+	require.EqualValues(t, 3, c.ConnectionStats().PacketsLost)
+	require.EqualValues(t, 3*segment, c.ConnectionStats().BytesLost)
 }

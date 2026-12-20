@@ -43,7 +43,9 @@ func TestConnectionStatsLoss(t *testing.T) {
 					}
 					if i == 0 && (disposition == "pending" || disposition == "late write" || disposition == "late uncertain") {
 						held = entry
-						defer entry.release()
+						if disposition != "pending" {
+							defer entry.release()
+						}
 						continue
 					}
 					if i == 0 && (disposition == "uncertain" || disposition == "target uncertain") {
@@ -74,6 +76,11 @@ func TestConnectionStatsLoss(t *testing.T) {
 				} else {
 					require.Equal(t, before.PacketsLost, got.PacketsLost)
 					require.Equal(t, before.BytesLost, got.BytesLost)
+				}
+				if disposition == "pending" {
+					held.release()
+					require.Equal(t, before.PacketsLost, c.ConnectionStats().PacketsLost)
+					require.Equal(t, before.BytesLost, c.ConnectionStats().BytesLost)
 				}
 				if disposition == "late uncertain" {
 					writeUncertainLoss(t, held)

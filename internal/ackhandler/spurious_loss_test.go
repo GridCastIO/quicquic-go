@@ -496,3 +496,24 @@ func TestLossStatsRetransmission(t *testing.T) {
 		require.Zero(t, f.h.connStats.BytesLost.Load())
 	}
 }
+
+func TestLossStatsHandshakeExpiry(t *testing.T) {
+	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
+		for _, extra := range []time.Duration{0, time.Nanosecond} {
+			f := newSpuriousLossFixture(false)
+			for range 4 {
+				f.send(0, level)
+			}
+			orderingAck(t, f.h, f.start.Add(100*time.Millisecond), level, 1, 3, 0, 0)
+			require.EqualValues(t, 1, f.h.connStats.PacketsLost.Load())
+			expiry := f.start.Add(3 * f.h.rttStats.PTO(false))
+			orderingAck(t, f.h, expiry.Add(extra), level, 0, 0, 0, 0)
+			want := 0
+			if extra > 0 {
+				want = 1
+			}
+			require.EqualValues(t, want, f.h.connStats.PacketsLost.Load(), "level %v after cutoff %s", level, extra)
+			require.EqualValues(t, want*1200, f.h.connStats.BytesLost.Load())
+		}
+	}
+}
