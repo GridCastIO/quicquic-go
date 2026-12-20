@@ -441,18 +441,58 @@ func TestSpuriousLossDoesNotRevisitRetiredDatagram(t *testing.T) {
 
 func TestLossStatsAcrossSpaces(t *testing.T) {
 	f := newSpuriousLossFixture(false)
+	// Both packet zeroes share one coalesced UDP submission.
+	var receipt LossSubmission
 	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
-		for range 4 {
+		pn := f.send(0, level)
+		TrackSubmission(f.h, 0, level, pn, 2400, &receipt)
+	}
+	for _, level := range []protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake} {
+		for range 3 {
 			f.send(0, level)
 		}
 		orderingAck(t, f.h, f.start.Add(100*time.Millisecond), level, 1, 3, 0, 0)
 	}
+	require.Zero(t, f.h.connStats.PacketsLost.Load())
+	receipt.Complete(2400)
 	require.EqualValues(t, 2, f.h.connStats.PacketsLost.Load())
+	require.EqualValues(t, 2400, f.h.connStats.BytesLost.Load())
 	for i, level := range []protocol.EncryptionLevel{protocol.EncryptionHandshake, protocol.EncryptionInitial} {
 		for range 2 {
 			orderingAck(t, f.h, f.start.Add(101*time.Millisecond), level, 0, 0, 0, 0)
 			require.EqualValues(t, 1-i, f.h.connStats.PacketsLost.Load())
 			require.EqualValues(t, 1200*(1-i), f.h.connStats.BytesLost.Load())
 		}
+	}
+}
+
+func TestLossStatsRetransmission(t *testing.T) {
+	f := newSpuriousLossFixture(false)
+	const level = protocol.Encryption1RTT
+	var lost, delivered wire.Frame
+	handler := &customFrameHandler{onLost: func(fr wire.Frame) { lost = fr }, onAcked: func(fr wire.Frame) { delivered = fr }}
+	send := func(fr *wire.StreamFrame, at time.Duration) protocol.PacketNumber {
+		pn := f.h.PopPacketNumber(level)
+		f.h.SentPacket(f.start.Add(at), pn, protocol.InvalidPacketNumber, []StreamFrame{{Frame: fr, Handler: handler}}, nil, level, protocol.ECNNon, 1200, false, false)
+		return pn
+	}
+	original := send(&wire.StreamFrame{StreamID: 4, Offset: 100, Data: []byte("same bytes")}, 0)
+	var later []protocol.PacketNumber
+	for range 3 {
+		later = append(later, f.send(time.Millisecond, level))
+	}
+	f.ack(t, 100*time.Millisecond, later...)
+	require.NotNil(t, lost)
+	require.EqualValues(t, 1, f.h.connStats.PacketsLost.Load())
+	require.EqualValues(t, 1200, f.h.connStats.BytesLost.Load())
+	replacement := send(lost.(*wire.StreamFrame), 101*time.Millisecond)
+	f.ack(t, 130*time.Millisecond, replacement)
+	require.Same(t, lost, delivered)
+	require.EqualValues(t, 1, f.h.connStats.PacketsLost.Load())
+	require.EqualValues(t, 1200, f.h.connStats.BytesLost.Load())
+	for _, at := range []time.Duration{131 * time.Millisecond, 132 * time.Millisecond} {
+		f.ack(t, at, original)
+		require.Zero(t, f.h.connStats.PacketsLost.Load())
+		require.Zero(t, f.h.connStats.BytesLost.Load())
 	}
 }

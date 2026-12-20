@@ -7,6 +7,7 @@ import (
 	"os"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -375,4 +376,39 @@ func TestSendQueueGSOScalarFallbackAckAndFeedback(t *testing.T) {
 			require.Nil(t, h.GetAckFrame(protocol.Encryption1RTT, monotime.Now(), true))
 		})
 	})
+}
+
+// Observe the successful prefix from inside the final write, before the
+// fallback can return or settle the train as a whole.
+func TestSendQueueGSOScalarLossProgress(t *testing.T) {
+	tc, now := newGSOEmissionTest(t, false)
+	c := tc.conn
+	size := gsoDatagramPayloadSize(tc)
+	queueGSOTestDatagrams(t, c, gsoTestPayloads(size, size, size, size, size))
+	require.NoError(t, c.triggerSending(now).err)
+	q := c.emission.queue.(*sendQueue)
+	require.Len(t, q.queue, 1)
+	entry := <-q.queue
+	defer entry.release()
+	require.Len(t, decodeGSOTestWrite(t, c, entry).packets, 5)
+	segment := int(entry.gsoSize)
+	_, fourth, _, _, err := wire.ParseShortHeader(entry.buf.Data[3*segment:], c.connIDManager.Get().Len())
+	require.NoError(t, err)
+	raw := NewMockRawConn(gomock.NewController(t))
+	raw.EXPECT().LocalAddr()
+	peer := &net.UDPAddr{}
+	writer := newSendQueue(newSendConn(raw, peer, packetInfo{}, utils.DefaultLogger), nil).(*sendQueue)
+	gomock.InOrder(
+		raw.EXPECT().WritePacket(entry.buf.Data, peer, gomock.Any(), entry.gsoSize, entry.ecn).Return(0, errGSO),
+		raw.EXPECT().WritePacket(gomock.Any(), peer, gomock.Any(), uint16(0), entry.ecn).Return(segment, nil).Times(4),
+		raw.EXPECT().WritePacket(gomock.Any(), peer, gomock.Any(), uint16(0), entry.ecn).DoAndReturn(func([]byte, net.Addr, []byte, uint16, protocol.ECN) (int, error) {
+			_, err := c.sentPacketHandler.ReceivedAck(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: fourth, Largest: fourth}}}, protocol.Encryption1RTT, now.Add(100*time.Millisecond))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, c.ConnectionStats().PacketsLost)
+			require.EqualValues(t, segment, c.ConnectionStats().BytesLost)
+			return 0, unix.EMSGSIZE
+		}),
+	)
+	require.NoError(t, writer.writeEntry(entry))
+	require.EqualValues(t, 1, c.ConnectionStats().PacketsLost)
 }

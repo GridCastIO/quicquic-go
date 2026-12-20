@@ -1266,16 +1266,12 @@ func TestOrdinaryCostMetrics(t *testing.T) {
 	_, err = ordinaryCostRSSMetric(math.MaxUint64/1000, "kB", "VmHWM")
 	require.Error(t, err, "a reading too large to normalize is refused, not wrapped")
 
-	zero := ordinaryCostLostMetric(0)
-	require.True(t, zero.Available, "Reno's zero is a counted zero")
-	require.Equal(t, uint64(0), *zero.Value)
-	require.Equal(t, ordinaryCostLostSource, zero.Source)
 	for _, lost := range []uint64{0, 9} {
-		bbr := ordinaryCostLostMetric(lost)
-		require.True(t, bbr.Available)
-		require.Equal(t, lost, *bbr.Value)
-		require.Empty(t, bbr.Reason)
-		require.Equal(t, ordinaryCostLostSource, bbr.Source)
+		metric := ordinaryCostLostMetric(lost)
+		require.True(t, metric.Available)
+		require.Equal(t, lost, *metric.Value)
+		require.Empty(t, metric.Reason)
+		require.Equal(t, ordinaryCostLostSource, metric.Source)
 	}
 	peak, err := ordinaryCostPeakRSS()
 	require.NoError(t, err)

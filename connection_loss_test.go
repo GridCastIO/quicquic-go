@@ -1,6 +1,8 @@
 package quic
 
 import (
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -13,7 +15,7 @@ import (
 
 func TestConnectionStatsLoss(t *testing.T) {
 	for _, controller := range []string{"reno", "bbrv3"} {
-		for _, disposition := range []string{"submitted", "discarded", "pending", "late write"} {
+		for _, disposition := range []string{"submitted", "discarded", "pending", "late write", "uncertain", "late uncertain", "target uncertain"} {
 			t.Run(controller+"/"+disposition, func(t *testing.T) {
 				c := bbrDepthTestConnection(t, controller, false).conn
 				q := c.emission.queue.(*sendQueue)
@@ -39,9 +41,17 @@ func TestConnectionStatsLoss(t *testing.T) {
 						entry.release()
 						continue
 					}
-					if i == 0 && (disposition == "pending" || disposition == "late write") {
+					if i == 0 && (disposition == "pending" || disposition == "late write" || disposition == "late uncertain") {
 						held = entry
 						defer entry.release()
+						continue
+					}
+					if i == 0 && (disposition == "uncertain" || disposition == "target uncertain") {
+						if disposition == "target uncertain" {
+							entry.metadata.target = &sendTarget{}
+						}
+						writeUncertainLoss(t, entry)
+						entry.release()
 						continue
 					}
 					err := writer.writeEntry(entry)
@@ -58,12 +68,16 @@ func TestConnectionStatsLoss(t *testing.T) {
 				ack(numbers[3], numbers[3], 100*time.Millisecond)
 				require.False(t, h.QueueProbePacket(level), "the withheld packet must have left outstanding flight")
 				got := c.ConnectionStats()
-				if disposition == "submitted" {
+				if disposition == "submitted" || disposition == "uncertain" || disposition == "target uncertain" {
 					require.Equal(t, before.PacketsLost+1, got.PacketsLost)
 					require.Equal(t, before.BytesLost+size, got.BytesLost)
 				} else {
 					require.Equal(t, before.PacketsLost, got.PacketsLost)
 					require.Equal(t, before.BytesLost, got.BytesLost)
+				}
+				if disposition == "late uncertain" {
+					writeUncertainLoss(t, held)
+					require.Equal(t, before.BytesLost+size, c.ConnectionStats().BytesLost)
 				}
 				if disposition == "late write" {
 					require.NoError(t, writer.writeEntry(held))
@@ -102,4 +116,68 @@ func TestConnectionStatsSegmentLoss(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, c.ConnectionStats().PacketsLost)
 	require.EqualValues(t, 2400, c.ConnectionStats().BytesLost)
+}
+
+type uncertainLossWriter struct{ fakeBatchSendConn }
+
+func (w *uncertainLossWriter) WriteTo(p []byte, _ net.Addr, _ packetInfo) error {
+	return w.Write(p, 0, protocol.ECNNon)
+}
+
+func writeUncertainLoss(t *testing.T, e queueEntry) {
+	t.Helper()
+	failure := errors.New("unknown progress")
+	conn := &uncertainLossWriter{}
+	conn.writeErr = func(int, []byte) error { return failure }
+	err := newSendQueue(conn, nil).(*sendQueue).writeEntry(e)
+	require.Len(t, conn.writes, 1)
+	if e.metadata.target == nil {
+		require.ErrorIs(t, err, failure)
+	} else {
+		require.NoError(t, err)
+	}
+}
+
+func TestConnectionStatsBatchLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		want    int
+	}{
+		{"denied tail", errNetworkAdmissionDenied, 1},
+		{"uncertain tail", errors.New("unknown progress"), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := bbrDepthTestConnection(t, "reno", false).conn
+			q := c.emission.queue.(*sendQueue)
+			now := monotime.Now()
+			const level = protocol.Encryption1RTT
+			h := c.sentPacketHandler
+			var entries []queueEntry
+			var last protocol.PacketNumber
+			for i := range 5 {
+				last, _ = h.PeekPacketNumber(level)
+				require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: make([]byte, 900+i)}))
+				require.NoError(t, c.triggerSending(now.Add(time.Duration(i)*20*time.Millisecond)).err)
+				require.Len(t, q.queue, 1)
+				entries = append(entries, <-q.queue)
+			}
+			wantBytes := uint64(0)
+			for _, entry := range entries[:tc.want] {
+				wantBytes += uint64(entry.buf.Len())
+			}
+			conn := &fakeBatchSendConn{accept: func(_ int, _ [][]byte) (int, error) { return 1, tc.failure }}
+			writer := newSendQueue(conn, nil).(*sendQueue)
+			require.ErrorIs(t, writer.sendBatchEntries(entries[:2], conn), tc.failure)
+			for _, entry := range entries[2:] {
+				err := writer.writeEntry(entry)
+				entry.release()
+				require.NoError(t, err)
+			}
+			_, err := h.ReceivedAck(&wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: last, Largest: last}}}, level, now.Add(time.Second))
+			require.NoError(t, err)
+			require.EqualValues(t, tc.want, c.ConnectionStats().PacketsLost)
+			require.Equal(t, wantBytes, c.ConnectionStats().BytesLost)
+		})
+	}
 }

@@ -373,7 +373,7 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 		} else {
 			err = h.conn.WriteTo(e.buf.Data, target.addr, target.info)
 		}
-		if err == nil {
+		if err == nil || (h.targeted == nil && uncertainWrite(err)) {
 			e.buf.finishLossSubmission(len(e.buf.Data))
 		}
 		if errors.Is(err, errNetworkAdmissionDenied) {
@@ -391,8 +391,9 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 			size = protocol.ByteCount(e.gsoSize)
 		}
 		if err != nil {
-			// The error-only writer supplies no count. A denial is the
-			// only result here that establishes no submission.
+			if uncertainWrite(err) {
+				e.buf.finishLossSubmission(len(e.buf.Data))
+			}
 			e.buf.failAckWrite(0, len(e.buf.Data), e.gsoSize, errors.Is(err, errSubmissionDenied), err)
 		} else if e.buf.ackReport != nil {
 			e.buf.finishAckReport(true)
@@ -540,7 +541,7 @@ func (h *sendQueue) sendBatchEntries(group []queueEntry, bs batchSender) error {
 			// An indeterminate suffix remains network-eligible. A clean
 			// short count leaves the tail pending for scalar retry.
 			through := accepted
-			if !valid || (err != nil && !errors.Is(err, errNetworkAdmissionDenied)) {
+			if !valid || uncertainWrite(err) {
 				through = len(batch)
 			}
 			for _, entry := range batch[:through] {
@@ -607,4 +608,10 @@ func (h *sendQueue) Close() {
 	for len(h.queue) > 0 {
 		(<-h.queue).release()
 	}
+}
+
+// An error without a progress count cannot prove non-submission unless
+// authority or network policy explicitly refused the write.
+func uncertainWrite(err error) bool {
+	return err != nil && !errors.Is(err, errSubmissionDenied) && !errors.Is(err, errNetworkAdmissionDenied)
 }

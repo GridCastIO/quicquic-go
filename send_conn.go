@@ -161,6 +161,9 @@ func (c *sconn) writeAuthorizedTarget(p []byte, addr net.Addr, oob []byte, gsoSi
 				}
 				return protocol.ByteCount(l), err
 			}
+			if carrier != nil && len(p) > l {
+				carrier.lossSubmission.SubmittedPrefix(len(carrier.Data) - len(p) + l)
+			}
 			if carrier != nil && carrier.ackReport != nil {
 				start := len(carrier.Data) - len(p)
 				if end := carrier.ackReport.end; end > start && end <= start+l {

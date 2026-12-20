@@ -71,7 +71,30 @@ func (r *LossSubmission) position(end int) lossPosition {
 		r.state = new(submissionState)
 	}
 	r.end = max(r.end, end)
-	return lossPosition{r.state, r.state.generation.Load(), uint32(end)}
+	return lossPosition{r.state, r.state.generation.Load() &^ 1, uint32(end)}
+}
+
+// SubmittedPrefix settles successful scalar retries before the next write
+// can block. The writer owns the generation until Complete.
+func (r *LossSubmission) SubmittedPrefix(through int) {
+	if r.end == 0 {
+		return
+	}
+	s := r.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.generation.Or(1) // Complete must clear through before reuse.
+	s.through = through
+	pending := s.pending[:0]
+	for _, loss := range s.pending {
+		if loss.end <= through {
+			loss.apply()
+		} else {
+			pending = append(pending, loss)
+		}
+	}
+	clear(s.pending[len(pending):])
+	s.pending = pending
 }
 
 // Complete publishes the prefix that was or may have been submitted. Only
@@ -91,6 +114,7 @@ func (r *LossSubmission) Complete(through int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if advance {
+		s.through = 0
 		s.generation.Store(g + 2)
 	} else {
 		s.done = true
@@ -115,7 +139,7 @@ func (pos lossPosition) adjust(stats *utils.ConnectionStats, length protocol.Byt
 			loss.apply()
 			return
 		}
-		if !s.done {
+		if !s.done && int(pos.end) > s.through {
 			s.pending = append(s.pending, loss)
 			return
 		}
