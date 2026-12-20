@@ -325,10 +325,11 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			tc.conn.droppedInitialKeys = true
 			tc.conn.sentFirstPacket = true
 			tc.conn.connIDManager.SetHandshakeComplete()
-			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).Times(2)
-			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any())
+			tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).Times(34)
+			tc.connRunner.EXPECT().RemoveResetToken(gomock.Any()).Times(33)
 
 			originQueue := tc.conn.emission.queue.(*sendQueue).queue
+			var carrier protocol.PacketNumber
 			drainRetireSeqs := func(dcid protocol.ConnectionID) []uint64 {
 				var seqs []uint64
 				for len(originQueue) > 0 {
@@ -340,6 +341,8 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 					require.NoError(t, err)
 					for _, f := range frames {
 						if r, ok := f.(*wire.RetireConnectionIDFrame); ok {
+							_, carrier, _, _, err = wire.ParseShortHeader(data, dcid.Len())
+							require.NoError(t, err)
 							seqs = append(seqs, r.SequenceNumber)
 						}
 					}
@@ -362,7 +365,8 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			require.True(t, res.progress)
 			require.Equal(t, []uint64{0}, drainRetireSeqs(newCID1))
 			require.False(t, tc.conn.framer.HasData())
-			require.Equal(t, []uint64{0}, tc.conn.connIDManager.retireInFlight)
+			require.Len(t, tc.conn.connIDManager.retireInFlight, 1)
+			require.EqualValues(t, 0, tc.conn.connIDManager.retireInFlight[0].seq)
 
 			// Acknowledge the emitted packet and confirm retireInFlight is cleared.
 			_, err = tc.conn.sentPacketHandler.ReceivedAck(
@@ -386,8 +390,10 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			require.NoError(t, res.err)
 			require.True(t, res.progress)
 			require.Equal(t, []uint64{1}, drainRetireSeqs(newCID2))
-			require.Equal(t, []uint64{1}, tc.conn.connIDManager.retireInFlight)
+			require.Len(t, tc.conn.connIDManager.retireInFlight, 1)
+			require.EqualValues(t, 1, tc.conn.connIDManager.retireInFlight[0].seq)
 
+			original := carrier
 			// Trigger PTO timeout to mark the probe packet for retransmission via OnLost,
 			// verifying RETIRE_CONNECTION_ID(1) is re-emitted on the wire.
 			lossTime := tc.conn.sentPacketHandler.GetLossDetectionTimeout()
@@ -403,6 +409,30 @@ func TestConnectionRetireConnectionID(t *testing.T) {
 			require.NotEmpty(t, retransmitted)
 			for _, seq := range retransmitted {
 				require.EqualValues(t, 1, seq)
+			}
+			require.Greater(t, carrier, original)
+			// Leave only the retransmission in flight and queue 31 more retirements.
+			add := func(seq uint64) error {
+				_, err := tc.conn.handleFrame(&wire.NewConnectionIDFrame{
+					SequenceNumber: seq, RetirePriorTo: seq,
+					ConnectionID:        protocol.ParseConnectionID([]byte{9, 8, 7, byte(seq)}),
+					StatelessResetToken: protocol.StatelessResetToken{byte(seq)},
+				}, protocol.Encryption1RTT, tc.destConnID, now)
+				return err
+			}
+			for seq := uint64(3); seq <= 33; seq++ {
+				require.NoError(t, add(seq))
+			}
+			_, err = tc.conn.sentPacketHandler.ReceivedAck(&wire.AckFrame{
+				AckRanges: []wire.AckRange{{Smallest: original, Largest: original}},
+			}, protocol.Encryption1RTT, now)
+			require.NoError(t, err)
+			require.NoError(t, add(34))
+			require.True(t, tc.conn.sentPacketHandler.QueueProbePacket(protocol.Encryption1RTT))
+			remaining := sendAndAckRetireFrames(tc.conn.connIDManager)
+			require.Len(t, remaining, 32)
+			for i, frame := range remaining {
+				require.Equal(t, &wire.RetireConnectionIDFrame{SequenceNumber: uint64(i + 2)}, frame)
 			}
 		})
 	})

@@ -98,6 +98,7 @@ func (h *sentPacketHandler) admitPath(id protocol.PathID, size protocol.ByteCoun
 	// Path zero keeps half, and the nonzero contexts share the other half.
 	h.lostPackets.maxLength, path.lostPackets.maxLength = 32, 32/maxRecoveryPaths
 	h.ackCarriers.limit, path.ackCarriers.limit = maxRetiredAckCarriers/2, maxRetiredAckCarriers/2/maxRecoveryPaths
+	h.ackCarriers.trimRetirements()
 	if h.paths == nil {
 		h.paths = make(map[protocol.PathID]*sentPacketHandler, 1)
 	}
