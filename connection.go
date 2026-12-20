@@ -652,7 +652,11 @@ func (c *Conn) preSetup() {
 	c.streamsMap = newStreamsMap(
 		c.ctx,
 		c,
-		c.queueControlFrame,
+		func(r *blockedReport) {
+			r.framer = c.framer
+			c.framer.queueBlocked(r)
+			c.scheduleSending()
+		},
 		c.queueMaxStreams,
 		c.newFlowController,
 		uint64(c.config.MaxIncomingStreams),

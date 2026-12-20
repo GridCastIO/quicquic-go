@@ -27,7 +27,7 @@ type streamsMap struct {
 	maxIncomingUniStreams  uint64
 
 	sender            streamSender
-	queueControlFrame func(wire.Frame)
+	queueBlocked      func(*blockedReport)
 	queueMaxStreams   func(protocol.StreamType, protocol.StreamNum)
 	newFlowController func(protocol.StreamID) *streamFlowController
 
@@ -49,7 +49,7 @@ type streamsMap struct {
 func newStreamsMap(
 	ctx context.Context,
 	sender streamSender,
-	queueControlFrame func(wire.Frame),
+	queueBlocked func(*blockedReport),
 	queueMaxStreams func(protocol.StreamType, protocol.StreamNum),
 	newFlowController func(protocol.StreamID) *streamFlowController,
 	maxIncomingBidiStreams uint64,
@@ -59,7 +59,7 @@ func newStreamsMap(
 	m := &streamsMap{
 		ctx:                    ctx,
 		perspective:            perspective,
-		queueControlFrame:      queueControlFrame,
+		queueBlocked:           queueBlocked,
 		queueMaxStreams:        queueMaxStreams,
 		newFlowController:      newFlowController,
 		maxIncomingBidiStreams: maxIncomingBidiStreams,
@@ -74,7 +74,7 @@ func (m *streamsMap) initMaps() {
 	m.outgoingBidiStreams = newOutgoingStreamsMap(
 		protocol.StreamTypeBidi,
 		m.newBidiStream,
-		m.queueControlFrame,
+		m.queueBlocked,
 		m.perspective,
 	)
 	m.incomingBidiStreams = newIncomingStreamsMap(
@@ -89,7 +89,7 @@ func (m *streamsMap) initMaps() {
 		func(id protocol.StreamID) *SendStream {
 			return newSendStream(m.ctx, id, m.sender, m.newFlowController(id), m.supportsResetStreamAt.Load())
 		},
-		m.queueControlFrame,
+		m.queueBlocked,
 		m.perspective,
 	)
 	m.incomingUniStreams = newIncomingStreamsMap(

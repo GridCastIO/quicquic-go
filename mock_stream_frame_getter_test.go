@@ -42,6 +42,44 @@ func (m *MockStreamFrameGetter) EXPECT() *MockStreamFrameGetterMockRecorder {
 	return m.recorder
 }
 
+// blockedHandler mocks base method.
+func (m *MockStreamFrameGetter) blockedHandler() ackhandler.FrameHandler {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "blockedHandler")
+	ret0, _ := ret[0].(ackhandler.FrameHandler)
+	return ret0
+}
+
+// blockedHandler indicates an expected call of blockedHandler.
+func (mr *MockStreamFrameGetterMockRecorder) blockedHandler() *MockStreamFrameGetterblockedHandlerCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "blockedHandler", reflect.TypeOf((*MockStreamFrameGetter)(nil).blockedHandler))
+	return &MockStreamFrameGetterblockedHandlerCall{Call: call}
+}
+
+// MockStreamFrameGetterblockedHandlerCall wrap *gomock.Call
+type MockStreamFrameGetterblockedHandlerCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockStreamFrameGetterblockedHandlerCall) Return(arg0 ackhandler.FrameHandler) *MockStreamFrameGetterblockedHandlerCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockStreamFrameGetterblockedHandlerCall) Do(f func() ackhandler.FrameHandler) *MockStreamFrameGetterblockedHandlerCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockStreamFrameGetterblockedHandlerCall) DoAndReturn(f func() ackhandler.FrameHandler) *MockStreamFrameGetterblockedHandlerCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // isClosedForShutdown mocks base method.
 func (m *MockStreamFrameGetter) isClosedForShutdown() bool {
 	m.ctrl.T.Helper()

@@ -61,7 +61,8 @@ type SendStream struct {
 	writeLimited bool
 	// Packed terminal-ack state flags; sits in alignment padding after writeLimited, keeping
 	// SendStream at 152 B on 32-bit and 240 B on 64-bit.
-	ackFlags uint8
+	ackFlags       uint8
+	pendingBlocked bool // current lastBlockedAt needs emission; cleared on credit increase
 
 	nextFrame *wire.StreamFrame
 	// set if flow control credit for nextFrame was already consumed
@@ -844,6 +845,7 @@ func (s *SendStream) updateSendWindow(limit protocol.ByteCount) {
 		s.mutex.Unlock()
 		return
 	}
+	s.pendingBlocked = false
 	hasStreamData := s.dataForWriting != nil || s.nextFrame != nil
 	s.mutex.Unlock()
 	if hasStreamData {
@@ -904,6 +906,13 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	if s.pendingBlocked {
+		b := &wire.StreamDataBlockedFrame{StreamID: s.streamID, MaximumStreamData: s.flowController.lastBlockedAt}
+		s.pendingBlocked = false
+		if s.blockedAt(b) {
+			return ackhandler.Frame{Frame: b, Handler: s.blockedHandler()}, true, s.queuedResetStreamFrame != nil
+		}
+	}
 	if s.closedForShutdown || s.queuedResetStreamFrame == nil {
 		return ackhandler.Frame{}, false, false
 	}
@@ -992,6 +1001,7 @@ func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
 	s.closedForShutdown = true
+	s.pendingBlocked = false
 	s.queuedResetStreamFrame = nil
 	if s.shutdownErr == nil {
 		s.shutdownErr = err
@@ -1166,4 +1176,30 @@ func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
 	s.numOutstandingFrames--
 	s.mutex.Unlock()
 	s.sender.onHasStreamControlFrame(s.streamID, (*SendStream)(s))
+}
+
+type sendStreamBlockedHandler SendStream
+
+func (s *SendStream) blockedHandler() ackhandler.FrameHandler { return (*sendStreamBlockedHandler)(s) }
+
+// Called under the stream mutex. A reliable reset may still need credit
+// to send its prefix, even after application writes have stopped.
+func (s *SendStream) blockedAt(b *wire.StreamDataBlockedFrame) bool {
+	return !s.completed && !s.closedForShutdown && !s.finSent &&
+		(s.resetErr == nil || s.writeOffset < s.reliableOffset()) &&
+		s.flowController.sendWindow == b.MaximumStreamData && !s.nextFrameReserved
+}
+
+func (h *sendStreamBlockedHandler) OnAcked(wire.Frame) {}
+func (h *sendStreamBlockedHandler) OnLost(frame wire.Frame) {
+	s := (*SendStream)(h)
+	b := frame.(*wire.StreamDataBlockedFrame)
+	s.mutex.Lock()
+	if !s.blockedAt(b) {
+		s.mutex.Unlock()
+		return
+	}
+	s.pendingBlocked = true
+	s.mutex.Unlock()
+	s.sender.onHasStreamControlFrame(s.streamID, s)
 }

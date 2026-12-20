@@ -2493,7 +2493,7 @@ func TestSendStreamBlockedWriteResetBeforeShutdown(t *testing.T) {
 					func(id protocol.StreamID) *SendStream {
 						return newSendStream(context.Background(), id, sender, streamFC, false)
 					},
-					func(wire.Frame) {},
+					func(*blockedReport) {},
 					protocol.PerspectiveClient,
 				)
 				streams.SetMaxStream(streamID)

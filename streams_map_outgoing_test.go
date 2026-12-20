@@ -30,7 +30,7 @@ func testStreamsMapOutgoingOpenAndDelete(t *testing.T, perspective protocol.Pers
 	m := newOutgoingStreamsMap(
 		protocol.StreamTypeBidi,
 		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-		func(f wire.Frame) {},
+		func(f *blockedReport) {},
 		perspective,
 	)
 	m.SetMaxStream(protocol.MaxStreamID)
@@ -90,7 +90,7 @@ func testStreamsMapOutgoingLimits(t *testing.T, perspective protocol.Perspective
 		m := newOutgoingStreamsMap(
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) {},
+			func(f *blockedReport) {},
 			perspective,
 		)
 		m.SetMaxStream(firstStream)
@@ -164,7 +164,7 @@ func TestStreamsMapOutgoingOpenStreamSyncCancel(t *testing.T) {
 	m := newOutgoingStreamsMap(
 		protocol.StreamTypeUni,
 		func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-		func(f wire.Frame) { queued <- struct{}{} },
+		func(f *blockedReport) { queued <- struct{}{} },
 		protocol.PerspectiveClient,
 	)
 
@@ -206,7 +206,7 @@ func TestStreamsMapOutgoingConcurrentOpenStreamSync(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) {},
+			func(f *blockedReport) {},
 			protocol.PerspectiveClient,
 		)
 
@@ -263,7 +263,7 @@ func TestStreamsMapOutgoingClosing(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			protocol.StreamTypeUni,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) {},
+			func(f *blockedReport) {},
 			protocol.PerspectiveServer,
 		)
 
@@ -309,7 +309,7 @@ func TestStreamsMapOutgoingBlockedFrames(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			protocol.StreamTypeBidi,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) { frameQueue = append(frameQueue, f) },
+			func(f *blockedReport) { frameQueue = append(frameQueue, f.frame) },
 			protocol.PerspectiveClient,
 		)
 
@@ -387,7 +387,7 @@ func TestStreamsMapOutgoingRandomizedOpenStreamSync(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			streamType,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) { frameQueue <- f },
+			func(f *blockedReport) { frameQueue <- f.frame },
 			protocol.PerspectiveServer,
 		)
 
@@ -477,7 +477,7 @@ func TestStreamsMapOutgoingRandomizedWithCancellation(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			streamType,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) { frameQueue <- f },
+			func(f *blockedReport) { frameQueue <- f.frame },
 			protocol.PerspectiveClient,
 		)
 
@@ -590,7 +590,7 @@ func testStreamsMapConcurrent(t *testing.T) {
 		m := newOutgoingStreamsMap(
 			protocol.StreamTypeBidi,
 			func(id protocol.StreamID) *mockStream { return &mockStream{id: id} },
-			func(f wire.Frame) {},
+			func(f *blockedReport) {},
 			protocol.PerspectiveClient,
 		)
 

@@ -1206,7 +1206,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 					m = newStreamsMap(
 						context.Background(),
 						sender,
-						func(wire.Frame) {},
+						func(*blockedReport) {},
 						func(typ protocol.StreamType, num protocol.StreamNum) {
 							maxStreamsFrames = append(maxStreamsFrames, &wire.MaxStreamsFrame{Type: typ, MaxStreamNum: num})
 						},
@@ -1537,7 +1537,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			m := newStreamsMap(
 				context.Background(),
 				noopAckStreamSender{},
-				func(wire.Frame) {},
+				func(*blockedReport) {},
 				func(protocol.StreamType, protocol.StreamNum) {},
 				func(id protocol.StreamID) *streamFlowController {
 					return newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)

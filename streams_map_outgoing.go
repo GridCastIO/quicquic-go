@@ -25,12 +25,12 @@ type outgoingStreamsMap[T outgoingStream] struct {
 
 	openQueue []chan struct{}
 
-	nextStream  protocol.StreamID // stream ID of the stream returned by OpenStream(Sync)
-	maxStream   protocol.StreamID // the maximum stream ID we're allowed to open
-	blockedSent bool              // was a STREAMS_BLOCKED sent for the current maxStream
+	nextStream protocol.StreamID // stream ID of the stream returned by OpenStream(Sync)
+	maxStream  protocol.StreamID // the maximum stream ID we're allowed to open
+	blocked    *blockedReport
 
-	newStream            func(protocol.StreamID) T
-	queueStreamIDBlocked func(*wire.StreamsBlockedFrame)
+	newStream    func(protocol.StreamID) T
+	queueBlocked func(*blockedReport)
 
 	closeErr error
 }
@@ -38,7 +38,7 @@ type outgoingStreamsMap[T outgoingStream] struct {
 func newOutgoingStreamsMap[T outgoingStream](
 	streamType protocol.StreamType,
 	newStream func(protocol.StreamID) T,
-	queueControlFrame func(wire.Frame),
+	queueBlocked func(*blockedReport),
 	pers protocol.Perspective,
 ) *outgoingStreamsMap[T] {
 	var nextStream protocol.StreamID
@@ -53,12 +53,12 @@ func newOutgoingStreamsMap[T outgoingStream](
 		nextStream = protocol.FirstOutgoingUniStreamClient
 	}
 	return &outgoingStreamsMap[T]{
-		streamType:           streamType,
-		streams:              make(map[protocol.StreamID]T),
-		maxStream:            protocol.InvalidStreamNum,
-		nextStream:           nextStream,
-		newStream:            newStream,
-		queueStreamIDBlocked: func(f *wire.StreamsBlockedFrame) { queueControlFrame(f) },
+		streamType:   streamType,
+		streams:      make(map[protocol.StreamID]T),
+		maxStream:    protocol.InvalidStreamNum,
+		nextStream:   nextStream,
+		newStream:    newStream,
+		queueBlocked: queueBlocked,
 	}
 }
 
@@ -143,7 +143,7 @@ func (m *outgoingStreamsMap[T]) openStream() T {
 // maybeSendBlockedFrame queues a STREAMS_BLOCKED frame for the current stream offset,
 // if we haven't sent one for this offset yet
 func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
-	if m.blockedSent {
+	if m.blocked != nil {
 		return
 	}
 
@@ -151,11 +151,11 @@ func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
 	if m.maxStream != protocol.InvalidStreamID {
 		streamLimit = m.maxStream.StreamNum()
 	}
-	m.queueStreamIDBlocked(&wire.StreamsBlockedFrame{
+	m.blocked = &blockedReport{frame: &wire.StreamsBlockedFrame{
 		Type:        m.streamType,
 		StreamLimit: streamLimit,
-	})
-	m.blockedSent = true
+	}}
+	m.queueBlocked(m.blocked)
 }
 
 func (m *outgoingStreamsMap[T]) GetStream(id protocol.StreamID) (T, error) {
@@ -197,7 +197,8 @@ func (m *outgoingStreamsMap[T]) SetMaxStream(id protocol.StreamID) {
 		return
 	}
 	m.maxStream = id
-	m.blockedSent = false
+	m.blocked.invalidate()
+	m.blocked = nil
 	if m.maxStream < m.nextStream-4+4*protocol.StreamID(len(m.openQueue)) {
 		m.maybeSendBlockedFrame()
 	}
@@ -244,6 +245,8 @@ func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 	defer m.mutex.Unlock()
 
 	m.closeErr = err
+	m.blocked.invalidate()
+	m.blocked = nil
 	for _, str := range m.streams {
 		str.closeForShutdown(err)
 	}
