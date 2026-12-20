@@ -35,8 +35,8 @@ type pathCreditRegistry struct {
 	rtt          map[protocol.PathID]*utils.RTTStats
 	historyUnits int
 	attachments  map[*Transport]*pathAttachment // nil is the origin; see attachmentKey
-	// attachMu lets a detachment waiter read attachments and origin. Only the
-	// connection goroutine writes them.
+	// attachMu orders detachment observers against first attachment (including
+	// pending admission) and final removal. Only the connection goroutine writes.
 	attachMu       sync.Mutex
 	failures       pathFailures
 	origin         *Transport // the connection's own transport
