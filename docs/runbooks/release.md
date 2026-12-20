@@ -24,9 +24,9 @@ The `v0.62.1-fast.N` series ended at fast.10. Inherited tags, including upstream
 
 ## Prepare and validate
 
-Inventory the changes since the chosen previous release. Keep published release records and historical evidence unchanged. Keep installation examples on a published version until the new release exists. After publication, update availability statements and retarget links to any renamed Unreleased heading.
+Inventory the changes since the chosen previous release. Keep published release records and historical evidence unchanged. Keep installation examples on a published version until the new release exists. Update availability statements after publication.
 
-1. Prepare the changelog, release record and any adoption changes in a dedicated feature worktree. Merge their PR through the repository's existing checks. Keep archived evidence unchanged.
+1. Prepare the changelog, release record and any adoption changes in a dedicated feature worktree. If you rename the Unreleased heading, retarget its links in the same change. Merge their PR through the repository's existing checks. Keep archived evidence unchanged.
 2. Select a full commit SHA on `main`. Verify it is an ancestor of the current remote default branch and that the worktree used for tagging is clean.
 3. Require successful unit, integration, lint, cross-compilation and interop-image workflows at that exact commit. The [native Linux ARM64 multipath workflow](../../.github/workflows/multipath-linux-arm64.yml) also runs on `main` and version tags. Include its results in the candidate and tag evidence. Inspect individual jobs and relevant steps. Document existing limitations; do not count an unexplained failed check as green or rerun it until it passes.
 4. Run a fresh `govulncheck ./...` and record the scanner and Go versions. Inspect reachable findings before release, and record the target platform and any uncalled module advisories. To scan for another `GOOS`/`GOARCH`, build the scanner for the host first, then set the target environment when invoking that executable. A clean scan of this module path does not cover inherited upstream code. Refresh the upstream-advisory applicability record at the candidate commit under the [advisory runbook](upstream-advisories.md), with Josh's disposition, and include only what he classifies as disclosable.

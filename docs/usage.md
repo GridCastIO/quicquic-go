@@ -91,7 +91,7 @@ To preserve connections on other paths, use this shutdown sequence only when no 
 
 After the handshake, check `Conn.MultipathNegotiatedV1`. A connection that negotiates QUIC v2 or whose peer does not negotiate multipath stays ordinary. Successful negotiation starts with path zero. To use a second path, configure both endpoints for two paths.
 
-1. **Client.** Call `client.OpenPathV1(ctx, secondTransport, serverAddr)` with a granted transport whose effective local connection ID length matches the connection and a known server `*net.UDPAddr`. Success returns a validated `*Path`. Only the client can open a path. `Conn.AddPath` is for ordinary migration.
+1. **Client.** Call `client.OpenPathV1(ctx, secondTransport, serverAddr)` with a granted transport whose effective local connection ID length matches the connection and a known server `*net.UDPAddr`. The address must route to the same server `Transport` that accepted the connection. A separate listener cannot route probes for this connection. Use the original dial address only if the peer permits migration to its handshake address. Success returns a validated `*Path`. Only the client can open a path. `Conn.AddPath` is for ordinary migration.
 2. **Server.** Find the peer-created path in `server.PathsV1()`. Check `Path.StateV1()` for a live, validated path. Refresh the snapshot when `server.PathChangesV1()` signals a change.
 3. **Each sender.** Additional validated paths start as local backups. For aggregate scheduling, call `path.SetLocalUseV1("active")` on each additional path you intend to use concurrently. Check the returned error and inspect `Path.StateV1()` for local use. While an active path is eligible, backups do not carry ordinary aggregate traffic. Probe timeouts retain precedence.
 

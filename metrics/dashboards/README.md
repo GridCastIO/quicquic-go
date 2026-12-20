@@ -12,8 +12,9 @@ Register the collectors with the default Prometheus registry before using this e
 import "github.com/prometheus/client_golang/prometheus/promhttp"
 
 go func() {
-    http.Handle("/prometheus", promhttp.Handler())
-    log.Fatal(http.ListenAndServe("localhost:5001", nil))
+    mux := http.NewServeMux()
+    mux.Handle("/prometheus", promhttp.Handler())
+    log.Fatal(http.ListenAndServe("localhost:5001", mux))
 }()
 ```
 
@@ -41,4 +42,8 @@ Run this command from the directory containing [docker-compose.yml](./docker-com
 docker compose up
 ```
 
-Open [Grafana](http://localhost:3000), select the provisioned Prometheus data source in Explore and query `quicgo_connections_started_total`. Samples confirm that Prometheus can scrape that series. Import [quic-go.json](./quic-go.json).
+Open [Grafana](http://localhost:3000) and select the provisioned Prometheus data source in Explore. Prometheus retains data across restarts. Use instant queries at the current time and check the sample timestamps to distinguish new scrapes from stored data.
+
+1. Query `up{job="quic-go"}`. For the configured instance, require a value of `1`. Run `timestamp(up{job="quic-go"})` and check that the returned Unix time in seconds is later than this startup.
+2. Pick a metric you saw at the application endpoint. For example, if you saw packet counters, query `timestamp(quicgo_packets_received_total{job="quic-go"})`. Confirm a sample after startup for the same instance. Generate more traffic if needed.
+3. Import [quic-go.json](./quic-go.json) and select that instance.
