@@ -1366,27 +1366,40 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		require.NoError(t, werr)
 	})
 
-	t.Run("expired wait preserves independent terminal tracking", func(t *testing.T) {
+	t.Run("cancellation after claim waits for the pending FIN notification", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			str := newTestAckBidiStream(protocol.MaxByteCount, false)
-			var callbacks []error
-			streamack.NotifyTerminalAck(str, func(err error) { callbacks = append(callbacks, err) })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan streamFINAckResult, 1)
+			// Notifications run in registration order after both results have
+			// been claimed. Hold the public notification behind this callback.
+			streamack.NotifyTerminalAck(str, func(err error) {
+				require.NoError(t, err)
+				cancel()
+				synctest.Wait()
+				require.Empty(t, done, "the waiter returned before notification")
+			})
 			require.NoError(t, str.Close())
 			f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 			require.NotNil(t, f.Frame)
-			expireFINWait(t, str)
-			require.Empty(t, callbacks)
+			go func() {
+				state, err := str.WaitFINAckedV1(ctx)
+				done <- streamFINAckResult{state: state, err: err}
+			}()
+			synctest.Wait()
 			f.Handler.OnAcked(f.Frame)
-			str.CancelWrite(90)
-			_, ok, _ := str.getControlFrame(monotime.Now())
-			require.False(t, ok)
-			require.Equal(t, []error{nil}, callbacks)
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			got := <-done
+			require.Equal(t, StreamFINAckedV1, got.state)
+			require.NoError(t, got.err)
 		})
 	})
 
-	partialReset := func(t *testing.T) (*Stream, ackhandler.StreamFrame, ackhandler.Frame) {
+	partialReset := func(t *testing.T, sender streamSender) (*Stream, ackhandler.StreamFrame, ackhandler.Frame, ackhandler.StreamFrame) {
 		t.Helper()
-		str := newTestAckBidiStream(protocol.MaxByteCount, true)
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, true)
 		_, err := str.Write([]byte("prefix"))
 		require.NoError(t, err)
 		fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
@@ -1402,18 +1415,38 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		str.CancelWrite(71)
 		rfAt, ok, _ := str.getControlFrame(monotime.Now())
 		require.True(t, ok)
-		t.Cleanup(func() { fSuffix.Handler.OnLost(fSuffix.Frame) })
-		return str, fPrefix, rfAt
+		return str, fPrefix, rfAt, fSuffix
 	}
+
+	t.Run("expired wait leaves drain protection active before callback delivery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender := &countingAckStreamSender{}
+			str, prefix, reset, suffix := partialReset(t, sender)
+			var callbacks []error
+			streamack.NotifyTerminalAck(str, func(err error) { callbacks = append(callbacks, err) })
+			expireFINWait(t, str)
+			reset.Handler.OnAcked(reset.Frame)
+			prefix.Handler.OnAcked(prefix.Frame)
+
+			// Only the drain observer protects the acknowledged reset. The
+			// suffix still prevents the callback from running.
+			str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
+			_, queued, _ := str.getControlFrame(monotime.Now())
+			require.False(t, queued)
+			require.Equal(t, 1, sender.controlCalls)
+			require.Empty(t, callbacks)
+			suffix.Handler.OnLost(suffix.Frame)
+			require.Equal(t, []error{nil}, callbacks)
+		})
+	})
 
 	t.Run("expired wait preserves another waiter's claimed reset before delivery", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			str, prefix, reset := partialReset(t)
+			str, prefix, reset, suffix := partialReset(t, noopAckStreamSender{})
+			defer suffix.Handler.OnLost(suffix.Frame)
 			gate, resume := context.WithCancel(context.Background())
 			defer resume()
-			parent, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ctx := pausedFINWaitContext{Context: parent, resume: gate.Done()}
+			ctx := pausedFINWaitContext{Context: context.Background(), resume: gate.Done()}
 			done := make(chan streamFINAckResult, 1)
 			go func() {
 				state, err := str.WaitFINAckedV1(ctx)
@@ -1427,8 +1460,6 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			require.Empty(t, done, "the surviving waiter must still be paused")
 			str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
 			_, queued, _ := str.getControlFrame(monotime.Now())
-			// Cancellation after the result was claimed must still yield that result.
-			cancel()
 			resume()
 			got := <-done
 			require.False(t, queued, "STOP_SENDING replaced an already claimed reset")
@@ -1451,7 +1482,8 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					str, fPrefix, rfAt := partialReset(t)
+					str, fPrefix, rfAt, suffix := partialReset(t, noopAckStreamSender{})
+					defer suffix.Handler.OnLost(suffix.Frame)
 					ackReset := func() { rfAt.Handler.OnAcked(rfAt.Frame) }
 					ackPrefix := func() { fPrefix.Handler.OnAcked(fPrefix.Frame) }
 					first, last := ackReset, ackPrefix

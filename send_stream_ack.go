@@ -32,8 +32,7 @@ const (
 	// on the reusable connection via [Conn.NextConnection]).
 	StreamFINConnectionClosedV1
 	// StreamFINExpiredV1 reports that the caller context expired or was
-	// canceled before transport acknowledgement arrived. Peer receipt remains
-	// uncertain.
+	// canceled before this wait resolved. It gives no information about peer receipt.
 	StreamFINExpiredV1
 )
 
@@ -475,8 +474,9 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 //     reset and the active RESET_STREAM or RESET_STREAM_AT control frame (plus
 //     any required reliable prefix, independent of suffix-only frames) was
 //     acknowledged. Once confirmed, this disposition is preserved across later
-//     connection shutdown; a queued or unacknowledged reset at shutdown reports
-//     [StreamFINConnectionClosedV1].
+//     connection shutdown. A queued or unacknowledged reset at shutdown
+//     reports [StreamFINConnectionClosedV1] unless a clean FIN was already
+//     confirmed.
 //   - [StreamFINConnectionClosedV1] (err != nil): the parent connection shut
 //     down before FIN or reset acknowledgement completed, or a 0-RTT early
 //     stream was invalidated by server rejection (err matches [Err0RTTRejected],
@@ -484,9 +484,9 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 //     The underlying shutdown or rejection error is preserved for both
 //     pre-registered and late waiters, including after [SendStream.Close].
 //   - [StreamFINExpiredV1] (err == ctx.Err()): ctx expired or was canceled
-//     before the wait resolved. Peer receipt remains uncertain. Subsequent
-//     stream resets are handled as if this wait had never occurred. Other
-//     waiters and independent terminal tracking are unaffected.
+//     before the wait resolved. This result gives no information about peer
+//     receipt. Subsequent resets are handled as if this wait had never occurred.
+//     Other waiters and independent terminal tracking are unaffected.
 //
 // Because QUIC loss recovery retires packets declared lost from active
 // frame-ACK tracking, confirmation of data or FIN carried in a packet
