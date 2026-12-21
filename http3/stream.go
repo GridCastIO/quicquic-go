@@ -335,8 +335,9 @@ func (s *Stream) SendDatagram(b []byte) error {
 // ReceiveDatagram receives an HTTP Datagram (RFC 9297).
 // Multiple goroutines may call ReceiveDatagram concurrently. Only one caller
 // receives each queued datagram. Which caller receives it is unspecified.
-// Closing the receive side wakes all blocked calls. A call reports the
-// terminal error only when the queue is empty.
+// All blocked calls wake when HTTP/3 records a terminal receive error.
+// HTTP/3 may only observe a peer reset when the stream is read.
+// A call reports the terminal error only when the queue is empty.
 func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	// TODO: reject if datagrams are not negotiated (yet)
 	b, err := s.datagramStream.ReceiveDatagram(ctx)
