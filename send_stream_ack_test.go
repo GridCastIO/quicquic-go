@@ -1372,13 +1372,15 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan streamFINAckResult, 1)
+			var callbackErr error
+			var returnedEarly bool
 			// Notifications run in registration order after both results have
 			// been claimed. Hold the public notification behind this callback.
 			streamack.NotifyTerminalAck(str, func(err error) {
-				require.NoError(t, err)
+				callbackErr = err
 				cancel()
 				synctest.Wait()
-				require.Empty(t, done, "the waiter returned before notification")
+				returnedEarly = len(done) != 0
 			})
 			require.NoError(t, str.Close())
 			f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
@@ -1389,7 +1391,11 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			}()
 			synctest.Wait()
 			f.Handler.OnAcked(f.Frame)
+			synctest.Wait()
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.NoError(t, callbackErr)
+			require.False(t, returnedEarly, "the waiter returned before notification")
+			require.NotEmpty(t, done, "the claimed FIN result was not delivered")
 			got := <-done
 			require.Equal(t, StreamFINAckedV1, got.state)
 			require.NoError(t, got.err)
