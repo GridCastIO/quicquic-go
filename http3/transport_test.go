@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	quic "github.com/GridCastIO/quicquic-go"
@@ -528,39 +529,36 @@ func TestTransportCloseEstablishedConnections(t *testing.T) {
 }
 
 func TestTransportCloseInFlightDials(t *testing.T) {
-	tr := &Transport{
-		Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
-			var err error
-			select {
-			case <-ctx.Done():
-				err = ctx.Err()
-			case <-time.After(time.Second):
-				err = errors.New("timeout")
-			}
-			return nil, err
-		},
-	}
-	req := httptest.NewRequest(http.MethodGet, "https://quic-go.net/foobar.html", nil)
-
-	errChan := make(chan error, 1)
-	go func() {
-		_, err := tr.RoundTrip(req)
-		errChan <- err
-	}()
-
-	select {
-	case err := <-errChan:
-		t.Fatalf("received unexpected error: %v", err)
-	case <-time.After(scaleDuration(10 * time.Millisecond)):
-	}
-
-	require.NoError(t, tr.Close())
-	select {
-	case err := <-errChan:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("timeout")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 1)
+		release := make(chan struct{})
+		tr := &Transport{
+			Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				started <- ctx
+				<-release
+				if ctx.Err() == nil {
+					return nil, assert.AnError
+				}
+				return nil, ctx.Err()
+			},
+		}
+		req := httptest.NewRequest(http.MethodGet, "https://quic-go.net/foobar.html", nil)
+		result := make(chan error, 1)
+		go func() {
+			_, err := tr.RoundTrip(req)
+			result <- err
+		}()
+		dialCtx := <-started
+		closed := make(chan error, 1)
+		go func() { closed <- tr.Close() }()
+		synctest.Wait()
+		// Cancellation must reach the dial, but Close must still wait for its return.
+		assert.ErrorIs(t, dialCtx.Err(), context.Canceled)
+		assert.Empty(t, closed, "Close returned before the dial finished")
+		close(release)
+		require.NoError(t, <-closed)
+		require.ErrorIs(t, <-result, context.Canceled)
+	})
 }
 
 func TestTransportCloseIdleConnections(t *testing.T) {

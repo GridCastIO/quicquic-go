@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
-	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +24,7 @@ import (
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/quicvarint"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
+	"github.com/GridCastIO/quicquic-go/testutils/simnet"
 	"github.com/quic-go/qpack"
 
 	"github.com/stretchr/testify/assert"
@@ -87,6 +88,86 @@ func testClientSettings(t *testing.T, enableDatagrams bool, other map[uint64]uin
 		},
 		filterQlogEventsForFrame(eventRecorder.Events(qlog.FrameCreated{}), qlog.SettingsFrame{}),
 	)
+}
+
+// The enabled case observes a single datagram. Keep real QUIC and TLS but
+// eliminate packet loss, since QUIC won't retransmit a lost datagram.
+func newDatagramTestPair(t *testing.T, recorder qlogwriter.Recorder) (*quic.Conn, *quic.Conn) {
+	t.Helper()
+	router := &simnet.PerfectRouter{}
+	newTransport := func(port int) *quic.Transport {
+		socket := simnet.NewBlockingSimConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, router)
+		tr := &quic.Transport{Conn: socket}
+		t.Cleanup(func() {
+			tr.Close()
+			socket.Close()
+		})
+		return tr
+	}
+	ln, err := newTransport(9001).Listen(getTLSConfig(), &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+	defer cancel()
+	client, err := newTransport(9002).Dial(ctx, ln.Addr(), getTLSClientConfig(), &quic.Config{
+		EnableDatagrams: true,
+		Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+			return &qlogTrace{recorder: recorder}
+		},
+	})
+	require.NoError(t, err)
+	server, err := ln.Accept(ctx)
+	require.NoError(t, err)
+	return client, server
+}
+
+func TestRequestStreamSendDatagramAfterSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		local  bool
+		peer   settingsFrame
+		wantOK bool
+	}{
+		{name: "peer omitted", local: true},
+		// Datagram: false omits the setting, so use Other to encode an explicit zero.
+		{name: "peer disabled", local: true, peer: settingsFrame{Other: map[uint64]uint64{settingDatagram: 0}}},
+		{name: "local disabled", peer: settingsFrame{Datagram: true}},
+		{name: "both disabled"},
+		{name: "both enabled", local: true, peer: settingsFrame{Datagram: true}, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var recorder events.Recorder
+			client, server := newDatagramTestPair(t, &recorder)
+			require.True(t, client.ConnectionState().SupportsDatagrams.Remote)
+			cc := (&Transport{EnableDatagrams: tc.local}).NewClientConn(client)
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+			defer cancel()
+			str, err := cc.OpenRequestStream(ctx)
+			require.NoError(t, err)
+
+			ctrl, err := server.OpenUniStream()
+			require.NoError(t, err)
+			_, err = ctrl.Write(tc.peer.Append(quicvarint.Append(nil, streamTypeControlStream)))
+			require.NoError(t, err)
+			select {
+			case <-cc.ReceivedSettings():
+			case <-ctx.Done():
+				t.Fatal("timeout waiting for SETTINGS")
+			}
+			require.Equal(t, tc.peer.Datagram, cc.Settings().EnableDatagrams)
+
+			err = str.SendDatagram(nil)
+			if !tc.wantOK {
+				require.ErrorIs(t, err, errDatagramsNotNegotiated)
+				require.Empty(t, recorder.Events(qlog.DatagramCreated{}))
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, recorder.Events(qlog.DatagramCreated{}), 1)
+			data, err := server.ReceiveDatagram(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0}, data) // Quarter Stream ID 0, empty payload
+		})
+	}
 }
 
 func encodeResponse(t *testing.T, status int) []byte {
@@ -186,24 +267,37 @@ func testClientRequest(t *testing.T, use0RTT bool, method string, rspBytes []byt
 	return res.rsp
 }
 
-func randomString(length int) string {
-	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, length)
-	for i := range b {
-		n := mrand.IntN(len(alphabet))
-		b[i] = alphabet[n]
-	}
-	return string(b)
+func TestClientInvalidHost(t *testing.T) {
+	client, _ := newConnPair(t)
+	cc := (&Transport{}).NewClientConn(client)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var writeErr error
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { t.Error("reported sending invalid headers") },
+		WroteRequest: func(info httptrace.WroteRequestInfo) { writeErr = info.Err },
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.com", nil).WithContext(ctx)
+	req.Host = "foo@bar"
+	resp, err := cc.RoundTrip(req)
+	require.Nil(t, resp)
+	require.EqualError(t, err, "http3: invalid Host header")
+	require.ErrorIs(t, err, writeErr)
+	require.False(t, cc.rawConn.hasActiveStreams())
 }
 
 func TestClientRequestError(t *testing.T) {
-	clientConn, serverConn := newConnPair(t)
-
-	req, err := http.NewRequest(http.MethodGet, "http://quic-go.net", nil)
+	// Leave HEADERS larger than the unread stream's credit and send buffer.
+	// Otherwise the write can succeed before the peer stops reading.
+	clientConn, serverConn := newConnPair(t, func(o *connPairOpts) { o.serverStreamReceiveWindow = 1024 })
+	var writeErr error
+	traceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { t.Error("reported completing interrupted headers") },
+		WroteRequest: func(info httptrace.WroteRequestInfo) { writeErr = info.Err },
+	})
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, "http://quic-go.net", nil)
 	require.NoError(t, err)
-	for range 1000 {
-		req.Header.Add(randomString(50), randomString(50))
-	}
+	req.Header.Set("X-Large", strings.Repeat("a", 16*1024))
 
 	type result struct {
 		rsp *http.Response
@@ -229,6 +323,8 @@ func TestClientRequestError(t *testing.T) {
 	select {
 	case res = <-resultChan:
 		require.NoError(t, res.err)
+		defer res.rsp.Body.Close()
+		require.ErrorIs(t, writeErr, &Error{Remote: true, ErrorCode: ErrCodeExcessiveLoad})
 		require.Equal(t, http.StatusTeapot, res.rsp.StatusCode)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")

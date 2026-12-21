@@ -326,8 +326,9 @@ func (s *Stream) StreamID() quic.StreamID {
 	return s.datagramStream.StreamID()
 }
 
+// SendDatagram sends an HTTP Datagram (RFC 9297).
+// Once peer SETTINGS have arrived, it returns an error unless both endpoints enabled HTTP Datagrams.
 func (s *Stream) SendDatagram(b []byte) error {
-	// TODO: reject if datagrams are not negotiated (yet)
 	return maybeReplaceError(s.datagramStream.SendDatagram(b))
 }
 
@@ -461,7 +462,8 @@ func (s *RequestStream) SetDeadline(t time.Time) error {
 
 // SendDatagram sends a new HTTP Datagram (RFC 9297).
 //
-// It is only possible to send datagrams if the server enabled support for this extension.
+// After the channel returned by [ClientConn.ReceivedSettings] closes, SendDatagram
+// returns an error unless both the client and server enabled HTTP Datagrams.
 // It is recommended (though not required) to send the request before calling this method,
 // as the server might drop datagrams which it can't associate with an existing request.
 func (s *RequestStream) SendDatagram(b []byte) error {
@@ -483,14 +485,15 @@ func (s *RequestStream) SendRequestHeader(req *http.Request) error {
 	if req.Body != nil && req.Body != http.NoBody {
 		return errors.New("http3: invalid use of RequestStream.SendRequestHeader with a request that has a request body")
 	}
-	return s.sendRequestHeader(req)
+	_, err := s.sendRequestHeader(req)
+	return err
 }
 
-func (s *RequestStream) sendRequestHeader(req *http.Request) error {
+func (s *RequestStream) sendRequestHeader(req *http.Request) (writeAttempted bool, err error) {
 	work := s.str.conn.startQlogWork(s.str.qlogger, s.str.qlogParent)
 	defer work.done()
 	if s.sentRequest {
-		return errors.New("http3: invalid duplicate use of RequestStream.SendRequestHeader")
+		return false, errors.New("http3: invalid duplicate use of RequestStream.SendRequestHeader")
 	}
 	if !s.disableCompression && req.Method != http.MethodHead &&
 		req.Header.Get("Accept-Encoding") == "" && req.Header.Get("Range") == "" {
@@ -499,7 +502,15 @@ func (s *RequestStream) sendRequestHeader(req *http.Request) error {
 	s.isConnect = req.Method == http.MethodConnect
 	s.isHead = req.Method == http.MethodHead
 	s.sentRequest = true
-	return maybeReplaceError(s.requestWriter.WriteRequestHeader(s.str.datagramStream, req, s.requestedGzip, s.str.StreamID(), work.recorder))
+	var buf bytes.Buffer
+	if err := s.requestWriter.WriteRequestHeader(&buf, req, s.requestedGzip, s.str.StreamID(), work.recorder); err != nil {
+		return false, err
+	}
+	if _, err := s.str.datagramStream.Write(buf.Bytes()); err != nil {
+		return true, maybeReplaceError(err)
+	}
+	traceWroteHeaders(httptrace.ContextClientTrace(req.Context()))
+	return true, nil
 }
 
 // sendRequestTrailer sends request trailers to the stream.
