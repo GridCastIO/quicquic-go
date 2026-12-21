@@ -326,8 +326,9 @@ func (s *Stream) StreamID() quic.StreamID {
 	return s.datagramStream.StreamID()
 }
 
+// SendDatagram sends an HTTP Datagram (RFC 9297).
+// Once peer SETTINGS have arrived, it returns an error unless both endpoints enabled HTTP Datagrams.
 func (s *Stream) SendDatagram(b []byte) error {
-	// TODO: reject if datagrams are not negotiated (yet)
 	return maybeReplaceError(s.datagramStream.SendDatagram(b))
 }
 
@@ -461,7 +462,8 @@ func (s *RequestStream) SetDeadline(t time.Time) error {
 
 // SendDatagram sends a new HTTP Datagram (RFC 9297).
 //
-// It is only possible to send datagrams if the server enabled support for this extension.
+// After the channel returned by [ClientConn.ReceivedSettings] closes, SendDatagram
+// returns an error unless both the client and server enabled HTTP Datagrams.
 // It is recommended (though not required) to send the request before calling this method,
 // as the server might drop datagrams which it can't associate with an existing request.
 func (s *RequestStream) SendDatagram(b []byte) error {
