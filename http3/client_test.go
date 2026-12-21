@@ -196,6 +196,25 @@ func randomString(length int) string {
 	return string(b)
 }
 
+func TestClientInvalidHost(t *testing.T) {
+	client, _ := newConnPair(t)
+	cc := (&Transport{}).NewClientConn(client)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var writeErr error
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { t.Error("reported sending invalid headers") },
+		WroteRequest: func(info httptrace.WroteRequestInfo) { writeErr = info.Err },
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.com", nil).WithContext(ctx)
+	req.Host = "foo@bar"
+	resp, err := cc.RoundTrip(req)
+	require.Nil(t, resp)
+	require.EqualError(t, err, "http3: invalid Host header")
+	require.ErrorIs(t, err, writeErr)
+	require.False(t, cc.rawConn.hasActiveStreams())
+}
+
 func TestClientRequestError(t *testing.T) {
 	clientConn, serverConn := newConnPair(t)
 

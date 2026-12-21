@@ -292,16 +292,14 @@ func (c *ClientConn) isUsable() bool {
 // failed ClientConn.roundTrip attempt. It is only populated when err != nil
 // and the error was not replaced by request context cancellation.
 type roundTripMeta struct {
-	remoteStreamErr bool
-	connUsable      bool
+	requestScoped bool // local header preparation failure or remote request-stream reset
+	connUsable    bool
 }
 
-// roundTrip executes one request attempt on c. When err != nil and the request
-// context was not canceled, meta reports whether the failure came from a remote
-// request-stream reset and whether the connection remained usable after cleanup.
+// roundTrip executes one request attempt on c. For request-scoped failures,
+// check connection usability after cleanup, which may race with GOAWAY.
 func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rsp *http.Response, meta roundTripMeta, err error) {
 	requestStarted := false
-	remoteStreamErr := false
 	defer func() {
 		if err != nil {
 			if _, retryable := errors.AsType[*errConnUnusable](err); retryable {
@@ -319,11 +317,8 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 			meta = roundTripMeta{}
 			return
 		}
-		if err != nil && remoteStreamErr {
-			meta = roundTripMeta{
-				remoteStreamErr: true,
-				connUsable:      c.isUsable(),
-			}
+		if err != nil && meta.requestScoped {
+			meta.connUsable = c.isUsable()
 		}
 	}()
 	// Immediately send out this request, if this is a 0-RTT request.
@@ -380,9 +375,9 @@ func (c *ClientConn) roundTrip(req *http.Request, lifetime *requestLifetime) (rs
 
 	lifetime.observe(req.Context(), c.conn.Context(), str)
 	requestStarted = true
-	rsp, remoteStreamErr, err = c.doRequest(req, str, lifetime)
+	rsp, meta.requestScoped, err = c.doRequest(req, str, lifetime)
 	if err != nil {
-		return nil, roundTripMeta{}, err
+		return nil, meta, err
 	}
 	rsp.Body = &exchangeBody{ReadCloser: rsp.Body, lifetime: lifetime}
 	return rsp, roundTripMeta{}, nil
@@ -450,7 +445,7 @@ func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, con
 	return err
 }
 
-func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *requestLifetime) (*http.Response, bool, error) {
+func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *requestLifetime) (res *http.Response, requestScoped bool, err error) {
 	uploadStarted := false
 	defer func() {
 		if !uploadStarted {
@@ -459,56 +454,53 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream, lifetime *
 		}
 	}()
 	trace := httptrace.ContextClientTrace(req.Context())
-	var sendingReqFailed bool
-	if err := str.sendRequestHeader(req); err != nil {
+	if writeAttempted, err := str.sendRequestHeader(req); err != nil {
 		traceWroteRequest(trace, err)
 		if c.logger != nil {
 			c.logger.Debug("error writing request", "error", err)
 		}
-		sendingReqFailed = true
-	}
-	if !sendingReqFailed {
-		if req.Body == nil {
-			traceWroteRequest(trace, nil)
-			str.Close()
-		} else {
-			// send the request body asynchronously
-			uploadStarted = true
-			go func() {
-				defer lifetime.uploadFinished()
-				defer str.Close()
-				contentLength := int64(-1)
-				// According to the documentation for http.Request.ContentLength,
-				// a value of 0 with a non-nil Body is also treated as unknown content length.
-				if req.ContentLength > 0 {
-					contentLength = req.ContentLength
-				}
-				err := c.sendRequestBody(str, lifetime.input, contentLength)
-				traceWroteRequest(trace, err)
-				if err != nil {
-					if c.logger != nil {
-						c.logger.Debug("error writing request", "error", err)
-					}
-					return
-				}
-
-				if len(req.Trailer) > 0 {
-					if err := str.sendRequestTrailer(req); err != nil {
-						if c.logger != nil {
-							c.logger.Debug("error writing trailers", "error", err)
-						}
-					}
-				}
-			}()
+		// Only a stream write can race with a peer sending an early response.
+		if !writeAttempted {
+			return nil, true, err
 		}
+	} else if req.Body == nil {
+		traceWroteRequest(trace, nil)
+		str.Close()
+	} else {
+		// send the request body asynchronously
+		uploadStarted = true
+		go func() {
+			defer lifetime.uploadFinished()
+			defer str.Close()
+			contentLength := int64(-1)
+			// According to the documentation for http.Request.ContentLength,
+			// a value of 0 with a non-nil Body is also treated as unknown content length.
+			if req.ContentLength > 0 {
+				contentLength = req.ContentLength
+			}
+			err := c.sendRequestBody(str, lifetime.input, contentLength)
+			traceWroteRequest(trace, err)
+			if err != nil {
+				if c.logger != nil {
+					c.logger.Debug("error writing request", "error", err)
+				}
+				return
+			}
+
+			if len(req.Trailer) > 0 {
+				if err := str.sendRequestTrailer(req); err != nil {
+					if c.logger != nil {
+						c.logger.Debug("error writing trailers", "error", err)
+					}
+				}
+			}
+		}()
 	}
 
 	// copy from net/http: support 1xx responses
 	var num1xx int // number of informational 1xx headers received
-	var res *http.Response
 	for {
 		var remoteStreamErr bool
-		var err error
 		res, remoteStreamErr, err = str.readResponse()
 		if err != nil {
 			return nil, remoteStreamErr, err
