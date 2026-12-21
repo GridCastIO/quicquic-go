@@ -86,7 +86,7 @@ func (s *stateTrackingStream) closeReceive(e error) {
 		}
 		s.recvErr = e
 		// Wake all datagram receivers. Under mx, recvErr prevents both
-		// a second close and any further sends from enqueueDatagram.
+		// a second close and further signals from enqueue or dequeue.
 		close(s.hasData)
 	}
 }
@@ -299,6 +299,11 @@ start:
 		data := s.queue[0]
 		s.queue[0] = nil
 		s.queue = s.queue[1:]
+		// Arrivals can share one notification. Wake another receiver if
+		// data remains, unless closeReceive already woke everyone.
+		if len(s.queue) > 0 && s.recvErr == nil {
+			s.signalHasDatagram()
+		}
 		s.mx.Unlock()
 		return data, nil
 	}

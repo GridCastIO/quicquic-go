@@ -248,6 +248,61 @@ func blockedDatagramReceives(t *testing.T, receive func(context.Context) ([]byte
 	return results
 }
 
+type datagramWaitContext struct {
+	context.Context
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c datagramWaitContext) Done() <-chan struct{} {
+	done := c.Context.Done()
+	select {
+	case <-c.release:
+		return done
+	default:
+	}
+	c.entered <- struct{}{}
+	select {
+	case <-c.release:
+	case <-done:
+	}
+	return done
+}
+
+func TestHTTP3DatagramReceiveConcurrentArrivals(t *testing.T) {
+	for _, entry := range []string{"owner", "stream", "request stream"} {
+		t.Run(entry, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				str := &stateTrackingStream{hasData: make(chan struct{}, 1)}
+				receive := datagramReceiveEntry(t, str, entry)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				// Hold both callers after the empty-queue check, before either
+				// can consume a notification from the two arrivals.
+				wait := datagramWaitContext{ctx, make(chan struct{}, 2), make(chan struct{})}
+				results := blockedDatagramReceives(t, receive, wait, wait)
+				require.Len(t, wait.entered, 2)
+				str.enqueueDatagram([]byte("A"))
+				str.enqueueDatagram([]byte("B"))
+				close(wait.release)
+				synctest.Wait()
+
+				// Closing or canceling first could hide a stranded receiver.
+				require.Len(t, results, 2)
+				var delivered []string
+				for range 2 {
+					res := <-results
+					require.NoError(t, res.err)
+					delivered = append(delivered, string(res.data))
+				}
+				require.ElementsMatch(t, []string{"A", "B"}, delivered)
+				require.Empty(t, str.queue)
+			})
+		})
+	}
+}
+
 func TestHTTP3DatagramReceiveWakesAllOnClose(t *testing.T) {
 	for _, entry := range []string{"owner", "stream", "request stream"} {
 		for _, tc := range []struct {
