@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"runtime"
 	"testing"
 
@@ -118,6 +119,122 @@ func TestSendStreamLargeTryWriteAllRetransmissionLifetime(t *testing.T) {
 	}
 	require.Equal(t, expected, retransmitted)
 	require.Zero(t, str.numOutstandingFrames)
+}
+
+func TestSendStreamShutdownAfterCloseWithUnsentData(t *testing.T) {
+	const size = 32 << 10
+	str := newTestAckBidiStream(size, false)
+	require.NoError(t, str.TryWriteAll(make([]byte, size)))
+	require.NoError(t, str.Close())
+	require.NotNil(t, str.sendStr.nextFrame)
+	require.Len(t, str.sendStr.nextFrame.Data, size)
+	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{
+		StreamID: str.StreamID(), Data: []byte("reply"), Fin: true,
+	}, monotime.Now()))
+
+	cause := &ApplicationError{Remote: true}
+	str.closeForShutdown(cause)
+	require.False(t, str.sendStr.nextFrameReserved)
+	require.Nil(t, str.sendStr.nextFrame)
+	require.Equal(t, protocol.ByteCount(size), str.sendStr.flowController.BytesSent())
+	require.Equal(t, protocol.MaxByteCount-size, str.sendStr.flowController.connection.SendWindowSize())
+	state, err := str.WaitFINAckedV1(t.Context())
+	require.Equal(t, StreamFINConnectionClosedV1, state)
+	require.ErrorIs(t, err, cause)
+
+	// The complete receive half can still drain after a remote application close.
+	reply, err := io.ReadAll(str)
+	require.NoError(t, err)
+	require.Equal(t, "reply", string(reply))
+}
+
+func TestSendStreamShutdownAfterCloseWithPacketizedData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		lost bool
+	}{
+		{"partial with packet in flight", 32 << 10, false},
+		{"partial with retransmission", 32 << 10, true},
+		{"lost data and FIN", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			str := newTestAckSendStream(protocol.ByteCount(tc.size), false)
+			require.NoError(t, str.TryWriteAll(make([]byte, tc.size)))
+			require.NoError(t, str.Close())
+			const packetSize = 1024
+			f, _, more := str.popStreamFrame(packetSize, protocol.Version1)
+			require.NotNil(t, f.Frame)
+			require.Equal(t, tc.size > packetSize, more)
+			require.Equal(t, !more, f.Frame.Fin)
+			if more {
+				require.NotNil(t, str.nextFrame)
+				require.Len(t, str.nextFrame.Data, tc.size-len(f.Frame.Data))
+			}
+			if tc.lost {
+				f.Handler.OnLost(f.Frame)
+				require.Len(t, str.retransmissionQueue, 1)
+			}
+
+			cause := &ApplicationError{}
+			str.closeForShutdown(cause)
+			require.Nil(t, str.retransmissionQueue)
+			require.False(t, str.nextFrameReserved)
+			require.Nil(t, str.nextFrame)
+			require.Equal(t, protocol.ByteCount(tc.size), str.flowController.BytesSent())
+			if !tc.lost {
+				f.Handler.OnAcked(f.Frame)
+			}
+			require.Zero(t, str.numOutstandingFrames)
+			state, err := str.WaitFINAckedV1(t.Context())
+			require.Equal(t, StreamFINConnectionClosedV1, state)
+			require.ErrorIs(t, err, cause)
+		})
+	}
+}
+
+func TestSendStreamShutdownBeforeDataAndFINLoss(t *testing.T) {
+	str := newTestAckSendStream(1, false)
+	require.NoError(t, str.TryWriteAll([]byte("x")))
+	require.NoError(t, str.Close())
+	f, _, _ := str.popStreamFrame(1024, protocol.Version1)
+	require.NotNil(t, f.Frame)
+	require.Equal(t, "x", string(f.Frame.Data))
+	require.True(t, f.Frame.Fin)
+
+	cause := &ApplicationError{}
+	str.closeForShutdown(cause)
+	f.Handler.OnLost(f.Frame)
+	require.Nil(t, str.retransmissionQueue)
+	require.Zero(t, str.numOutstandingFrames)
+	state, err := str.WaitFINAckedV1(t.Context())
+	require.Equal(t, StreamFINConnectionClosedV1, state)
+	require.ErrorIs(t, err, cause)
+}
+
+func TestSendStreamShutdownBeforeReliablePrefixLoss(t *testing.T) {
+	str := newTestAckSendStream(protocol.MaxByteCount, true)
+	require.NoError(t, str.TryWriteAll([]byte("prefix")))
+	str.SetReliableBoundary()
+	require.NoError(t, str.Close())
+	str.CancelWrite(42)
+	reset, ok, _ := str.getControlFrame(monotime.Now())
+	require.True(t, ok)
+	f, _, _ := str.popStreamFrame(1024, protocol.Version1)
+	require.NotNil(t, f.Frame)
+	reset.Handler.OnAcked(reset.Frame)
+
+	// Recovery still owns the prefix. Losing it after shutdown cannot complete the reset.
+	cause := &ApplicationError{}
+	str.closeForShutdown(cause)
+	require.Equal(t, "prefix", string(f.Frame.Data))
+	f.Handler.OnLost(f.Frame)
+	require.Nil(t, str.retransmissionQueue)
+	require.Zero(t, str.numOutstandingFrames)
+	require.Zero(t, str.numReliableInFlight)
+	state, err := str.WaitFINAckedV1(t.Context())
+	require.Equal(t, StreamFINConnectionClosedV1, state)
+	require.ErrorIs(t, err, cause)
 }
 
 func TestSendStreamLargeTryWriteAllCancellationLifetime(t *testing.T) {

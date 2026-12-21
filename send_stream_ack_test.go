@@ -257,11 +257,12 @@ func TestSendStreamWaitWrittenAcked(t *testing.T) {
 		s1.closeForShutdown(connErr)
 		require.ErrorIs(t, streamack.WaitWrittenAcked(context.Background(), s1), connErr)
 
-		// Also verify when Close() ran before closeForShutdown (where shutdownErr remains nil).
+		// Dropping unsent bytes must not make the shortened offset look acknowledged.
 		s2 := newTestAckSendStream(protocol.MaxByteCount, false)
+		require.NoError(t, s2.TryWriteAll([]byte("pending")))
 		require.NoError(t, s2.Close())
 		s2.closeForShutdown(connErr)
-		require.Error(t, streamack.WaitWrittenAcked(context.Background(), s2))
+		require.ErrorIs(t, streamack.WaitWrittenAcked(context.Background(), s2), connErr)
 	})
 }
 
@@ -485,13 +486,17 @@ func TestSendStreamNotifyTerminalAck(t *testing.T) {
 		str1.closeForShutdown(connErr)
 		require.ErrorIs(t, <-done1, connErr)
 
-		// Post-shutdown registration after Close() (when shutdownErr stays nil) must still return error.
+		// Discarding a lost FIN must not signal terminal acknowledgment to a late waiter.
 		str2 := newTestAckBidiStream(protocol.MaxByteCount, false)
 		require.NoError(t, str2.Close())
+		fin, _, _ := str2.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, fin.Frame)
+		require.True(t, fin.Frame.Fin)
+		fin.Handler.OnLost(fin.Frame)
 		str2.closeForShutdown(connErr)
 		done2 := make(chan error, 1)
 		streamack.NotifyTerminalAck(str2, func(err error) { done2 <- err })
-		require.Error(t, <-done2)
+		require.ErrorIs(t, <-done2, connErr)
 	})
 
 	t.Run("FIN ACK is irreversible against later CancelWrite or STOP_SENDING", func(t *testing.T) {
