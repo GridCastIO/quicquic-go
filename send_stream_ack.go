@@ -32,8 +32,7 @@ const (
 	// on the reusable connection via [Conn.NextConnection]).
 	StreamFINConnectionClosedV1
 	// StreamFINExpiredV1 reports that the caller context expired or was
-	// canceled before transport acknowledgement arrived. Peer receipt remains
-	// uncertain.
+	// canceled before this wait resolved. It gives no information about peer receipt.
 	StreamFINExpiredV1
 )
 
@@ -280,12 +279,16 @@ func (s *SendStream) updateResetAckedLocked() {
 	s.setAckFlag(sendAckFlagResetAcked)
 }
 
-func (s *SendStream) evalAckWaiterLocked(w sendStreamAckWaiter) (ready bool, state StreamFINAckStateV1, err error) {
+// tryResolveAckWaiterLocked commits a ready result. Protect a confirmed FIN or
+// reset before unlocking, even if the waiter hasn't received its notification.
+func (s *SendStream) tryResolveAckWaiterLocked(w sendStreamAckWaiter) (ready bool, state StreamFINAckStateV1, err error) {
 	if w.finAck {
 		if s.isCleanFINAckedLocked() {
+			s.terminalAckTracked = true
 			return true, StreamFINAckedV1, nil
 		}
 		if s.hasAckFlag(sendAckFlagResetAcked) {
+			s.terminalAckTracked = true
 			return true, StreamFINResetAckedV1, s.resetErr
 		}
 		if s.closedForShutdown {
@@ -318,7 +321,7 @@ func (s *SendStream) takeSatisfiedAckWaitersLocked() []ackWaiterNotification {
 	var notifications []ackWaiterNotification
 	remaining := s.ackState.waiters[:0]
 	for _, w := range s.ackState.waiters {
-		ready, state, err := s.evalAckWaiterLocked(w)
+		ready, state, err := s.tryResolveAckWaiterLocked(w)
 		if ready {
 			notifications = append(notifications, ackWaiterNotification{
 				ch:     w.ch,
@@ -436,7 +439,7 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 	w := sendStreamAckWaiter{
 		offset: s.writtenOffsetLocked(),
 	}
-	if ready, _, err := s.evalAckWaiterLocked(w); ready {
+	if ready, _, err := s.tryResolveAckWaiterLocked(w); ready {
 		s.mutex.Unlock()
 		return err
 	}
@@ -471,8 +474,9 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 //     reset and the active RESET_STREAM or RESET_STREAM_AT control frame (plus
 //     any required reliable prefix, independent of suffix-only frames) was
 //     acknowledged. Once confirmed, this disposition is preserved across later
-//     connection shutdown; a queued or unacknowledged reset at shutdown reports
-//     [StreamFINConnectionClosedV1].
+//     connection shutdown. A queued or unacknowledged reset at shutdown
+//     reports [StreamFINConnectionClosedV1] unless a clean FIN was already
+//     confirmed.
 //   - [StreamFINConnectionClosedV1] (err != nil): the parent connection shut
 //     down before FIN or reset acknowledgement completed, or a 0-RTT early
 //     stream was invalidated by server rejection (err matches [Err0RTTRejected],
@@ -480,7 +484,9 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 //     The underlying shutdown or rejection error is preserved for both
 //     pre-registered and late waiters, including after [SendStream.Close].
 //   - [StreamFINExpiredV1] (err == ctx.Err()): ctx expired or was canceled
-//     before transport acknowledgement arrived; peer receipt remains uncertain.
+//     before the wait resolved. This result gives no information about peer
+//     receipt. Subsequent resets are handled as if this wait had never occurred.
+//     Other waiters and independent terminal tracking are unaffected.
 //
 // Because QUIC loss recovery retires packets declared lost from active
 // frame-ACK tracking, confirmation of data or FIN carried in a packet
@@ -488,18 +494,18 @@ func (s *SendStream) waitWrittenAcked(ctx context.Context) error {
 // rather than a late ACK of the original packet.
 //
 // ctx must not be nil. An already-canceled ctx returns StreamFINExpiredV1
-// immediately.
+// immediately. If a result has already been committed to a registered
+// waiter when cancellation is processed, the waiter receives that result.
 func (s *SendStream) WaitFINAckedV1(ctx context.Context) (StreamFINAckStateV1, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamFINExpiredV1, err
 	}
 
 	s.mutex.Lock()
-	s.terminalAckTracked = true
 	w := sendStreamAckWaiter{
 		finAck: true,
 	}
-	if ready, state, err := s.evalAckWaiterLocked(w); ready {
+	if ready, state, err := s.tryResolveAckWaiterLocked(w); ready {
 		completed := false
 		if state == StreamFINResetAckedV1 && !s.closedForShutdown && s.resetErr != nil && !s.cancellationFlagged {
 			s.cancellationFlagged = true
@@ -555,7 +561,7 @@ func (s *SendStream) notifyTerminalAck(onDone func(error)) {
 		terminal: true,
 		onDone:   onDone,
 	}
-	if ready, _, err := s.evalAckWaiterLocked(w); ready {
+	if ready, _, err := s.tryResolveAckWaiterLocked(w); ready {
 		s.mutex.Unlock()
 		onDone(err)
 		return

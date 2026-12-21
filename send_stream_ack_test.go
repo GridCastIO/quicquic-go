@@ -691,6 +691,29 @@ func TestReceiveStreamNotifyDone(t *testing.T) {
 	})
 }
 
+// Hold a registered waiter at its select until the test has delivered the ACK
+// and a late STOP_SENDING. The buffered result must already be protected.
+type pausedFINWaitContext struct {
+	context.Context
+	resume <-chan struct{}
+}
+
+func (c pausedFINWaitContext) Done() <-chan struct{} {
+	<-c.resume
+	return c.Context.Done()
+}
+
+// Run in a synctest bubble with a required ACK still outstanding. Virtual
+// time advances to the deadline only once the registered waiter blocks.
+func expireFINWait(t *testing.T, str *Stream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	state, err := str.WaitFINAckedV1(ctx)
+	require.Equal(t, StreamFINExpiredV1, state)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
 func TestSendStreamWaitFINAckedV1(t *testing.T) {
 	t.Run("state labels", func(t *testing.T) {
 		require.Equal(t, "fin_acked", StreamFINAckedV1.String())
@@ -1193,7 +1216,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 	})
 
 	t.Run("WaitFINAckedV1 releases incoming bidirectional stream credit on remote STOP_SENDING", func(t *testing.T) {
-		for _, timing := range []string{"immediate", "registered"} {
+		for _, timing := range []string{"immediate", "registered", "expired_then_immediate"} {
 			t.Run(timing, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					var maxStreamsFrames []*wire.MaxStreamsFrame
@@ -1252,6 +1275,9 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 						str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 0, ErrorCode: 31})
 						rf, ok, _ := str.getControlFrame(monotime.Now())
 						require.True(t, ok)
+						if timing == "expired_then_immediate" {
+							expireFINWait(t, str)
+						}
 						rf.Handler.OnAcked(rf.Frame)
 						require.Empty(t, maxStreamsFrames)
 
@@ -1340,34 +1366,160 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		require.NoError(t, werr)
 	})
 
+	t.Run("cancellation after claim waits for the pending FIN notification", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str := newTestAckBidiStream(protocol.MaxByteCount, false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan streamFINAckResult, 1)
+			var callbackErr error
+			var returnedEarly bool
+			// Notifications run in registration order after both results have
+			// been claimed. Hold the public notification behind this callback.
+			streamack.NotifyTerminalAck(str, func(err error) {
+				callbackErr = err
+				cancel()
+				synctest.Wait()
+				returnedEarly = len(done) != 0
+			})
+			require.NoError(t, str.Close())
+			f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, f.Frame)
+			go func() {
+				state, err := str.WaitFINAckedV1(ctx)
+				done <- streamFINAckResult{state: state, err: err}
+			}()
+			synctest.Wait()
+			f.Handler.OnAcked(f.Frame)
+			synctest.Wait()
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.NoError(t, callbackErr)
+			require.False(t, returnedEarly, "the waiter returned before notification")
+			require.NotEmpty(t, done, "the claimed FIN result was not delivered")
+			got := <-done
+			require.Equal(t, StreamFINAckedV1, got.state)
+			require.NoError(t, got.err)
+		})
+	})
+
+	partialReset := func(t *testing.T, sender streamSender) (*Stream, ackhandler.StreamFrame, ackhandler.Frame, ackhandler.StreamFrame) {
+		t.Helper()
+		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
+		str := newStream(context.Background(), 4, sender, fc, true)
+		_, err := str.Write([]byte("prefix"))
+		require.NoError(t, err)
+		fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, fPrefix.Frame)
+
+		str.SetReliableBoundary()
+		_, err = str.Write([]byte("suffix"))
+		require.NoError(t, err)
+		fSuffix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, fSuffix.Frame)
+
+		// Leave the suffix in flight so the stream is still eligible for a replacement reset.
+		str.CancelWrite(71)
+		rfAt, ok, _ := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		return str, fPrefix, rfAt, fSuffix
+	}
+
+	t.Run("expired wait leaves drain protection active before callback delivery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender := &countingAckStreamSender{}
+			str, prefix, reset, suffix := partialReset(t, sender)
+			var callbacks []error
+			streamack.NotifyTerminalAck(str, func(err error) { callbacks = append(callbacks, err) })
+			expireFINWait(t, str)
+			reset.Handler.OnAcked(reset.Frame)
+			prefix.Handler.OnAcked(prefix.Frame)
+
+			// Only the drain observer protects the acknowledged reset. The
+			// suffix still prevents the callback from running.
+			str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
+			_, queued, _ := str.getControlFrame(monotime.Now())
+			require.False(t, queued)
+			require.Equal(t, 1, sender.controlCalls)
+			require.Empty(t, callbacks)
+			suffix.Handler.OnLost(suffix.Frame)
+			require.Equal(t, []error{nil}, callbacks)
+		})
+	})
+
+	t.Run("expired wait preserves another waiter's claimed reset before delivery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str, prefix, reset, suffix := partialReset(t, noopAckStreamSender{})
+			defer suffix.Handler.OnLost(suffix.Frame)
+			gate, resume := context.WithCancel(context.Background())
+			defer resume()
+			defer str.closeForShutdown(errors.New("test finished"))
+			ctx := pausedFINWaitContext{Context: context.Background(), resume: gate.Done()}
+			done := make(chan streamFINAckResult, 1)
+			go func() {
+				state, err := str.WaitFINAckedV1(ctx)
+				done <- streamFINAckResult{state: state, err: err}
+			}()
+			synctest.Wait()
+			expireFINWait(t, str)
+			// The gate must pause the caller after registration. Check that
+			// premise before using a missing replacement as evidence.
+			str.sendStr.mutex.Lock()
+			pending := str.sendStr.ackState
+			registered := pending != nil && len(pending.waiters) == 1 && pending.waiters[0].finAck
+			str.sendStr.mutex.Unlock()
+			require.True(t, registered, "surviving FIN waiter must be registered before feedback")
+			reset.Handler.OnAcked(reset.Frame)
+			prefix.Handler.OnAcked(prefix.Frame)
+			synctest.Wait()
+			require.Empty(t, done, "the surviving waiter must still be paused")
+			str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
+			_, queued, _ := str.getControlFrame(monotime.Now())
+			require.False(t, queued, "STOP_SENDING replaced an already claimed reset")
+			resume()
+			synctest.Wait()
+			require.NotEmpty(t, done, "confirmed reset was not delivered")
+			got := <-done
+			require.Equal(t, StreamFINResetAckedV1, got.state)
+			var se *StreamError
+			require.ErrorAs(t, got.err, &se)
+			require.Equal(t, StreamErrorCode(71), se.ErrorCode)
+		})
+	})
+
 	t.Run("STOP_SENDING superseding acknowledged RESET_STREAM_AT waits for replacement RESET_STREAM ACK", func(t *testing.T) {
-		for _, outcome := range []string{"replacement_acked", "shutdown_before_replacement_ack"} {
-			t.Run(outcome, func(t *testing.T) {
+		for _, tc := range []struct {
+			name                          string
+			expire, prefixFirst, shutdown bool
+		}{
+			{name: "replacement_acked"},
+			{name: "shutdown_before_replacement_ack", shutdown: true},
+			{name: "expired_after_reset_ack", expire: true, shutdown: true},
+			{name: "expired_after_prefix_ack", expire: true, prefixFirst: true, shutdown: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					str := newTestAckBidiStream(protocol.MaxByteCount, true)
-					_, err := str.Write([]byte("prefix"))
-					require.NoError(t, err)
-					fPrefix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
-					require.NotNil(t, fPrefix.Frame)
+					str, fPrefix, rfAt, suffix := partialReset(t, noopAckStreamSender{})
+					defer suffix.Handler.OnLost(suffix.Frame)
+					ackReset := func() { rfAt.Handler.OnAcked(rfAt.Frame) }
+					ackPrefix := func() { fPrefix.Handler.OnAcked(fPrefix.Frame) }
+					first, last := ackReset, ackPrefix
+					if tc.prefixFirst {
+						first, last = ackPrefix, ackReset
+					}
+					first()
+					if tc.expire {
+						expireFINWait(t, str)
+					}
+					last()
 
-					str.SetReliableBoundary()
-					_, err = str.Write([]byte("suffix"))
-					require.NoError(t, err)
-					fSuffix, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
-					require.NotNil(t, fSuffix.Frame)
-
-					// Cancel with RESET_STREAM_AT and ACK both control frame and prefix while suffix stays in flight.
-					str.CancelWrite(71)
-					rfAt, ok, _ := str.getControlFrame(monotime.Now())
-					require.True(t, ok)
-					rfAt.Handler.OnAcked(rfAt.Frame)
-					fPrefix.Handler.OnAcked(fPrefix.Frame)
-
-					// Before any waiter registers, peer STOP_SENDING replaces RESET_STREAM_AT with plain RESET_STREAM.
+					// With no confirmed waiter, STOP_SENDING still replaces the partial reset.
 					str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
 					rfPlain, ok, _ := str.getControlFrame(monotime.Now())
 					require.True(t, ok)
-					require.Zero(t, rfPlain.Frame.(*wire.ResetStreamFrame).ReliableSize)
+					replacement := rfPlain.Frame.(*wire.ResetStreamFrame)
+					require.Zero(t, replacement.ReliableSize)
+					require.Equal(t, StreamErrorCode(71), replacement.ErrorCode)
+					require.Equal(t, protocol.ByteCount(12), replacement.FinalSize)
 
 					type res struct {
 						state StreamFINAckStateV1
@@ -1385,7 +1537,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 					default:
 					}
 
-					if outcome == "replacement_acked" {
+					if !tc.shutdown {
 						rfPlain.Handler.OnAcked(rfPlain.Frame)
 						got := <-done
 						require.Equal(t, StreamFINResetAckedV1, got.state)
@@ -1497,7 +1649,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 		require.ErrorIs(t, err, connErr)
 	})
 
-	t.Run("clean FIN survives late STOP_SENDING before first wait and CancelWrite after shutdown", func(t *testing.T) {
+	t.Run("clean FIN survives late STOP_SENDING after first wait and CancelWrite after shutdown", func(t *testing.T) {
 		sender := &countingAckStreamSender{}
 		fc := newTestStreamFlowControllerWithSendWindow(4, protocol.MaxByteCount)
 		str := newStream(context.Background(), 4, sender, fc, false)
@@ -1623,6 +1775,20 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			str.sendStr.mutex.Lock()
 			require.Nil(t, str.sendStr.ackState)
 			str.sendStr.mutex.Unlock()
+
+			// Both waits expired, so a late cancellation can still signal an error to the peer.
+			f, _, _ := str.sendStr.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			require.NotNil(t, f.Frame)
+			require.True(t, f.Frame.Fin)
+			f.Handler.OnAcked(f.Frame)
+			str.CancelWrite(90)
+			rf, ok, _ := str.getControlFrame(monotime.Now())
+			require.True(t, ok, "expired waits suppressed RESET_STREAM")
+			require.Equal(t, StreamErrorCode(90), rf.Frame.(*wire.ResetStreamFrame).ErrorCode)
+			rf.Handler.OnAcked(rf.Frame)
+			state, err = str.WaitFINAckedV1(context.Background())
+			require.Equal(t, StreamFINAckedV1, state)
+			require.NoError(t, err)
 		})
 	})
 
