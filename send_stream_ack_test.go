@@ -1446,6 +1446,7 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			defer suffix.Handler.OnLost(suffix.Frame)
 			gate, resume := context.WithCancel(context.Background())
 			defer resume()
+			defer str.closeForShutdown(errors.New("test finished"))
 			ctx := pausedFINWaitContext{Context: context.Background(), resume: gate.Done()}
 			done := make(chan streamFINAckResult, 1)
 			go func() {
@@ -1454,15 +1455,24 @@ func TestSendStreamWaitFINAckedV1(t *testing.T) {
 			}()
 			synctest.Wait()
 			expireFINWait(t, str)
+			// The gate must pause the caller after registration. Check that
+			// premise before using a missing replacement as evidence.
+			str.sendStr.mutex.Lock()
+			pending := str.sendStr.ackState
+			registered := pending != nil && len(pending.waiters) == 1 && pending.waiters[0].finAck
+			str.sendStr.mutex.Unlock()
+			require.True(t, registered, "surviving FIN waiter must be registered before feedback")
 			reset.Handler.OnAcked(reset.Frame)
 			prefix.Handler.OnAcked(prefix.Frame)
 			synctest.Wait()
 			require.Empty(t, done, "the surviving waiter must still be paused")
 			str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: 4, ErrorCode: 72})
 			_, queued, _ := str.getControlFrame(monotime.Now())
-			resume()
-			got := <-done
 			require.False(t, queued, "STOP_SENDING replaced an already claimed reset")
+			resume()
+			synctest.Wait()
+			require.NotEmpty(t, done, "confirmed reset was not delivered")
+			got := <-done
 			require.Equal(t, StreamFINResetAckedV1, got.state)
 			var se *StreamError
 			require.ErrorAs(t, got.err, &se)
