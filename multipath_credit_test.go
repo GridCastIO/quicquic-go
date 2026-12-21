@@ -398,6 +398,21 @@ func TestRetiredPathCIDRepeatStillRetiresPrior(t *testing.T) {
 	}, packedCreditFrames(t, tc), "the packer shuffles frames")
 }
 
+// The repeat can also arrive while the retired record is still held.
+func TestRetiredPathCIDHeldRepeatLeavesNoLiveCID(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	retired := receivedCreditCID(0, 1, 0)
+	require.NoError(t, creditIngress(t, tc, now, retired))
+	m := tc.conn.connIDManager
+	m.retirePathDestination(0, retired.ConnectionID, now.Add(time.Second))
+
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(0, 1, 1)))
+
+	cid, ok := m.currentDestConnID()
+	require.False(t, ok, "path zero went back to %s", cid)
+}
+
 func TestMultipathCreditReceivedCIDChurnDeclines(t *testing.T) {
 	tc, route, _ := newCreditTestConnection(t, 2, 1)
 	packedCreditFrames(t, tc)

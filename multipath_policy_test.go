@@ -232,6 +232,31 @@ func TestPathPolicyZeroWithoutCIDHoldsAlone(t *testing.T) {
 	}
 }
 
+// Path zero can't send an overdue ACK without a CID, so its alarm must not keep waking
+// the run loop.
+func TestPathPolicyZeroWithoutCIDLeavesAckAlarm(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		f := &reliableFixture{admissionFixture: newAdmissionFixture(t, protocol.PerspectiveClient)}
+		f.supplyPeerCIDs(t)
+		f.pass(t)
+		f.exhaustZero(t)
+		f.peerSends(t, 0, 1)
+		alarm := f.c.receivedPacketHandler.GetAlarmTimeout()
+		require.NotZero(t, alarm)
+		time.Sleep(time.Until(alarm.ToTime()) + time.Millisecond)
+		f.pass(t)
+
+		f.c.timer = time.NewTimer(time.Hour)
+		defer f.c.timer.Stop()
+		f.c.maybeResetTimer()
+		select {
+		case <-f.c.timer.C:
+			t.Fatal("the overdue alarm woke the run loop at once")
+		case <-time.After(time.Millisecond):
+		}
+	})
+}
+
 func TestPathPolicyLocalResultsDoNotCountTowardSuspicion(t *testing.T) {
 	for name, nativeError := range map[string]error{"timeout": os.ErrDeadlineExceeded, "capacity": syscall.ENOBUFS} {
 		t.Run(name, func(t *testing.T) {
