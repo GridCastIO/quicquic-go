@@ -228,3 +228,117 @@ func TestHTTP3DatagramReceiveErrorTranslation(t *testing.T) {
 		})
 	}
 }
+
+type datagramReceiveResult struct {
+	data []byte
+	err  error
+}
+
+func blockedDatagramReceives(t *testing.T, receive func(context.Context) ([]byte, error), callers ...context.Context) <-chan datagramReceiveResult {
+	t.Helper()
+	results := make(chan datagramReceiveResult, len(callers))
+	for _, ctx := range callers {
+		go func() {
+			data, err := receive(ctx)
+			results <- datagramReceiveResult{data, err}
+		}()
+	}
+	synctest.Wait()
+	require.Empty(t, results)
+	return results
+}
+
+func TestHTTP3DatagramReceiveWakesAllOnClose(t *testing.T) {
+	for _, entry := range []string{"owner", "stream", "request stream"} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"EOF", io.EOF},
+			{"stream error", &quic.StreamError{StreamID: 4, ErrorCode: 42, Remote: true}},
+		} {
+			t.Run(entry+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					str := &stateTrackingStream{hasData: make(chan struct{}, 1)}
+					receive := datagramReceiveEntry(t, str, entry)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					results := blockedDatagramReceives(t, receive, ctx, ctx)
+
+					str.closeReceive(tc.err)
+					synctest.Wait()
+					// A second close or cleanup cancellation could mask a stranded receiver.
+					require.Len(t, results, 2)
+					checkTerminal := func(data []byte, err error) {
+						t.Helper()
+						require.Nil(t, data)
+						if entry == "owner" || tc.err == io.EOF {
+							require.Same(t, tc.err, err)
+							return
+						}
+						var translated *Error
+						require.ErrorAs(t, err, &translated)
+						require.Equal(t, &Error{ErrorCode: 42, Remote: true}, translated)
+					}
+					for range 2 {
+						res := <-results
+						checkTerminal(res.data, res.err)
+					}
+
+					str.closeReceive(errors.New("second close"))
+					str.enqueueDatagram([]byte("late"))
+					checkTerminal(receive(ctx))
+				})
+			})
+		}
+	}
+}
+
+func TestHTTP3DatagramReceiveConcurrentCancellationAndDrain(t *testing.T) {
+	for _, entry := range []string{"owner", "stream", "request stream"} {
+		t.Run(entry, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				str := &stateTrackingStream{hasData: make(chan struct{}, 1)}
+				receive := datagramReceiveEntry(t, str, entry)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				one, cancelOne := context.WithCancelCause(ctx)
+				defer cancelOne(nil)
+				results := blockedDatagramReceives(t, receive, one, ctx, ctx, ctx, ctx)
+
+				cause := errors.New("stop one receiver")
+				cancelOne(cause)
+				synctest.Wait()
+				require.Len(t, results, 1)
+				res := <-results
+				require.Nil(t, res.data)
+				require.Same(t, cause, res.err)
+
+				str.enqueueDatagram([]byte("live"))
+				synctest.Wait()
+				require.Len(t, results, 1)
+				res = <-results
+				require.NoError(t, res.err)
+				require.Equal(t, []byte("live"), res.data)
+
+				str.enqueueDatagram([]byte("first"))
+				str.enqueueDatagram([]byte("second"))
+				str.closeReceive(io.EOF)
+				synctest.Wait()
+				require.Len(t, results, 3)
+				// Completion order can differ from dequeue order.
+				var delivered []string
+				for range 3 {
+					res := <-results
+					if res.err != nil {
+						require.ErrorIs(t, res.err, io.EOF)
+						require.Nil(t, res.data)
+						continue
+					}
+					delivered = append(delivered, string(res.data))
+				}
+				require.ElementsMatch(t, []string{"first", "second"}, delivered)
+			})
+		})
+	}
+}
