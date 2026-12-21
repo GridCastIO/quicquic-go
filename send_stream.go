@@ -1013,9 +1013,9 @@ func (s *SendStream) closeForShutdown(err error) {
 	s.queuedResetStreamFrame = nil
 	if s.shutdownErr == nil {
 		s.shutdownErr = err
-		if !s.finishedWriting {
-			s.returnFramesToPool()
-		}
+		// Close ends application writes, but unsent data and retransmissions
+		// can remain queued until connection shutdown.
+		s.returnFramesToPool()
 	}
 	var ackNotifications []ackWaiterNotification
 	if s.ackState != nil {
@@ -1121,6 +1121,13 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		if s.numReliableInFlight < 0 {
 			panic("numReliableInFlight negative")
 		}
+	}
+
+	// A late loss retires the in-flight frame without requeuing it.
+	if s.closedForShutdown {
+		sf.PutBack()
+		s.mutex.Unlock()
+		return
 	}
 
 	if s.resetErr != nil && (*SendStream)(s).reliableOffset() > 0 {
