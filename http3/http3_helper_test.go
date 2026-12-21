@@ -144,12 +144,13 @@ func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 }
 
 type connPairOpts struct {
-	serverPacketConn      net.PacketConn
-	clientRecorder        qlogwriter.Recorder
-	serverRecorder        qlogwriter.Recorder
-	serverConnContext     func(context.Context, *quic.ClientInfo) (context.Context, error)
-	serverBidiStreamLimit int64
-	enableDatagrams       bool
+	serverPacketConn          net.PacketConn
+	clientRecorder            qlogwriter.Recorder
+	serverRecorder            qlogwriter.Recorder
+	serverConnContext         func(context.Context, *quic.ClientInfo) (context.Context, error)
+	serverBidiStreamLimit     int64
+	serverStreamReceiveWindow uint64
+	enableDatagrams           bool
 }
 
 type connPairOpt func(*connPairOpts)
@@ -177,7 +178,7 @@ func withServerConnContext(f func(context.Context, *quic.ClientInfo) (context.Co
 func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) {
 	t.Helper()
 
-	var o connPairOpts
+	o := connPairOpts{serverStreamReceiveWindow: maxByteCount}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -187,7 +188,7 @@ func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) 
 		packetConn = newUDPConnLocalhost(t)
 	}
 	conf := &quic.Config{
-		InitialStreamReceiveWindow:     maxByteCount,
+		InitialStreamReceiveWindow:     o.serverStreamReceiveWindow,
 		InitialConnectionReceiveWindow: maxByteCount,
 		MaxIncomingStreams:             o.serverBidiStreamLimit,
 		EnableDatagrams:                o.enableDatagrams,

@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
-	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +14,7 @@ import (
 	"net/textproto"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,16 +186,6 @@ func testClientRequest(t *testing.T, use0RTT bool, method string, rspBytes []byt
 	return res.rsp
 }
 
-func randomString(length int) string {
-	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, length)
-	for i := range b {
-		n := mrand.IntN(len(alphabet))
-		b[i] = alphabet[n]
-	}
-	return string(b)
-}
-
 func TestClientInvalidHost(t *testing.T) {
 	client, _ := newConnPair(t)
 	cc := (&Transport{}).NewClientConn(client)
@@ -216,13 +206,16 @@ func TestClientInvalidHost(t *testing.T) {
 }
 
 func TestClientRequestError(t *testing.T) {
-	clientConn, serverConn := newConnPair(t)
-
-	req, err := http.NewRequest(http.MethodGet, "http://quic-go.net", nil)
+	// Leave HEADERS larger than the unread stream's credit and send buffer.
+	// Otherwise the write can succeed before the peer stops reading.
+	clientConn, serverConn := newConnPair(t, func(o *connPairOpts) { o.serverStreamReceiveWindow = 1024 })
+	var writeErr error
+	traceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) { writeErr = info.Err },
+	})
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, "http://quic-go.net", nil)
 	require.NoError(t, err)
-	for range 1000 {
-		req.Header.Add(randomString(50), randomString(50))
-	}
+	req.Header.Set("X-Large", strings.Repeat("a", 16*1024))
 
 	type result struct {
 		rsp *http.Response
@@ -248,6 +241,8 @@ func TestClientRequestError(t *testing.T) {
 	select {
 	case res = <-resultChan:
 		require.NoError(t, res.err)
+		defer res.rsp.Body.Close()
+		require.ErrorIs(t, writeErr, &Error{Remote: true, ErrorCode: ErrCodeExcessiveLoad})
 		require.Equal(t, http.StatusTeapot, res.rsp.StatusCode)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
