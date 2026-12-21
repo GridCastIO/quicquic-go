@@ -162,11 +162,17 @@ func TestTransportRetiresTimedOutClient(t *testing.T) {
 					default:
 						t.Fatal("idle sweep waited for the timed-out writer")
 					}
+					// Check before starting a retry that could block on the pool mutex.
+					require.True(t, tr.mutex.TryLock(), "idle sweep left the pool locked during writer cleanup")
+					tr.mutex.Unlock()
 					require.NotContains(t, tr.clients, host)
 				}
 				healthy, _, _ := newTimeoutTestPair(t, false, 0)
 				healthyClient := NewMockClientConn(gomock.NewController(t))
 				healthyClient.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{StatusCode: http.StatusOK}, nil)
+				if tr.clients == nil {
+					tr.clients = make(map[string]*roundTripperWithCount)
+				}
 				tr.clients["other.example:443"] = &roundTripperWithCount{dialing: dialing, cancel: func() {}, conn: healthy, clientConn: healthyClient}
 				request := func(host string) <-chan error {
 					done := make(chan error, 1)
