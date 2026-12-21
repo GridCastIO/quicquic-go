@@ -406,6 +406,28 @@ func TestExchangeRetryUntouchedInput(t *testing.T) {
 	}
 }
 
+func TestExchangeInvalidHost(t *testing.T) {
+	tr, client, _ := exchangeTransport(t)
+	input := newExchangeInput()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "https://example.com", input).WithContext(ctx)
+	req.Host = "foo@bar"
+	resp, err := tr.RoundTrip(req)
+	require.Nil(t, resp)
+	require.EqualError(t, err, "http3: invalid Host header")
+	// Release joins both halves, so even a delayed uploader would have entered Read.
+	entry := exchangeEntry(t, tr)
+	require.Eventually(t, func() bool { return entry.useCount.Load() == 0 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, input.closes.Load())
+	select {
+	case <-input.entered:
+		t.Fatal("started upload after local header failure")
+	default:
+	}
+	require.NoError(t, client.Context().Err())
+}
+
 func TestExchangePreResponseFailure(t *testing.T) {
 	tr, _, server := exchangeTransport(t)
 	input := newExchangeInput()

@@ -313,14 +313,14 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
-		nonRejectionRemoteReset := meta.remoteStreamErr && !isRequestRejectedError(err)
+		keepIfUsable := meta.requestScoped && !isRequestRejectedError(err)
 		if isRetried {
-			if nonRejectionRemoteReset && !meta.connUsable {
+			if keepIfUsable && !meta.connUsable {
 				t.removeClient(hostname, cl)
 			}
 			return nil, err
 		}
-		if nonRejectionRemoteReset && meta.connUsable {
+		if keepIfUsable && meta.connUsable {
 			return nil, err
 		}
 
