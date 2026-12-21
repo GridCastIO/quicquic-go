@@ -85,7 +85,9 @@ func (s *stateTrackingStream) closeReceive(e error) {
 			s.clearer.clearStream(s.StreamID())
 		}
 		s.recvErr = e
-		s.signalHasDatagram()
+		// Wake all datagram receivers. Under mx, recvErr prevents both
+		// a second close and any further sends from enqueueDatagram.
+		close(s.hasData)
 	}
 }
 
