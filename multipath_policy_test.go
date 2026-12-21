@@ -3,6 +3,8 @@
 package quic
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"slices"
 	"syscall"
@@ -160,6 +162,74 @@ func TestPathPolicySoleAdmittedPathReachesSuspicion(t *testing.T) {
 		r.pass(t)
 		require.Equal(t, 1000, reliableBytes(r.parseWrites(t, 0)))
 	})
+}
+
+// zeroCID announces a path-zero CID as long as the fixture's, so parseWrites can decode it.
+func (f *admissionFixture) zeroCID(seq, retirePrior uint64) *wire.PathNewConnectionIDFrame {
+	cid := bytes.Repeat([]byte{byte(seq)}, f.tc.destConnID.Len())
+	return &wire.PathNewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePrior, ConnectionID: protocol.ParseConnectionID(cid), StatelessResetToken: protocol.StatelessResetToken{0xc0, byte(seq)}}
+}
+
+// exhaustZero leaves path zero without a live CID: the peer repeats its announcement of
+// one that path zero has retired and forgotten, now retiring the current one too.
+func (f *admissionFixture) exhaustZero(t *testing.T) {
+	t.Helper()
+	m, now := f.c.connIDManager, monotime.Now()
+	spare, ok := m.pathDestination(0, true)
+	require.True(t, ok)
+	m.retirePathDestination(0, spare, now)
+	require.NoError(t, f.c.pathCredit.expire(now))
+	require.NotContains(t, m.pathCIDs[0].records, uint64(1), "supplyPeerCIDs announced one spare")
+	require.NoError(t, creditIngress(t, f.tc, now, f.zeroCID(1, 1)))
+	require.False(t, f.c.hasActiveDestConnID())
+	f.socket.writes = nil
+}
+
+func TestPathPolicyZeroWithoutCIDMovesToSurvivor(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		f := newReliableFixture(t, protocol.PerspectiveClient)
+		f.exhaustZero(t)
+
+		f.write(t, 1000)
+		f.pass(t)
+
+		writes := f.parseWrites(t, 1)
+		require.Equal(t, 1000, reliableBytes(writes))
+		require.Len(t, f.socket.writes, len(writes), "nothing leaves on path zero")
+
+		f.socket.writes = nil
+		f.closeLocally(t, "path zero has no CID")
+		require.Len(t, f.closeWrites(t, 1), 1)
+		require.Len(t, f.socket.writes, 1, "path zero sends no close")
+	})
+}
+
+func TestPathPolicyZeroWithoutCIDHoldsAlone(t *testing.T) {
+	for _, announced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("announced=%t", announced), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := &reliableFixture{admissionFixture: newAdmissionFixture(t, protocol.PerspectiveClient)}
+				f.stream = reliableStream(t, f.c)
+				f.supplyPeerCIDs(t)
+				f.pass(t)
+				f.exhaustZero(t)
+
+				f.write(t, 1000)
+				f.pass(t)
+				require.Empty(t, f.socket.writes)
+
+				if !announced {
+					f.closeLocally(t, "path zero has no CID")
+					require.Empty(t, f.socket.writes)
+					return
+				}
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.zeroCID(2, 1)))
+				f.pass(t)
+				require.Equal(t, 1000, reliableBytes(f.parseWrites(t, 0)))
+				require.Equal(t, f.zeroCID(2, 1).ConnectionID.Bytes(), f.socket.writes[0].data[1:1+f.tc.destConnID.Len()])
+			})
+		})
+	}
 }
 
 func TestPathPolicyLocalResultsDoNotCountTowardSuspicion(t *testing.T) {

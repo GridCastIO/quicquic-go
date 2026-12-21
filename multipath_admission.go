@@ -385,7 +385,7 @@ func (p *pathCreditRegistry) eligible(m *pathMember) bool {
 		return false
 	}
 	if m.id == 0 {
-		return true // path zero's route is the connection's own
+		return p.conn.hasActiveDestConnID() // path zero's route is the connection's own
 	}
 	_, ok := p.conn.connIDManager.pathDestination(m.id, false)
 	return ok

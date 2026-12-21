@@ -239,6 +239,165 @@ func TestMultipathCreditPeerActiveCIDLimit(t *testing.T) {
 	require.Empty(t, route.resetTokens, "unused CIDs have no reset-detection authority")
 }
 
+// forgetRetiredCID retires a received CID locally, then outlives its record. Only then
+// does a repeated announcement depend on what the path remembers.
+func forgetRetiredCID(t *testing.T, tc *testConnection, id protocol.PathID, seq uint64, now monotime.Time) monotime.Time {
+	t.Helper()
+	m := tc.conn.connIDManager
+	expiry := now.Add(3 * tc.conn.observedRTT().PTO(false))
+	m.retirePathDestination(id, receivedCreditCID(id, seq, 0).ConnectionID, expiry)
+	require.True(t, m.pathCIDs[id].records[seq].retired)
+	late := expiry.Add(time.Millisecond)
+	require.NoError(t, tc.conn.pathCredit.expire(late))
+	require.NotContains(t, m.pathCIDs[id].records, seq)
+	return late
+}
+
+func TestRetiredPathCIDStaysRetiredAfterExpiry(t *testing.T) {
+	tc, route, _ := newCreditTestConnection(t, 2, 1)
+	packedCreditFrames(t, tc)
+	now := monotime.Now()
+	retired, spare := receivedCreditCID(1, 1, 0), receivedCreditCID(1, 2, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), retired, spare))
+	late := forgetRetiredCID(t, tc, 1, 1, now)
+
+	require.NoError(t, creditIngress(t, tc, late, retired))
+
+	m := tc.conn.connIDManager
+	cid, ok := m.pathDestination(1, true)
+	require.True(t, ok)
+	require.Equal(t, spare.ConnectionID, cid, "the live spare, not the retired CID")
+	m.notePathProbe(1, cid)
+	require.Contains(t, route.resetTokens, spare.StatelessResetToken)
+	require.NotContains(t, route.resetTokens, retired.StatelessResetToken)
+}
+
+func TestRetiredPathCIDRepeatIsNotLimitViolation(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	packedCreditFrames(t, tc)
+	now := monotime.Now()
+	retired := receivedCreditCID(1, 1, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), retired))
+	late := forgetRetiredCID(t, tc, 1, 1, now)
+	for seq := uint64(2); seq <= 4; seq++ {
+		require.NoError(t, creditIngress(t, tc, late, receivedCreditCID(1, seq, 0)))
+	}
+
+	require.NoError(t, creditIngress(t, tc, late, retired), "a repeat beside four active CIDs")
+}
+
+func TestRetiredPathZeroCIDStaysRetiredAfterExpiry(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	packedCreditFrames(t, tc)
+	now := monotime.Now()
+	f := receivedCreditCID(0, 1, 0)
+	frame := &wire.NewConnectionIDFrame{SequenceNumber: 1, ConnectionID: f.ConnectionID, StatelessResetToken: f.StatelessResetToken}
+	require.NoError(t, creditIngress(t, tc, now, frame))
+	late := forgetRetiredCID(t, tc, 0, 1, now)
+
+	require.NoError(t, creditIngress(t, tc, late, frame))
+
+	_, ok := tc.conn.connIDManager.pathDestination(0, true)
+	require.False(t, ok)
+}
+
+func TestRetiredPathCIDRepeatNeedsNoRecord(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	retired := receivedCreditCID(1, 1, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), retired))
+	late := forgetRetiredCID(t, tc, 1, 1, now)
+	m := tc.conn.connIDManager
+	for seq := uint64(2); seq <= 16; seq++ {
+		f := receivedCreditCID(1, seq, 0)
+		require.NoError(t, creditIngress(t, tc, late, f))
+		m.retirePathDestination(1, f.ConnectionID, late.Add(time.Second))
+	}
+	require.Len(t, m.pathCIDs[1].records, 16, "the store is full of unexpired records")
+	packedCreditFrames(t, tc)
+
+	require.NoError(t, creditIngress(t, tc, late, retired))
+
+	require.Equal(t, []wire.Frame{&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 1}}, packedCreditFrames(t, tc), "the path is not abandoned for capacity")
+}
+
+// A path can't tell a repeat from an announcement it never saw, so it retires either one
+// and the peer can replace it.
+func TestRetiredPathCIDDeclinesUnseenEarlierCID(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), receivedCreditCID(1, 2, 0)))
+	late := forgetRetiredCID(t, tc, 1, 2, now)
+	packedCreditFrames(t, tc)
+
+	require.NoError(t, creditIngress(t, tc, late, receivedCreditCID(1, 1, 0)))
+
+	_, ok := tc.conn.connIDManager.pathDestination(1, true)
+	require.False(t, ok)
+	require.Equal(t, []wire.Frame{&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 1}}, packedCreditFrames(t, tc))
+}
+
+func TestRetiredPathCIDKeepsEarlierLiveCIDs(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	active, spare := receivedCreditCID(1, 0, 0), receivedCreditCID(1, 1, 0)
+	require.NoError(t, creditIngress(t, tc, now, active, spare, receivedCreditCID(1, 2, 0)))
+	late := forgetRetiredCID(t, tc, 1, 2, now)
+	packedCreditFrames(t, tc)
+
+	require.NoError(t, creditIngress(t, tc, late, active, spare, receivedCreditCID(1, 3, 0)))
+
+	m := tc.conn.connIDManager
+	cid, ok := m.pathDestination(1, false)
+	require.True(t, ok)
+	require.Equal(t, active.ConnectionID, cid)
+	cid, ok = m.pathDestination(1, true)
+	require.True(t, ok)
+	require.Equal(t, spare.ConnectionID, cid)
+	require.Empty(t, packedCreditFrames(t, tc), "nothing live is retired")
+}
+
+func TestRetiredPathCIDRepeatCannotReuseLiveCID(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	packedCreditFrames(t, tc)
+	now := monotime.Now()
+	live := receivedCreditCID(1, 2, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), receivedCreditCID(1, 1, 0), live))
+	late := forgetRetiredCID(t, tc, 1, 1, now)
+
+	conflicting := receivedCreditCID(1, 1, 0)
+	conflicting.ConnectionID = live.ConnectionID
+	var transportError *qerr.TransportError
+	require.ErrorAs(t, creditIngress(t, tc, late, conflicting), &transportError)
+	require.Equal(t, qerr.ProtocolViolation, transportError.ErrorCode)
+}
+
+// A declined announcement can still retire the current CID. Path zero then moves to its
+// lowest live CID, though that one's sequence is higher than the declined one.
+func TestRetiredPathCIDRepeatStillRetiresPrior(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	next, spare := receivedCreditCID(0, 2, 0), receivedCreditCID(0, 3, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(0, 1, 0), next, spare))
+	late := forgetRetiredCID(t, tc, 0, 1, now)
+	packedCreditFrames(t, tc)
+
+	require.NoError(t, creditIngress(t, tc, late, receivedCreditCID(0, 1, 1)))
+
+	m := tc.conn.connIDManager
+	cid, ok := m.currentDestConnID()
+	require.True(t, ok)
+	require.Equal(t, next.ConnectionID, cid)
+	cid, ok = m.pathDestination(0, true)
+	require.True(t, ok)
+	require.Equal(t, spare.ConnectionID, cid)
+	require.False(t, m.pathDestinationUsable(0, tc.destConnID))
+	require.ElementsMatch(t, []wire.Frame{
+		&wire.PathRetireConnectionIDFrame{SequenceNumber: 0},
+		&wire.PathRetireConnectionIDFrame{SequenceNumber: 1},
+	}, packedCreditFrames(t, tc), "the packer shuffles frames")
+}
+
 func TestMultipathCreditReceivedCIDChurnDeclines(t *testing.T) {
 	tc, route, _ := newCreditTestConnection(t, 2, 1)
 	packedCreditFrames(t, tc)

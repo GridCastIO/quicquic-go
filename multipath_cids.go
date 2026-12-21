@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"iter"
+	"math"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -13,6 +14,9 @@ import (
 var errPathCIDCapacity = errors.New("local path CID retention capacity exhausted")
 
 const maxPathCIDRecords = 16
+
+// noPathCID is the active sequence of a path with no live CID. No peer can announce it.
+const noPathCID = math.MaxUint64
 
 type receivedPathCID struct {
 	newConnID
@@ -27,7 +31,8 @@ func (c receivedPathCID) detectsReset() bool { return c.hasToken && c.used && !c
 type receivedPathCIDs struct {
 	records     map[uint64]receivedPathCID
 	active      uint64
-	retirePrior uint64
+	retirePrior uint64 // the peer's threshold: every live record below it retires
+	horizon     uint64 // exclusive cutoff from local retirement, below which unheld sequences are declined
 	terminal    bool
 }
 
@@ -64,6 +69,9 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 		return &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "conflicting path connection ID"}
 	}
 	floor := max(set.retirePrior, f.RetirePriorTo)
+	// Expiry forgets a retired record, so the cutoff alone tells that a sequence may
+	// already have been retired here. Live records below it are held and stay usable.
+	admit := !exists && f.SequenceNumber >= max(floor, set.horizon)
 	active := 0
 	// A retired record awaits its expiry, and the peer no longer counts it as active.
 	for seq, entry := range set.records {
@@ -71,13 +79,13 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			active++
 		}
 	}
-	if !exists && f.SequenceNumber >= floor {
+	if admit {
 		active++
 	}
 	if active > 4 {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
-	if !exists && f.SequenceNumber >= floor && len(set.records) == maxPathCIDRecords {
+	if admit && len(set.records) == maxPathCIDRecords {
 		return errPathCIDCapacity
 	}
 	if !exists && f.SequenceNumber >= floor {
@@ -88,6 +96,8 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 				}
 			}
 		}
+	}
+	if admit {
 		set.records[f.SequenceNumber] = receivedPathCID{newConnID: newConnID{SequenceNumber: f.SequenceNumber, ConnectionID: f.ConnectionID, StatelessResetToken: f.StatelessResetToken}, hasToken: true}
 	} else if exists && !old.hasToken {
 		old.hasToken, old.StatelessResetToken = true, f.StatelessResetToken
@@ -107,11 +117,13 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 		}
 	}
 	set.retirePrior = floor
-	if f.SequenceNumber < floor {
+	if f.SequenceNumber < floor || (!exists && !admit) {
 		h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: f.SequenceNumber})
 	}
 	if entry, ok := set.records[set.active]; !ok || entry.retired {
-		set.active = f.SequenceNumber
+		// A declined announcement can retire the last live CID. The path then has no
+		// destination until the peer announces one.
+		set.active = noPathCID
 		for seq, entry := range set.records {
 			if !entry.retired && seq < set.active {
 				set.active = seq
@@ -178,6 +190,7 @@ func (h *connIDManager) retirePathDestination(id protocol.PathID, cid protocol.C
 			}
 			entry.retired, entry.expiry = true, expiry
 			set.records[seq] = entry
+			set.horizon = max(set.horizon, seq+1)
 			h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: id, SequenceNumber: seq})
 			return
 		}
