@@ -77,7 +77,7 @@ type SendStream struct {
 	cancellationFlagged bool
 	completed           bool // set when this stream no longer needs to be scheduled
 	closedForShutdown   bool // set when closeForShutdown has run (fits in existing bool padding)
-	terminalAckTracked  bool // set when a drain-tracking terminal ACK waiter was registered (fits in existing bool padding)
+	terminalAckTracked  bool // set permanently on drain registration or a confirmed FIN/reset result for a public waiter
 
 	priorityValue atomic.Uint64
 
@@ -723,14 +723,11 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 		s.mutex.Unlock()
 		return
 	}
-	// Once a drain-tracked send half has reached an acknowledged FIN without a
-	// prior reset, that terminal disposition is irreversible. Callers without
-	// drain tracking (such as HTTP/3 response-validation error signaling) keep
-	// explicit CancelWrite emission while WaitFINAckedV1 preserves any earlier
-	// confirmed clean FIN via sendAckFlagFINAcked. If s.resetErr is already set
-	// (e.g. peer STOP_SENDING), fall through to the resetErr branch below so
-	// cancellationFlagged and onStreamCompleted still release stream credit
-	// without queueing a fresh RESET_STREAM.
+	// Drain registration or a confirmed public wait protects a clean FIN.
+	// Otherwise, preserve explicit CancelWrite signaling for HTTP/3 response
+	// validation while retaining the clean FIN result for later waiters.
+	// An existing reset still needs the cancellation bookkeeping below to
+	// release stream credit without queueing a fresh RESET_STREAM.
 	if s.resetErr == nil && s.terminalAckTracked && s.isTerminalAckedLocked() {
 		s.mutex.Unlock()
 		return
@@ -859,9 +856,8 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 		s.mutex.Unlock()
 		return
 	}
-	// Once a drain-tracked send half has reached an acknowledged terminal
-	// disposition (FIN or RESET_STREAM / RESET_STREAM_AT + reliable prefix),
-	// do not queue a fresh RESET_STREAM after the terminal callback fired.
+	// Preserve a protected FIN or reset even when a suffix is still in
+	// flight and the terminal drain callback has yet to run.
 	if s.terminalAckTracked && (s.hasAckFlag(sendAckFlagFINAcked) || s.hasAckFlag(sendAckFlagResetAcked) || s.isTerminalAckedLocked()) {
 		s.mutex.Unlock()
 		return

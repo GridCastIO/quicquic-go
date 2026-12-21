@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Stream acknowledgments.** When `WaitFINAckedV1` returns `StreamFINExpiredV1`, later `CancelWrite` and `STOP_SENDING` handling proceeds as if that wait had never occurred. Previously, an expired wait could suppress a reset and change the result of a later wait.
+
 ## v0.66.1 — 2026-12-20
 
 Published [v0.66.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.66.1) at 09:55 UTC as a stable patch of v0.66.0. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.66.1.md).
