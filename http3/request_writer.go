@@ -39,20 +39,7 @@ func newRequestWriter() *requestWriter {
 	}
 }
 
-func (w *requestWriter) WriteRequestHeader(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
-	buf := &bytes.Buffer{}
-	if err := w.writeHeaders(buf, req, gzip, streamID, qlogger); err != nil {
-		return err
-	}
-	if _, err := wr.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	trace := httptrace.ContextClientTrace(req.Context())
-	traceWroteHeaders(trace)
-	return nil
-}
-
-func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
+func (w *requestWriter) WriteRequestHeader(buf *bytes.Buffer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	defer w.encoder.Close()
@@ -79,11 +66,9 @@ func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool,
 	if qlogger != nil {
 		qlogCreatedHeadersFrame(qlogger, streamID, len(b)+w.headerBuf.Len(), w.headerBuf.Len(), headerFields)
 	}
-	if _, err := wr.Write(b); err != nil {
-		return err
-	}
-	_, err = wr.Write(w.headerBuf.Bytes())
-	return err
+	buf.Write(b)
+	buf.Write(w.headerBuf.Bytes())
+	return nil
 }
 
 func isExtendedConnectRequest(req *http.Request) bool {

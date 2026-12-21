@@ -55,13 +55,21 @@ type roundTripperWithCount struct {
 	useCount atomic.Int64
 }
 
-func (r *roundTripperWithCount) Close() error {
+// close runs under the pool mutex. During eviction, timeoutDrains tracks
+// cleanup already owned by a QUIC deadline so other origins can proceed.
+// Transport.Close passes nil to wait for the connection here.
+func (r *roundTripperWithCount) close(timeoutDrains *sync.WaitGroup) error {
+	// A canceled request can leave an idle entry with a dial still in flight.
 	r.cancel()
 	<-r.dialing
-	if r.conn != nil {
-		return r.conn.CloseWithError(0, "")
+	if r.conn == nil {
+		return nil
 	}
-	return nil
+	if done := connstate.TimeoutCleanupDone(r.conn); done != nil && timeoutDrains != nil {
+		timeoutDrains.Go(func() { <-done })
+		return nil
+	}
+	return r.conn.CloseWithError(0, "")
 }
 
 // Transport implements the [http.RoundTripper] interface.
@@ -305,14 +313,14 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
-		nonRejectionRemoteReset := meta.remoteStreamErr && !isRequestRejectedError(err)
+		keepIfUsable := meta.requestScoped && !isRequestRejectedError(err)
 		if isRetried {
-			if nonRejectionRemoteReset && !meta.connUsable {
+			if keepIfUsable && !meta.connUsable {
 				t.removeClient(hostname, cl)
 			}
 			return nil, err
 		}
-		if nonRejectionRemoteReset && meta.connUsable {
+		if keepIfUsable && meta.connUsable {
 			return nil, err
 		}
 
@@ -504,7 +512,7 @@ func (t *Transport) removeClient(hostname string, expected *roundTripperWithCoun
 	}
 	delete(t.clients, hostname)
 	if expected.useCount.Load() == 0 {
-		t.closeUnusedClient(expected)
+		expected.close(&t.timeoutDrains)
 		return
 	}
 	if t.retired == nil {
@@ -520,20 +528,9 @@ func (t *Transport) releaseClient(cl *roundTripperWithCount) {
 		return
 	}
 	if _, ok := t.retired[cl]; ok {
-		t.closeUnusedClient(cl)
+		cl.close(&t.timeoutDrains)
 		delete(t.retired, cl)
 	}
-}
-
-// closeUnusedClient runs under the pool mutex, after dialing completed.
-// A winning QUIC deadline already owns teardown. Transfer its join to Close
-// so request cleanup and retries can proceed while the writer finishes.
-func (t *Transport) closeUnusedClient(cl *roundTripperWithCount) {
-	if done := connstate.TimeoutCleanupDone(cl.conn); done != nil {
-		t.timeoutDrains.Go(func() { <-done })
-		return
-	}
-	cl.Close()
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
@@ -586,13 +583,13 @@ func (t *Transport) Close() error {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	for _, cl := range t.clients {
-		if err := cl.Close(); err != nil {
+		if err := cl.close(nil); err != nil {
 			return err
 		}
 	}
 	t.clients = nil
 	for cl := range t.retired {
-		if err := cl.Close(); err != nil {
+		if err := cl.close(nil); err != nil {
 			return err
 		}
 	}
@@ -662,7 +659,7 @@ func (t *Transport) CloseIdleConnections() {
 	defer t.mutex.Unlock()
 	for hostname, cl := range t.clients {
 		if cl.useCount.Load() == 0 {
-			cl.Close()
+			cl.close(&t.timeoutDrains)
 			delete(t.clients, hostname)
 		}
 	}
