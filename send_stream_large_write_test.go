@@ -193,6 +193,25 @@ func TestSendStreamShutdownAfterCloseWithPacketizedData(t *testing.T) {
 	}
 }
 
+func TestSendStreamShutdownBeforeDataAndFINLoss(t *testing.T) {
+	str := newTestAckSendStream(1, false)
+	require.NoError(t, str.TryWriteAll([]byte("x")))
+	require.NoError(t, str.Close())
+	f, _, _ := str.popStreamFrame(1024, protocol.Version1)
+	require.NotNil(t, f.Frame)
+	require.Equal(t, "x", string(f.Frame.Data))
+	require.True(t, f.Frame.Fin)
+
+	cause := &ApplicationError{}
+	str.closeForShutdown(cause)
+	f.Handler.OnLost(f.Frame)
+	require.Nil(t, str.retransmissionQueue)
+	require.Zero(t, str.numOutstandingFrames)
+	state, err := str.WaitFINAckedV1(t.Context())
+	require.Equal(t, StreamFINConnectionClosedV1, state)
+	require.ErrorIs(t, err, cause)
+}
+
 func TestSendStreamShutdownBeforeReliablePrefixLoss(t *testing.T) {
 	str := newTestAckSendStream(protocol.MaxByteCount, true)
 	require.NoError(t, str.TryWriteAll([]byte("prefix")))

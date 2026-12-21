@@ -697,7 +697,7 @@ func (s *SendStream) SetReliableBoundary() {
 	}
 }
 
-// returnFramesToPool returns all queued frames to the sync.Pool
+// returnFramesToPool releases queued frames, recycling those that came from a pool.
 func (s *SendStream) returnFramesToPool() {
 	for _, f := range s.retransmissionQueue {
 		f.PutBack()

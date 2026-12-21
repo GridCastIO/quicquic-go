@@ -168,9 +168,9 @@ type ackWaiterNotification struct {
 	err    error
 }
 
-// writtenOffsetLocked returns the quiescent stream end offset of all bytes
-// accepted by completed Write / TryWriteAll calls. Callers must invoke this
-// when no Write is concurrently in progress (dataForWriting is excluded).
+// writtenOffsetLocked returns the packetized offset plus any buffered tail.
+// A reset or shutdown can discard that tail. Callers must ensure no Write
+// is in progress because dataForWriting is excluded.
 func (s *SendStream) writtenOffsetLocked() protocol.ByteCount {
 	offset := s.writeOffset
 	if s.nextFrame != nil {
