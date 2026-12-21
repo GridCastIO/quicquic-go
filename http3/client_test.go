@@ -211,6 +211,7 @@ func TestClientRequestError(t *testing.T) {
 	clientConn, serverConn := newConnPair(t, func(o *connPairOpts) { o.serverStreamReceiveWindow = 1024 })
 	var writeErr error
 	traceCtx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { t.Error("reported completing interrupted headers") },
 		WroteRequest: func(info httptrace.WroteRequestInfo) { writeErr = info.Err },
 	})
 	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, "http://quic-go.net", nil)
