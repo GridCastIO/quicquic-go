@@ -131,6 +131,7 @@ func TestRequestStreamSendDatagramAfterSettings(t *testing.T) {
 		// Datagram: false omits the setting, so use Other to encode an explicit zero.
 		{name: "peer disabled", local: true, peer: settingsFrame{Other: map[uint64]uint64{settingDatagram: 0}}},
 		{name: "local disabled", peer: settingsFrame{Datagram: true}},
+		{name: "both disabled"},
 		{name: "both enabled", local: true, peer: settingsFrame{Datagram: true}, wantOK: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
