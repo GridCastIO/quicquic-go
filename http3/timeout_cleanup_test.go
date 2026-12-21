@@ -133,7 +133,7 @@ func TestServerWaitsForTimeoutCleanup(t *testing.T) {
 }
 
 func TestTransportRetiresTimedOutClient(t *testing.T) {
-	for _, mode := range []string{"zero-use", "last-user"} {
+	for _, mode := range []string{"zero-use", "last-user", "idle-sweep"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				conn, expire, release := newTimeoutTestPair(t, false, 0)
@@ -150,9 +150,29 @@ func TestTransportRetiresTimedOutClient(t *testing.T) {
 					require.NoError(t, err)
 				}
 				expire()
+				if mode == "idle-sweep" {
+					swept := make(chan struct{})
+					go func() {
+						tr.CloseIdleConnections()
+						close(swept)
+					}()
+					synctest.Wait()
+					select {
+					case <-swept:
+					default:
+						t.Fatal("idle sweep waited for the timed-out writer")
+					}
+					// Check before starting a retry that could block on the pool mutex.
+					require.True(t, tr.mutex.TryLock(), "idle sweep left the pool locked during writer cleanup")
+					tr.mutex.Unlock()
+					require.NotContains(t, tr.clients, host)
+				}
 				healthy, _, _ := newTimeoutTestPair(t, false, 0)
 				healthyClient := NewMockClientConn(gomock.NewController(t))
 				healthyClient.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{StatusCode: http.StatusOK}, nil)
+				if tr.clients == nil {
+					tr.clients = make(map[string]*roundTripperWithCount)
+				}
 				tr.clients["other.example:443"] = &roundTripperWithCount{dialing: dialing, cancel: func() {}, conn: healthy, clientConn: healthyClient}
 				request := func(host string) <-chan error {
 					done := make(chan error, 1)
