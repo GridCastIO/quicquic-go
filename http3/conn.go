@@ -22,6 +22,8 @@ const maxQuarterStreamID = 1<<60 - 1
 // invalidStreamID is a stream ID that is invalid. The first valid stream ID in QUIC is 0.
 const invalidStreamID = quic.StreamID(-1)
 
+var errDatagramsNotNegotiated = errors.New("http3: HTTP Datagrams not negotiated")
+
 // rawConn is an HTTP/3 connection.
 // It provides HTTP/3 specific functionality by wrapping a quic.Conn,
 // in particular handling of unidirectional HTTP/3 streams, SETTINGS and datagrams.
@@ -30,7 +32,8 @@ type rawConn struct {
 
 	logger *slog.Logger
 
-	enableDatagrams bool
+	enableDatagrams      bool
+	datagramSendDisabled atomic.Bool // remains false until peer SETTINGS arrive
 
 	streamMx sync.Mutex
 	streams  map[quic.StreamID]*stateTrackingStream
@@ -274,6 +277,8 @@ func (c *rawConn) handleControlStream(str *quic.ReceiveStream) {
 		EnableExtendedConnect: sf.ExtendedConnect,
 		Other:                 sf.Other,
 	}
+	// RFC 9297, Section 2.1.1 requires both endpoints to enable HTTP Datagrams.
+	c.datagramSendDisabled.Store(!c.enableDatagrams || !sf.Datagram)
 	close(c.receivedSettings)
 	if sf.Datagram {
 		// If datagram support was enabled on our side as well as on the server side,
@@ -299,6 +304,10 @@ func (c *rawConn) sendDatagram(streamID quic.StreamID, b []byte) error {
 		return err
 	}
 	defer c.qloggerWG.Done()
+	// TODO: handle sends before peer SETTINGS arrive, including 0-RTT.
+	if c.datagramSendDisabled.Load() {
+		return errDatagramsNotNegotiated
+	}
 	// TODO: this creates a lot of garbage and an additional copy
 	data := make([]byte, 0, len(b)+8)
 	quarterStreamID := uint64(streamID / 4)
