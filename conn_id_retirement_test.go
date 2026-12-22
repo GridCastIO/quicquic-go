@@ -491,7 +491,18 @@ func TestOrdinaryConnIDRetirementOnDisplacedTuple(t *testing.T) {
 				)
 				synctest.Wait()
 				require.Equal(t, retirementCIDB, f.c.connIDManager.activeConnectionID)
-				require.Equal(t, before+1, len(f.writes()), "the response waits behind the held write")
+				require.Equal(t, before+1, len(f.writes()))
+				waiting := 0
+				for _, request := range ownedRequests(f.c.emission.local.(*nativeOrdinarySender).endpoint) {
+					data := request.members[0].buffer.Data
+					frames, err := decodeSchedulingFrames(data, retirementCIDA.Len())
+					require.NoError(t, err)
+					if slices.ContainsFunc(frames, func(f wire.Frame) bool { _, ok := f.(*wire.PathResponseFrame); return ok }) {
+						require.Equal(t, retirementCIDA, shortHeaderDestConnID(t, data, retirementCIDA.Len()))
+						waiting++
+					}
+				}
+				require.Equal(t, 1, waiting, "the response is queued with the displaced ID before the retirement")
 
 				retirePriorTo := uint64(0)
 				if retired {
