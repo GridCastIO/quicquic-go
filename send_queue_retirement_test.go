@@ -77,6 +77,13 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 			returned: []string{"c0", "d0"},
 		},
 		{
+			// One check of one permit then authorizes the whole call.
+			name:    "batch carries one connection ID",
+			batch:   true,
+			entries: []entry{{1, "a0"}, {1, "b0"}, {2, "c0"}, {2, "d0"}},
+			calls:   []string{"a0b0", "c0d0"},
+		},
+		{
 			name:     "batch accepts a prefix",
 			batch:    true,
 			entries:  []entry{{1, "a0"}, {1, "b0"}, {1, "c0"}, {1, "d0"}},

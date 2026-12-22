@@ -165,10 +165,12 @@ func TestRevokedSubmissionCancelsProbeTimeout(t *testing.T) {
 	})
 }
 
-// The worker can revoke a write while the connection is settling another one, after
-// the scan passed its packets. The next settlement must still return them.
+// The worker can revoke a write while a decision is settling another one, after the
+// scan passed its packets. The decision must still see them returned.
 func TestRevokedSubmissionDuringSettlement(t *testing.T) {
 	f := newRevocationFixture("Reno")
+	f.h.DropPackets(protocol.EncryptionInitial, f.start)
+	f.h.DropPackets(protocol.EncryptionHandshake, f.start)
 	first, passed := f.track(0, protocol.Encryption1RTT, 1)
 	pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
 	revokeFirst := &customFrameHandler{onLost: func(wire.Frame) { first.Revoke(0) }}
@@ -176,8 +178,10 @@ func TestRevokedSubmissionDuringSettlement(t *testing.T) {
 	var second LossSubmission
 	TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, 1200, &second)
 	second.Revoke(0)
-	f.settle(time.Millisecond)
-	f.settle(2 * time.Millisecond)
+	outcome, err := f.h.OnLossDetectionTimeout(f.h.GetLossDetectionTimeout())
+	require.NoError(t, err)
+	require.Zero(t, outcome, "nothing was submitted that could time out")
+	require.Zero(t, f.h.ptoCount)
 	require.Equal(t, passed, f.packets.Lost)
 }
 

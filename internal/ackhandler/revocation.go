@@ -63,6 +63,15 @@ func (h *sentPacketHandler) settleRevoked(now monotime.Time) {
 	if !h.revocations.take() {
 		return
 	}
+	// The writer may refuse more packets behind a scan, and the caller may be about to
+	// decide what timed out. Only queued packets can be refused, so this ends.
+	for more := true; more; more = h.revocations.take() {
+		h.settleRevokedPackets(now)
+	}
+	h.setLossDetectionTimer(now)
+}
+
+func (h *sentPacketHandler) settleRevokedPackets(now monotime.Time) {
 	for _, level := range [...]protocol.EncryptionLevel{protocol.EncryptionInitial, protocol.EncryptionHandshake, protocol.Encryption1RTT} {
 		ps := h.getPacketNumberSpace(level)
 		if ps == nil {
@@ -80,7 +89,6 @@ func (h *sentPacketHandler) settleRevoked(now monotime.Time) {
 		})
 		h.finishCongestionFeedback()
 	}
-	h.setLossDetectionTimer(now)
 }
 
 // returnRevoked gives back what a packet in history holds. DeclareLost moves its number

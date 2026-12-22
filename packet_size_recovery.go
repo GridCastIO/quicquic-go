@@ -13,22 +13,24 @@ import (
 // decide its verdict, including callbacks caused by a path change.
 type packetSizeRecoveryProbe struct {
 	size                                 protocol.ByteCount
-	number                               protocol.PacketNumber
+	number, followupNumber               protocol.PacketNumber
 	timeout                              time.Duration
 	sent, deadline                       monotime.Time
 	expired, followupSent, laterSmallAck bool
 	retryable                            bool // an ordinary loss/PTO opportunity for this liveness epoch
 }
 
-// takeBack undoes an attempt or follow-up that never entered the socket, so that
-// preparePacketSizeRecovery sends it again. A follow-up can also be the only packet
-// of a liveness probe, which then starts over.
-func (p *packetSizeRecoveryProbe) takeBack(number protocol.PacketNumber, followup bool) {
-	if followup && p.number != number {
+// takeBack undoes the current attempt or follow-up if that packet never entered the
+// socket, so that preparePacketSizeRecovery sends it again. A follow-up can also be the
+// only packet of a liveness probe, which then starts over. A packet that was already
+// replaced changes nothing.
+func (p *packetSizeRecoveryProbe) takeBack(number protocol.PacketNumber) {
+	switch {
+	case p.sent != 0 && number == p.number:
+		*p = packetSizeRecoveryProbe{size: p.size, timeout: p.timeout}
+	case p.followupSent && number == p.followupNumber:
 		p.followupSent = false
-		return
 	}
-	*p = packetSizeRecoveryProbe{size: p.size, timeout: p.timeout}
 }
 
 type packetSizeRecoveryIntent struct {
@@ -117,7 +119,7 @@ func (*packetSizeRecoveryHandler) IsMTURecoveryPacket() {}
 func (*packetSizeRecoveryHandler) OnAcked(wire.Frame) {}
 
 func (h *packetSizeRecoveryHandler) OnUnsubmitted() {
-	h.intent.probe.takeBack(h.number, h.intent.followup)
+	h.intent.probe.takeBack(h.number)
 }
 
 func (h *packetSizeRecoveryHandler) OnLost(wire.Frame) {
@@ -160,7 +162,7 @@ func (e *packetEmission) packetSizeRecovery(intent packetSizeRecoveryIntent, now
 		return emissionResult{err: err}
 	}
 	if intent.followup {
-		intent.probe.followupSent = true
+		intent.probe.followupSent, intent.probe.followupNumber = true, p.PacketNumber
 		if intent.probe.sent == 0 {
 			intent.probe.sent, intent.probe.number = now, p.PacketNumber
 		}

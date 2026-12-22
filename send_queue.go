@@ -465,12 +465,14 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 }
 
 // batchable reports whether a batched call can carry the entry. The per-packet path
-// handles every other entry, and discards one whose connection ID is retired.
+// handles every other entry.
 func (e *queueEntry) batchable() bool {
-	return e.gsoSize == 0 && e.metadata.target == nil && !e.metadata.hasTerminalReceipt() && e.metadata.connIDPermit.valid()
+	return e.gsoSize == 0 && e.metadata.target == nil && !e.metadata.hasTerminalReceipt()
 }
 
 // eligibleBatchPrefix returns the entries one batched call can submit now, or nil.
+// They share one connection ID, so the last check here covers all of them. If that ID
+// is retired, the per-packet path discards the first entry.
 // The call is a single submission. An external callback may write its datagrams one
 // by one, but a retirement during the call applies only to the entries after it.
 func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAddrInfo, bs batchSender) []queueEntry {
@@ -486,15 +488,16 @@ func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAdd
 	}
 	ecn := remaining[0].ecn
 	gen := remaining[0].metadata.pathGeneration
+	permit := remaining[0].metadata.connIDPermit
 	end := 1
 	for end < len(remaining) {
 		e := &remaining[end]
-		if !e.batchable() || e.ecn != ecn || (route != nil && e.metadata.pathGeneration != gen) {
+		if !e.batchable() || e.ecn != ecn || e.metadata.connIDPermit != permit || (route != nil && e.metadata.pathGeneration != gen) {
 			break
 		}
 		end++
 	}
-	if end < 2 {
+	if end < 2 || !permit.valid() {
 		return nil
 	}
 	return remaining[:end]

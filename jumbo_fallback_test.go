@@ -653,6 +653,38 @@ func TestJumboFallbackProbeUnderRetiredConnID(t *testing.T) {
 	}
 }
 
+// The worker can refuse a probe and its follow-up separately, and the connection can
+// replace both in between. The old follow-up's refusal says nothing about the new one.
+func TestJumboFallbackLateFollowupRefusal(t *testing.T) {
+	tc := newJumboRefusalEmission(t)
+	c := tc.conn
+	q := c.emission.queue.(*sendQueue)
+	configureServerDestConnIDs(t, tc, protocol.ParseConnectionID([]byte{0xa1, 0xa2, 0xa3, 0xa4}))
+	now := monotime.Now()
+	c.packetSizeFeedback.publish(c.pathGeneration, 8957)
+	c.applyPacketSizeFallback(now)
+	sendPair := func() (probe, followup queueEntry) {
+		require.NoError(t, c.triggerSending(now).err)
+		now = c.mtuFallback.probe.deadline
+		require.NoError(t, c.triggerSending(now).err)
+		require.Len(t, q.queue, 2)
+		return <-q.queue, <-q.queue
+	}
+	refuse := func(e queueEntry) {
+		e.buf.finishDeniedSubmission(0, e.metadata.connIDPermit)
+		e.release()
+		ackhandler.SettleRevokedSubmissions(c.sentPacketHandler, now)
+	}
+	probe, followup := sendPair()
+	require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: protocol.ParseConnectionID([]byte{0xb1, 0xb2, 0xb3, 0xb4})}))
+	refuse(probe)
+	newProbe, newFollowup := sendPair()
+	defer newProbe.release()
+	defer newFollowup.release()
+	refuse(followup)
+	require.Nil(t, c.preparePacketSizeRecovery(now).probe, "the replacements are still on their way")
+}
+
 func TestJumboFallbackProbeCongestionLimited(t *testing.T) {
 	tc := newJumboRefusalEmission(t)
 	c := tc.conn
