@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/GridCastIO/quicquic-go/internal/handshake"
+	"github.com/GridCastIO/quicquic-go/internal/mocks"
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
@@ -461,6 +462,163 @@ func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// Promoting the candidate leaves a response for the previous tuple using the
+// displaced connection ID. It follows that ID, not the newly active one.
+func TestOrdinaryConnIDRetirementOnDisplacedTuple(t *testing.T) {
+	challenge := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}}
+	for _, retired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("displaced ID retired=%t", retired), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := newNativeRetirementFixture(t, retirementCIDB)
+				f.validate(t, retirementCIDB)
+				before := len(f.writes())
+				f.holdNext()
+				writeAsync(t, f.stream, 1200)
+				require.Equal(t, before+1, len(f.writes()))
+
+				// The candidate is promoted in the batch that challenges the active tuple.
+				for _, frame := range []wire.Frame{challenge, &wire.PingFrame{}} {
+					f.received++
+					f.unpacker.EXPECT().UnpackShortHeader(protocol.PathID(0), gomock.Any(), gomock.Any()).Return(
+						f.received, protocol.PacketNumberLen2, protocol.KeyPhaseZero, makeShortHeaderPayload(t, frame), nil)
+				}
+				enqueueServerShortPacketBatch(f.c,
+					serverShortPacketSpec{remote: f.peer, info: f.active, size: 100},
+					serverShortPacketSpec{remote: f.peer, info: f.candidate, size: 100},
+				)
+				synctest.Wait()
+				require.Equal(t, retirementCIDB, f.c.connIDManager.activeConnectionID)
+				require.Equal(t, before+1, len(f.writes()), "the response waits behind the held write")
+
+				retirePriorTo := uint64(0)
+				if retired {
+					retirePriorTo = 2
+				}
+				f.receive(t, f.candidate, &wire.NewConnectionIDFrame{SequenceNumber: 3, RetirePriorTo: retirePriorTo, ConnectionID: retirementCIDC})
+				f.release()
+				f.settle()
+
+				var using []protocol.ConnectionID
+				for _, packet := range f.packets(t, before) {
+					if len(packet.responses) > 0 {
+						require.Equal(t, [][8]byte{challenge.Data}, packet.responses)
+						using = append(using, packet.cid)
+					}
+				}
+				if retired {
+					require.Empty(t, using)
+					return
+				}
+				require.Equal(t, []protocol.ConnectionID{retirementCIDA}, using)
+			})
+		})
+	}
+}
+
+// A peer that reissues one connection ID under a second sequence number leaves two
+// holders of the same bytes. Each packet follows the holder that supplied its ID.
+func TestOrdinaryConnIDRetirementWithReissuedID(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		const heldBytes, queuedBytes = 1200, 2400
+		f := newNativeRetirementFixture(t, retirementCIDB)
+		f.validate(t, retirementCIDB) // the candidate path reserves sequence 2
+		f.announce(t, 3, 2, retirementCIDB)
+		require.EqualValues(t, 3, f.c.connIDManager.activeSequenceNumber)
+		require.Equal(t, retirementCIDB, f.c.connIDManager.activeConnectionID)
+
+		before := len(f.writes())
+		f.holdNext()
+		writeAsync(t, f.stream, heldBytes)
+		require.Equal(t, before+1, len(f.writes()))
+		built := f.built()
+		f.receive(t, f.candidate, &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}})
+		require.Equal(t, 1, f.built()-built, "the candidate's path response is queued before the retirement")
+		writeAsync(t, f.stream, queuedBytes)
+		built, planned := f.built()-built, f.nextPacketNumber()
+		require.Equal(t, before+1, len(f.writes()), "everything else waits behind the held write")
+
+		f.announce(t, 4, 3, retirementCIDC)
+		f.release()
+		f.settle()
+
+		var original []retirementPacket
+		for _, packet := range f.packets(t, before) {
+			require.Empty(t, packet.responses, "the response used the retired sequence number")
+			if packet.pn < planned {
+				original = append(original, packet)
+			}
+		}
+		require.Len(t, original, built, "only the path response is revoked")
+		requireStreamOnce(t, original, heldBytes+queuedBytes)
+	})
+}
+
+// A client's first destination IDs, its own choice and the one from a Retry, have no
+// sequence number, so the peer can't retire them. The ID in the server's first
+// packet has sequence number 0, even when its bytes match.
+func TestClientInitialConnIDRetirement(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry=%t", retry), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				crypto := mocks.NewMockCryptoSetup(ctrl)
+				crypto.EXPECT().ChangeConnectionID(gomock.Any()).AnyTimes()
+				unpacker := NewMockUnpacker(ctrl)
+				conf := &Config{InitialPacketSize: 1200, EnableDatagrams: true, DisablePathMTUDiscovery: true}
+				tc := newClientTestConnection(t, ctrl, conf, true, connectionOptCryptoSetup(crypto), connectionOptUnpacker(unpacker))
+				c := tc.conn
+				tc.connRunner.EXPECT().AddResetToken(gomock.Any(), gomock.Any()).AnyTimes()
+				sealing := NewMockSealingManager(ctrl)
+				sealing.EXPECT().GetInitialSealer().Return(nil, handshake.ErrKeysDropped).AnyTimes()
+				sealing.EXPECT().GetHandshakeSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+				sealing.EXPECT().Get1RTTSealer().Return(nil, handshake.ErrKeysNotYetAvailable).AnyTimes()
+				sealing.EXPECT().Get0RTTSealer().Return(newTestLongHeaderSealer(), nil).AnyTimes()
+				c.emission.packer = newPacketPacker(tc.srcConnID, c.connIDManager, c.cryptoStreamManager, c.sentPacketHandler, c.retransmissionQueue, sealing, c.framer, &c.receivedPacketHandler, c.datagramQueue, c.perspective)
+				c.datagramQueue.setPeerFrameLimit(1200, protocol.Version1)
+				socket := newNativeProbeSocket()
+				socket.hold = nativeProbeHoldAll
+				require.NoError(t, c.useNativeOrdinary(startNativeProbeEndpoint(t, socket), nativeProbePeer, packetInfo{}))
+				t.Cleanup(c.emission.local.(*nativeOrdinarySender).Close)
+
+				serverConnID := retirementCIDA
+				if retry {
+					processed, err := c.handleOnePacket(getRetryPacket(t, serverConnID, tc.srcConnID, tc.destConnID, []byte("token")), 0)
+					require.NoError(t, err)
+					require.True(t, processed)
+				}
+				send := func(payload string) {
+					t.Helper()
+					built := c.ConnectionStats().PacketsSent
+					require.NoError(t, c.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte(payload)}))
+					require.NoError(t, c.triggerSending(monotime.Now()).err)
+					synctest.Wait()
+					require.EqualValues(t, 1, c.ConnectionStats().PacketsSent-built)
+					require.Len(t, socket.writes, 1, "everything after the first packet waits behind the held write")
+				}
+				send("held")
+				send("client's choice")
+				first := &wire.ExtendedHeader{
+					Header:          wire.Header{Type: protocol.PacketTypeInitial, SrcConnectionID: serverConnID, DestConnectionID: tc.srcConnID, Length: 10, Version: protocol.Version1},
+					PacketNumberLen: protocol.PacketNumberLen2,
+				}
+				unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(&unpackedPacket{hdr: first, encryptionLevel: protocol.EncryptionInitial, data: []byte{0}}, nil)
+				processed, err := c.handleOnePacket(getLongHeaderPacket(t, tc.remoteAddr, first, make([]byte, 10)), 0)
+				require.NoError(t, err)
+				require.True(t, processed)
+				require.Equal(t, serverConnID, c.connIDManager.activeConnectionID)
+				send("server's choice")
+
+				require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{SequenceNumber: 1, RetirePriorTo: 1, ConnectionID: retirementCIDB}))
+				socket.release()
+				synctest.Wait()
+				require.Len(t, socket.writes, 2, "only the packet using sequence number 0 is revoked")
+				require.Contains(t, string(socket.writes[0].data), "held")
+				require.Contains(t, string(socket.writes[1].data), "client's choice")
+			})
+		})
 	}
 }
 

@@ -147,9 +147,9 @@ type emissionPolicy interface {
 	isActivePathTuple(net.Addr, packetInfo) bool
 	hasActiveDestConnID() bool
 	activeConnIDPermit() connIDPermit
-	connIDPermitFor(protocol.ConnectionID) connIDPermit
+	pathConnIDPermit(pathID) connIDPermit
 	checkOldTuplePathResponseCID(pinnedPathResponse) pathResponseCIDStatus
-	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, bool)
+	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, connIDPermit, bool)
 	releaseDisplacedPathResponseCID(displacedCIDID)
 }
 
@@ -396,15 +396,13 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 		return false, true, nil
 	}
 	resp := e.pendingPathResponses[idx]
-	destConnID, ok := e.policy.acquireOldTuplePathResponseCID(resp)
+	destConnID, permit, ok := e.policy.acquireOldTuplePathResponseCID(resp)
 	if !ok {
 		if e.policy.checkOldTuplePathResponseCID(resp) == pathResponseCIDOmit {
 			e.removePendingPathResponse(idx)
 		}
 		return false, false, nil
 	}
-	// Removing the response below can end the lease that holds this ID.
-	permit := e.policy.connIDPermitFor(destConnID)
 	p, buf, err := e.packer.PackPathProbePacket(
 		destConnID,
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
@@ -1221,7 +1219,7 @@ func (e *packetEmission) validationProbe(context ackhandler.PacketContext, targe
 		}
 		if e.local != nil {
 			transferred = true
-			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, e.policy.connIDPermitFor(connID))
+			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, e.policy.pathConnIDPermit(path.id))
 		}
 		return e.queue.SendProbe(buf, addr, info)
 	}
@@ -1249,10 +1247,11 @@ func (e *packetEmission) clientProbe(connID protocol.ConnectionID, frame ackhand
 	}
 	if e.local != nil {
 		var epoch *responseEpoch
+		var permit connIDPermit
 		if handler, ok := frame.Handler.(*pathProbeHandler); ok {
-			epoch = handler.epoch
+			epoch, permit = handler.epoch, e.policy.pathConnIDPermit(handler.path)
 		}
-		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch, e.policy.connIDPermitFor(connID))
+		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch, permit)
 	}
 	defer buf.Release()
 	tr.WriteTo(buf.Data, addr)

@@ -241,7 +241,7 @@ func (s *nativeOrdinarySender) pendingAccepts() bool {
 // nextConnIDPermit is the permit for the next packet to use the active destination
 // connection ID, accounting for a rotation that packing it would commit.
 func (s *nativeOrdinarySender) nextConnIDPermit() connIDPermit {
-	if s.connection.connIDManager == nil {
+	if !s.connection.activeConnIDSequenced() {
 		return connIDPermit{}
 	}
 	return s.connection.connIDManager.nextPermit()

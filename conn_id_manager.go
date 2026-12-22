@@ -552,27 +552,22 @@ func (h *connIDManager) nextPermit() connIDPermit {
 	return h.activePermit()
 }
 
-// permitFor returns the permit for a packet built with an active, reserved or
-// displaced connection ID. Closing a client path can release its reservation
-// concurrently. An ID that is no longer held counts as the oldest, so any peer
-// retirement revokes it.
-func (h *connIDManager) permitFor(connID protocol.ConnectionID) connIDPermit {
+// permitForPath returns the permit for the connection ID that GetConnIDForPath
+// reserved for a path. It is found by path, because the peer may have issued the same
+// connection ID under several sequence numbers. Closing a client path can release the
+// reservation concurrently. A missing reservation counts as the oldest sequence
+// number, so any peer retirement revokes the packet.
+func (h *connIDManager) permitForPath(id pathID) connIDPermit {
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
-	if connID == h.activeConnectionID {
-		return h.activePermit()
-	}
-	for _, entry := range h.pathProbing {
-		if entry.ConnectionID == connID {
-			return h.permitAt(entry.SequenceNumber)
-		}
-	}
-	for _, entry := range h.displaced {
-		if entry.connID == connID {
-			return h.permitAt(entry.seq)
-		}
-	}
-	return h.permitAt(0)
+	return h.permitAt(h.pathProbing[id].SequenceNumber)
+}
+
+// permitForDisplaced is permitForPath for a connection ID that GetDisplacedConnID returned.
+func (h *connIDManager) permitForDisplaced(id displacedCIDID) connIDPermit {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	return h.permitAt(h.displaced[id].seq)
 }
 
 func (h *connIDManager) SetHandshakeComplete() {
