@@ -168,16 +168,16 @@ func (f *pathFailures) cause() error {
 }
 
 // failed is the one survival decision, on each pass after a failure: the connection
-// ends with the first cause once no path could even carry its close. Without a failure,
-// the same empty list is a path waiting for a CID, and stays non-fatal.
+// ends with the first cause once no path survives. A path that only waits for a CID does.
 func (p *pathCreditRegistry) failed() error {
 	cause := p.failures.cause()
 	if cause == nil {
 		return nil
 	}
-	var storage [maxPathHistoryUnits + 1]*pathMember
-	if len(p.closeContexts(storage[:0])) != 0 {
-		return nil
+	for _, m := range p.members {
+		if p.survives(m) {
+			return nil
+		}
 	}
 	return cause
 }

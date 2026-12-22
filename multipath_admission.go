@@ -378,22 +378,30 @@ func (p *pathCreditRegistry) notePMTU() {
 	}
 }
 
-// eligible never reads congestion or capacity. A quarantined endpoint affects its
-// paths alone, path zero included, and neither signals abandonment nor promotes anything.
+// survives reports a live path that isn't retiring and whose endpoint works. It may
+// still be waiting for a CID, which eligible also requires. A quarantined endpoint
+// affects its paths alone, path zero included, and neither signals abandonment nor
+// promotes anything.
+func (p *pathCreditRegistry) survives(m *pathMember) bool {
+	return m.live && p.terminals[m.id] == nil && p.conn.emission.local.routeUsable(m.transport)
+}
+
+// eligible means the path survives and has a live CID to send to. It never reads
+// congestion or capacity.
 func (p *pathCreditRegistry) eligible(m *pathMember) bool {
-	if !m.live || p.terminals[m.id] != nil || !p.conn.emission.local.routeUsable(m.transport) {
+	if !p.survives(m) {
 		return false
 	}
 	if m.id == 0 {
-		return true // path zero's route is the connection's own
+		return p.conn.hasActiveDestConnID() // path zero sends to the connection's own CID
 	}
 	_, ok := p.conn.connIDManager.pathDestination(m.id, false)
 	return ok
 }
 
 // rescheduleUnusable returns a path's outstanding reliable work to its logical
-// owners, once no packet on it can reach the peer. Retained evidence stays, so a
-// late ACK retires nothing twice. A packet still pending locally waits for its result.
+// owners, once the path can't be relied on to repair it. Retained evidence stays, so
+// a late ACK retires nothing twice. A packet still pending locally waits for its result.
 func (p *pathCreditRegistry) rescheduleUnusable(id protocol.PathID, now monotime.Time) {
 	recovery := p.recoveryOn(id)
 	if recovery == nil {
@@ -727,10 +735,7 @@ func (p *pathCreditRegistry) service(now monotime.Time) error {
 			p.rescheduleUnusable(id, now)
 			continue
 		}
-		if m.live && !p.conn.emission.local.routeUsable(m.transport) {
-			p.rescheduleUnusable(id, now)
-		}
-		if m.live && m.suspect {
+		if m.live && !p.primaryEligible(m) {
 			p.rescheduleUnusable(id, now)
 		}
 		if !m.live {

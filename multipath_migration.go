@@ -44,11 +44,11 @@ type pathRetained struct {
 func (m *pathMember) fencing() bool { return m.candidate != nil && m.candidate.fencing }
 
 // zeroCarries is the one reading of whether path zero can carry: its current member's
-// lifecycle, fence and transport, never the nil route or the origin's health alone. So a
-// zero that moved to a healthy target stays usable, however its origin fails.
+// lifecycle, fence, transport and live CID, never the nil route or the origin's health
+// alone. So a zero that moved to a healthy target stays usable, however its origin fails.
 func (p *pathCreditRegistry) zeroCarries() bool {
 	zero := p.members[0]
-	return zero != nil && zero.live && !p.zeroRetired() && !zero.fencing() && p.conn.emission.local.routeUsable(zero.transport)
+	return zero != nil && zero.live && !p.zeroRetired() && !zero.fencing() && p.conn.emission.local.routeUsable(zero.transport) && p.conn.hasActiveDestConnID()
 }
 
 // targetFailed refuses an operation naming a failed endpoint, including through a

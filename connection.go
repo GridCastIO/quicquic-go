@@ -4275,7 +4275,7 @@ func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
 
 // onActiveConnIDChange updates path zero's cached DCID length and admission limit.
 // connIDManager.Add invokes this callback while holding pathMx, so it must never
-// call back into connIDManager.
+// call a connIDManager method that locks it. hasActiveDestConnID doesn't.
 func (c *Conn) onActiveConnIDChange(connID protocol.ConnectionID) {
 	c.activeCIDUnavailableDeadline = 0
 	c.pathZeroDestConnIDLen = connID.Len()
@@ -4291,7 +4291,7 @@ func (c *Conn) pathZeroOwnsSharedDatagramLimit() bool {
 		return true
 	}
 	zero := c.pathCredit.members[0]
-	// zeroCarries already checks live, not retired, not fencing, and routeUsable.
+	// zeroCarries already checks live, not retired, not fencing, routeUsable, and a live CID.
 	return zero != nil && !zero.suspect && c.pathCredit.zeroCarries()
 }
 

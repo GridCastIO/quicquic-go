@@ -231,9 +231,8 @@ func (p *pathCreditRegistry) syncObservation() {
 	}
 }
 
-// heldRoute carries ACKs while nothing may carry ordinary work: the lowest live,
-// non-fencing path on a usable endpoint, with a suspect one last, which this doesn't
-// promote. Nil is path zero, which held emission reads through zeroCarries.
+// heldRoute carries ACKs while nothing may carry ordinary work: the lowest eligible,
+// non-fencing path, with a suspect one last, which this doesn't promote. Nil is path zero, which held emission reads through zeroCarries.
 func (p *pathCreditRegistry) heldRoute() *pathRoute {
 	var ordered [maxPathHistoryUnits + 1]*pathMember
 	var suspect *pathMember

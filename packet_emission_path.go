@@ -111,8 +111,8 @@ func (e *packetEmission) useRoute(route *pathRoute) {
 // already had their turn, and a path's recovery wakes the connection.
 func (e *packetEmission) heldOpportunity(now monotime.Time, confirmed bool) emissionResult {
 	if e.route == nil && !e.pathCredit.zeroCarries() {
-		// A nil route is path zero, whose keys no longer seal, whose epoch is revoked, or
-		// whose endpoint has failed.
+		// A nil route is path zero, whose keys no longer seal, whose epoch is revoked,
+		// whose endpoint has failed, or which has no live CID.
 		return emissionResult{stop: emissionHardBlocked, blocked: blockModeHardBlocked}
 	}
 	if e.queue.WouldBlock() {

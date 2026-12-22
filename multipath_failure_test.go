@@ -5,6 +5,7 @@ package quic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"syscall"
@@ -343,6 +344,41 @@ func TestPathFailureLastSurvivorEnds(t *testing.T) {
 			require.NotContains(t, err.Error(), "later")
 		})
 	})
+}
+
+// TestPathFailureWithoutCIDWaits keeps a connection whose last working path only waits
+// for a CID, although an earlier endpoint failure left its cause.
+func TestPathFailureWithoutCIDWaits(t *testing.T) {
+	for _, id := range []protocol.PathID{0, 1} {
+		t.Run(fmt.Sprintf("path %d", id), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f, targetSocket := newTargetPathFixture(t)
+				if id == 0 {
+					nativeTransportEndpoint(f.target).do(func(state *endpointState) { state.fail(endpointFaultCause(0), errEndpointFault) })
+					synctest.Wait()
+				} else {
+					require.NoError(t, f.faultPrimary(t))
+					f.socket = targetSocket
+				}
+				f.pass(t)
+				require.Error(t, f.c.pathCredit.failures.cause(), "the failure left its cause")
+
+				f.exhaust(t, id)
+				f.write(t, 1000)
+				// The pass leaves no path selected, then decides survival again.
+				f.pass(t)
+				require.Empty(t, f.socket.writes)
+
+				next := f.newCID(id, 3, 2)
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), next))
+				f.pass(t)
+				require.NotZero(t, reliableBytes(f.parseWrites(t, id)))
+				for _, write := range f.socket.writes {
+					require.Equal(t, next.ConnectionID.Bytes(), write.data[1:1+next.ConnectionID.Len()])
+				}
+			})
+		})
+	}
 }
 
 // TestPathFailureNoSpinOrLateResult keeps the handed-over fault quiet.

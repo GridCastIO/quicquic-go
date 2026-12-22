@@ -331,6 +331,31 @@ func TestDatagramAdmissionMultipathSuspectLargerMTUZeroAckPreservesSurvivorLimit
 	})
 }
 
+func TestDatagramAdmissionMultipathZeroWithoutCIDUsesSurvivorLimit(t *testing.T) {
+	nativeOrdinaryTest(t, func(t *testing.T) {
+		f := newReliableFixture(t, protocol.PerspectiveClient)
+		c := f.c
+		c.setPeerDatagramLimit(wire.MaxDatagramSize)
+		f.setPathMTU(0, 1400)
+		f.setPathMTU(1, 1250)
+		f.exhaust(t, 0)
+
+		c.emission.selectRoute(monotime.Now())
+		require.EqualValues(t, 1213, c.maxPayloadSizeEstimate.Load())
+		require.NoError(t, c.SendDatagram(make([]byte, 1213)))
+		f.pass(t)
+		writes := f.parseWrites(t, 1)
+		require.Equal(t, []int{1213}, reliableDatagrams(writes))
+
+		// An acknowledgment on path one computes path zero's larger limit, 1363.
+		f.ackPath(t, 1, 1, writes)
+		require.EqualValues(t, 1213, c.maxPayloadSizeEstimate.Load())
+
+		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, 3, 2)))
+		require.EqualValues(t, 1363, c.maxPayloadSizeEstimate.Load(), "a new CID gives path zero its limit back")
+	})
+}
+
 func TestDatagramAdmissionMultipathHealthyPath0CommitTuple4BTo20B(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveServer)
