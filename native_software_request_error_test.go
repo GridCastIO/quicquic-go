@@ -97,7 +97,7 @@ func TestNativeSoftwareIndependentRequestErrorKeepsFinalFenceAndOrder(t *testing
 			require.NoError(t, err)
 			require.EqualValues(t, 1200, receipt.size)
 		}
-		sender.Send(scalar, 1200, protocol.ECNNon, sendMetadata{})
+		sender.Send(scalar, 1200, protocol.ECNNon, sendMetadata{connIDPermit: c.activeConnIDPermit()})
 		untouched := getPacketBuffer()
 		appendNativeGroupMember(t, tc, sender, untouched, "untouched same-request member", protocol.ECNNon, sendMetadata{})
 		predecessor := sender.pending

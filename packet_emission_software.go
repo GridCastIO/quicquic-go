@@ -57,7 +57,7 @@ func (e *packetEmission) withSoftwareSegments(now monotime.Time) (result emissio
 			batch = newGSOBatch(size, e.shortSegments)
 		}
 		ecn := e.selected().ECNMode(true)
-		if buf.Len() != 0 && (ecn != bufferECN || batch.maxSize != size) {
+		if buf.Len() != 0 && (ecn != bufferECN || batch.maxSize != size || e.rotatesConnID()) {
 			flush()
 			buf = getGSOPacketBuffer(size)
 			reservation := e.local.reserveBuffer(buf.Cap())

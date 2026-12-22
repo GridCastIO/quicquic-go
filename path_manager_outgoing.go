@@ -454,7 +454,7 @@ func (pm *pathManagerOutgoing) NextPathToProbe() (_ protocol.ConnectionID, _ ack
 		}
 		frame := ackhandler.Frame{
 			Frame:   &wire.PathChallengeFrame{Data: b},
-			Handler: &pathProbeHandler{epoch: p.probeEpoch},
+			Handler: &pathProbeHandler{path: id, epoch: p.probeEpoch},
 		}
 		tr := p.tr
 		pm.mx.Unlock()
@@ -504,8 +504,11 @@ func (pm *pathManagerOutgoing) ShouldSwitchPath() (*Transport, bool) {
 	return p.tr, true
 }
 
-// pathProbeHandler carries the probe's submission permission to packet emission.
-type pathProbeHandler struct{ epoch *responseEpoch }
+// pathProbeHandler carries the probe's path and submission permission to packet emission.
+type pathProbeHandler struct {
+	path  pathID
+	epoch *responseEpoch
+}
 
 var _ ackhandler.FrameHandler = &pathProbeHandler{}
 

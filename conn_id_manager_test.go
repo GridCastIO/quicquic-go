@@ -1703,3 +1703,74 @@ func TestConnIDManagerRetirementGenerations(t *testing.T) {
 	require.False(t, m.HasRetireConnectionIDFrame())
 	require.Empty(t, sendAndAckRetireFrames(m))
 }
+
+func TestConnIDManagerPermits(t *testing.T) {
+	cid := func(b byte) protocol.ConnectionID { return protocol.ParseConnectionID([]byte{b, b, b, b}) }
+	noToken := func(protocol.StatelessResetToken) {}
+	add := func(t *testing.T, m *connIDManager, seq, retirePriorTo uint64) {
+		t.Helper()
+		require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(byte(seq))}))
+	}
+
+	t.Run("each holder follows its own sequence number", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		initial := m.activePermit()
+		m.SetHandshakeComplete()
+		add(t, m, 1, 0)
+		require.Equal(t, cid(1), m.Get())
+		add(t, m, 2, 0)
+		_, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		lease, ok := m.PromoteConnIDForPath(1, true) // displaces 1 and activates 2
+		require.True(t, ok)
+		require.NotZero(t, lease)
+		add(t, m, 3, 0)
+		reserved, ok := m.GetConnIDForPath(2)
+		require.True(t, ok)
+		require.Equal(t, cid(3), reserved)
+
+		displaced, active, candidate := m.permitForDisplaced(lease), m.activePermit(), m.permitForPath(2)
+		valid := func() [4]bool {
+			return [4]bool{initial.valid(), displaced.valid(), active.valid(), candidate.valid()}
+		}
+		require.Equal(t, [4]bool{true, true, true, true}, valid(), "local rotation revokes nothing")
+		add(t, m, 4, 1)
+		require.Equal(t, [4]bool{false, true, true, true}, valid())
+		add(t, m, 5, 2)
+		require.Equal(t, [4]bool{false, false, true, true}, valid())
+		require.False(t, m.permitForDisplaced(lease).valid(), "an ID that is no longer held counts as the oldest")
+		add(t, m, 6, 3)
+		require.Equal(t, [4]bool{false, false, false, true}, valid())
+	})
+
+	// A peer must not reissue an ID under another sequence number, but the manager accepts it.
+	t.Run("a reserved ID outlives an active ID with the same bytes", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		m.SetHandshakeComplete()
+		reissue := func(seq, retirePriorTo uint64) {
+			require.NoError(t, m.Add(&wire.NewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(9)}))
+		}
+		reissue(1, 0)
+		require.Equal(t, cid(9), m.Get())
+		reissue(2, 0)
+		reserved, ok := m.GetConnIDForPath(1)
+		require.True(t, ok)
+		require.Equal(t, cid(9), reserved)
+		reissue(2, 2) // withdraws the active ID and leaves no spare to replace it
+		require.False(t, m.hasActiveDestConnID())
+		require.False(t, m.activePermit().valid())
+		require.True(t, m.permitForPath(1).valid())
+	})
+
+	t.Run("the next permit anticipates a rotation without committing it", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		require.Equal(t, m.activePermit(), m.nextPermit())
+		m.SetHandshakeComplete()
+		add(t, m, 1, 0)
+		next := m.nextPermit()
+		require.NotEqual(t, m.activePermit(), next)
+		require.Equal(t, cid(1), m.Get())
+		require.Equal(t, next, m.activePermit())
+		require.Equal(t, next, m.nextPermit())
+	})
+}

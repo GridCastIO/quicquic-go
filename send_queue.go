@@ -36,7 +36,8 @@ func newSendTarget(addr net.Addr, info packetInfo) *sendTarget {
 type sendMetadata struct {
 	terminalReceipts           []*pathAbandonReceipt // nil unless the packet carries PATH_ABANDON
 	credit                     *sendReservation
-	target                     *sendTarget // nil uses the active connection tuple
+	target                     *sendTarget  // nil uses the active connection tuple
+	connIDPermit               connIDPermit // checked by the native sender only; sendQueue ignores it (#1904)
 	handshake                  bool
 	mtuProbe                   bool
 	shortSoftwareDatagramGroup bool

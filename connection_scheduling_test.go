@@ -186,9 +186,14 @@ func decodeSchedulingFrames(packet []byte, connIDLen int) ([]wire.Frame, error) 
 		}
 		var f wire.Frame
 		var m int
-		if typ.IsAckFrameType() {
+		switch {
+		case typ.IsStreamFrameType():
+			f, m, err = parser.ParseStreamFrame(typ, payload, protocol.Version1)
+		case typ.IsDatagramFrameType():
+			f, m, err = parser.ParseDatagramFrame(typ, payload, protocol.Version1)
+		case typ.IsAckFrameType():
 			f, m, err = parser.ParseAckFrame(typ, payload, protocol.Encryption1RTT, protocol.Version1)
-		} else {
+		default:
 			f, m, err = parser.ParseLessCommonFrame(typ, payload, protocol.Version1)
 		}
 		if err != nil {

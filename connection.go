@@ -1944,30 +1944,29 @@ func (c *Conn) checkOldTuplePathResponseCID(resp pinnedPathResponse) pathRespons
 	}
 }
 
-func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol.ConnectionID, bool) {
+func (c *Conn) acquireOldTuplePathResponseCID(resp pinnedPathResponse) (protocol.ConnectionID, connIDPermit, bool) {
 	if c.connIDManager == nil {
-		return protocol.ConnectionID{}, true
+		return protocol.ConnectionID{}, connIDPermit{}, true
 	}
 	switch resp.kind {
 	case pathResponseCandidate:
 		if c.pathManager == nil {
-			return protocol.ConnectionID{}, false
+			return protocol.ConnectionID{}, connIDPermit{}, false
 		}
 		cand := c.pathManager.getPath(resp.addr, resp.info)
 		if cand == nil || cand.id != resp.candidateID {
-			return protocol.ConnectionID{}, false
+			return protocol.ConnectionID{}, connIDPermit{}, false
 		}
-		return c.connIDManager.GetConnIDForPath(resp.candidateID)
+		connID, ok := c.connIDManager.GetConnIDForPath(resp.candidateID)
+		return connID, c.connIDManager.permitForPath(resp.candidateID), ok
 	case pathResponseActive, pathResponseDisplaced:
 		if resp.displacedLease != 0 {
-			return c.connIDManager.GetDisplacedConnID(resp.displacedLease)
+			connID, ok := c.connIDManager.GetDisplacedConnID(resp.displacedLease)
+			return connID, c.connIDManager.permitForDisplaced(resp.displacedLease), ok
 		}
-		if c.connIDManager.usesZeroLengthConnID() {
-			return protocol.ConnectionID{}, true
-		}
-		return protocol.ConnectionID{}, false
+		return protocol.ConnectionID{}, connIDPermit{}, c.connIDManager.usesZeroLengthConnID()
 	default:
-		return protocol.ConnectionID{}, false
+		return protocol.ConnectionID{}, connIDPermit{}, false
 	}
 }
 
@@ -4271,6 +4270,32 @@ func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
 		return protocol.ConnectionID{}, true
 	}
 	return c.connIDManager.currentDestConnID()
+}
+
+// activeConnIDSequenced reports whether the peer issued the active destination
+// connection ID. Until the server's first packet, a client uses the ID it chose or
+// the one from a Retry. Neither has a sequence number, so the server can't retire it
+// (RFC 9000, section 5.1.1).
+func (c *Conn) activeConnIDSequenced() bool {
+	return c.connIDManager != nil && (c.perspective == protocol.PerspectiveServer || c.receivedFirstPacket)
+}
+
+// activeConnIDPermit is the permit for a packet just built with the active
+// destination connection ID.
+func (c *Conn) activeConnIDPermit() connIDPermit {
+	if !c.activeConnIDSequenced() {
+		return connIDPermit{}
+	}
+	return c.connIDManager.activePermit()
+}
+
+// pathConnIDPermit is the permit for a packet built with the connection ID reserved
+// for a path that isn't active.
+func (c *Conn) pathConnIDPermit(id pathID) connIDPermit {
+	if c.connIDManager == nil {
+		return connIDPermit{}
+	}
+	return c.connIDManager.permitForPath(id)
 }
 
 // onActiveConnIDChange updates path zero's cached DCID length and admission limit.

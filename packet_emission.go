@@ -146,8 +146,10 @@ type emissionPolicy interface {
 	sendPathGeneration() uint64
 	isActivePathTuple(net.Addr, packetInfo) bool
 	hasActiveDestConnID() bool
+	activeConnIDPermit() connIDPermit
+	pathConnIDPermit(pathID) connIDPermit
 	checkOldTuplePathResponseCID(pinnedPathResponse) pathResponseCIDStatus
-	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, bool)
+	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, connIDPermit, bool)
 	releaseDisplacedPathResponseCID(displacedCIDID)
 }
 
@@ -394,7 +396,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 		return false, true, nil
 	}
 	resp := e.pendingPathResponses[idx]
-	destConnID, ok := e.policy.acquireOldTuplePathResponseCID(resp)
+	destConnID, permit, ok := e.policy.acquireOldTuplePathResponseCID(resp)
 	if !ok {
 		if e.policy.checkOldTuplePathResponseCID(resp) == pathResponseCIDOmit {
 			e.removePendingPathResponse(idx)
@@ -418,6 +420,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
 		pathGeneration: e.policy.sendPathGeneration(),
 		target:         newSendTarget(resp.addr, resp.info),
+		connIDPermit:   permit,
 	})
 	return true, false, nil
 }
@@ -797,7 +800,7 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 			}
 		}
 		nextECN := e.selected().ECNMode(true)
-		if !done && more && nextECN == ecn && batch.fits(buf.Len(), byteLimit) {
+		if !done && more && nextECN == ecn && batch.fits(buf.Len(), byteLimit) && !e.rotatesConnID() {
 			continue
 		}
 		e.handoff(buf, batch.gsoSize(), ecn, sendMetadata{}, &protection)
@@ -816,6 +819,17 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 		ecn = nextECN
 		buf, batch = getGSOPacketBuffer(maxSize), newGSOBatch(maxSize, e.shortSegments)
 	}
+}
+
+// rotatesConnID reports whether the next packet would leave under a different
+// destination connection ID. The native endpoint revokes a segmented buffer as a
+// whole, so the buffer ends there. The default queue doesn't check permits yet.
+func (e *packetEmission) rotatesConnID() bool {
+	if e.local == nil || e.route != nil {
+		return false
+	}
+	_, rotates := e.packer.destConnID.Peek()
+	return rotates
 }
 
 func (e *packetEmission) registerPacket(p shortHeaderPacket, ecn protocol.ECN, now monotime.Time) error {
@@ -1205,7 +1219,7 @@ func (e *packetEmission) validationProbe(context ackhandler.PacketContext, targe
 		}
 		if e.local != nil {
 			transferred = true
-			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch)
+			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, e.policy.pathConnIDPermit(path.id))
 		}
 		return e.queue.SendProbe(buf, addr, info)
 	}
@@ -1233,10 +1247,11 @@ func (e *packetEmission) clientProbe(connID protocol.ConnectionID, frame ackhand
 	}
 	if e.local != nil {
 		var epoch *responseEpoch
+		var permit connIDPermit
 		if handler, ok := frame.Handler.(*pathProbeHandler); ok {
-			epoch = handler.epoch
+			epoch, permit = handler.epoch, e.policy.pathConnIDPermit(handler.path)
 		}
-		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch)
+		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch, permit)
 	}
 	defer buf.Release()
 	tr.WriteTo(buf.Data, addr)

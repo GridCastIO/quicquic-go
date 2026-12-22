@@ -5,6 +5,7 @@ package quic
 import (
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -34,7 +35,7 @@ func TestNativeConstructionReadinessIsLocal(t *testing.T) {
 }
 
 func TestNativeStagedRefusalAndExactTransfer(t *testing.T) {
-	for _, finish := range []string{"admit", "lease expiry", "expire", "Retry", "drain", "revoke"} {
+	for _, finish := range []string{"admit", "lease expiry", "expire", "Retry", "drain", "revoke", "retire"} {
 		t.Run(finish, func(t *testing.T) {
 			nativeOrdinaryTest(t, func(t *testing.T) {
 				tc, sender, socket := nativeProbeRecoveryConnection(t, "reno")
@@ -112,6 +113,13 @@ func TestNativeStagedRefusalAndExactTransfer(t *testing.T) {
 					epoch.revoked.Store(true)
 					require.NoError(t, sender.consume())
 					require.Zero(t, buffer.refCount)
+				case "retire":
+					var cutoff atomic.Uint64
+					staged.request.connIDPermit = connIDPermit{retirePriorTo: &cutoff}
+					cutoff.Store(1)
+					require.NoError(t, sender.consume())
+					require.Zero(t, buffer.refCount)
+					require.EqualValues(t, 1, sender.droppedDatagrams)
 				}
 				if finish != "admit" && finish != "lease expiry" {
 					socket.hold = nil
