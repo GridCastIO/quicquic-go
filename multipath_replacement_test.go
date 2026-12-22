@@ -314,6 +314,16 @@ func TestPathZeroRetirementLastPath(t *testing.T) {
 			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
 		})
 	})
+	t.Run("the survivor beside a zero without a CID", func(t *testing.T) {
+		nativeOrdinaryTest(t, func(t *testing.T) {
+			f := newReliableFixture(t, protocol.PerspectiveClient)
+			f.exhaust(t, 0)
+			err := creditIngress(t, f.tc, monotime.Now(), &wire.PathAbandonFrame{PathID: 1})
+			var transportErr *qerr.TransportError
+			require.ErrorAs(t, err, &transportErr)
+			require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+		})
+	})
 }
 
 // TestPathZeroNoEligibleSurvivor removes the survivor's last usable CID. Emission

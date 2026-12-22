@@ -164,37 +164,45 @@ func TestPathPolicySoleAdmittedPathReachesSuspicion(t *testing.T) {
 	})
 }
 
-// zeroCID announces a path-zero CID as long as the fixture's, so parseWrites can decode it.
-func (f *admissionFixture) zeroCID(seq, retirePrior uint64) *wire.PathNewConnectionIDFrame {
-	cid := bytes.Repeat([]byte{byte(seq)}, f.tc.destConnID.Len())
-	return &wire.PathNewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePrior, ConnectionID: protocol.ParseConnectionID(cid), StatelessResetToken: protocol.StatelessResetToken{0xc0, byte(seq)}}
+// newCID announces a CID as long as the path's others, so parseWrites can decode it.
+func (f *admissionFixture) newCID(id protocol.PathID, seq, retirePrior uint64) *wire.PathNewConnectionIDFrame {
+	length := admissionPeerCID.Len()
+	if id == 0 {
+		length = f.tc.destConnID.Len()
+	}
+	cid := bytes.Repeat([]byte{0xc0 + byte(id)}, length)
+	cid[0] = byte(seq)
+	return &wire.PathNewConnectionIDFrame{PathID: id, SequenceNumber: seq, RetirePriorTo: retirePrior, ConnectionID: protocol.ParseConnectionID(cid), StatelessResetToken: protocol.StatelessResetToken{0xc0 + byte(id), byte(seq)}}
 }
 
-// exhaustZero leaves path zero without a live CID: the peer repeats its announcement of
-// one that path zero has retired and forgotten, now retiring the current one too.
-func (f *admissionFixture) exhaustZero(t *testing.T) {
+// exhaust leaves a path without a live CID: the peer repeats its announcement of one
+// that the path has retired and forgotten, now retiring the others too.
+func (f *admissionFixture) exhaust(t *testing.T, id protocol.PathID) {
 	t.Helper()
 	m, now := f.c.connIDManager, monotime.Now()
-	spare, ok := m.pathDestination(0, true)
-	require.True(t, ok)
-	m.retirePathDestination(0, spare, now)
+	spare := f.newCID(id, 2, 0)
+	require.NoError(t, creditIngress(t, f.tc, now, spare))
+	m.retirePathDestination(id, spare.ConnectionID, now)
 	require.NoError(t, f.c.pathCredit.expire(now))
-	require.NotContains(t, m.pathCIDs[0].records, uint64(1), "supplyPeerCIDs announced one spare")
-	require.NoError(t, creditIngress(t, f.tc, now, f.zeroCID(1, 1)))
-	require.False(t, f.c.hasActiveDestConnID())
+	require.NotContains(t, m.pathCIDs[id].records, spare.SequenceNumber)
+	require.NoError(t, creditIngress(t, f.tc, now, f.newCID(id, 2, 2)))
+	_, ok := m.pathDestination(id, false)
+	require.False(t, ok)
 	f.socket.writes = nil
 }
 
 func TestPathPolicyZeroWithoutCIDMovesToSurvivor(t *testing.T) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveClient)
-		f.exhaustZero(t)
+		f.exhaust(t, 0)
 
+		f.peerSends(t, 0, 2) // the threshold queues path zero's ACK
 		f.write(t, 1000)
 		f.pass(t)
 
 		writes := f.parseWrites(t, 1)
 		require.Equal(t, 1000, reliableBytes(writes))
+		require.Equal(t, 1, acksFor(writes, 0))
 		require.Len(t, f.socket.writes, len(writes), "nothing leaves on path zero")
 
 		f.socket.writes = nil
@@ -202,6 +210,30 @@ func TestPathPolicyZeroWithoutCIDMovesToSurvivor(t *testing.T) {
 		require.Len(t, f.closeWrites(t, 1), 1)
 		require.Len(t, f.socket.writes, 1, "path zero sends no close")
 	})
+}
+
+// Data in flight on a path that loses its last CID can't be repaired there.
+func TestPathPolicyWithoutCIDReturnsInFlightData(t *testing.T) {
+	for name, newFixture := range map[string]func(*testing.T, protocol.Perspective) *reliableFixture{"reno": newReliableFixture, "bbrv3": newBBRPathFixture} {
+		for _, id := range []protocol.PathID{0, 1} {
+			t.Run(fmt.Sprintf("%s/path %d", name, id), func(t *testing.T) {
+				nativeOrdinaryTest(t, func(t *testing.T) {
+					f := newFixture(t, protocol.PerspectiveClient)
+					f.c.pathCredit.selectPrimaryPrivate(id)
+					f.write(t, 1000)
+					f.pass(t)
+					require.Equal(t, 1000, reliableBytes(f.parseWrites(t, id)))
+
+					f.exhaust(t, id)
+					f.pass(t)
+
+					writes := f.parseWrites(t, 1-id)
+					require.Equal(t, 1000, reliableBytes(writes))
+					require.Len(t, f.socket.writes, len(writes), "nothing leaves on the path without a CID")
+				})
+			})
+		}
+	}
 }
 
 func TestPathPolicyZeroWithoutCIDHoldsAlone(t *testing.T) {
@@ -212,7 +244,7 @@ func TestPathPolicyZeroWithoutCIDHoldsAlone(t *testing.T) {
 				f.stream = reliableStream(t, f.c)
 				f.supplyPeerCIDs(t)
 				f.pass(t)
-				f.exhaustZero(t)
+				f.exhaust(t, 0)
 
 				f.write(t, 1000)
 				f.pass(t)
@@ -223,10 +255,11 @@ func TestPathPolicyZeroWithoutCIDHoldsAlone(t *testing.T) {
 					require.Empty(t, f.socket.writes)
 					return
 				}
-				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.zeroCID(2, 1)))
+				next := f.newCID(0, 3, 2)
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), next))
 				f.pass(t)
 				require.Equal(t, 1000, reliableBytes(f.parseWrites(t, 0)))
-				require.Equal(t, f.zeroCID(2, 1).ConnectionID.Bytes(), f.socket.writes[0].data[1:1+f.tc.destConnID.Len()])
+				require.Equal(t, next.ConnectionID.Bytes(), f.socket.writes[0].data[1:1+next.ConnectionID.Len()])
 			})
 		})
 	}
@@ -239,12 +272,14 @@ func TestPathPolicyZeroWithoutCIDLeavesAckAlarm(t *testing.T) {
 		f := &reliableFixture{admissionFixture: newAdmissionFixture(t, protocol.PerspectiveClient)}
 		f.supplyPeerCIDs(t)
 		f.pass(t)
-		f.exhaustZero(t)
+		f.exhaust(t, 0)
 		f.peerSends(t, 0, 1)
 		alarm := f.c.receivedPacketHandler.GetAlarmTimeout()
 		require.NotZero(t, alarm)
 		time.Sleep(time.Until(alarm.ToTime()) + time.Millisecond)
 		f.pass(t)
+		require.Empty(t, f.socket.writes)
+		require.Equal(t, alarm, f.c.receivedPacketHandler.GetAlarmTimeout(), "the ACK is still owed")
 
 		f.c.timer = time.NewTimer(time.Hour)
 		defer f.c.timer.Stop()

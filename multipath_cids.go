@@ -31,7 +31,7 @@ func (c receivedPathCID) detectsReset() bool { return c.hasToken && c.used && !c
 type receivedPathCIDs struct {
 	records     map[uint64]receivedPathCID
 	active      uint64
-	retirePrior uint64 // the peer's threshold: every live record below it retires
+	retirePrior uint64 // the peer's threshold, or the ordinary owner's at activation: every live record below it retires
 	horizon     uint64 // exclusive cutoff from local retirement, below which unheld sequences are declined
 	terminal    bool
 }
@@ -88,7 +88,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	if admit && len(set.records) == maxPathCIDRecords {
 		return errPathCIDCapacity
 	}
-	if !exists && f.SequenceNumber >= floor {
+	if !exists && f.SequenceNumber >= floor { // declined announcements included
 		for _, other := range h.pathCIDs {
 			for _, entry := range other.records {
 				if entry.ConnectionID == f.ConnectionID {

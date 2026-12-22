@@ -272,6 +272,20 @@ func TestRetiredPathCIDStaysRetiredAfterExpiry(t *testing.T) {
 	require.NotContains(t, route.resetTokens, retired.StatelessResetToken)
 }
 
+func TestRetiredPathCIDStaysRetiredAfterEarlierRetirement(t *testing.T) {
+	tc, _, _ := newCreditTestConnection(t, 2, 1)
+	now := monotime.Now()
+	earlier, later := receivedCreditCID(1, 1, 0), receivedCreditCID(1, 2, 0)
+	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(1, 0, 0), earlier, later))
+	now = forgetRetiredCID(t, tc, 1, 2, now)
+	now = forgetRetiredCID(t, tc, 1, 1, now)
+
+	require.NoError(t, creditIngress(t, tc, now, later))
+
+	cid, ok := tc.conn.connIDManager.pathDestination(1, true)
+	require.False(t, ok, "selected %s", cid)
+}
+
 func TestRetiredPathCIDRepeatIsNotLimitViolation(t *testing.T) {
 	tc, _, _ := newCreditTestConnection(t, 2, 1)
 	packedCreditFrames(t, tc)

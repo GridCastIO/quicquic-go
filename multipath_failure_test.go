@@ -5,6 +5,7 @@ package quic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"syscall"
@@ -343,6 +344,34 @@ func TestPathFailureLastSurvivorEnds(t *testing.T) {
 			require.NotContains(t, err.Error(), "later")
 		})
 	})
+}
+
+// TestPathFailureWithoutCIDWaits keeps a connection whose last working path only waits
+// for a CID, although an earlier endpoint failure left its cause.
+func TestPathFailureWithoutCIDWaits(t *testing.T) {
+	for _, id := range []protocol.PathID{0, 1} {
+		t.Run(fmt.Sprintf("path %d", id), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f, targetSocket := newTargetPathFixture(t)
+				if id == 0 {
+					nativeTransportEndpoint(f.target).do(func(state *endpointState) { state.fail(endpointFaultCause(0), errEndpointFault) })
+					synctest.Wait()
+				} else {
+					require.NoError(t, f.faultPrimary(t))
+					f.socket = targetSocket
+				}
+				f.pass(t)
+
+				f.exhaust(t, id)
+				require.NoError(t, f.c.emission.consumeLocal(), "the failure was survived")
+
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(id, 3, 2)))
+				f.write(t, 1000)
+				f.pass(t)
+				require.NotZero(t, reliableBytes(f.parseWrites(t, id)))
+			})
+		})
+	}
 }
 
 // TestPathFailureNoSpinOrLateResult keeps the handed-over fault quiet.

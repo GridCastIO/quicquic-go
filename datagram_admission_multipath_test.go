@@ -338,7 +338,7 @@ func TestDatagramAdmissionMultipathZeroWithoutCIDUsesSurvivorLimit(t *testing.T)
 		c.setPeerDatagramLimit(wire.MaxDatagramSize)
 		f.setPathMTU(0, 1400)
 		f.setPathMTU(1, 1250)
-		f.exhaustZero(t)
+		f.exhaust(t, 0)
 
 		c.emission.selectRoute(monotime.Now())
 		require.EqualValues(t, 1213, c.maxPayloadSizeEstimate.Load())
@@ -351,7 +351,7 @@ func TestDatagramAdmissionMultipathZeroWithoutCIDUsesSurvivorLimit(t *testing.T)
 		f.ackPath(t, 1, 1, writes)
 		require.EqualValues(t, 1213, c.maxPayloadSizeEstimate.Load())
 
-		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.zeroCID(2, 1)))
+		require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, 3, 2)))
 		require.EqualValues(t, 1363, c.maxPayloadSizeEstimate.Load(), "a new CID gives path zero its limit back")
 	})
 }
