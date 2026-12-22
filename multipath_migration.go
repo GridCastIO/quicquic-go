@@ -255,7 +255,7 @@ func (p *pathCreditRegistry) serviceMigration(request *pathOpenRequest, now mono
 	if p.historyUnits >= maxPathHistoryUnits {
 		return p.refuseRequest(request, fmt.Errorf("%w: retained path history is full", ErrMultipathResourceLimitV1))
 	}
-	connID, ok := p.conn.connIDManager.pathDestination(m.id, true)
+	connID, permit, ok := p.conn.connIDManager.pathDestination(m.id, true)
 	if !ok {
 		return nil // no spare CID yet; a later control frame wakes this pass
 	}
@@ -270,7 +270,7 @@ func (p *pathCreditRegistry) serviceMigration(request *pathOpenRequest, now mono
 			deadline = limit
 		}
 	}
-	candidate := p.newCandidate(m, m.addr, packetInfo{}, target, connID, deadline, now)
+	candidate := p.newCandidate(m, m.addr, packetInfo{}, target, connID, permit, deadline, now)
 	candidate.probe.unlimited = true
 	candidate.request, candidate.migrating = request, true
 	p.conn.scheduleSending()
@@ -282,26 +282,26 @@ func (p *pathCreditRegistry) keepStandby(m *pathMember, candidate *pathCandidate
 	if m.standby != nil && m.standby.connID != candidate.connID {
 		p.conn.connIDManager.retirePathDestination(m.id, m.standby.connID, pathDeadline(monotime.Now(), threePathPTO(p.largestPTO(false))))
 	}
-	m.standby = &pathStandby{addr: candidate.addr, info: candidate.info, connID: candidate.connID}
+	m.standby = &pathStandby{addr: candidate.addr, info: candidate.info, connID: candidate.connID, permit: candidate.permit}
 	candidate.keepCID = true
 }
 
 // standbyCID is a validated tuple's path-local CID. Validation is connection-wide and
 // grants none, so a tuple validated elsewhere takes a fresh one here.
-func (p *pathCreditRegistry) standbyCID(m *pathMember, addr net.Addr, info packetInfo) (protocol.ConnectionID, bool) {
+func (p *pathCreditRegistry) standbyCID(m *pathMember, addr net.Addr, info packetInfo) (protocol.ConnectionID, connIDPermit, bool) {
 	manager := p.conn.connIDManager
-	if m.standby != nil && addrsEqual(m.standby.addr, addr) && manager.pathDestinationUsable(m.id, m.standby.connID) {
-		return m.standby.connID, true
+	if m.standby != nil && addrsEqual(m.standby.addr, addr) && manager.pathDestinationUsable(m.id, m.standby.permit) {
+		return m.standby.connID, m.standby.permit, true
 	}
-	connID, ok := manager.pathDestination(m.id, true)
+	connID, permit, ok := manager.pathDestination(m.id, true)
 	if !ok {
-		return protocol.ConnectionID{}, false
+		return protocol.ConnectionID{}, connIDPermit{}, false
 	}
 	if m.standby != nil && m.standby.connID != connID {
 		manager.retirePathDestination(m.id, m.standby.connID, pathDeadline(monotime.Now(), threePathPTO(p.largestPTO(false))))
 	}
-	m.standby = &pathStandby{addr: addr, info: info, connID: connID}
-	return connID, true
+	m.standby = &pathStandby{addr: addr, info: info, connID: connID, permit: permit}
+	return connID, permit, true
 }
 
 // beginIncomingCutover follows a server's peer to a validated tuple. It only ever
@@ -310,12 +310,12 @@ func (p *pathCreditRegistry) beginIncomingCutover(m *pathMember, addr net.Addr, 
 	if p.conn.perspective != protocol.PerspectiveServer || !m.live || m.candidate != nil || p.terminals[m.id] != nil || p.pruneFences(m) || addrsEqual(addr, m.addr) {
 		return
 	}
-	connID, ok := p.standbyCID(m, addr, info)
+	connID, permit, ok := p.standbyCID(m, addr, info)
 	if !ok || !p.reserveHistory() {
 		return
 	}
 	p.attachments[m.transport].refs++
-	candidate := p.newCandidate(m, addr, info, m.transport, connID, pathDeadline(now, pathTimeout), now)
+	candidate := p.newCandidate(m, addr, info, m.transport, connID, permit, pathDeadline(now, pathTimeout), now)
 	candidate.probe.validated, candidate.probe.mtuValidated, candidate.probe.unlimited = true, true, true
 	candidate.migrating, candidate.fencing, candidate.keepCID = true, true, true
 	candidate.moves, candidate.movePN = true, pn
@@ -339,7 +339,7 @@ func (p *pathCreditRegistry) serviceCutover(m *pathMember, now monotime.Time) {
 		p.retireCandidate(m)
 		return
 	}
-	if !p.conn.connIDManager.pathDestinationUsable(m.id, candidate.connID) {
+	if !p.conn.connIDManager.pathDestinationUsable(m.id, candidate.permit) {
 		// The peer retired it during the fence, so this attempt has nothing to cut over to.
 		p.failCandidate(m, errPathCandidateCIDRetired)
 		return

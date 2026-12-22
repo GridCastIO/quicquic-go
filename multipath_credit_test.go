@@ -264,7 +264,7 @@ func TestRetiredPathCIDStaysRetiredAfterExpiry(t *testing.T) {
 	require.NoError(t, creditIngress(t, tc, late, retired))
 
 	m := tc.conn.connIDManager
-	cid, ok := m.pathDestination(1, true)
+	cid, _, ok := m.pathDestination(1, true)
 	require.True(t, ok)
 	require.Equal(t, spare.ConnectionID, cid, "the live spare, not the retired CID")
 	m.notePathProbe(1, cid)
@@ -282,7 +282,7 @@ func TestRetiredPathCIDStaysRetiredAfterEarlierRetirement(t *testing.T) {
 
 	require.NoError(t, creditIngress(t, tc, now, later))
 
-	cid, ok := tc.conn.connIDManager.pathDestination(1, true)
+	cid, _, ok := tc.conn.connIDManager.pathDestination(1, true)
 	require.False(t, ok, "selected %s", cid)
 }
 
@@ -311,7 +311,7 @@ func TestRetiredPathZeroCIDStaysRetiredAfterExpiry(t *testing.T) {
 
 	require.NoError(t, creditIngress(t, tc, late, frame))
 
-	_, ok := tc.conn.connIDManager.pathDestination(0, true)
+	_, _, ok := tc.conn.connIDManager.pathDestination(0, true)
 	require.False(t, ok)
 }
 
@@ -346,7 +346,7 @@ func TestRetiredPathCIDDeclinesUnseenEarlierCID(t *testing.T) {
 
 	require.NoError(t, creditIngress(t, tc, late, receivedCreditCID(1, 1, 0)))
 
-	_, ok := tc.conn.connIDManager.pathDestination(1, true)
+	_, _, ok := tc.conn.connIDManager.pathDestination(1, true)
 	require.False(t, ok)
 	require.Equal(t, []wire.Frame{&wire.PathRetireConnectionIDFrame{PathID: 1, SequenceNumber: 1}}, packedCreditFrames(t, tc))
 }
@@ -362,10 +362,10 @@ func TestRetiredPathCIDKeepsEarlierLiveCIDs(t *testing.T) {
 	require.NoError(t, creditIngress(t, tc, late, active, spare, receivedCreditCID(1, 3, 0)))
 
 	m := tc.conn.connIDManager
-	cid, ok := m.pathDestination(1, false)
+	cid, _, ok := m.pathDestination(1, false)
 	require.True(t, ok)
 	require.Equal(t, active.ConnectionID, cid)
-	cid, ok = m.pathDestination(1, true)
+	cid, _, ok = m.pathDestination(1, true)
 	require.True(t, ok)
 	require.Equal(t, spare.ConnectionID, cid)
 	require.Empty(t, packedCreditFrames(t, tc), "nothing live is retired")
@@ -390,7 +390,9 @@ func TestRetiredPathCIDRepeatCannotReuseLiveCID(t *testing.T) {
 // lowest live CID, though that one's sequence is higher than the declined one.
 func TestRetiredPathCIDRepeatStillRetiresPrior(t *testing.T) {
 	tc, _, _ := newCreditTestConnection(t, 2, 1)
-	now := monotime.Now()
+	m, now := tc.conn.connIDManager, monotime.Now()
+	_, initial, ok := m.pathDestination(0, false)
+	require.True(t, ok)
 	next, spare := receivedCreditCID(0, 2, 0), receivedCreditCID(0, 3, 0)
 	require.NoError(t, creditIngress(t, tc, now, receivedCreditCID(0, 1, 0), next, spare))
 	late := forgetRetiredCID(t, tc, 0, 1, now)
@@ -398,14 +400,13 @@ func TestRetiredPathCIDRepeatStillRetiresPrior(t *testing.T) {
 
 	require.NoError(t, creditIngress(t, tc, late, receivedCreditCID(0, 1, 1)))
 
-	m := tc.conn.connIDManager
 	cid, ok := m.currentDestConnID()
 	require.True(t, ok)
 	require.Equal(t, next.ConnectionID, cid)
-	cid, ok = m.pathDestination(0, true)
+	cid, _, ok = m.pathDestination(0, true)
 	require.True(t, ok)
 	require.Equal(t, spare.ConnectionID, cid)
-	require.False(t, m.pathDestinationUsable(0, tc.destConnID))
+	require.False(t, m.pathDestinationUsable(0, initial))
 	require.ElementsMatch(t, []wire.Frame{
 		&wire.PathRetireConnectionIDFrame{SequenceNumber: 0},
 		&wire.PathRetireConnectionIDFrame{SequenceNumber: 1},

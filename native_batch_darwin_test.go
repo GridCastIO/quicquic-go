@@ -132,46 +132,58 @@ func (r nativeBatchHookedRaw) Write(f func(uintptr) bool) error {
 	return err
 }
 
-// The submission gate runs before every chunk: a deadline that passes after the
-// first chunk leaves the rest of the member unsubmitted, never uncertain, and
-// nothing more reaches the socket.
-func TestNativeSoftwareBatchExpiryBetweenChunks(t *testing.T) {
+// The submission gate runs before every chunk: a deadline that passes or a CID that
+// retires after the first chunk leaves the rest of the member unsubmitted, never
+// uncertain, and nothing more reaches the socket.
+func TestNativeSoftwareBatchEndsBetweenChunks(t *testing.T) {
 	requireNativeBatchQualified(t)
-	socket := nativeDarwinListen("udp4", net.IPv4(127, 0, 0, 1))(t)
-	peerSocket := nativeDarwinListen("udp4", net.IPv4(127, 0, 0, 1))(t)
-	destination := peerSocket.LocalAddr().(*net.UDPAddr).AddrPort()
-	raw, err := socket.SyscallConn()
-	require.NoError(t, err)
-	segments := nativeBatchSegments(40, 16)
-	token := &endpointToken{request: &endpointRequest{
-		destination: destination,
-		deadline:    time.Now().Add(time.Minute),
-		members: []endpointMember{{
-			buffer: endpointTestBuffer(strings.Join(segments, "")), gsoSize: 16,
-			oob: packetOOB(nil, destination, protocol.ECT0),
-		}},
-	}}
-	batch := &nativeSegmentBatch{darwinBatch: darwinBatch{raw: nativeBatchHookedRaw{RawConn: raw, after: func() {
-		token.request.deadline = time.Now().Add(-time.Millisecond)
-	}}}}
+	for _, test := range []struct {
+		name string
+		end  func(*endpointRequest)
+		err  error
+	}{
+		{"deadline", func(r *endpointRequest) { r.deadline = time.Now().Add(-time.Millisecond) }, os.ErrDeadlineExceeded},
+		{"retired CID", func(r *endpointRequest) { r.connIDPermit.retirePriorTo.Store(1) }, errEndpointRevoked},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			socket := nativeDarwinListen("udp4", net.IPv4(127, 0, 0, 1))(t)
+			peerSocket := nativeDarwinListen("udp4", net.IPv4(127, 0, 0, 1))(t)
+			destination := peerSocket.LocalAddr().(*net.UDPAddr).AddrPort()
+			raw, err := socket.SyscallConn()
+			require.NoError(t, err)
+			segments := nativeBatchSegments(40, 16)
+			token := &endpointToken{request: &endpointRequest{
+				destination:  destination,
+				deadline:     time.Now().Add(time.Minute),
+				connIDPermit: connIDPermit{retirePriorTo: new(atomic.Uint64)},
+				members: []endpointMember{{
+					buffer: endpointTestBuffer(strings.Join(segments, "")), gsoSize: 16,
+					oob: packetOOB(nil, destination, protocol.ECT0),
+				}},
+			}}
+			batch := &nativeSegmentBatch{darwinBatch: darwinBatch{raw: nativeBatchHookedRaw{RawConn: raw, after: func() {
+				test.end(token.request)
+			}}}}
 
-	submissions, _, _ := sendmsgXCountersSnapshot()
-	var scratch handshake.PacketProtectionScratch
-	var oobScratch [128]byte
-	result := writeEndpointRequestWithScratch(socket, batch, token, &scratch, oobScratch[:0])
-	require.ErrorIs(t, result.failure(), os.ErrDeadlineExceeded)
-	require.Equal(t, [3]int{32, 0, 8}, nativeDarwinCounts(result.members[0]), "accepted chunk, untouched suffix")
-	submissionsAfter, _, _ := sendmsgXCountersSnapshot()
-	require.Equal(t, uint64(1), submissionsAfter-submissions, "the expired suffix made no call")
+			submissions, _, _ := sendmsgXCountersSnapshot()
+			var scratch handshake.PacketProtectionScratch
+			var oobScratch [128]byte
+			result := writeEndpointRequestWithScratch(socket, batch, token, &scratch, oobScratch[:0])
+			require.ErrorIs(t, result.failure(), test.err)
+			require.Equal(t, [3]int{32, 0, 8}, nativeDarwinCounts(result.members[0]), "accepted chunk, untouched suffix")
+			submissionsAfter, _, _ := sendmsgXCountersSnapshot()
+			require.Equal(t, uint64(1), submissionsAfter-submissions, "the ended suffix made no call")
 
-	peer := newNativeDarwinReader(t, peerSocket)
-	for _, want := range segments[:32] {
-		payload, _ := peer.read(t)
-		require.Equal(t, want, payload)
+			peer := newNativeDarwinReader(t, peerSocket)
+			for _, want := range segments[:32] {
+				payload, _ := peer.read(t)
+				require.Equal(t, want, payload)
+			}
+			require.NoError(t, peerSocket.SetReadDeadline(time.Now().Add(scaleDuration(100*time.Millisecond))))
+			_, _, err = peerSocket.ReadFrom(make([]byte, 64))
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded, "nothing past the first chunk reached the peer")
+		})
 	}
-	require.NoError(t, peerSocket.SetReadDeadline(time.Now().Add(scaleDuration(100*time.Millisecond))))
-	_, _, err = peerSocket.ReadFrom(make([]byte, 64))
-	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "nothing past the deadline reached the peer")
 }
 
 // Without a qualified capability the granted writer stays scalar: it consults the

@@ -1743,6 +1743,51 @@ func TestConnIDManagerPermits(t *testing.T) {
 		require.Equal(t, [4]bool{false, false, false, true}, valid())
 	})
 
+	t.Run("multipath permits follow their own path", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		m.enablePathCIDs(func(wire.Frame) {})
+		addPath := func(seq, retirePriorTo uint64) {
+			require.NoError(t, m.addPathCID(&wire.PathNewConnectionIDFrame{PathID: 1, SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(byte(seq))}, 0))
+		}
+		addPath(1, 0)
+		addPath(2, 0)
+		_, zero, ok := m.pathDestination(0, false)
+		require.True(t, ok)
+		_, current, ok := m.pathDestination(1, false)
+		require.True(t, ok)
+		_, spare, ok := m.pathDestination(1, true)
+		require.True(t, ok)
+		addPath(3, 2)
+		require.Equal(t, [3]bool{true, false, true}, [3]bool{zero.valid(), current.valid(), spare.valid()})
+	})
+
+	// A server's preferred address can repeat its first ID, which then has two sequence
+	// numbers on path zero.
+	t.Run("multipath holders of an ID issued twice follow their own sequence number", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		require.NoError(t, m.AddFromPreferredAddress(cid(0), protocol.StatelessResetToken{1}))
+		m.enablePathCIDs(func(wire.Frame) {})
+		add := func(seq, retirePriorTo uint64) {
+			require.NoError(t, m.addPathCID(&wire.PathNewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(byte(seq))}, 0))
+		}
+		connID, current, ok := m.pathDestination(0, false)
+		require.True(t, ok)
+		require.Equal(t, cid(0), connID)
+		connID, spare, ok := m.pathDestination(0, true)
+		require.True(t, ok)
+		require.Equal(t, cid(0), connID)
+		requireLive := func(want [2]bool) {
+			t.Helper()
+			require.Equal(t, want, [2]bool{current.valid(), spare.valid()})
+			require.Equal(t, want, [2]bool{m.pathDestinationUsable(0, current), m.pathDestinationUsable(0, spare)})
+		}
+		requireLive([2]bool{true, true})
+		add(2, 1)
+		requireLive([2]bool{false, true})
+		add(3, 2)
+		requireLive([2]bool{false, false})
+	})
+
 	// A peer must not reissue an ID under another sequence number, but the manager accepts it.
 	t.Run("a reserved ID outlives an active ID with the same bytes", func(t *testing.T) {
 		m := newConnIDManager(cid(0), noToken, noToken, nil)

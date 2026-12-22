@@ -39,6 +39,10 @@ func (e *nativeEndpoint) exchange(p *endpointParticipant, request *endpointReque
 		}
 		err = nil
 		if request != nil {
+			if !request.authorized() {
+				err = errEndpointRevoked // this request alone ended, not the participant
+				return
+			}
 			err = s.offer(p, 0, *request)
 		}
 	})

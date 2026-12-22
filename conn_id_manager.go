@@ -59,7 +59,7 @@ type connIDManager struct {
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by the send writers through connIDPermit
+	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by the send writers through connIDPermit. Multipath activation hands it to path zero (see receivedPathCIDs)
 	horizon                   uint64        // exclusive cutoff below which unheld sequences are declined
 	activeConnectionID        protocol.ConnectionID
 	activeConnectionIDUsed    bool // ordinary current identity use, transferred during private activation
@@ -529,8 +529,8 @@ func (h *connIDManager) Get() protocol.ConnectionID {
 	return h.activeConnectionID
 }
 
-// permitAt returns the permit for a sequence number. Negotiated multipath tracks
-// retirement per path, so its packets carry none.
+// permitAt returns the permit for a sequence number on an ordinary connection.
+// Negotiated multipath tracks retirement per path (see pathDestination).
 func (h *connIDManager) permitAt(sequence uint64) connIDPermit {
 	if h.pathCIDs != nil {
 		return connIDPermit{}
@@ -540,6 +540,9 @@ func (h *connIDManager) permitAt(sequence uint64) connIDPermit {
 
 // activePermit returns the permit for the active connection ID, without rotating it.
 func (h *connIDManager) activePermit() connIDPermit {
+	if set := h.pathCIDs[0]; set != nil {
+		return connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
+	}
 	return h.permitAt(h.activeSequenceNumber)
 }
 

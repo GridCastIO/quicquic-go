@@ -167,11 +167,11 @@ func (p *pathCreditRegistry) startRevalidation(m *pathMember, now monotime.Time)
 	if m.candidate != nil || p.terminals[m.id] != nil || !m.live || !p.conn.emission.local.routeUsable(m.transport) || p.pruneFences(m) || p.migrationWaiting(m.id) {
 		return
 	}
-	connID, ok := p.conn.connIDManager.pathDestination(m.id, false)
+	connID, permit, ok := p.conn.connIDManager.pathDestination(m.id, false)
 	if !ok {
 		return // a later control frame wakes the next pass
 	}
-	candidate := p.newCandidate(m, m.addr, m.info, m.transport, connID, pathDeadline(now, pathTimeout), now)
+	candidate := p.newCandidate(m, m.addr, m.info, m.transport, connID, permit, pathDeadline(now, pathTimeout), now)
 	candidate.probe.unlimited = true
 	p.conn.scheduleSending()
 }

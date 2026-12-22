@@ -4,6 +4,7 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"sync/atomic"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -29,9 +30,12 @@ type receivedPathCID struct {
 func (c receivedPathCID) detectsReset() bool { return c.hasToken && c.used && !c.retired }
 
 type receivedPathCIDs struct {
-	records     map[uint64]receivedPathCID
-	active      uint64
-	retirePrior uint64 // the peer's threshold, or the ordinary owner's at activation: every live record below it retires
+	records map[uint64]receivedPathCID
+	active  uint64
+	// retirePrior is the peer's threshold, or the ordinary owner's at activation: every
+	// live record below it retires. Writers read it through connIDPermit. Path zero keeps
+	// the ordinary owner's, so packets queued before activation stay covered.
+	retirePrior *atomic.Uint64
 	horizon     uint64 // exclusive cutoff from local retirement, below which unheld sequences are declined
 	terminal    bool
 }
@@ -45,7 +49,8 @@ func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
 			h.removeStatelessResetToken(initial.StatelessResetToken)
 		}
 	}
-	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: max(h.activeSequenceNumber, h.peerRetirePriorTo.Load(), h.horizon)}
+	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: &h.peerRetirePriorTo}
+	set.retirePrior.Store(max(h.activeSequenceNumber, h.peerRetirePriorTo.Load(), h.horizon))
 	for _, entry := range h.queue {
 		set.records[entry.SequenceNumber] = receivedPathCID{newConnID: entry, hasToken: true}
 	}
@@ -58,7 +63,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	h.assertNotClosed()
 	set := h.pathCIDs[f.PathID]
 	if set == nil {
-		set = &receivedPathCIDs{records: make(map[uint64]receivedPathCID)}
+		set = &receivedPathCIDs{records: make(map[uint64]receivedPathCID), retirePrior: new(atomic.Uint64)}
 		h.pathCIDs[f.PathID] = set
 	}
 	if set.terminal {
@@ -68,7 +73,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	if exists && (old.ConnectionID != f.ConnectionID || (old.hasToken && old.StatelessResetToken != f.StatelessResetToken)) {
 		return &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "conflicting path connection ID"}
 	}
-	floor := max(set.retirePrior, f.RetirePriorTo)
+	floor := max(set.retirePrior.Load(), f.RetirePriorTo)
 	// Expiry forgets a retired record, so the cutoff alone tells that a sequence may
 	// already have been retired here. Live records below it are held and stay usable.
 	admit := !exists && f.SequenceNumber >= max(floor, set.horizon)
@@ -85,9 +90,6 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	if active > 4 {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
-	if admit && len(set.records) == maxPathCIDRecords {
-		return errPathCIDCapacity
-	}
 	if !exists && f.SequenceNumber >= floor { // declined announcements included
 		for _, other := range h.pathCIDs {
 			for _, entry := range other.records {
@@ -97,7 +99,9 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			}
 		}
 	}
-	if admit {
+	// A full store refuses the new CID, but the announcement still retires what it covers.
+	full := admit && len(set.records) == maxPathCIDRecords
+	if admit && !full {
 		set.records[f.SequenceNumber] = receivedPathCID{newConnID: newConnID{SequenceNumber: f.SequenceNumber, ConnectionID: f.ConnectionID, StatelessResetToken: f.StatelessResetToken}, hasToken: true}
 	} else if exists && !old.hasToken {
 		old.hasToken, old.StatelessResetToken = true, f.StatelessResetToken
@@ -116,7 +120,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: seq})
 		}
 	}
-	set.retirePrior = floor
+	set.retirePrior.Store(floor)
 	if f.SequenceNumber < floor || (!exists && !admit) {
 		h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: f.SequenceNumber})
 	}
@@ -135,32 +139,37 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			}
 		}
 	}
+	if full {
+		return errPathCIDCapacity
+	}
 	return nil
 }
 
-// pathDestination selects a peer CID for a probe on id. A new tuple on an
-// established path takes an unused CID when one exists, so tuples stay unlinkable.
-// Selection grants no reset-detection authority; registration records use.
-func (h *connIDManager) pathDestination(id protocol.PathID, fresh bool) (protocol.ConnectionID, bool) {
+// pathDestination selects a peer CID for a packet on id, and returns its permit. Path
+// zero can hold one CID under two sequence numbers since before activation, so only the
+// selection knows which one the packet uses. A new tuple on an established path takes an
+// unused CID when one exists, so tuples stay unlinkable. Selection grants no
+// reset-detection authority; registration records use.
+func (h *connIDManager) pathDestination(id protocol.PathID, fresh bool) (protocol.ConnectionID, connIDPermit, bool) {
 	set := h.pathCIDs[id]
 	if set == nil {
-		return protocol.ConnectionID{}, false
+		return protocol.ConnectionID{}, connIDPermit{}, false
 	}
+	permit := connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
 	if entry, ok := set.records[set.active]; ok && !entry.retired && !fresh {
-		return entry.ConnectionID, true
+		return entry.ConnectionID, permit, true
 	}
 	var selected protocol.ConnectionID
-	var seq uint64
 	found := false
 	for candidate, entry := range set.records {
 		if entry.retired || entry.used || candidate == set.active {
 			continue
 		}
-		if !found || candidate < seq {
-			selected, seq, found = entry.ConnectionID, candidate, true
+		if !found || candidate < permit.sequence {
+			selected, permit.sequence, found = entry.ConnectionID, candidate, true
 		}
 	}
-	return selected, found
+	return selected, permit, found
 }
 
 // armedResetTokens lists the tokens a newly attached transport has to detect.
@@ -219,14 +228,11 @@ func (h *connIDManager) activatePathDestination(id protocol.PathID, cid protocol
 	}
 }
 
-// pathDestinationUsable refuses a CID that was retired after a candidate chose it.
-func (h *connIDManager) pathDestinationUsable(id protocol.PathID, cid protocol.ConnectionID) bool {
+// pathDestinationUsable refuses a CID that was retired after pathDestination selected it.
+func (h *connIDManager) pathDestinationUsable(id protocol.PathID, permit connIDPermit) bool {
 	if set := h.pathCIDs[id]; set != nil {
-		for _, entry := range set.records {
-			if entry.ConnectionID == cid {
-				return !entry.retired
-			}
-		}
+		entry, ok := set.records[permit.sequence]
+		return ok && !entry.retired
 	}
 	return false
 }
