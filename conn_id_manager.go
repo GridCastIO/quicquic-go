@@ -59,7 +59,7 @@ type connIDManager struct {
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx until path zero owns it, read by the native writer through connIDPermit
+	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by the native writer through connIDPermit. Multipath activation hands it to path zero (see receivedPathCIDs)
 	horizon                   uint64        // exclusive cutoff below which unheld sequences are declined
 	activeConnectionID        protocol.ConnectionID
 	activeConnectionIDUsed    bool // ordinary current identity use, transferred during private activation

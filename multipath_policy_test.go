@@ -179,13 +179,19 @@ func (f *admissionFixture) newCID(id protocol.PathID, seq, retirePrior uint64) *
 // that the path has retired and forgotten, now retiring the others too.
 func (f *admissionFixture) exhaust(t *testing.T, id protocol.PathID) {
 	t.Helper()
+	f.exhaustWith(t, id, f.newCID(id, 2, 2))
+}
+
+// exhaustWith is exhaust with a chosen frame for the repeated announcement.
+func (f *admissionFixture) exhaustWith(t *testing.T, id protocol.PathID, repeated wire.Frame) {
+	t.Helper()
 	m, now := f.c.connIDManager, monotime.Now()
 	spare := f.newCID(id, 2, 0)
 	require.NoError(t, creditIngress(t, f.tc, now, spare))
 	m.retirePathDestination(id, spare.ConnectionID, now)
 	require.NoError(t, f.c.pathCredit.expire(now))
 	require.NotContains(t, m.pathCIDs[id].records, spare.SequenceNumber)
-	require.NoError(t, creditIngress(t, f.tc, now, f.newCID(id, 2, 2)))
+	require.NoError(t, creditIngress(t, f.tc, now, repeated))
 	_, ok := m.pathDestination(id, false)
 	require.False(t, ok)
 	f.socket.writes = nil

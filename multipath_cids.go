@@ -40,7 +40,8 @@ type receivedPathCIDs struct {
 	terminal    bool
 }
 
-// pathPermit returns the permit for a packet built with a path's current CID.
+// pathPermit returns the permit for a packet built with a path's current CID. A path
+// the peer has issued none for builds no packets, so its empty permit guards nothing.
 func (h *connIDManager) pathPermit(id protocol.PathID) connIDPermit {
 	set := h.pathCIDs[id]
 	if set == nil {
@@ -50,16 +51,20 @@ func (h *connIDManager) pathPermit(id protocol.PathID) connIDPermit {
 }
 
 // pathPermitFor returns the permit for a packet built with any CID a path holds. A
-// probe's need not be the path's current one.
+// probe's need not be the path's current one. A CID the path doesn't hold counts as the
+// oldest sequence number, as in permitForPath.
 func (h *connIDManager) pathPermitFor(id protocol.PathID, connID protocol.ConnectionID) connIDPermit {
-	if set := h.pathCIDs[id]; set != nil {
-		for seq, entry := range set.records {
-			if entry.ConnectionID == connID {
-				return connIDPermit{retirePriorTo: set.retirePrior, sequence: seq}
-			}
+	set := h.pathCIDs[id]
+	if set == nil {
+		return connIDPermit{}
+	}
+	permit := connIDPermit{retirePriorTo: set.retirePrior}
+	for seq, entry := range set.records {
+		if entry.ConnectionID == connID {
+			permit.sequence = seq
 		}
 	}
-	return connIDPermit{}
+	return permit
 }
 
 func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {

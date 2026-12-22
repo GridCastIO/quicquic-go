@@ -51,6 +51,22 @@ func (f *reliableFixture) settle(t *testing.T) {
 	}
 }
 
+// passWhileWoken runs a pass, then another each time something would wake the run loop.
+// It never advances time, so work that needs a timer stays undone.
+func (f *reliableFixture) passWhileWoken(t *testing.T) {
+	t.Helper()
+	for range 10 {
+		f.admissionFixture.pass(t)
+		select {
+		case <-f.c.sendingScheduled:
+		case <-f.c.emission.localWakeup():
+		default:
+			return
+		}
+	}
+	t.Fatal("the run loop never rests")
+}
+
 // addressedTo counts the writes that carry cid as their destination.
 func addressedTo(writes []nativeProbeWrite, cid protocol.ConnectionID) int {
 	count := 0
@@ -63,12 +79,16 @@ func addressedTo(writes []nativeProbeWrite, cid protocol.ConnectionID) int {
 }
 
 // parsedOn decodes writes for one path without disturbing the socket's record.
-func (f *reliableFixture) parsedOn(t *testing.T, id protocol.PathID, writes []nativeProbeWrite) []reliableWrite {
+func (f *reliableFixture) parsedOn(t *testing.T, id protocol.PathID, writes []nativeProbeWrite) (parsed []reliableWrite) {
 	t.Helper()
-	current := f.socket.writes
-	defer func() { f.socket.writes = current }()
-	f.socket.writes = writes
-	return f.parseWrites(t, id)
+	f.on(&nativeProbeSocket{writes: writes}, func() { parsed = f.parseWrites(t, id) })
+	return parsed
+}
+
+// newZeroCID is newCID for path zero, announced in the ordinary frame.
+func (f *admissionFixture) newZeroCID(seq, retirePrior uint64) *wire.NewConnectionIDFrame {
+	next := f.newCID(0, seq, retirePrior)
+	return &wire.NewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePrior, ConnectionID: next.ConnectionID, StatelessResetToken: next.StatelessResetToken}
 }
 
 // requireStreamOnce checks that the writes carry stream bytes [0, n), each exactly
@@ -114,11 +134,13 @@ func TestRetiredPathCIDStopsQueuedWrites(t *testing.T) {
 			f.replaceCID(t, id)
 		}},
 		{"replacement in NEW_CONNECTION_ID", replaced, []protocol.PathID{0}, func(t *testing.T, f *reliableFixture, _ protocol.PathID) {
-			next := f.newCID(0, 2, 2)
-			require.NoError(t, creditIngress(t, f.tc, monotime.Now(), &wire.NewConnectionIDFrame{SequenceNumber: 2, RetirePriorTo: 2, ConnectionID: next.ConnectionID, StatelessResetToken: next.StatelessResetToken}))
+			require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newZeroCID(2, 2)))
 		}},
 		{"last live CID", exhausted, []protocol.PathID{0, 1}, func(t *testing.T, f *reliableFixture, id protocol.PathID) {
 			f.exhaust(t, id)
+		}},
+		{"last live CID in NEW_CONNECTION_ID", exhausted, []protocol.PathID{0}, func(t *testing.T, f *reliableFixture, _ protocol.PathID) {
+			f.exhaustWith(t, 0, f.newZeroCID(2, 2))
 		}},
 		{"announcement alone", kept, []protocol.PathID{0, 1}, func(t *testing.T, f *reliableFixture, id protocol.PathID) {
 			require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(id, 2, 0)))
@@ -141,6 +163,7 @@ func TestRetiredPathCIDStopsQueuedWrites(t *testing.T) {
 						require.Len(t, held, 1, "only the first write has entered the socket")
 						require.Equal(t, 1, addressedTo(held, old))
 
+						planned, _ := f.c.pathCredit.recoveryOn(id).PeekPacketNumber(protocol.Encryption1RTT)
 						retirement.retire(t, f, id)
 						f.socket.writes = nil
 						f.socket.unblock()
@@ -152,6 +175,9 @@ func TestRetiredPathCIDStopsQueuedWrites(t *testing.T) {
 						switch retirement.outcome {
 						case replaced:
 							require.Zero(t, addressedTo(later, old), "no write starts under the retired CID")
+							for _, write := range f.parsedOn(t, id, later) {
+								require.GreaterOrEqual(t, write.pn, planned, "a refused packet's number stays spent")
+							}
 							f.requireStreamOnce(t, append(held, later...), size)
 						case exhausted:
 							require.Zero(t, addressedTo(later, old), "no write starts under the retired CID")
@@ -182,12 +208,9 @@ func TestRetiredPathCIDReturnsQueuedDataBehindBlockedWrite(t *testing.T) {
 		require.Len(t, f.socket.writes, 1, "only the first write has entered the socket")
 		require.Equal(t, 1000, reliableBytes(f.parseWrites(t, 0)))
 
-		now := monotime.Now()
+		f.passWhileWoken(t) // leaves no earlier wake to credit
 		f.exhaust(t, 0)
-		f.pass(t) // the endpoint returns the refused requests, whose results schedule the next turn
-		require.NotEmpty(t, f.c.sendingScheduled)
-		f.pass(t)
-		require.Equal(t, now, monotime.Now(), "no deadline or timer was needed")
+		f.passWhileWoken(t)
 		require.Equal(t, 2000, f.targetBytes(t, survivor, 1), "the queued requests come back; the held one is still borrowed")
 
 		f.socket.unblock()
@@ -200,6 +223,25 @@ func TestRetiredPathCIDReturnsQueuedDataBehindBlockedWrite(t *testing.T) {
 // Both paths use one endpoint and CIDs with the same sequence number. Retiring path
 // zero's settles its staged request and leaves path one's behind it.
 func TestRetiredPathCIDSettlesOnlyItsStagedRequest(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		settle func(*testing.T, *nativeOrdinarySender)
+	}{
+		{"by the run loop", func(t *testing.T, sender *nativeOrdinarySender) {
+			require.NoError(t, sender.consume())
+		}},
+		// The run loop settles revoked requests before it offers any. The endpoint must
+		// still not take one it is offered for the end of the participant.
+		{"by the endpoint", func(_ *testing.T, sender *nativeOrdinarySender) {
+			sender.participant.ready <- 0
+			sender.serviceParticipant(sender.participant)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) { testRetiredPathCIDStagedRequest(t, test.settle) })
+	}
+}
+
+func testRetiredPathCIDStagedRequest(t *testing.T, settle func(*testing.T, *nativeOrdinarySender)) {
 	nativeOrdinaryTest(t, func(t *testing.T) {
 		f := newReliableFixture(t, protocol.PerspectiveClient)
 		sender := f.c.emission.local.(*nativeOrdinarySender)
@@ -230,10 +272,9 @@ func TestRetiredPathCIDSettlesOnlyItsStagedRequest(t *testing.T) {
 		require.Equal(t, first.request.connIDPermit.sequence, second.request.connIDPermit.sequence)
 		refused, kept := first.request.members[0].buffer, second.request.members[0].buffer
 
-		// Offer the head before the next consume would settle it, as a finished builder does.
 		f.replaceCID(t, 0)
-		sender.participant.ready <- 0
-		sender.serviceParticipant(sender.participant)
+		require.Equal(t, ordinaryStaged, first.state, "the retirement itself settles nothing")
+		settle(t, sender)
 		require.Zero(t, refused.refCount, "the refused request releases its storage")
 		require.Equal(t, ordinaryStaged, second.state)
 		require.Equal(t, 1, kept.refCount, "a refusal costs no other request")
@@ -295,6 +336,52 @@ func TestRetiredPathCIDStopsQueuedProbe(t *testing.T) {
 	}
 }
 
+// A migration probes with a CID the path's ordinary traffic doesn't use yet, so the peer
+// can retire the current one and leave the probe's alone.
+func TestRetiredPathCIDFollowsMigrationProbe(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("probe's CID retired=%t", retired), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := newAdmissionFixture(t, protocol.PerspectiveClient)
+				f.supplyPeerCIDs(t)
+				f.pass(t)
+				target, socket := migrationTarget(t, f)
+				socket.hold = nativeProbeHoldAll
+				sender := f.c.emission.local.(*nativeOrdinarySender)
+				ready, err := sender.probeTargetReady(target)
+				require.NoError(t, err)
+				require.True(t, ready)
+				participant := sender.targets[0]
+				require.NoError(t, participant.endpoint.offer(participant, nativeProbeLane, endpointTestRequest(participant.id, "occupy native")))
+				synctest.Wait()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				errs := migrateAsync(ctx, f, 0, target)
+				f.pass(t)
+				candidate := f.c.pathCredit.members[0].candidate
+				current, probed := f.destination(t, 0), candidate.connID
+				require.Equal(t, current, f.c.connIDManager.pathCIDs[0].records[0].ConnectionID)
+				require.Equal(t, probed, f.c.connIDManager.pathCIDs[0].records[1].ConnectionID)
+				require.True(t, sender.probesPending(target, &candidate.probe.probeEpoch), "the probe waits behind the held write")
+				require.Len(t, socket.writes, 1)
+
+				retirePrior, sent := uint64(1), 1 // only the current CID's sequence number, 0
+				if retired {
+					retirePrior, sent = 2, 0
+				}
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, 2, retirePrior)))
+				require.NotEqual(t, current, f.destination(t, 0))
+				socket.writes = nil
+				socket.unblock()
+				require.Equal(t, sent, addressedTo(socket.writes, probed))
+				cancel()
+				f.pass(t)
+				require.ErrorIs(t, <-errs, context.Canceled)
+			})
+		})
+	}
+}
+
 // Path zero can still have packets queued from before activation when the first
 // retirement arrives.
 func TestRetiredPathCIDCoversPacketsBeforeActivation(t *testing.T) {
@@ -307,7 +394,10 @@ func TestRetiredPathCIDCoversPacketsBeforeActivation(t *testing.T) {
 				old := f.tc.destConnID
 				f.socket.hold = nativeProbeHoldAll
 				f.write(t, 3000)
-				for f.c.triggerSending(monotime.Now()).retry {
+				for retry := true; retry; {
+					result := f.c.triggerSending(monotime.Now())
+					require.NoError(t, result.err)
+					retry = result.retry
 				}
 				synctest.Wait()
 				held := slices.Clone(f.socket.writes)
