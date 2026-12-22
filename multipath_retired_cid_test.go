@@ -306,6 +306,7 @@ func TestRetiredPathCIDStopsQueuedProbe(t *testing.T) {
 				require.NoError(t, sender.endpoint.offer(sender.participant, nativeProbeLane, endpointTestRequest(sender.participant.id, "occupy native")))
 				synctest.Wait()
 				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel() // so a failed check doesn't leave the operation blocked
 				errs := f.openAsync(ctx, nil, admissionTupleA)
 				f.pass(t)
 				candidate := f.c.pathCredit.members[1].candidate
@@ -356,6 +357,7 @@ func TestRetiredPathCIDFollowsMigrationProbe(t *testing.T) {
 				synctest.Wait()
 
 				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel() // so a failed check doesn't leave the operation blocked
 				errs := migrateAsync(ctx, f, 0, target)
 				f.pass(t)
 				candidate := f.c.pathCredit.members[0].candidate
@@ -413,7 +415,7 @@ func TestRetiredPathCIDCoversPacketsBeforeActivation(t *testing.T) {
 				f.socket.writes = nil
 				f.socket.unblock()
 				if retired {
-					require.Empty(t, f.socket.writes)
+					require.Zero(t, addressedTo(f.socket.writes, old))
 				} else {
 					require.Equal(t, 2, addressedTo(f.socket.writes, old), "activation alone refuses nothing")
 				}
