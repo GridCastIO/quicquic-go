@@ -81,6 +81,7 @@ type pathCandidate struct {
 	info      packetInfo
 	transport *Transport
 	connID    protocol.ConnectionID
+	permit    connIDPermit // connID's
 	request   *pathOpenRequest
 	// migrating holds a history unit and an attachment reference until commit or
 	// release. fencing means it validated and the old tuple's fence is resolving.
@@ -96,6 +97,7 @@ type pathStandby struct {
 	addr   net.Addr
 	info   packetInfo
 	connID protocol.ConnectionID
+	permit connIDPermit // connID's
 }
 
 type pathFence struct {
@@ -153,6 +155,7 @@ type pathProbeIntent struct {
 	context   ackhandler.PacketContext
 	transport *Transport
 	connID    protocol.ConnectionID
+	permit    connIDPermit // connID's
 	frames    []ackhandler.Frame
 	probe     *path
 	addr      net.Addr
@@ -278,8 +281,9 @@ func (p *pathCreditRegistry) selectRoute(now monotime.Time) (route, steerTo *pat
 
 // refreshRoute brings a nonzero member's route up to its current tuple.
 func (p *pathCreditRegistry) refreshRoute(m *pathMember) protocol.ConnectionID {
-	connID, _ := p.conn.connIDManager.pathDestination(m.id, false)
+	connID, permit, _ := p.conn.connIDManager.pathDestination(m.id, false)
 	m.route.context, m.route.connID, m.route.recovery = ackhandler.PacketContext{PathID: m.id, TupleGeneration: m.tuple}, connID, p.recoveryOn(m.id)
+	m.route.permit = permit
 	m.route.addr, m.route.info, m.route.transport, m.route.epoch = m.addr, m.info, m.transport, &m.established.probeEpoch
 	return connID
 }
@@ -395,7 +399,7 @@ func (p *pathCreditRegistry) eligible(m *pathMember) bool {
 	if m.id == 0 {
 		return p.conn.hasActiveDestConnID() // path zero sends to the connection's own CID
 	}
-	_, ok := p.conn.connIDManager.pathDestination(m.id, false)
+	_, _, ok := p.conn.connIDManager.pathDestination(m.id, false)
 	return ok
 }
 
@@ -589,9 +593,9 @@ func (p *pathCreditRegistry) startPMTU(m *pathMember, target *Transport, now mon
 	}
 }
 
-func (p *pathCreditRegistry) newCandidate(m *pathMember, addr net.Addr, info packetInfo, target *Transport, connID protocol.ConnectionID, deadline monotime.Time, now monotime.Time) *pathCandidate {
+func (p *pathCreditRegistry) newCandidate(m *pathMember, addr net.Addr, info packetInfo, target *Transport, connID protocol.ConnectionID, permit connIDPermit, deadline monotime.Time, now monotime.Time) *pathCandidate {
 	base := max(2*utils.DefaultInitialRTT, p.conn.observedRTT().PTO(true))
-	candidate := &pathCandidate{addr: addr, info: info, transport: target, connID: connID}
+	candidate := &pathCandidate{addr: addr, info: info, transport: target, connID: connID, permit: permit}
 	candidate.probe = path{
 		addr: addr, lastPacketTime: now,
 		baseProbeInterval: base, probeInterval: base,
@@ -650,7 +654,7 @@ func (p *pathCreditRegistry) receivedTuple(id protocol.PathID, pn protocol.Packe
 	if p.pruneFences(m) {
 		return // a retired candidate's slot stays charged until its submissions fence
 	}
-	connID, ok := p.conn.connIDManager.pathDestination(id, m.live)
+	connID, permit, ok := p.conn.connIDManager.pathDestination(id, m.live)
 	if !ok {
 		return // the peer must retry once a CID is available; the deadline keeps running
 	}
@@ -658,7 +662,7 @@ func (p *pathCreditRegistry) receivedTuple(id protocol.PathID, pn protocol.Packe
 	if m.live {
 		deadline = pathDeadline(now, pathTimeout)
 	}
-	candidate := p.newCandidate(m, addr, info, nil, connID, deadline, now)
+	candidate := p.newCandidate(m, addr, info, nil, connID, permit, deadline, now)
 	candidate.probe.bytesReceived = size
 	candidate.moves, candidate.movePN = moving, pn
 	answer()
@@ -867,7 +871,7 @@ func (p *pathCreditRegistry) serviceRequest(now monotime.Time) error {
 	if !ok {
 		return nil // no credit yet; the caller's context bounds this wait
 	}
-	connID, ok := p.conn.connIDManager.pathDestination(id, false)
+	connID, permit, ok := p.conn.connIDManager.pathDestination(id, false)
 	if !ok {
 		return nil // no peer CID yet; a later control frame wakes this pass
 	}
@@ -902,7 +906,7 @@ func (p *pathCreditRegistry) serviceRequest(now monotime.Time) error {
 			m.deadline = limit
 		}
 	}
-	candidate := p.newCandidate(m, request.addr, packetInfo{}, target, connID, m.deadline, now)
+	candidate := p.newCandidate(m, request.addr, packetInfo{}, target, connID, permit, m.deadline, now)
 	candidate.keepCID = true // an initiation's CID is the path's own
 	candidate.probe.unlimited = true
 	candidate.request = request
@@ -1118,16 +1122,16 @@ func (p *pathCreditRegistry) memberProbe(m *pathMember, now monotime.Time) *path
 		if answered {
 			frames = append(frames, ackhandler.Frame{Frame: &wire.PathResponseFrame{Data: m.response.data}, Handler: emptyHandler{}})
 		}
-		if len(frames) != 0 && !p.conn.connIDManager.pathDestinationUsable(m.id, candidate.connID) {
+		if len(frames) != 0 && !p.conn.connIDManager.pathDestinationUsable(m.id, candidate.permit) {
 			// The peer retired this CID since it was chosen.
-			if connID, ok := p.conn.connIDManager.pathDestination(m.id, candidate.transport != m.transport || !addrsEqual(candidate.addr, m.addr)); ok {
-				candidate.connID = connID
+			if connID, permit, ok := p.conn.connIDManager.pathDestination(m.id, candidate.transport != m.transport || !addrsEqual(candidate.addr, m.addr)); ok {
+				candidate.connID, candidate.permit = connID, permit
 			}
 		}
-		if len(frames) != 0 && p.conn.connIDManager.pathDestinationUsable(m.id, candidate.connID) {
+		if len(frames) != 0 && p.conn.connIDManager.pathDestinationUsable(m.id, candidate.permit) {
 			connID := candidate.connID
 			return &pathProbeIntent{
-				context: context, transport: candidate.transport, connID: candidate.connID, frames: frames,
+				context: context, transport: candidate.transport, connID: candidate.connID, permit: candidate.permit, frames: frames,
 				probe: probe, addr: candidate.addr, info: candidate.info,
 				sent: func() {
 					p.conn.connIDManager.notePathProbe(m.id, connID)
@@ -1156,13 +1160,13 @@ func (p *pathCreditRegistry) memberProbe(m *pathMember, now monotime.Time) *path
 		m.response, m.announce = nil, false // the peer retries on a path that can answer
 		return nil
 	}
-	connID, ok := p.conn.connIDManager.pathDestination(m.id, false)
+	connID, permit, ok := p.conn.connIDManager.pathDestination(m.id, false)
 	if !ok {
 		return nil
 	}
 	if m.response != nil && !addrsEqual(m.response.addr, m.addr) {
 		// A validated tuple that isn't current answers on its own path-local CID.
-		if connID, ok = p.standbyCID(m, m.response.addr, m.response.info); !ok {
+		if connID, permit, ok = p.standbyCID(m, m.response.addr, m.response.info); !ok {
 			m.response = nil
 			return nil
 		}
@@ -1180,7 +1184,7 @@ func (p *pathCreditRegistry) memberProbe(m *pathMember, now monotime.Time) *path
 		return nil // no accounting owner for this tuple; the peer must retry
 	}
 	return &pathProbeIntent{
-		context: context, transport: m.transport, connID: connID, frames: frames,
+		context: context, transport: m.transport, connID: connID, permit: permit, frames: frames,
 		probe: m.established, addr: addr, info: info,
 		sent: func() {
 			p.conn.connIDManager.notePathProbe(m.id, connID)

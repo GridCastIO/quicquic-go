@@ -280,7 +280,7 @@ func TestDatagramAdmissionMultipathPath0OwnershipRegainAfterAbortedFence(t *test
 		// maxPayloadSizeEstimate to the eligible minimum (path 1's 1163).
 		zero := c.pathCredit.members[0]
 		now := monotime.Now()
-		cand := c.pathCredit.newCandidate(zero, zero.addr, zero.info, zero.transport, protocol.ConnectionID{}, pathDeadline(now, pathTimeout), now)
+		cand := c.pathCredit.newCandidate(zero, zero.addr, zero.info, zero.transport, protocol.ConnectionID{}, connIDPermit{}, pathDeadline(now, pathTimeout), now)
 		cand.migrating, cand.fencing = true, true
 		require.False(t, c.pathZeroOwnsSharedDatagramLimit())
 		c.emission.selectRoute(now)

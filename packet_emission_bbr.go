@@ -17,7 +17,9 @@ type boundedRecovery interface {
 func (e *packetEmission) handoff(buf *packetBuffer, gso uint16, ecn protocol.ECN, metadata sendMetadata, protection *nativeProtectionConstruction) {
 	// The run loop stamps every handoff, including Reno and discovery probes.
 	metadata.pathGeneration = e.policy.sendPathGeneration()
-	if e.route == nil {
+	if e.route != nil {
+		metadata.connIDPermit = e.route.permit
+	} else {
 		metadata.connIDPermit = e.policy.activeConnIDPermit()
 	}
 

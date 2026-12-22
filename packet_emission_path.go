@@ -16,6 +16,7 @@ import (
 type pathRoute struct {
 	context    ackhandler.PacketContext
 	connID     protocol.ConnectionID
+	permit     connIDPermit // connID's
 	recovery   ackhandler.SentPacketHandler
 	addr       net.Addr
 	info       packetInfo

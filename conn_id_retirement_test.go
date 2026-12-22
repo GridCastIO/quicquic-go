@@ -687,12 +687,13 @@ func TestNativeConnIDRetirementPreservesProgress(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		nativeGSO bool
-		retireIn  int // the call during which the peer's frame is processed
+		retireIn  int // the call during which the peer's frame is processed; 0 is after the claim, before any call
 		returns   error
 		// want holds accepted, uncertain and unsubmitted datagrams out of three.
 		want  [3]int
 		calls int
 	}{
+		{name: "claimed only", want: [3]int{0, 0, 3}},
 		{name: "accepted prefix", retireIn: 2, want: [3]int{2, 0, 1}, calls: 2},
 		{name: "uncertain call", retireIn: 2, returns: os.ErrDeadlineExceeded, want: [3]int{1, 1, 1}, calls: 2},
 		{name: "permission retry", retireIn: 1, returns: sendmsg(syscall.EPERM), want: [3]int{0, 0, 3}, calls: 1},
@@ -720,6 +721,9 @@ func TestNativeConnIDRetirementPreservesProgress(t *testing.T) {
 					buffer: endpointTestBuffer("aabbcc"), gsoSize: 2, nativeGSO: test.nativeGSO, writeState: &endpointWriteState{},
 				}},
 			}}
+			if test.retireIn == 0 {
+				cutoff.Store(2)
+			}
 			var scratch handshake.PacketProtectionScratch
 			result := writeEndpointRequestWithScratch(socket, nil, token, &scratch, nil).members[0]
 			require.Equal(t, test.want, [3]int{result.accepted, result.uncertain, result.unsubmitted})

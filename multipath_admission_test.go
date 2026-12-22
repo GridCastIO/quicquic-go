@@ -120,6 +120,7 @@ func buildAdmissionFixtureFor(t *testing.T, perspective protocol.Perspective, tr
 	c.sentPacketHandler.ReceivedBytes(1<<20, monotime.Now())
 	c.sentPacketHandler.DropPackets(protocol.EncryptionInitial, monotime.Now())
 	c.sentPacketHandler.DropPackets(protocol.EncryptionHandshake, monotime.Now())
+	c.receivedFirstPacket = true // no handshake completes without one
 	c.handshakeConfirmed = true
 	c.rttStats.UpdateRTT(5*time.Millisecond, 0)
 	socket := newNativeProbeSocket()
