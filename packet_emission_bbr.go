@@ -18,7 +18,7 @@ func (e *packetEmission) handoff(buf *packetBuffer, gso uint16, ecn protocol.ECN
 	// The run loop stamps every handoff, including Reno and discovery probes.
 	metadata.pathGeneration = e.policy.sendPathGeneration()
 	if e.route == nil {
-		metadata.connID = e.policy.activeConnIDPermit()
+		metadata.connIDPermit = e.policy.activeConnIDPermit()
 	}
 
 	if e.bbr != nil {

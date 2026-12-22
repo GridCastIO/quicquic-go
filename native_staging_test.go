@@ -115,7 +115,7 @@ func TestNativeStagedRefusalAndExactTransfer(t *testing.T) {
 					require.Zero(t, buffer.refCount)
 				case "retire":
 					var cutoff atomic.Uint64
-					staged.request.connID = connIDPermit{retirePriorTo: &cutoff}
+					staged.request.connIDPermit = connIDPermit{retirePriorTo: &cutoff}
 					cutoff.Store(1)
 					require.NoError(t, sender.consume())
 					require.Zero(t, buffer.refCount)

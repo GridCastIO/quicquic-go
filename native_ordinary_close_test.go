@@ -65,7 +65,7 @@ func TestNativeOrdinaryCompletionCloseInterruptsRecord(t *testing.T) {
 						require.NoError(t, err)
 						require.EqualValues(t, 1200, receipt.size)
 					}
-					sender.Send(first, 1200, protocol.ECNNon, sendMetadata{connID: tc.conn.activeConnIDPermit()})
+					sender.Send(first, 1200, protocol.ECNNon, sendMetadata{connIDPermit: tc.conn.activeConnIDPermit()})
 					tail := getPacketBuffer()
 					buffers = append(buffers, tail)
 					appendNativeGroupMember(t, tc, sender, tail, "later member", protocol.ECNNon, sendMetadata{})

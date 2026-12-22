@@ -1739,7 +1739,7 @@ func TestConnIDManagerPermits(t *testing.T) {
 		require.Equal(t, [4]bool{false, true, true, true}, valid())
 		add(t, m, 5, 2)
 		require.Equal(t, [4]bool{false, false, true, true}, valid())
-		require.False(t, m.permitFor(cid(1)).valid(), "an ID that is no longer held is not sendable")
+		require.False(t, m.permitFor(cid(1)).valid(), "an ID that is no longer held counts as the oldest")
 		add(t, m, 6, 3)
 		require.Equal(t, [4]bool{false, false, false, true}, valid())
 	})

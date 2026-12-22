@@ -422,7 +422,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
 		pathGeneration: e.policy.sendPathGeneration(),
 		target:         newSendTarget(resp.addr, resp.info),
-		connID:         permit,
+		connIDPermit:   permit,
 	})
 	return true, false, nil
 }
@@ -824,9 +824,10 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 }
 
 // rotatesConnID reports whether the next packet would leave under a different
-// destination connection ID. A segmented buffer has one permit, so it ends there.
+// destination connection ID. The native endpoint revokes a segmented buffer as a
+// whole, so the buffer ends there. The default queue doesn't check permits yet.
 func (e *packetEmission) rotatesConnID() bool {
-	if e.route != nil {
+	if e.local == nil || e.route != nil {
 		return false
 	}
 	_, rotates := e.packer.destConnID.Peek()

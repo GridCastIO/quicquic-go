@@ -55,7 +55,7 @@ func appendNativeGroupMember(t *testing.T, tc *testConnection, sender *nativeOrd
 	require.NoError(t, tc.conn.datagramQueue.Add(&wire.DatagramFrame{DataLenPresent: true, Data: []byte(payload)}))
 	_, err := tc.conn.emission.appendPacket(buf, 1200, false, ecn, monotime.Now())
 	require.NoError(t, err)
-	metadata.connID = tc.conn.activeConnIDPermit()
+	metadata.connIDPermit = tc.conn.activeConnIDPermit()
 	sender.Send(buf, 0, ecn, metadata)
 }
 
@@ -211,7 +211,7 @@ func TestNativeGroupMixedMembersPreserveEarlierReceipt(t *testing.T) {
 			require.NoError(t, err)
 			segment = receipt.size
 		}
-		sender.Send(buf, uint16(segment), protocol.ECNNon, sendMetadata{connID: tc.conn.activeConnIDPermit()})
+		sender.Send(buf, uint16(segment), protocol.ECNNon, sendMetadata{connIDPermit: tc.conn.activeConnIDPermit()})
 		appendNativeGroupMember(t, tc, sender, getPacketBuffer(), "failed singleton", protocol.ECNUnsupported, sendMetadata{})
 		appendNativeGroupMember(t, tc, sender, getPacketBuffer(), "untouched member", protocol.ECNNon, sendMetadata{})
 		receipt := &pathAbandonReceipt{}

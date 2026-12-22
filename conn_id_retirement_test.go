@@ -3,6 +3,7 @@
 package quic
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -81,6 +82,7 @@ func newNativeRetirementFixture(t *testing.T, spares ...protocol.ConnectionID) *
 		}
 	}
 	f.validate = func(t *testing.T, reserved protocol.ConnectionID) {
+		t.Helper()
 		validateNativeCandidate(t, tc, unpacker, socket, f.peer, f.candidate, reserved.Len(), reserved, 10, 11)
 	}
 	f.start(t, spares)
@@ -150,35 +152,17 @@ func (f *retirementFixture) packets(t *testing.T, skip int) []retirementPacket {
 		_, pn, _, _, err := wire.ParseShortHeader(data, retirementCIDA.Len())
 		require.NoError(t, err)
 		packet := retirementPacket{cid: shortHeaderDestConnID(t, data, retirementCIDA.Len()), pn: pn}
-		payload, err := schedulingPacketPayload(data, retirementCIDA.Len())
+		frames, err := decodeSchedulingFrames(data, retirementCIDA.Len())
 		require.NoError(t, err)
-		parser := wire.NewFrameParser(true, false, false)
-		for len(payload) > 0 {
-			typ, n, err := parser.ParseType(payload, protocol.Encryption1RTT)
-			require.NoError(t, err)
-			payload = payload[n:]
-			var frame wire.Frame
-			switch {
-			case typ == 0: // padding
-				continue
-			case typ.IsStreamFrameType():
-				var f *wire.StreamFrame
-				f, n, err = parser.ParseStreamFrame(typ, payload, protocol.Version1)
-				packet.streams = append(packet.streams, f)
-			case typ.IsDatagramFrameType():
-				var f *wire.DatagramFrame
-				f, n, err = parser.ParseDatagramFrame(typ, payload, protocol.Version1)
-				packet.datagrams = append(packet.datagrams, string(f.Data))
-			case typ.IsAckFrameType():
-				_, n, err = parser.ParseAckFrame(typ, payload, protocol.Encryption1RTT, protocol.Version1)
-			default:
-				frame, n, err = parser.ParseLessCommonFrame(typ, payload, protocol.Version1)
+		for _, frame := range frames {
+			switch frame := frame.(type) {
+			case *wire.StreamFrame:
+				packet.streams = append(packet.streams, frame)
+			case *wire.DatagramFrame:
+				packet.datagrams = append(packet.datagrams, string(frame.Data))
+			case *wire.PathResponseFrame:
+				packet.responses = append(packet.responses, frame.Data)
 			}
-			require.NoError(t, err)
-			if response, ok := frame.(*wire.PathResponseFrame); ok {
-				packet.responses = append(packet.responses, response.Data)
-			}
-			payload = payload[n:]
 		}
 		packets = append(packets, packet)
 	}
@@ -330,10 +314,10 @@ func TestOrdinaryConnIDRetirementKeepsRotatedPackets(t *testing.T) {
 		writeAsync(t, f.stream, heldBytes)
 		require.Equal(t, before+1, len(f.writes()))
 		built := f.built()
-		// A single write is available to the packer all at once, so one turn packs it.
+		// The held write keeps these packets queued, whichever ID they are built with.
 		writeAsync(t, f.stream, queuedBytes)
 		built, planned := f.built()-built, f.nextPacketNumber()
-		require.Greater(t, built, beforeRotation+1, "the turn continues after the rotation")
+		require.Greater(t, built, beforeRotation+1, "packing continues after the rotation")
 		require.Equal(t, retirementCIDB, f.c.connIDManager.activeConnectionID)
 
 		f.announce(t, 2, 2, retirementCIDB)
@@ -351,6 +335,19 @@ func TestOrdinaryConnIDRetirementKeepsRotatedPackets(t *testing.T) {
 		require.Len(t, survivors, built-beforeRotation, "packets built after the rotation keep their submission")
 		requireStreamOnce(t, sent, heldBytes+queuedBytes)
 	})
+}
+
+// ownedRequests returns the requests the endpoint owns, including one that is
+// inside the socket. The writer must be blocked.
+func ownedRequests(endpoint *nativeEndpoint) (requests []endpointRequest) {
+	endpoint.do(func(state *endpointState) {
+		for i := range state.records {
+			if state.records[i].used {
+				requests = append(requests, state.records[i].request)
+			}
+		}
+	})
+	return requests
 }
 
 // The GSO and BBR constructors pack several datagrams into one buffer, which the
@@ -379,29 +376,24 @@ func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
 				}
 				synctest.Wait()
 
-				var requests []endpointRequest
-				sender.endpoint.do(func(state *endpointState) {
-					for i := range state.records {
-						if state.records[i].used {
-							requests = append(requests, state.records[i].request)
-						}
-					}
-				})
 				segments := make(map[protocol.ConnectionID]int)
+				shared := false
 				ids := map[uint64]protocol.ConnectionID{1: retirementCIDA, 2: retirementCIDB}
-				for _, request := range requests {
+				for _, request := range ownedRequests(sender.endpoint) {
 					for _, member := range request.members {
 						data, size := member.buffer.Data, int(member.gsoSize)
 						if size == 0 {
 							size = len(data)
 						}
+						shared = shared || len(data) > size
 						for segment := range slices.Chunk(data, size) {
 							cid := shortHeaderDestConnID(t, segment, retirementCIDA.Len())
-							require.Equal(t, ids[request.connID.sequence], cid)
+							require.Equal(t, ids[request.connIDPermit.sequence], cid)
 							segments[cid]++
 						}
 					}
 				}
+				require.True(t, shared, "the constructor packs several datagrams into one buffer")
 				require.Equal(t, 2, segments[retirementCIDA])
 				require.Greater(t, segments[retirementCIDB], 1)
 			})
@@ -409,8 +401,9 @@ func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
 	}
 }
 
-// A reserved connection ID belongs to its own tuple. Retiring the active ID leaves
-// that tuple's queued packets alone, and retiring the reserved ID revokes them.
+// A candidate tuple's packets use its reserved connection ID, not the active one.
+// Retiring only the older active ID leaves them queued, and retiring the reserved ID
+// too revokes them.
 func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 	challenge := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}}
 	for _, queued := range []string{"validation probe", "path response"} {
@@ -435,9 +428,13 @@ func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 						f.receive(t, f.candidate, &wire.PingFrame{}) // a new tuple starts validation
 					}
 					require.Equal(t, before+1, len(f.writes()))
-					reserved, ok := f.c.connIDManager.GetConnIDForPath(0)
-					require.True(t, ok)
-					require.Equal(t, retirementCIDB, reserved, "the candidate holds the reservation before it is retired")
+					waiting := 0
+					for _, request := range ownedRequests(f.c.emission.local.(*nativeOrdinarySender).endpoint) {
+						if shortHeaderDestConnID(t, request.members[0].buffer.Data, retirementCIDB.Len()) == retirementCIDB {
+							waiting++
+						}
+					}
+					require.Equal(t, 1, waiting, "the candidate's packet is queued before the retirement")
 
 					retirePriorTo := uint64(2)
 					if retired {
@@ -464,6 +461,53 @@ func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// A client probes another path through that path's own endpoint.
+func TestClientProbeConnIDRetirement(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reserved ID retired=%t", retired), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				tc, sender, _ := nativeProbeRecoveryConnection(t, "reno")
+				c := tc.conn
+				configureServerDestConnIDs(t, tc, retirementCIDA, retirementCIDB)
+				socket := newNativeProbeSocket()
+				socket.hold = nativeProbeHoldAll
+				endpoint := startNativeProbeEndpoint(t, socket)
+				_, path, _, frame := nativeProbeClient(t, &Transport{responses: newEndpointResponses(endpoint)})
+				reserved, ok := c.connIDManager.GetConnIDForPath(path.id)
+				require.True(t, ok)
+				require.Equal(t, retirementCIDB, reserved)
+				ready, err := sender.probeTargetReady(path.tr)
+				require.NoError(t, err)
+				require.True(t, ready)
+				target := sender.targets[0]
+				require.NoError(t, endpoint.offer(target, nativeProbeLane, endpointTestRequest(target.id, "occupy native")))
+				synctest.Wait()
+				require.NoError(t, c.emission.clientProbe(reserved, frame, path.tr, nativeProbeAddress, monotime.Now()))
+				synctest.Wait()
+				require.Len(t, socket.writes, 1)
+				require.Equal(t, 2, nativeProbeRetained(endpoint, target), "the probe waits behind the held write")
+
+				retirePriorTo := uint64(2)
+				if retired {
+					retirePriorTo = 3
+				}
+				require.NoError(t, c.connIDManager.Add(&wire.NewConnectionIDFrame{
+					SequenceNumber: 3, RetirePriorTo: retirePriorTo, ConnectionID: retirementCIDC,
+				}))
+				socket.hold = nil
+				socket.release()
+				synctest.Wait()
+				if retired {
+					require.Len(t, socket.writes, 1)
+					return
+				}
+				require.Len(t, socket.writes, 2)
+				require.Equal(t, retirementCIDB, shortHeaderDestConnID(t, socket.writes[1].data, retirementCIDB.Len()))
+			})
+		})
 	}
 }
 
@@ -500,9 +544,9 @@ func TestNativeConnIDRetirementPreservesProgress(t *testing.T) {
 				return len(data), nil
 			}}
 			token := &endpointToken{request: &endpointRequest{
-				destination: netip.MustParseAddrPort("127.0.0.1:1234"),
-				deadline:    time.Now().Add(time.Hour),
-				connID:      connIDPermit{retirePriorTo: &cutoff, sequence: 1},
+				destination:  netip.MustParseAddrPort("127.0.0.1:1234"),
+				deadline:     time.Now().Add(time.Hour),
+				connIDPermit: connIDPermit{retirePriorTo: &cutoff, sequence: 1},
 				members: []endpointMember{{
 					buffer: endpointTestBuffer("aabbcc"), gsoSize: 2, nativeGSO: test.nativeGSO, writeState: &endpointWriteState{},
 				}},
