@@ -17,6 +17,9 @@ type boundedRecovery interface {
 func (e *packetEmission) handoff(buf *packetBuffer, gso uint16, ecn protocol.ECN, metadata sendMetadata, protection *nativeProtectionConstruction) {
 	// The run loop stamps every handoff, including Reno and discovery probes.
 	metadata.pathGeneration = e.policy.sendPathGeneration()
+	if e.route == nil {
+		metadata.connID = e.policy.activeConnIDPermit()
+	}
 
 	if e.bbr != nil {
 		if e.reservation == nil {
@@ -447,7 +450,7 @@ func (e *packetEmission) boundedDatagrams(now monotime.Time, size, limit protoco
 			break
 		}
 		mode, allowance := recovery.(boundedRecovery).SendAllowance(now)
-		if mode != ackhandler.SendAny || allowance < size || recovery.ECNMode(true) != ecn {
+		if mode != ackhandler.SendAny || allowance < size || recovery.ECNMode(true) != ecn || e.rotatesConnID() {
 			break
 		}
 	}

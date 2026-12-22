@@ -146,6 +146,8 @@ type emissionPolicy interface {
 	sendPathGeneration() uint64
 	isActivePathTuple(net.Addr, packetInfo) bool
 	hasActiveDestConnID() bool
+	activeConnIDPermit() connIDPermit
+	connIDPermitFor(protocol.ConnectionID) connIDPermit
 	checkOldTuplePathResponseCID(pinnedPathResponse) pathResponseCIDStatus
 	acquireOldTuplePathResponseCID(pinnedPathResponse) (protocol.ConnectionID, bool)
 	releaseDisplacedPathResponseCID(displacedCIDID)
@@ -401,6 +403,8 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 		}
 		return false, false, nil
 	}
+	// Removing the response below can end the lease that holds this ID.
+	permit := e.policy.connIDPermitFor(destConnID)
 	p, buf, err := e.packer.PackPathProbePacket(
 		destConnID,
 		[]ackhandler.Frame{{Frame: &wire.PathResponseFrame{Data: resp.data}, Handler: emptyHandler{}}},
@@ -418,6 +422,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
 		pathGeneration: e.policy.sendPathGeneration(),
 		target:         newSendTarget(resp.addr, resp.info),
+		connID:         permit,
 	})
 	return true, false, nil
 }
@@ -797,7 +802,7 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 			}
 		}
 		nextECN := e.selected().ECNMode(true)
-		if !done && more && nextECN == ecn && batch.fits(buf.Len(), byteLimit) {
+		if !done && more && nextECN == ecn && batch.fits(buf.Len(), byteLimit) && !e.rotatesConnID() {
 			continue
 		}
 		e.handoff(buf, batch.gsoSize(), ecn, sendMetadata{}, &protection)
@@ -816,6 +821,16 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 		ecn = nextECN
 		buf, batch = getGSOPacketBuffer(maxSize), newGSOBatch(maxSize, e.shortSegments)
 	}
+}
+
+// rotatesConnID reports whether the next packet would leave under a different
+// destination connection ID. A segmented buffer has one permit, so it ends there.
+func (e *packetEmission) rotatesConnID() bool {
+	if e.route != nil {
+		return false
+	}
+	_, rotates := e.packer.destConnID.Peek()
+	return rotates
 }
 
 func (e *packetEmission) registerPacket(p shortHeaderPacket, ecn protocol.ECN, now monotime.Time) error {
@@ -1205,7 +1220,7 @@ func (e *packetEmission) validationProbe(context ackhandler.PacketContext, targe
 		}
 		if e.local != nil {
 			transferred = true
-			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch)
+			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, e.policy.connIDPermitFor(connID))
 		}
 		return e.queue.SendProbe(buf, addr, info)
 	}
@@ -1236,7 +1251,7 @@ func (e *packetEmission) clientProbe(connID protocol.ConnectionID, frame ackhand
 		if handler, ok := frame.Handler.(*pathProbeHandler); ok {
 			epoch = handler.epoch
 		}
-		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch)
+		return e.local.sendProbe(buf, tr, addr, packetInfo{}, epoch, e.policy.connIDPermitFor(connID))
 	}
 	defer buf.Release()
 	tr.WriteTo(buf.Data, addr)

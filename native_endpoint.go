@@ -83,6 +83,7 @@ type endpointRequest struct {
 	destination                netip.AddrPort
 	members                    []endpointMember
 	epoch                      *responseEpoch // nil grants no additional revocation owner
+	connID                     connIDPermit   // of every member; revoked when the peer retires it
 	deadline                   time.Time      // zero selects admission+B; an earlier deadline is allowed
 	shortSoftwareDatagramGroup bool           // includes a segmented short DATAGRAM member sent as scalar UDP writes
 }
@@ -122,7 +123,7 @@ type endpointAdmission struct {
 
 // authorized reports whether every owner that can revoke this request permits it.
 func (request endpointRequest) authorized() bool {
-	if !request.epoch.valid() {
+	if !request.epoch.valid() || !request.connID.valid() {
 		return false
 	}
 	for _, member := range request.members {

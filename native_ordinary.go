@@ -218,9 +218,7 @@ func (s *nativeOrdinarySender) wouldBlock() (blocked, finished bool) {
 		return true, finished
 	}
 	if s.pending != nil {
-		identity := s.constructionIdentity(s.route)
-		identity.registration = s.pending.identity.registration
-		if identity == s.pending.identity && (len(s.pending.members) == 0 || s.pending.request.epoch == s.constructionEpoch()) {
+		if s.pendingAccepts() {
 			return false, false
 		}
 		s.finish()
@@ -228,6 +226,25 @@ func (s *nativeOrdinarySender) wouldBlock() (blocked, finished bool) {
 	}
 	s.pending = s.reserve(s.route)
 	return s.pending == nil, finished
+}
+
+// pendingAccepts reports whether the next packet on the current route may join the
+// building request. The endpoint revokes a request as a whole, so all its members
+// share one identity, epoch and destination connection ID.
+func (s *nativeOrdinarySender) pendingAccepts() bool {
+	identity := s.constructionIdentity(s.route)
+	identity.registration = s.pending.identity.registration
+	return identity == s.pending.identity && (len(s.pending.members) == 0 ||
+		s.pending.request.epoch == s.constructionEpoch() && s.pending.request.connID == s.nextConnIDPermit())
+}
+
+// nextConnIDPermit is the permit for the next packet to use the active destination
+// connection ID, accounting for a rotation that packing it would commit.
+func (s *nativeOrdinarySender) nextConnIDPermit() connIDPermit {
+	if s.connection.connIDManager == nil {
+		return connIDPermit{}
+	}
+	return s.connection.connIDManager.nextPermit()
 }
 
 // reserve holds connection-local capacity before destructive packing. It never
@@ -319,12 +336,8 @@ func (s *nativeOrdinarySender) canConstruct(route *pathRoute) bool {
 	}
 	var released *ordinaryLocalRecord
 	if pending := s.pending; pending != nil {
-		if s.route == route {
-			identity := s.constructionIdentity(route)
-			identity.registration = pending.identity.registration
-			if identity == pending.identity && (len(pending.members) == 0 || pending.request.epoch == s.constructionEpoch()) {
-				return true
-			}
+		if s.route == route && s.pendingAccepts() {
+			return true
 		}
 		if len(pending.members) == 0 {
 			released = pending
@@ -443,7 +456,7 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 	}
 	member := endpointMember{buffer: buffer, protection: protection, oob: record.packetOOB(base, destination, ecn), gsoSize: segment, nativeGSO: nativeGSO, writeState: writeState, credit: metadata.credit}
 	if len(record.members) == 0 {
-		record.request = endpointRequest{identity: record.identity, destination: destination, deadline: record.deadline.ToTime(), epoch: epoch, members: record.request.members}
+		record.request = endpointRequest{identity: record.identity, destination: destination, deadline: record.deadline.ToTime(), epoch: epoch, connID: metadata.connID, members: record.request.members}
 	}
 	datagrams := member.datagrams()
 	if metadata.shortSoftwareDatagramGroup && !member.nativeGSO && datagrams > 1 {
@@ -454,7 +467,7 @@ func (s *nativeOrdinarySender) sendProtected(buffer *packetBuffer, segment uint1
 	record.members = append(record.members, ordinaryLocalMember{end: record.count, datagrams: datagrams, metadata: metadata, bytes: buffer.Len()})
 	record.backing += buffer.Cap()
 	record.datagrams += datagrams
-	if !routed || record.request.destination != destination || record.request.epoch != epoch || (segment != 0 && packets != datagrams) {
+	if !routed || record.request.destination != destination || record.request.epoch != epoch || record.request.connID != metadata.connID || (segment != 0 && packets != datagrams) {
 		s.err = errors.Join(s.err, errEndpointRequest)
 		s.settleLocal(record, errEndpointRequest)
 		return
@@ -633,7 +646,7 @@ func (s *nativeOrdinarySender) reserveTarget(target *Transport) error {
 // sendProbe consumes the buffer. All commitments precede it, so refusal keeps
 // every charge and leaves the next attempt to the validation budget. Results stay
 // best effort; the endpoint fault channel reports endpoint-wide failure.
-func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch) error {
+func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport, address net.Addr, info packetInfo, epoch *responseEpoch, connID connIDPermit) error {
 	participant := s.origin
 	if target != nil {
 		participant = s.probeParticipant(nativeTransportEndpoint(target))
@@ -645,7 +658,7 @@ func (s *nativeOrdinarySender) sendProbe(buffer *packetBuffer, target *Transport
 	}
 	err := participant.endpoint.offer(participant, nativeProbeLane, endpointRequest{
 		identity:    endpointIdentity{connection: participant.id, generation: s.generation, pathGeneration: s.connection.pathGeneration, tuple: s.connection.pathGeneration},
-		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}}, epoch: epoch,
+		destination: destination, members: []endpointMember{{buffer: buffer, oob: info.OOB()}}, epoch: epoch, connID: connID,
 	})
 	if err == nil {
 		return nil

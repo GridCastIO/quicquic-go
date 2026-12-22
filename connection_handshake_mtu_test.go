@@ -428,7 +428,7 @@ func TestHandshakeMTUFallbackSendClassification(t *testing.T) {
 					packet.shortHdrPacket = &shortHeaderPacket{}
 				}
 				sph.EXPECT().SentPacketWithContext(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false, false).Times(max(1, len(tt.types)))
-				sender.EXPECT().Send(packet.buffer, uint16(0), protocol.ECNNon, sendMetadata{handshake: tt.eligible && size == 0, pathGeneration: 7})
+				sender.EXPECT().Send(packet.buffer, uint16(0), protocol.ECNNon, sendMetadata{handshake: tt.eligible && size == 0, pathGeneration: 7, connID: c.activeConnIDPermit()})
 				c.emission.sendCoalesced(packet, protocol.ECNNon, monotime.Now())
 			})
 		}

@@ -693,7 +693,8 @@ func TestMultipathCreditDefaultDisabledAndFresh(t *testing.T) {
 	initialToken := protocol.StatelessResetToken{10}
 	h.SentPacket() // confirmed handshake already used this CID
 	h.SetStatelessResetToken(initialToken)
-	h.activeSequenceNumber, h.peerRetirePriorTo, h.horizon = 10, 10, 10
+	h.activeSequenceNumber, h.horizon = 10, 10
+	h.peerRetirePriorTo.Store(10)
 	h.handshakeComplete, h.packetsPerConnectionID = true, protocol.PacketsPerConnectionID
 	for seq := uint64(11); seq <= 13; seq++ {
 		f := receivedCreditCID(0, seq, 0)
@@ -713,7 +714,7 @@ func TestMultipathCreditDefaultDisabledAndFresh(t *testing.T) {
 	// Activation rejects an ordinary connIDManager whose active CID is withdrawn or
 	// that still holds a live displaced lease.
 	withdrawn, _ := newCreditTestOwners(t)
-	withdrawn.conn.connIDManager.peerRetirePriorTo = 1
+	withdrawn.conn.connIDManager.peerRetirePriorTo.Store(1)
 	_, err = withdrawn.conn.enableMultipathCredit(2, 1, 4)
 	require.Error(t, err)
 	withdrawn.conn.connIDManager.Close()

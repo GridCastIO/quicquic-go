@@ -4273,6 +4273,24 @@ func (c *Conn) activeDestConnID() (protocol.ConnectionID, bool) {
 	return c.connIDManager.currentDestConnID()
 }
 
+// activeConnIDPermit is the permit for a packet just built with the active
+// destination connection ID.
+func (c *Conn) activeConnIDPermit() connIDPermit {
+	if c.connIDManager == nil {
+		return connIDPermit{}
+	}
+	return c.connIDManager.activePermit()
+}
+
+// connIDPermitFor is the permit for a packet built with connID, which may belong
+// to another tuple.
+func (c *Conn) connIDPermitFor(connID protocol.ConnectionID) connIDPermit {
+	if c.connIDManager == nil {
+		return connIDPermit{}
+	}
+	return c.connIDManager.permitFor(connID)
+}
+
 // onActiveConnIDChange updates path zero's cached DCID length and admission limit.
 // connIDManager.Add invokes this callback while holding pathMx, so it must never
 // call a connIDManager method that locks it. hasActiveDestConnID doesn't.

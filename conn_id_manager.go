@@ -31,6 +31,19 @@ type newConnID struct {
 	StatelessResetToken protocol.StatelessResetToken
 }
 
+// connIDPermit allows submitting a datagram built with one destination connection
+// ID. The peer revokes it by retiring that ID's sequence number. The connection
+// goroutine captures it when it builds the datagram, and the writer checks it
+// before every submission. The zero value is not subject to retirement.
+type connIDPermit struct {
+	retirePriorTo *atomic.Uint64
+	sequence      uint64
+}
+
+func (p connIDPermit) valid() bool {
+	return p.retirePriorTo == nil || p.sequence >= p.retirePriorTo.Load()
+}
+
 type connIDManager struct {
 	pathCIDs map[protocol.PathID]*receivedPathCIDs
 	queue    []newConnID
@@ -45,8 +58,8 @@ type connIDManager struct {
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	peerRetirePriorTo         uint64 // highest RetirePriorTo threshold received from peer
-	horizon                   uint64 // exclusive cutoff below which unheld sequences are declined
+	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by writers through connIDPermit
+	horizon                   uint64        // exclusive cutoff below which unheld sequences are declined
 	activeConnectionID        protocol.ConnectionID
 	activeConnectionIDUsed    bool // ordinary current identity use, transferred during private activation
 	activeStatelessResetToken *protocol.StatelessResetToken
@@ -89,7 +102,7 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 	h.pathMx.Lock()
 	defer h.pathMx.Unlock()
 
-	prevPeerRetirePriorTo := h.peerRetirePriorTo
+	prevPeerRetirePriorTo := h.peerRetirePriorTo.Load()
 	prevActiveSeq := h.activeSequenceNumber
 	prevQueueLen := len(h.queue)
 	prevUnacked := len(h.retireQueue) + len(h.retireInFlight)
@@ -108,7 +121,7 @@ func (h *connIDManager) Add(f *wire.NewConnectionIDFrame) error {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
 	unacked := len(h.retireQueue) + len(h.retireInFlight)
-	changed := h.peerRetirePriorTo != prevPeerRetirePriorTo ||
+	changed := h.peerRetirePriorTo.Load() != prevPeerRetirePriorTo ||
 		h.activeSequenceNumber != prevActiveSeq ||
 		len(h.queue) != prevQueueLen ||
 		unacked != prevUnacked
@@ -125,7 +138,7 @@ func (h *connIDManager) activeEligibleLocked() bool {
 	if h.closed || h.pathCIDs != nil {
 		return false
 	}
-	return h.activeConnectionID.Len() == 0 || h.activeSequenceNumber >= h.peerRetirePriorTo
+	return h.activeConnectionID.Len() == 0 || h.activeSequenceNumber >= h.peerRetirePriorTo.Load()
 }
 
 func checkConnIDConflict(
@@ -198,20 +211,20 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 
 	// 1. Apply any increased peer RetirePriorTo threshold uniformly across all
 	// live holders before duplicate or reordered-frame classification.
-	if f.RetirePriorTo > h.peerRetirePriorTo {
-		oldThreshold := h.peerRetirePriorTo
-		h.peerRetirePriorTo = f.RetirePriorTo
+	if f.RetirePriorTo > h.peerRetirePriorTo.Load() {
+		oldThreshold := h.peerRetirePriorTo.Load()
+		h.peerRetirePriorTo.Store(f.RetirePriorTo)
 		h.horizon = max(h.horizon, f.RetirePriorTo)
 
 		for id, entry := range h.pathProbing {
-			if entry.SequenceNumber < h.peerRetirePriorTo {
+			if entry.SequenceNumber < h.peerRetirePriorTo.Load() {
 				h.retireLocked(entry.SequenceNumber)
 				h.removeStatelessResetToken(entry.StatelessResetToken)
 				delete(h.pathProbing, id)
 			}
 		}
 		for id, entry := range h.displaced {
-			if entry.seq < h.peerRetirePriorTo {
+			if entry.seq < h.peerRetirePriorTo.Load() {
 				h.retireLocked(entry.seq)
 				if entry.hasResetToken {
 					h.removeStatelessResetToken(entry.resetToken)
@@ -221,14 +234,14 @@ func (h *connIDManager) add(f *wire.NewConnectionIDFrame) error {
 		}
 		var newQueue []newConnID
 		for _, entry := range h.queue {
-			if entry.SequenceNumber >= h.peerRetirePriorTo {
+			if entry.SequenceNumber >= h.peerRetirePriorTo.Load() {
 				newQueue = append(newQueue, entry)
 			} else {
 				h.retireLocked(entry.SequenceNumber)
 			}
 		}
 		h.queue = newQueue
-		if h.activeSequenceNumber >= oldThreshold && h.activeSequenceNumber < h.peerRetirePriorTo {
+		if h.activeSequenceNumber >= oldThreshold && h.activeSequenceNumber < h.peerRetirePriorTo.Load() {
 			h.retireLocked(h.activeSequenceNumber)
 			h.horizon = max(h.horizon, h.activeSequenceNumber+1)
 			if h.activeStatelessResetToken != nil {
@@ -513,6 +526,53 @@ func (h *connIDManager) Get() protocol.ConnectionID {
 		h.pathMx.Unlock()
 	}
 	return h.activeConnectionID
+}
+
+// permitAt returns the permit for a sequence number. Negotiated multipath tracks
+// retirement per path, so its packets carry none.
+func (h *connIDManager) permitAt(sequence uint64) connIDPermit {
+	if h.pathCIDs != nil {
+		return connIDPermit{}
+	}
+	return connIDPermit{retirePriorTo: &h.peerRetirePriorTo, sequence: sequence}
+}
+
+// activePermit returns the permit for a packet built with the connection ID that
+// Get last returned.
+func (h *connIDManager) activePermit() connIDPermit {
+	return h.permitAt(h.activeSequenceNumber)
+}
+
+// nextPermit returns the permit for the next packet built with Get, which may
+// rotate the connection ID first (see Peek).
+func (h *connIDManager) nextPermit() connIDPermit {
+	if h.pathCIDs == nil && h.shouldUpdateConnID() {
+		return h.permitAt(h.queue[0].SequenceNumber)
+	}
+	return h.activePermit()
+}
+
+// permitFor returns the permit for a packet built with an active, reserved or
+// displaced connection ID. Closing a client path can release its reservation
+// concurrently. An ID that is no longer held counts as the oldest, so any peer
+// retirement revokes it.
+func (h *connIDManager) permitFor(connID protocol.ConnectionID) connIDPermit {
+	h.pathMx.Lock()
+	defer h.pathMx.Unlock()
+	if connID == h.activeConnectionID {
+		return h.activePermit()
+	}
+	for _, entry := range h.pathProbing {
+		if entry.ConnectionID == connID {
+			return h.permitAt(entry.SequenceNumber)
+		}
+	}
+	for _, entry := range h.displaced {
+		if entry.connID == connID {
+			return h.permitAt(entry.seq)
+		}
+	}
+	return h.permitAt(0)
 }
 
 func (h *connIDManager) SetHandshakeComplete() {

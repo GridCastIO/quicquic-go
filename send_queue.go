@@ -37,6 +37,7 @@ type sendMetadata struct {
 	terminalReceipts           []*pathAbandonReceipt // nil unless the packet carries PATH_ABANDON
 	credit                     *sendReservation
 	target                     *sendTarget // nil uses the active connection tuple
+	connID                     connIDPermit
 	handshake                  bool
 	mtuProbe                   bool
 	shortSoftwareDatagramGroup bool

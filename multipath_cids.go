@@ -45,7 +45,7 @@ func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
 			h.removeStatelessResetToken(initial.StatelessResetToken)
 		}
 	}
-	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: max(h.activeSequenceNumber, h.peerRetirePriorTo, h.horizon)}
+	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: max(h.activeSequenceNumber, h.peerRetirePriorTo.Load(), h.horizon)}
 	for _, entry := range h.queue {
 		set.records[entry.SequenceNumber] = receivedPathCID{newConnID: entry, hasToken: true}
 	}
