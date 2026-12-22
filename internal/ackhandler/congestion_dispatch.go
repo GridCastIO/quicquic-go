@@ -290,6 +290,8 @@ func (h *sentPacketHandler) discardCongestionPacket(level protocol.EncryptionLev
 		d.advanceLocalQualification()
 		if p, ok := d.packets.take(key); ok {
 			d.sampler.dispose(p)
+		} else {
+			d.removeRetained(key, true)
 		}
 	}
 }

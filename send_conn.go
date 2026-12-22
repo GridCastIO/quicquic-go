@@ -1,6 +1,7 @@
 package quic
 
 import (
+	"errors"
 	"net"
 	"sync/atomic"
 
@@ -156,7 +157,11 @@ func (c *sconn) writeAuthorizedTarget(p []byte, addr net.Addr, oob []byte, gsoSi
 					if !scalarNoProgress {
 						through += l
 					}
-					carrier.finishLossSubmission(through)
+					if errors.Is(err, errSubmissionDenied) {
+						carrier.finishDeniedSubmission(through, permit.connID)
+					} else {
+						carrier.finishLossSubmission(through)
+					}
 					carrier.failAckWrite(len(carrier.Data)-len(p), l, 0, noProgress && scalarNoProgress, err)
 				}
 				return protocol.ByteCount(l), err

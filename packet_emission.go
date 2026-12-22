@@ -416,6 +416,7 @@ func (e *packetEmission) sendOldTuplePathResponse(idx int, now monotime.Time) (s
 		buf.Release()
 		return false, false, err
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.removePendingPathResponse(idx)
 	e.queue.Send(buf, 0, protocol.ECNUnsupported, sendMetadata{
 		pathGeneration: e.policy.sendPathGeneration(),
@@ -822,10 +823,9 @@ func (e *packetEmission) withGSO(now monotime.Time) (result emissionResult) {
 }
 
 // rotatesConnID reports whether the next packet would leave under a different
-// destination connection ID. The native endpoint revokes a segmented buffer as a
-// whole, so the buffer ends there. The default queue doesn't check permits yet.
+// destination connection ID. A segmented buffer has one permit, so it ends there.
 func (e *packetEmission) rotatesConnID() bool {
-	if e.local == nil || e.route != nil {
+	if e.route != nil {
 		return false
 	}
 	_, rotates := e.packer.destConnID.Peek()
@@ -1279,6 +1279,7 @@ func (e *packetEmission) mtuProbe(finder *mtuFinder, now monotime.Time) emission
 	if handler, ok := ping.Handler.(*mtuFinderAckHandler); ok && e.local != nil {
 		e.local.registerMTUProbe(handler)
 	}
+	e.trackSubmission(buf, p.Context, protocol.Encryption1RTT, p.PacketNumber)
 	e.handoff(buf, 0, ecn, sendMetadata{mtuProbe: true}, nil)
 	return emissionResult{progress: true}
 }

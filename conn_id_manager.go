@@ -33,8 +33,8 @@ type newConnID struct {
 
 // connIDPermit allows submitting a datagram built with one destination connection
 // ID. The peer revokes it by retiring that ID's sequence number. The connection
-// goroutine captures it when it builds the datagram, and the native endpoint checks
-// it before every submission. The default send queue doesn't check it yet (#1904).
+// goroutine captures it when it builds the datagram, and the native endpoint and the
+// default send queue check it before every submission. A send batch is one submission.
 // The zero value is not subject to retirement.
 type connIDPermit struct {
 	retirePriorTo *atomic.Uint64
@@ -59,7 +59,7 @@ type connIDManager struct {
 
 	handshakeComplete         bool
 	activeSequenceNumber      uint64
-	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by the native writer through connIDPermit. Multipath activation hands it to path zero (see receivedPathCIDs)
+	peerRetirePriorTo         atomic.Uint64 // highest RetirePriorTo threshold received from peer; written under pathMx, read by the send writers through connIDPermit. Multipath activation hands it to path zero (see receivedPathCIDs)
 	horizon                   uint64        // exclusive cutoff below which unheld sequences are declined
 	activeConnectionID        protocol.ConnectionID
 	activeConnectionIDUsed    bool // ordinary current identity use, transferred during private activation

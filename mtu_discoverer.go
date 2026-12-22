@@ -310,8 +310,8 @@ func (f *mtuFinder) Reset(start, max protocol.ByteCount) {
 type mtuFinderAckHandler struct {
 	*mtuFinder
 	generation *struct{ marker byte }
-	// The private endpoint route reports local results through these. Each probe
-	// has its own state, so a late result can't touch a newer probe's in-flight size.
+	// Local results are reported through these. Each probe has its own state, so a
+	// late result can't touch a newer probe's in-flight size.
 	resolved, disposed, uncertain bool
 }
 
@@ -324,6 +324,9 @@ func (h *mtuFinderAckHandler) disposeLocal() {
 	h.resolved, h.disposed = true, true
 	h.inFlight = protocol.InvalidByteCount
 }
+
+// OnUnsubmitted ends a probe that the default sender's recovery took back.
+func (h *mtuFinderAckHandler) OnUnsubmitted() { h.disposeLocal() }
 
 // markLocalUncertain keeps the probe outstanding, so an ACK still raises the size.
 // A later loss proves nothing about the path if the probe never left the host.

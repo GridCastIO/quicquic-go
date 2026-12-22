@@ -15,7 +15,7 @@ import (
 var (
 	errCandidateFenced  = errors.New("quic: candidate group no longer admits connections")
 	errCandidateRevoked = errors.New("quic: candidate authority revoked")
-	errSubmissionDenied = errors.New("quic: candidate authority denied socket submission")
+	errSubmissionDenied = errors.New("quic: socket submission denied")
 )
 
 // Connection authority states. Only candidateGroup transitions them.
@@ -68,13 +68,18 @@ func (a *connAuthority) permitsClose() bool {
 
 // submissionPermit authorizes each socket submission of one write with the
 // permission of the write's kind: ordinary work, or close-only for a
-// CONNECTION_CLOSE. The zero value is the ungrouped profile and admits all.
+// CONNECTION_CLOSE. The peer can also revoke it by retiring the packet's
+// destination connection ID. The zero value is the ungrouped profile and admits all.
 type submissionPermit struct {
 	authority *connAuthority
+	connID    connIDPermit
 	close     bool
 }
 
 func (p submissionPermit) allows() bool {
+	if !p.connID.valid() {
+		return false
+	}
 	if p.close {
 		return p.authority.permitsClose()
 	}

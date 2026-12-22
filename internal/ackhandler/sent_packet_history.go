@@ -31,10 +31,19 @@ type sentPacketHistory struct {
 	pathProbePackets list.List[packetWithPacketNumber]
 	pathProbeIndex   map[protocol.PacketNumber]*list.Element[packetWithPacketNumber]
 
+	// Packets removed before their default-queue write settled. Packet distance and
+	// BBR evidence can outlast them, so a later revocation still needs their numbers.
+	unsettled []unsettledPacket
+
 	numOutstanding int
 
 	firstPacketNumber   protocol.PacketNumber
 	highestPacketNumber protocol.PacketNumber
+}
+
+type unsettledPacket struct {
+	pn       protocol.PacketNumber
+	position lossPosition
 }
 
 func newSentPacketHistory(isAppData bool) *sentPacketHistory {
@@ -254,6 +263,7 @@ func (h *sentPacketHistory) releaseRetained() {
 	h.unresolvedLocal = h.unresolvedLocal[:0]
 	h.numUnresolvedLocal = 0
 	h.unqualifiedLocal = localPacketRanks{}
+	h.unsettled = nil
 	h.numOutstanding = 0
 	h.firstPacketNumber = protocol.InvalidPacketNumber
 }
@@ -320,6 +330,7 @@ func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
 	if p == nil {
 		return
 	}
+	h.retainUnsettled(pn, p.position)
 	if p.Outstanding() {
 		h.numOutstanding--
 		if h.numOutstanding < 0 {
@@ -333,6 +344,32 @@ func (h *sentPacketHistory) DeclareLost(pn protocol.PacketNumber) {
 	if idx == 0 {
 		h.cleanupStart()
 	}
+}
+
+// retainUnsettled forgets finished writes before it grows, so the packets waiting for
+// a write bound the list.
+func (h *sentPacketHistory) retainUnsettled(pn protocol.PacketNumber, position lossPosition) {
+	if pending, revoked := position.unsubmitted(); !pending && !revoked {
+		return
+	}
+	if len(h.unsettled) == cap(h.unsettled) {
+		h.unsettled = slices.DeleteFunc(h.unsettled, func(p unsettledPacket) bool {
+			pending, revoked := p.position.unsubmitted()
+			return !pending && !revoked
+		})
+	}
+	h.unsettled = append(h.unsettled, unsettledPacket{pn: pn, position: position})
+}
+
+// takeRevoked removes and yields the retained numbers whose write was revoked.
+func (h *sentPacketHistory) takeRevoked(yield func(protocol.PacketNumber)) {
+	h.unsettled = slices.DeleteFunc(h.unsettled, func(p unsettledPacket) bool {
+		pending, revoked := p.position.unsubmitted()
+		if revoked {
+			yield(p.pn)
+		}
+		return !pending
+	})
 }
 
 // Difference returns the difference between two packet numbers a and b (a - b),
@@ -364,6 +401,12 @@ func (h *sentPacketHistory) Difference(a, b protocol.PacketNumber) protocol.Pack
 // excludeFromDistance keeps a number with no transmission fact out of packet
 // distance. The projection never changes physical history membership.
 func (h *sentPacketHistory) excludeFromDistance(pn protocol.PacketNumber) {
+	if _, ok := h.getIndex(pn); !ok {
+		return // no older packet is left to measure
+	}
+	// Revocations can exclude a higher number before a lower one, so the ranks
+	// start at the retained history rather than at the first exclusion.
+	h.unqualifiedLocal.startAt(h.firstPacketNumber)
 	h.unqualifiedLocal.exclude(pn)
 }
 

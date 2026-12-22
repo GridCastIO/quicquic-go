@@ -878,6 +878,7 @@ runLoop:
 			c.destroyImpl(err)
 			break runLoop
 		}
+		ackhandler.SettleRevokedSubmissions(c.sentPacketHandler, now)
 		c.applyPacketSizeFallback(now)
 		c.advancePacketSizeRecovery(now)
 		c.advancePacketSizeRetry(now)
@@ -3727,6 +3728,7 @@ func (c *Conn) initPacketEmission(packer *packetPacker) {
 		shortSegments: shortGSOSegmentsEnabled(),
 		refusals:      refusals,
 	}
+	ackhandler.ObserveRevokedSubmissions(c.sentPacketHandler, c.sendingScheduled)
 	if c.config.ackFrequency.enabled {
 		c.emission.ackReportSource = &c.receivedPacketHandler
 		c.emission.ackReportWake = c.sendingScheduled
