@@ -40,34 +40,6 @@ type receivedPathCIDs struct {
 	terminal    bool
 }
 
-// pathPermit returns the permit for a packet built with a path's current CID. A path
-// the peer has issued none for builds no packets, so its empty permit guards nothing.
-func (h *connIDManager) pathPermit(id protocol.PathID) connIDPermit {
-	set := h.pathCIDs[id]
-	if set == nil {
-		return connIDPermit{}
-	}
-	return connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
-}
-
-// pathPermitFor returns the permit for a packet built with any live CID a path holds. A
-// probe's need not be the path's current one. Path zero can hold one CID under two
-// sequence numbers since before activation, and it stays usable until both retire. A CID
-// without a live record counts as the oldest sequence number, as in permitForPath.
-func (h *connIDManager) pathPermitFor(id protocol.PathID, connID protocol.ConnectionID) connIDPermit {
-	set := h.pathCIDs[id]
-	if set == nil {
-		return connIDPermit{}
-	}
-	permit := connIDPermit{retirePriorTo: set.retirePrior}
-	for seq, entry := range set.records {
-		if entry.ConnectionID == connID && !entry.retired {
-			permit.sequence = max(permit.sequence, seq)
-		}
-	}
-	return permit
-}
-
 func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
 	h.queuePathControlFrame = queueControlFrame
 	initial := receivedPathCID{used: h.activeConnectionIDUsed, newConnID: newConnID{SequenceNumber: h.activeSequenceNumber, ConnectionID: h.activeConnectionID}}
@@ -173,29 +145,31 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	return nil
 }
 
-// pathDestination selects a peer CID for a probe on id. A new tuple on an
-// established path takes an unused CID when one exists, so tuples stay unlinkable.
-// Selection grants no reset-detection authority; registration records use.
-func (h *connIDManager) pathDestination(id protocol.PathID, fresh bool) (protocol.ConnectionID, bool) {
+// pathDestination selects a peer CID for a packet on id, and returns its permit. Path
+// zero can hold one CID under two sequence numbers since before activation, so only the
+// selection knows which one the packet uses. A new tuple on an established path takes an
+// unused CID when one exists, so tuples stay unlinkable. Selection grants no
+// reset-detection authority; registration records use.
+func (h *connIDManager) pathDestination(id protocol.PathID, fresh bool) (protocol.ConnectionID, connIDPermit, bool) {
 	set := h.pathCIDs[id]
 	if set == nil {
-		return protocol.ConnectionID{}, false
+		return protocol.ConnectionID{}, connIDPermit{}, false
 	}
+	permit := connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
 	if entry, ok := set.records[set.active]; ok && !entry.retired && !fresh {
-		return entry.ConnectionID, true
+		return entry.ConnectionID, permit, true
 	}
 	var selected protocol.ConnectionID
-	var seq uint64
 	found := false
 	for candidate, entry := range set.records {
 		if entry.retired || entry.used || candidate == set.active {
 			continue
 		}
-		if !found || candidate < seq {
-			selected, seq, found = entry.ConnectionID, candidate, true
+		if !found || candidate < permit.sequence {
+			selected, permit.sequence, found = entry.ConnectionID, candidate, true
 		}
 	}
-	return selected, found
+	return selected, permit, found
 }
 
 // armedResetTokens lists the tokens a newly attached transport has to detect.
@@ -254,14 +228,11 @@ func (h *connIDManager) activatePathDestination(id protocol.PathID, cid protocol
 	}
 }
 
-// pathDestinationUsable refuses a CID that was retired after a candidate chose it.
-func (h *connIDManager) pathDestinationUsable(id protocol.PathID, cid protocol.ConnectionID) bool {
+// pathDestinationUsable refuses a CID that was retired after pathDestination selected it.
+func (h *connIDManager) pathDestinationUsable(id protocol.PathID, permit connIDPermit) bool {
 	if set := h.pathCIDs[id]; set != nil {
-		for _, entry := range set.records {
-			if entry.ConnectionID == cid {
-				return !entry.retired
-			}
-		}
+		entry, ok := set.records[permit.sequence]
+		return ok && !entry.retired
 	}
 	return false
 }

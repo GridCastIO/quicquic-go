@@ -142,7 +142,7 @@ func (p *pathCreditRegistry) closeContexts(buf []*pathMember) []*pathMember {
 
 // closeRoute is a nonzero path's identity at close. Zero's stays with the packer.
 func (p *pathCreditRegistry) closeRoute(m *pathMember) *pathRoute {
-	connID, _ := p.conn.connIDManager.pathDestination(m.id, false)
+	connID, _, _ := p.conn.connIDManager.pathDestination(m.id, false)
 	route := &m.route
 	route.context, route.connID, route.recovery = ackhandler.PacketContext{PathID: m.id, TupleGeneration: m.tuple}, connID, p.recoveryOn(m.id)
 	route.addr, route.info, route.transport = m.addr, m.info, m.transport

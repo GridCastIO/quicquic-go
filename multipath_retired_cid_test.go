@@ -22,7 +22,7 @@ import (
 // destination is the CID ordinary packets on a path carry now.
 func (f *admissionFixture) destination(t *testing.T, id protocol.PathID) protocol.ConnectionID {
 	t.Helper()
-	cid, ok := f.c.connIDManager.pathDestination(id, false)
+	cid, _, ok := f.c.connIDManager.pathDestination(id, false)
 	require.True(t, ok)
 	return cid
 }
@@ -435,6 +435,94 @@ func TestRetiredPathCIDFollowsMigrationProbe(t *testing.T) {
 				cancel()
 				f.pass(t)
 				require.ErrorIs(t, <-errs, context.Canceled)
+			})
+		})
+	}
+}
+
+// An answer uses the path's current CID. A server's preferred address can repeat its first
+// ID, so the bytes alone don't tell which sequence number an answer was built with.
+func TestRetiredPathCIDStopsQueuedAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		repeated    bool
+		retirePrior uint64
+		sent        int
+	}{
+		{"live", false, 0, 1},
+		{"retired", false, 1, 0},
+		{"live, issued twice", true, 0, 1},
+		{"retired, issued twice", true, 1, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := newAdmissionFixtureUnactivated(t)
+				f.c.handshakeConfirmed = true // so 1-RTT packets leave without the crypto setup
+				if tt.repeated {
+					require.NoError(t, f.c.connIDManager.AddFromPreferredAddress(f.tc.destConnID, protocol.StatelessResetToken{1}))
+				}
+				_, err := f.c.enableMultipathCredit(2, 1, 4)
+				require.NoError(t, err)
+				f.pass(t)
+				sender := f.c.emission.local.(*nativeOrdinarySender)
+				f.socket.writes = nil
+				f.socket.hold = nativeProbeHoldAll
+				require.NoError(t, sender.endpoint.offer(sender.participant, nativeProbeLane, endpointTestRequest(sender.participant.id, "occupy native")))
+				synctest.Wait()
+				require.True(t, f.receive(t, 0, f.c.RemoteAddr(), 0, &wire.PathChallengeFrame{Data: [8]byte{1}}))
+				f.pass(t)
+				require.Nil(t, f.c.pathCredit.members[0].response, "the answer was built")
+				require.True(t, sender.probesPending(nil, &f.c.pathCredit.members[0].established.probeEpoch), "the answer waits behind the held write")
+				require.Len(t, f.socket.writes, 1)
+
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, 2, tt.retirePrior)))
+				f.socket.writes = nil
+				f.socket.unblock()
+				require.Equal(t, tt.sent, addressedTo(f.socket.writes, f.tc.destConnID))
+			})
+		})
+	}
+}
+
+// An answer to a validated address the path doesn't use now has its own CID, which can
+// outlive the path's current one.
+func TestRetiredPathCIDFollowsStandbyAnswer(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("answer's CID retired=%t", retired), func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := newAdmissionFixture(t, protocol.PerspectiveServer)
+				f.supplyPeerCIDs(t)
+				zero := f.c.pathCredit.members[0]
+				require.True(t, f.receive(t, 0, admissionTupleB, 1200, &wire.PathChallengeFrame{Data: [8]byte{1}}))
+				f.pass(t)
+				challenges := admissionChallenges(f.peerWrites(t, 0))
+				require.Len(t, challenges, 1)
+				require.True(t, f.receive(t, 0, admissionTupleB, 1200, &wire.PathResponseFrame{Data: challenges[0]}))
+				f.pass(t)
+				require.NotNil(t, zero.standby)
+				current, answering := f.destination(t, 0), zero.standby.connID
+				require.NotEqual(t, current, answering)
+
+				sender := f.c.emission.local.(*nativeOrdinarySender)
+				f.socket.writes = nil
+				f.socket.hold = nativeProbeHoldAll
+				require.NoError(t, sender.endpoint.offer(sender.participant, nativeProbeLane, endpointTestRequest(sender.participant.id, "occupy native")))
+				synctest.Wait()
+				require.True(t, f.receive(t, 0, admissionTupleB, 100, &wire.PathChallengeFrame{Data: [8]byte{2}}))
+				f.pass(t)
+				require.Nil(t, zero.response, "the answer was built")
+				require.True(t, sender.probesPending(nil, &zero.established.probeEpoch), "the answer waits behind the held write")
+				require.Len(t, f.socket.writes, 1)
+
+				retirePrior, sent := uint64(1), 1 // only the current CID's sequence number, 0
+				if retired {
+					retirePrior, sent = 2, 0
+				}
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, 2, retirePrior)))
+				require.NotEqual(t, current, f.destination(t, 0))
+				f.socket.writes = nil
+				f.socket.unblock()
+				require.Equal(t, sent, addressedTo(f.socket.writes, answering))
 			})
 		})
 	}

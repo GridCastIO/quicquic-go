@@ -1155,8 +1155,7 @@ func (e *packetEmission) admissionProbe(intent *pathProbeIntent, now monotime.Ti
 		}
 	}
 	before := intent.probe.bytesSent
-	permit := e.pathCredit.conn.connIDManager.pathPermitFor(intent.context.PathID, intent.connID)
-	err := e.validationProbe(intent.context, intent.transport, intent.connID, permit, intent.frames, intent.probe, intent.addr, intent.info, 0, now)
+	err := e.validationProbe(intent.context, intent.transport, intent.connID, intent.permit, intent.frames, intent.probe, intent.addr, intent.info, 0, now)
 	sent := intent.probe.bytesSent != before
 	if sent {
 		intent.sent()

@@ -530,7 +530,7 @@ func (h *connIDManager) Get() protocol.ConnectionID {
 }
 
 // permitAt returns the permit for a sequence number on an ordinary connection.
-// Negotiated multipath tracks retirement per path (see pathPermit).
+// Negotiated multipath tracks retirement per path (see pathDestination).
 func (h *connIDManager) permitAt(sequence uint64) connIDPermit {
 	if h.pathCIDs != nil {
 		return connIDPermit{}
@@ -540,8 +540,8 @@ func (h *connIDManager) permitAt(sequence uint64) connIDPermit {
 
 // activePermit returns the permit for the active connection ID, without rotating it.
 func (h *connIDManager) activePermit() connIDPermit {
-	if h.pathCIDs != nil {
-		return h.pathPermit(0)
+	if set := h.pathCIDs[0]; set != nil {
+		return connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
 	}
 	return h.permitAt(h.activeSequenceNumber)
 }

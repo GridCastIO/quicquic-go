@@ -192,7 +192,7 @@ func (f *admissionFixture) exhaustWith(t *testing.T, id protocol.PathID, repeate
 	require.NoError(t, f.c.pathCredit.expire(now))
 	require.NotContains(t, m.pathCIDs[id].records, spare.SequenceNumber)
 	require.NoError(t, creditIngress(t, f.tc, now, repeated))
-	_, ok := m.pathDestination(id, false)
+	_, _, ok := m.pathDestination(id, false)
 	require.False(t, ok)
 	f.socket.writes = nil
 }

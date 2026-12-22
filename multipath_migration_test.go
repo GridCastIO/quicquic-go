@@ -676,13 +676,13 @@ func TestPathMigrationIncomingRebinding(t *testing.T) {
 
 		// A standby selected again stays usable, rather than being retired as it's chosen.
 		cid(8)
-		spare, ok := f.c.connIDManager.pathDestination(0, true)
+		spare, permit, ok := f.c.connIDManager.pathDestination(0, true)
 		require.True(t, ok)
-		p.members[0].standby = &pathStandby{addr: admissionTupleA, connID: spare}
-		reselected, ok := p.standbyCID(p.members[0], &net.UDPAddr{IP: net.IPv4(192, 0, 2, 14), Port: 1004}, packetInfo{})
+		p.members[0].standby = &pathStandby{addr: admissionTupleA, connID: spare, permit: permit}
+		reselected, permit, ok := p.standbyCID(p.members[0], &net.UDPAddr{IP: net.IPv4(192, 0, 2, 14), Port: 1004}, packetInfo{})
 		require.True(t, ok)
 		require.Equal(t, spare, reselected)
-		require.True(t, f.c.connIDManager.pathDestinationUsable(0, spare))
+		require.True(t, f.c.connIDManager.pathDestinationUsable(0, permit))
 		p.members[0].standby = nil
 	})
 }
