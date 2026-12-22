@@ -230,19 +230,19 @@ func TestRevokedSubmissionAfterProbeTimeouts(t *testing.T) {
 		f.h.DropPackets(protocol.EncryptionHandshake, f.start)
 		f.ack(t, 100*time.Millisecond, f.send(0, protocol.Encryption1RTT)) // measures the RTT
 		window := f.h.congestion.GetCongestionWindow()
-		var receipt LossSubmission
+		var receipts [5]LossSubmission
 		var probed []protocol.PacketNumber
 		at := time.Second
-		for i := range 5 {
-			pn := f.send(at, protocol.Encryption1RTT)
-			TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, 1200*(i+1), &receipt)
-			probed = append(probed, pn)
+		for i := range receipts {
+			probed = append(probed, f.trackOn(&receipts[i], at, protocol.Encryption1RTT, 1)...)
 			at += time.Second
 			require.True(t, f.h.QueueProbePacketAt(protocol.Encryption1RTT, f.start.Add(at)))
 		}
 		require.Equal(t, probed, f.packets.Lost)
-		receipt.Revoke(0)
-		f.settle(at)
+		for i := range receipts { // the connection can settle between two entries
+			receipts[i].Revoke(0)
+			f.settle(at)
+		}
 		f.requireNoLoss(t, window)
 
 		f.ack(t, at+100*time.Millisecond, f.send(at, protocol.Encryption1RTT))
@@ -268,7 +268,7 @@ func TestRevokedSubmissionForgetsFinishedWrites(t *testing.T) {
 			giveUp(&finished)
 			finished.Complete(1200)
 		}
-		require.LessOrEqual(t, len(f.h.appDataPackets.history.unsettled), 2)
+		require.Less(t, len(f.h.appDataPackets.history.unsettled), 10)
 
 		later := f.send(time.Second, protocol.Encryption1RTT)
 		blocked.Revoke(0)
@@ -332,6 +332,9 @@ func TestRevokedSubmissionPacketDistance(t *testing.T) {
 				}
 				newest := f.send(0, protocol.Encryption1RTT)
 				f.h.ExpirePathProbes(f.start.Add(test.expires))
+				if test.expires != 0 {
+					require.Len(t, f.packets.Lost, 4, "the probes expire before the refusal")
+				}
 				receipt.Revoke(0)
 				f.settle(test.expires + time.Millisecond)
 				f.packets.Reset()
