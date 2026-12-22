@@ -30,7 +30,8 @@ func (d *namedDatagram) OnLost(wire.Frame) { *d.returned = append(*d.returned, d
 
 // The peer can retire a connection ID before or while the queue submits datagrams
 // built with it. Only datagrams that provably never entered the socket go back to
-// recovery. An accepted or uncertain datagram keeps its outcome.
+// recovery. An accepted or uncertain datagram keeps its outcome, and so does one
+// refused for another reason.
 func TestSendQueueConnIDRetirement(t *testing.T) {
 	const nameLen = 2 // every datagram is its own two-byte name
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000}
@@ -46,6 +47,7 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 		accepted int // datagrams
 		err      error
 		retire   bool // the peer's frame is processed during the call
+		fence    bool // another candidate wins during the call
 	}
 	for _, test := range []struct {
 		name     string
@@ -121,6 +123,13 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 			returned: []string{"a0"},
 		},
 		{
+			name:    "permission retry of a fenced candidate",
+			linux:   true,
+			entries: []entry{{1, "a0"}},
+			script:  []result{{err: errNotPermitted, fence: true}},
+			calls:   []string{"a0"},
+		},
+		{
 			name:     "targeted",
 			retired:  true,
 			targeted: true,
@@ -147,6 +156,7 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 				if test.retired {
 					cutoff.Store(2)
 				}
+				authority := &connAuthority{}
 				var calls []string
 				submit := func(data []byte) (int, error) {
 					calls = append(calls, string(data))
@@ -156,6 +166,9 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 					r := test.script[len(calls)-1]
 					if r.retire {
 						cutoff.Store(2)
+					}
+					if r.fence {
+						authority.state.Store(authorityClosing)
 					}
 					return r.accepted, r.err
 				}
@@ -175,7 +188,8 @@ func TestSendQueueConnIDRetirement(t *testing.T) {
 				wake := make(chan struct{}, 1)
 				ackhandler.ObserveRevokedSubmissions(recovery, wake)
 				var returned []string
-				q := newSendQueue(conn, nil)
+				q := newSendQueue(conn, nil).(*sendQueue)
+				q.authority = authority
 				for _, e := range test.entries {
 					buf := getLargePacketBuffer()
 					for name := range slices.Chunk([]byte(e.datagrams), nameLen) {
