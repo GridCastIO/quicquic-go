@@ -364,6 +364,9 @@ func (h *sentPacketHistory) Difference(a, b protocol.PacketNumber) protocol.Pack
 // excludeFromDistance keeps a number with no transmission fact out of packet
 // distance. The projection never changes physical history membership.
 func (h *sentPacketHistory) excludeFromDistance(pn protocol.PacketNumber) {
+	// Revocations can exclude a higher number before a lower one, so the ranks
+	// start at the retained history rather than at the first exclusion.
+	h.unqualifiedLocal.startAt(h.firstPacketNumber)
 	h.unqualifiedLocal.exclude(pn)
 }
 

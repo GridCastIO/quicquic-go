@@ -71,6 +71,14 @@ func (r *localPacketRanks) flushPending() {
 	r.pendingDelta = 0
 }
 
+// startAt makes empty ranks cover every number from pn on.
+func (r *localPacketRanks) startAt(pn protocol.PacketNumber) {
+	if len(r.words) == 0 {
+		r.base = pn &^ 63
+		r.appendWord()
+	}
+}
+
 func (r *localPacketRanks) exclude(pn protocol.PacketNumber) {
 	if len(r.words) == 0 {
 		r.base = pn &^ 63

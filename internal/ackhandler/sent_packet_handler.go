@@ -103,6 +103,7 @@ type sentPacketHandler struct {
 	mtuLost                 func(PacketContext, protocol.ByteCount, monotime.Time)
 	mtuRecoveryAcks         [MaxMTURecoveryProbes]mtuRecoveryAck
 	local                   *localCompletions
+	revocations             *revocationNotice // nil if nobody consumes them
 	initialPackets          *packetNumberSpace
 	handshakePackets        *packetNumberSpace
 	appDataPackets          *packetNumberSpace
@@ -581,6 +582,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		return protocol.ApplicationKeyReceipt{}, nil
 	}
 
+	h.settleRevoked(rcvTime)
 	pnSpace := h.getPacketNumberSpace(encLevel)
 
 	largestAcked := ack.LargestAcked()
@@ -1319,6 +1321,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) (TimeoutOu
 	if path := h.earliestRecoveryPath(); path != h {
 		return path.OnLossDetectionTimeout(now)
 	}
+	h.settleRevoked(now)
 	defer h.setLossDetectionTimer(now)
 	defer h.settleLocalUndo(now)
 
@@ -1609,6 +1612,7 @@ func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) 
 
 func (h *sentPacketHandler) QueueProbePacketAt(encLevel protocol.EncryptionLevel, now monotime.Time) bool {
 	defer h.settleLocalUndo(now)
+	h.settleRevoked(now)
 	pnSpace := h.getPacketNumberSpace(encLevel)
 	if pnSpace == nil || (h.local != nil && h.local.closed) {
 		return false

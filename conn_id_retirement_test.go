@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -59,12 +60,7 @@ type retirementFixture struct {
 
 func newNativeRetirementFixture(t *testing.T, spares ...protocol.ConnectionID) *retirementFixture {
 	t.Helper()
-	f := &retirementFixture{
-		peer:      &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000},
-		active:    packetInfo{addr: netip.MustParseAddr("127.0.0.1")},
-		candidate: packetInfo{addr: netip.MustParseAddr("127.0.0.2")},
-		received:  100,
-	}
+	f := newRetirementFixture()
 	tc, unpacker, socket, _ := newWildcardServerNativeConnection(t, gomock.NewController(t), f.peer, f.active)
 	f.tc, f.c, f.unpacker, f.release = tc, tc.conn, unpacker, socket.release
 	f.writes = func() [][]byte {
@@ -88,6 +84,59 @@ func newNativeRetirementFixture(t *testing.T, spares ...protocol.ConnectionID) *
 	}
 	f.start(t, spares)
 	return f
+}
+
+// newQueuedRetirementFixture runs the default sender: sendQueue over a sendConn.
+func newQueuedRetirementFixture(t *testing.T, spares ...protocol.ConnectionID) *retirementFixture {
+	t.Helper()
+	f := newRetirementFixture()
+	tc, unpacker, socket := newWildcardServerLegacyConnection(t, gomock.NewController(t), f.peer, f.active)
+	f.tc, f.c, f.unpacker, f.release = tc, tc.conn, unpacker, socket.release
+	var mu sync.Mutex
+	var calls [][]byte
+	holding := false
+	socket.hold = func(w recordedPacketWrite) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, w.data)
+		first := holding
+		holding = false
+		return first
+	}
+	f.writes = func() [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+	f.holdNext = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		holding = true
+	}
+	f.validate = func(t *testing.T, reserved protocol.ConnectionID) {
+		t.Helper()
+		validateLegacyCandidate(t, tc, unpacker, socket, f.peer, f.candidate, reserved.Len(), reserved, 10, 11)
+	}
+	f.start(t, spares)
+	return f
+}
+
+func newRetirementFixture() *retirementFixture {
+	return &retirementFixture{
+		peer:      &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 4000},
+		active:    packetInfo{addr: netip.MustParseAddr("127.0.0.1")},
+		candidate: packetInfo{addr: netip.MustParseAddr("127.0.0.2")},
+		received:  100,
+	}
+}
+
+// retirementSenders are the two ways an ordinary connection submits packets.
+var retirementSenders = []struct {
+	name string
+	new  func(*testing.T, ...protocol.ConnectionID) *retirementFixture
+}{
+	{"native", newNativeRetirementFixture},
+	{"queue", newQueuedRetirementFixture},
 }
 
 func (f *retirementFixture) start(t *testing.T, spares []protocol.ConnectionID) {
@@ -231,72 +280,148 @@ func TestOrdinaryConnIDRetirementRevokesQueuedPackets(t *testing.T) {
 		return before, f.nextPacketNumber()
 	}
 
-	t.Run("replaced", func(t *testing.T) {
-		nativeOrdinaryTest(t, func(t *testing.T) {
-			f := newNativeRetirementFixture(t)
-			before, planned := hold(t, f)
-			f.announce(t, 2, 2, retirementCIDB)
-			f.release()
-			f.settle()
+	for _, sender := range retirementSenders {
+		t.Run(sender.name+"/replaced", func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t)
+				before, planned := hold(t, f)
+				f.announce(t, 2, 2, retirementCIDB)
+				f.release()
+				f.settle()
 
-			sent := f.packets(t, before)
-			require.Len(t, packetsUsing(sent, retirementCIDA), 1, "only the write already inside the socket")
-			for _, pn := range packetsUsing(sent, retirementCIDB) {
-				require.GreaterOrEqual(t, pn, planned, "a revoked packet number stays spent")
-			}
-			requireStreamOnce(t, sent, heldBytes+queuedBytes)
-			require.Empty(t, sentDatagrams(sent), "a revoked DATAGRAM is never replayed")
-			require.Zero(t, f.c.ConnectionStats().PacketsLost, "local revocation is not network loss")
-		})
-	})
-
-	t.Run("withdrawn without a replacement", func(t *testing.T) {
-		nativeOrdinaryTest(t, func(t *testing.T) {
-			f := newNativeRetirementFixture(t, retirementCIDB)
-			f.validate(t, retirementCIDB) // the candidate path now reserves the only spare
-			before, planned := hold(t, f)
-			f.announce(t, 2, 2, retirementCIDB)
-			deadline := f.c.activeCIDUnavailableTime()
-			require.NotZero(t, deadline)
-			f.release()
-			f.settle()
-
-			require.Equal(t, before+1, len(f.writes()), "the active route stays silent")
-			require.Equal(t, deadline, f.c.activeCIDUnavailableTime(), "revocation must not move the withdrawal deadline")
-
-			f.announce(t, 3, 2, retirementCIDC)
-			f.settle()
-			sent := f.packets(t, before)
-			require.Len(t, packetsUsing(sent, retirementCIDA), 1)
-			require.Empty(t, packetsUsing(sent, retirementCIDB), "the candidate keeps its own ID")
-			for _, pn := range packetsUsing(sent, retirementCIDC) {
-				require.GreaterOrEqual(t, pn, planned)
-			}
-			requireStreamOnce(t, sent, heldBytes+queuedBytes)
-			require.Empty(t, sentDatagrams(sent))
-			require.Zero(t, f.c.ConnectionStats().PacketsLost)
-		})
-	})
-
-	t.Run("still valid", func(t *testing.T) {
-		nativeOrdinaryTest(t, func(t *testing.T) {
-			f := newNativeRetirementFixture(t)
-			before, planned := hold(t, f)
-			f.announce(t, 2, 0, retirementCIDB)
-			f.release()
-			f.settle()
-
-			var original []protocol.PacketNumber
-			for _, pn := range packetsUsing(f.packets(t, before), retirementCIDA) {
-				if pn < planned {
-					original = append(original, pn)
+				sent := f.packets(t, before)
+				require.Len(t, packetsUsing(sent, retirementCIDA), 1, "only the write already inside the socket")
+				for _, pn := range packetsUsing(sent, retirementCIDB) {
+					require.GreaterOrEqual(t, pn, planned, "a revoked packet number stays spent")
 				}
-			}
-			require.Len(t, original, 1+queued, "announcing another ID must not disturb queued packets")
-			requireStreamOnce(t, f.packets(t, before), heldBytes+queuedBytes)
-			require.Equal(t, []string{"unreliable"}, sentDatagrams(f.packets(t, before)))
+				requireStreamOnce(t, sent, heldBytes+queuedBytes)
+				require.Empty(t, sentDatagrams(sent), "a revoked DATAGRAM is never replayed")
+				require.Zero(t, f.c.ConnectionStats().PacketsLost, "local revocation is not network loss")
+			})
 		})
-	})
+
+		t.Run(sender.name+"/withdrawn without a replacement", func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t, retirementCIDB)
+				f.validate(t, retirementCIDB) // the candidate path now reserves the only spare
+				before, planned := hold(t, f)
+				f.announce(t, 2, 2, retirementCIDB)
+				deadline := f.c.activeCIDUnavailableTime()
+				require.NotZero(t, deadline)
+				f.release()
+				f.settle()
+
+				require.Equal(t, before+1, len(f.writes()), "the active route stays silent")
+				require.Equal(t, deadline, f.c.activeCIDUnavailableTime(), "revocation must not move the withdrawal deadline")
+
+				f.announce(t, 3, 2, retirementCIDC)
+				f.settle()
+				sent := f.packets(t, before)
+				require.Len(t, packetsUsing(sent, retirementCIDA), 1)
+				require.Empty(t, packetsUsing(sent, retirementCIDB), "the candidate keeps its own ID")
+				for _, pn := range packetsUsing(sent, retirementCIDC) {
+					require.GreaterOrEqual(t, pn, planned)
+				}
+				requireStreamOnce(t, sent, heldBytes+queuedBytes)
+				require.Empty(t, sentDatagrams(sent))
+				require.Zero(t, f.c.ConnectionStats().PacketsLost)
+			})
+		})
+
+		t.Run(sender.name+"/still valid", func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t)
+				before, planned := hold(t, f)
+				f.announce(t, 2, 0, retirementCIDB)
+				f.release()
+				f.settle()
+
+				var original []protocol.PacketNumber
+				for _, pn := range packetsUsing(f.packets(t, before), retirementCIDA) {
+					if pn < planned {
+						original = append(original, pn)
+					}
+				}
+				require.Len(t, original, 1+queued, "announcing another ID must not disturb queued packets")
+				requireStreamOnce(t, f.packets(t, before), heldBytes+queuedBytes)
+				require.Equal(t, []string{"unreliable"}, sentDatagrams(f.packets(t, before)))
+			})
+		})
+	}
+}
+
+// A path MTU probe that never left the host says nothing about the size it tested.
+func TestOrdinaryConnIDRetirementRevokesMTUProbe(t *testing.T) {
+	for _, sender := range retirementSenders {
+		t.Run(sender.name, func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t)
+				before := len(f.writes())
+				f.holdNext()
+				writeAsync(t, f.stream, 1200)
+				require.Equal(t, before+1, len(f.writes()))
+				finder := newMTUDiscoverer(f.c.rttStats, 1200, protocol.MaxPacketBufferSize, nil)
+				finder.Start(monotime.Now().Add(-time.Minute))
+				f.c.mtuDiscoverer = finder
+				f.c.scheduleSending()
+				synctest.Wait()
+				probed := finder.inFlight
+				require.Greater(t, probed, protocol.ByteCount(1200), "a probe waits behind the held write")
+				require.NotEqual(t, protocol.InvalidByteCount, probed)
+
+				f.announce(t, 2, 2, retirementCIDB)
+				f.release()
+				f.settle()
+				probes := func() (sent []protocol.ConnectionID) {
+					for _, data := range f.writes()[before:] {
+						if len(data) == int(probed) {
+							sent = append(sent, shortHeaderDestConnID(t, data, retirementCIDA.Len()))
+						}
+					}
+					return sent
+				}
+				require.Empty(t, probes())
+				require.Equal(t, protocol.InvalidByteCount, finder.inFlight)
+				time.Sleep(mtuProbeDelay * f.c.rttStats.SmoothedRTT())
+				synctest.Wait()
+				require.Equal(t, []protocol.ConnectionID{retirementCIDB}, probes(), "the search repeats the same size")
+			})
+		})
+	}
+}
+
+// Path responses hold no congestion window, but their packet numbers would still
+// separate an older packet from a newer acknowledged one.
+func TestOrdinaryConnIDRetirementRevokesPathResponses(t *testing.T) {
+	for _, sender := range retirementSenders {
+		t.Run(sender.name, func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t, retirementCIDB)
+				f.validate(t, retirementCIDB)
+				before := len(f.writes())
+				f.holdNext()
+				writeAsync(t, f.stream, 1200)
+				require.Equal(t, before+1, len(f.writes()))
+				built := f.built()
+				for i := range byte(3) { // the packet threshold
+					f.receive(t, f.candidate, &wire.PathChallengeFrame{Data: [8]byte{i}})
+				}
+				require.GreaterOrEqual(t, f.built()-built, 3, "the responses wait behind the held write")
+
+				f.announce(t, 3, 3, retirementCIDC)
+				f.release()
+				writeAsync(t, f.stream, 100)
+				f.settle()
+				sent := f.packets(t, before)
+				require.Len(t, packetsUsing(sent, retirementCIDA), 1)
+				require.Empty(t, packetsUsing(sent, retirementCIDB))
+				last := sent[len(sent)-1].pn
+				require.LessOrEqual(t, len(sent), 3, "the held packet is within the packet threshold of what was submitted")
+				f.receive(t, f.active, &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: last, Largest: last}}})
+				require.Zero(t, f.c.ConnectionStats().PacketsLost)
+			})
+		})
+	}
 }
 
 // Rotation can change the active ID while one send turn is still packing. The
@@ -351,54 +476,92 @@ func ownedRequests(endpoint *nativeEndpoint) (requests []endpointRequest) {
 	return requests
 }
 
-// The GSO and BBR constructors pack several datagrams into one buffer, which the
-// endpoint revokes as a whole. A rotation must therefore start another buffer.
-func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
-	for _, controller := range []string{"reno", "bbrv3"} {
-		t.Run(controller, func(t *testing.T) {
-			nativeOrdinaryTest(t, func(t *testing.T) {
-				tc, sender, socket := nativeProbeRecoveryConnection(t, controller)
-				c := tc.conn
-				native := c.conn.(*nativeOrdinaryConn)
-				native.sendConn = gsoCapableConn{native.sendConn}
-				sender.nativeGSO = true
-				socket.hold = nativeProbeHoldAll
-				defer socket.release()
-				now := monotime.Now()
-				if controller == "bbrv3" {
-					now = seedLargeBBRWindow(t, c, 65536)
-				}
-				configureServerDestConnIDs(t, tc, retirementCIDA, retirementCIDB, retirementCIDC)
-				c.connIDManager.packetsSinceLastChange = 0
-				c.connIDManager.packetsPerConnectionID = 2
-				queueGSOTestDatagrams(t, c, slices.Repeat([][]byte{make([]byte, 1000)}, 6))
-				for range 4 { // BBR hands off one buffer per opportunity
-					require.NoError(t, c.emission.send(now, true).err)
-				}
-				synctest.Wait()
+// segmentedBuffer is one buffer waiting for submission under a single permit.
+type segmentedBuffer struct {
+	data    []byte
+	gsoSize uint16
+	permit  connIDPermit
+}
 
-				segments := make(map[protocol.ConnectionID]int)
-				shared := false
-				ids := map[uint64]protocol.ConnectionID{1: retirementCIDA, 2: retirementCIDB}
-				for _, request := range ownedRequests(sender.endpoint) {
-					for _, member := range request.members {
-						data, size := member.buffer.Data, int(member.gsoSize)
+// The GSO and BBR constructors pack several datagrams into one buffer, which the
+// sender revokes as a whole. A rotation must therefore start another buffer.
+func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
+	t.Setenv(disableShortGSOSegmentsEnv, "false")
+	// Each fixture returns the buffers its sender holds, which must not be submitted.
+	native := func(t *testing.T, controller string) (*testConnection, func() []segmentedBuffer) {
+		tc, sender, socket := nativeProbeRecoveryConnection(t, controller)
+		conn := tc.conn.conn.(*nativeOrdinaryConn)
+		conn.sendConn = gsoCapableConn{conn.sendConn}
+		sender.nativeGSO = true
+		socket.hold = nativeProbeHoldAll
+		t.Cleanup(socket.release)
+		return tc, func() (waiting []segmentedBuffer) {
+			for _, request := range ownedRequests(sender.endpoint) {
+				for _, member := range request.members {
+					waiting = append(waiting, segmentedBuffer{member.buffer.Data, member.gsoSize, request.connIDPermit})
+				}
+			}
+			return waiting
+		}
+	}
+	queue := func(t *testing.T, controller string) (*testConnection, func() []segmentedBuffer) {
+		conf := &Config{InitialPacketSize: 1200, EnableDatagrams: true}
+		require.NoError(t, conf.SetCongestionControlV1(controller))
+		tc := newConfiguredEmissionTestConnection(t, true, conf)
+		tc.conn.rttStats.UpdateRTT(5*time.Millisecond, 0)
+		return tc, func() (waiting []segmentedBuffer) {
+			q := tc.conn.emission.queue.(*sendQueue)
+			for len(q.queue) > 0 {
+				entry := <-q.queue
+				waiting = append(waiting, segmentedBuffer{slices.Clone(entry.buf.Data), entry.gsoSize, entry.metadata.connIDPermit})
+				entry.buf.Release()
+			}
+			return waiting
+		}
+	}
+	for _, sender := range []struct {
+		name string
+		new  func(*testing.T, string) (*testConnection, func() []segmentedBuffer)
+	}{{"native", native}, {"queue", queue}} {
+		for _, controller := range []string{"reno", "bbrv3"} {
+			t.Run(sender.name+"/"+controller, func(t *testing.T) {
+				nativeOrdinaryTest(t, func(t *testing.T) {
+					tc, waiting := sender.new(t, controller)
+					c := tc.conn
+					now := monotime.Now()
+					if controller == "bbrv3" {
+						now = seedLargeBBRWindow(t, c, 65536)
+					}
+					configureServerDestConnIDs(t, tc, retirementCIDA, retirementCIDB, retirementCIDC)
+					c.connIDManager.packetsSinceLastChange = 0
+					c.connIDManager.packetsPerConnectionID = 2
+					queueGSOTestDatagrams(t, c, slices.Repeat([][]byte{make([]byte, 1000)}, 6))
+					for range 4 { // BBR hands off one buffer per opportunity
+						require.NoError(t, c.emission.send(now, true).err)
+					}
+					synctest.Wait()
+
+					segments := make(map[protocol.ConnectionID]int)
+					shared := false
+					ids := map[uint64]protocol.ConnectionID{1: retirementCIDA, 2: retirementCIDB}
+					for _, buffer := range waiting() {
+						size := int(buffer.gsoSize)
 						if size == 0 {
-							size = len(data)
+							size = len(buffer.data)
 						}
-						shared = shared || len(data) > size
-						for segment := range slices.Chunk(data, size) {
+						shared = shared || len(buffer.data) > size
+						for segment := range slices.Chunk(buffer.data, size) {
 							cid := shortHeaderDestConnID(t, segment, retirementCIDA.Len())
-							require.Equal(t, ids[request.connIDPermit.sequence], cid)
+							require.Equal(t, ids[buffer.permit.sequence], cid)
 							segments[cid]++
 						}
 					}
-				}
-				require.True(t, shared, "the constructor packs several datagrams into one buffer")
-				require.Equal(t, 2, segments[retirementCIDA])
-				require.Greater(t, segments[retirementCIDB], 1)
+					require.True(t, shared, "the constructor packs several datagrams into one buffer")
+					require.Equal(t, 2, segments[retirementCIDA])
+					require.Greater(t, segments[retirementCIDB], 1)
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -407,35 +570,34 @@ func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
 // too revokes them.
 func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 	challenge := &wire.PathChallengeFrame{Data: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}}
-	for _, queued := range []string{"validation probe", "path response"} {
+	for _, test := range []struct {
+		name     string
+		new      func(*testing.T, ...protocol.ConnectionID) *retirementFixture
+		response bool
+	}{
+		// The default sender writes validation probes directly, without queueing them.
+		{name: "native validation probe", new: newNativeRetirementFixture},
+		{name: "native path response", new: newNativeRetirementFixture, response: true},
+		{name: "queue path response", new: newQueuedRetirementFixture, response: true},
+	} {
 		for _, retired := range []bool{false, true} {
-			name := queued + "/reserved ID kept"
-			if retired {
-				name = queued + "/reserved ID retired"
-			}
-			t.Run(name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/reserved ID retired=%t", test.name, retired), func(t *testing.T) {
 				nativeOrdinaryTest(t, func(t *testing.T) {
-					f := newNativeRetirementFixture(t, retirementCIDB)
-					if queued == "path response" {
+					f := test.new(t, retirementCIDB)
+					if test.response {
 						f.validate(t, retirementCIDB)
 					}
 					before := len(f.writes())
 					f.holdNext()
 					writeAsync(t, f.stream, 1200)
 					require.Equal(t, before+1, len(f.writes()))
-					if queued == "path response" {
+					if test.response {
 						f.receive(t, f.candidate, challenge)
 					} else {
 						f.receive(t, f.candidate, &wire.PingFrame{}) // a new tuple starts validation
 					}
 					require.Equal(t, before+1, len(f.writes()))
-					waiting := 0
-					for _, request := range ownedRequests(f.c.emission.local.(*nativeOrdinarySender).endpoint) {
-						if shortHeaderDestConnID(t, request.members[0].buffer.Data, retirementCIDB.Len()) == retirementCIDB {
-							waiting++
-						}
-					}
-					require.Equal(t, 1, waiting, "the candidate's packet is queued before the retirement")
+					planned := f.nextPacketNumber()
 
 					retirePriorTo := uint64(2)
 					if retired {
@@ -451,8 +613,10 @@ func TestOrdinaryConnIDRetirementOnCandidateTuple(t *testing.T) {
 						require.Empty(t, packetsUsing(sent, retirementCIDB))
 						return
 					}
-					require.Len(t, packetsUsing(sent, retirementCIDB), 1)
-					if queued == "path response" {
+					candidate := packetsUsing(sent, retirementCIDB)
+					require.Len(t, candidate, 1)
+					require.Less(t, candidate[0], planned, "the candidate's packet was queued before the retirement")
+					if test.response {
 						var responses [][8]byte
 						for _, packet := range sent {
 							responses = append(responses, packet.responses...)

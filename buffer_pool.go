@@ -64,6 +64,17 @@ func (b *packetBuffer) finishLossSubmission(through int) {
 	}
 }
 
+// finishDeniedSubmission settles a write that its permit stopped after through
+// bytes. Only a retired connection ID returns the rest to recovery. A fenced
+// candidate has no further use for it.
+func (b *packetBuffer) finishDeniedSubmission(through int, permit connIDPermit) {
+	if permit.valid() {
+		b.finishLossSubmission(through)
+	} else if b != nil {
+		b.lossSubmission.Revoke(through)
+	}
+}
+
 func (b *packetBuffer) putBack() {
 	b.finishLossSubmission(0) // never submitted
 

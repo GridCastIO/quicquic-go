@@ -36,8 +36,8 @@ func newSendTarget(addr net.Addr, info packetInfo) *sendTarget {
 type sendMetadata struct {
 	terminalReceipts           []*pathAbandonReceipt // nil unless the packet carries PATH_ABANDON
 	credit                     *sendReservation
-	target                     *sendTarget  // nil uses the active connection tuple
-	connIDPermit               connIDPermit // checked by the native sender only; sendQueue ignores it (#1904)
+	target                     *sendTarget // nil uses the active connection tuple
+	connIDPermit               connIDPermit
 	handshake                  bool
 	mtuProbe                   bool
 	shortSoftwareDatagramGroup bool
@@ -345,7 +345,8 @@ func (h *sendQueue) Run() error {
 // 3. Eventual detection of loss PingFrame.
 // The caller keeps ownership of the entry's buffer. A fenced candidate's
 // entry or an untargeted entry superseded by a newer path generation is
-// discarded here, before any of its submissions.
+// discarded here, before any of its submissions. So is an entry whose
+// destination connection ID the peer retired, and recovery takes its packets back.
 func (h *sendQueue) writeEntry(e queueEntry) error {
 	var route *remoteAddrInfo
 	if e.metadata.target == nil && h.routes != nil {
@@ -364,27 +365,34 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 		// without publishing terminal receipts or size feedback.
 		return nil
 	}
+	permit := submissionPermit{authority: h.authority, connID: e.metadata.connIDPermit}
+	if !permit.connID.valid() {
+		e.buf.finishDeniedSubmission(0, permit.connID)
+		return nil
+	}
 	var (
 		size protocol.ByteCount
 		err  error
 	)
 	if target := e.metadata.target; target != nil {
 		if h.targeted != nil {
-			err = h.targeted.writeAuthorizedTo(e.buf.Data, target.addr, target.oob, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
+			err = h.targeted.writeAuthorizedTo(e.buf.Data, target.addr, target.oob, e.gsoSize, e.ecn, permit, e.buf)
 		} else {
 			err = h.conn.WriteTo(e.buf.Data, target.addr, target.info)
 		}
 		if err == nil || (h.targeted == nil && uncertainWrite(err)) {
 			e.buf.finishLossSubmission(len(e.buf.Data))
+		} else if errors.Is(err, errSubmissionDenied) {
+			e.buf.finishDeniedSubmission(0, permit.connID)
 		}
 		if errors.Is(err, errNetworkAdmissionDenied) {
 			return err
 		}
 		return nil
 	} else if route != nil {
-		size, err = h.routes.writeAuthorizedSnapshot(e.buf.Data, route, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
+		size, err = h.routes.writeAuthorizedSnapshot(e.buf.Data, route, e.gsoSize, e.ecn, permit, e.buf)
 	} else if h.authorized != nil {
-		size, err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, submissionPermit{authority: h.authority}, e.buf)
+		size, err = h.authorized.writeAuthorized(e.buf.Data, e.gsoSize, e.ecn, permit, e.buf)
 	} else {
 		err = h.conn.Write(e.buf.Data, e.gsoSize, e.ecn)
 		size = e.buf.Len()
@@ -410,7 +418,10 @@ func (h *sendQueue) writeEntryWithRoute(e queueEntry, route *remoteAddrInfo) err
 	}
 	if err != nil {
 		if errors.Is(err, errSubmissionDenied) {
-			return nil // fenced during the write; the caller releases the entry
+			// Fenced or revoked during the write. A write that made progress has
+			// already settled its receipt. The caller releases the entry.
+			e.buf.finishDeniedSubmission(0, permit.connID)
+			return nil
 		}
 		if !isSendMsgSizeErr(err) {
 			return err
@@ -453,8 +464,12 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 	return h.sendBatchEntries(group, bs)
 }
 
+// eligibleBatchPrefix returns the entries one batched call can submit now, or nil.
+// It ends before an entry whose connection ID is retired, which the per-packet path
+// then discards.
 func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAddrInfo, bs batchSender) []queueEntry {
-	if len(remaining) < 2 || remaining[0].gsoSize != 0 || remaining[0].metadata.target != nil || remaining[0].metadata.hasTerminalReceipt() {
+	if len(remaining) < 2 || remaining[0].gsoSize != 0 || remaining[0].metadata.target != nil || remaining[0].metadata.hasTerminalReceipt() ||
+		!remaining[0].metadata.connIDPermit.valid() {
 		return nil
 	}
 	if route != nil {
@@ -469,7 +484,7 @@ func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAdd
 	end := 1
 	for end < len(remaining) {
 		e := remaining[end]
-		if e.gsoSize != 0 || e.ecn != ecn || e.metadata.target != nil || e.metadata.hasTerminalReceipt() ||
+		if e.gsoSize != 0 || e.ecn != ecn || e.metadata.target != nil || e.metadata.hasTerminalReceipt() || !e.metadata.connIDPermit.valid() ||
 			(route != nil && e.metadata.pathGeneration != gen) {
 			break
 		}

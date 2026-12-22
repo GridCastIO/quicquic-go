@@ -13,8 +13,9 @@ import (
 // decisions. It never holds packet storage. Native writes already qualify
 // recovery via localRegistration and don't need a second receipt.
 type LossSubmission struct {
-	state *submissionState
-	end   int
+	state  *submissionState
+	end    int
+	notice *revocationNotice // of the handler that registered the packets
 }
 
 // Even generations are open. Recovery sets the low bit under mu to require
@@ -25,6 +26,7 @@ type submissionState struct {
 	generation atomic.Uint32
 	mu         sync.Mutex
 	done       bool
+	revoked    bool // everything after through was proven unsent
 	through    int
 	pending    []pendingLoss
 }
@@ -61,10 +63,13 @@ func TrackSubmission(handler SentPacketHandler, path protocol.PathID, level prot
 		return
 	}
 	p := space.history.packets[i]
-	if p == nil || !p.Outstanding() {
+	// Only an outstanding packet has loss statistics. A revocation also applies to
+	// every other packet, because its number would count toward packet distance.
+	if p == nil || (!p.Outstanding() && h.revocations == nil) {
 		return
 	}
 	p.position = receipt.position(end)
+	receipt.notice = h.revocations
 }
 
 func (r *LossSubmission) position(end int) lossPosition {
@@ -100,17 +105,30 @@ func (r *LossSubmission) SubmittedPrefix(through int) {
 
 // Complete publishes the prefix that was or may have been submitted. Only
 // losses declared before the write finished need deferred accounting.
-func (r *LossSubmission) Complete(through int) {
+func (r *LossSubmission) Complete(through int) { r.settle(through, false) }
+
+// Revoke is Complete for a write that stopped because the peer retired its
+// destination connection ID. It proves that nothing after through was submitted, so
+// recovery takes those packets back instead of waiting for the network to lose them.
+func (r *LossSubmission) Revoke(through int) {
+	notice := r.notice
+	if r.settle(through, true) && notice != nil {
+		notice.publish()
+	}
+}
+
+// settle reports whether it left packets revoked.
+func (r *LossSubmission) settle(through int, revoked bool) bool {
 	if r.end == 0 {
-		return
+		return false
 	}
 	s := r.state
 	full := through >= r.end
-	r.end = 0
+	r.end, r.notice = 0, nil
 	g := s.generation.Load() &^ 1
 	advance := full && g < ^uint32(0)-1
 	if advance && s.generation.CompareAndSwap(g, g+2) {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,7 +136,7 @@ func (r *LossSubmission) Complete(through int) {
 		s.through = 0
 		s.generation.Store(g + 2)
 	} else {
-		s.done = true
+		s.done, s.revoked = true, revoked && !full
 		s.through = through
 		r.state = nil
 	}
@@ -128,6 +146,19 @@ func (r *LossSubmission) Complete(through int) {
 		}
 	}
 	s.pending = nil
+	return revoked && !full
+}
+
+// revoked reports that the packet's own write was revoked before reaching it. A
+// revoked state is never reused, so an earlier write's packets have another generation.
+func (pos lossPosition) revoked() bool {
+	s := pos.submission
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revoked && s.generation.Load()&^1 == pos.generation && int(pos.end) > s.through
 }
 
 func (pos lossPosition) adjust(stats *utils.ConnectionStats, length protocol.ByteCount) {

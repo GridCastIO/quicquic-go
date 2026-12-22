@@ -20,6 +20,17 @@ type packetSizeRecoveryProbe struct {
 	retryable                            bool // an ordinary loss/PTO opportunity for this liveness epoch
 }
 
+// unsent takes back an attempt or follow-up that never left the host, so that
+// preparePacketSizeRecovery sends it again. A follow-up can also be the only packet
+// of a liveness probe, which then starts over.
+func (p *packetSizeRecoveryProbe) unsent(number protocol.PacketNumber, followup bool) {
+	if followup && p.number != number {
+		p.followupSent = false
+		return
+	}
+	*p = packetSizeRecoveryProbe{size: p.size, timeout: p.timeout}
+}
+
 type packetSizeRecoveryIntent struct {
 	probe    *packetSizeRecoveryProbe
 	followup bool
@@ -96,11 +107,17 @@ func (c *Conn) preparePacketSizeRecovery(now monotime.Time) packetSizeRecoveryIn
 
 // Recovery PINGs aren't retransmitted by a frame handler. The padded attempts
 // use the MTU-probe loss exemption; follow-up PINGs retain ordinary loss rules.
-type packetSizeRecoveryHandler struct{ lost func() }
+type packetSizeRecoveryHandler struct {
+	lost     func()
+	probe    *packetSizeRecoveryProbe
+	number   protocol.PacketNumber
+	followup bool
+}
 
 func (*packetSizeRecoveryHandler) IsMTURecoveryPacket() {}
 
 func (*packetSizeRecoveryHandler) OnAcked(wire.Frame) {}
+func (h *packetSizeRecoveryHandler) OnUnsent()        { h.probe.unsent(h.number, h.followup) }
 func (h *packetSizeRecoveryHandler) OnLost(wire.Frame) {
 	if h.lost != nil {
 		h.lost()
@@ -126,11 +143,13 @@ func (e *packetEmission) packetSizeRecovery(intent packetSizeRecoveryIntent, now
 	if e.bbr != nil && !e.reserveLocal(size, false, false, now) {
 		return e.localBlocked()
 	}
-	ping := ackhandler.Frame{Frame: &wire.PingFrame{}, Handler: &packetSizeRecoveryHandler{lost: intent.lost}}
+	handler := &packetSizeRecoveryHandler{lost: intent.lost, probe: intent.probe, followup: intent.followup}
+	ping := ackhandler.Frame{Frame: &wire.PingFrame{}, Handler: handler}
 	p, buf, err := e.packer.packMTUProbePacket(e.route, ping, size, e.version)
 	if err != nil {
 		return emissionResult{err: err}
 	}
+	handler.number = p.PacketNumber
 	p.IsPathMTUProbePacket = !intent.followup
 	ecn := e.selected().ECNMode(true)
 	e.policy.logShortHeaderPacket(p, ecn, buf.Len())
