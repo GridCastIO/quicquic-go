@@ -34,7 +34,7 @@ type newConnID struct {
 // connIDPermit allows submitting a datagram built with one destination connection
 // ID. The peer revokes it by retiring that ID's sequence number. The connection
 // goroutine captures it when it builds the datagram, and the native endpoint and the
-// default send queue check it before every submission.
+// default send queue check it before every submission. A send batch is one submission.
 // The zero value is not subject to retirement.
 type connIDPermit struct {
 	retirePriorTo *atomic.Uint64

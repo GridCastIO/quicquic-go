@@ -464,12 +464,17 @@ func (h *sendQueue) runBatched(e queueEntry, bs batchSender) error {
 	return h.sendBatchEntries(group, bs)
 }
 
+// batchable reports whether a batched call can carry the entry. The per-packet path
+// handles every other entry, and discards one whose connection ID is retired.
+func (e *queueEntry) batchable() bool {
+	return e.gsoSize == 0 && e.metadata.target == nil && !e.metadata.hasTerminalReceipt() && e.metadata.connIDPermit.valid()
+}
+
 // eligibleBatchPrefix returns the entries one batched call can submit now, or nil.
-// It ends before an entry whose connection ID is retired, which the per-packet path
-// then discards.
+// The call is a single submission. An external callback may write its datagrams one
+// by one, but a retirement during the call applies only to the entries after it.
 func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAddrInfo, bs batchSender) []queueEntry {
-	if len(remaining) < 2 || remaining[0].gsoSize != 0 || remaining[0].metadata.target != nil || remaining[0].metadata.hasTerminalReceipt() ||
-		!remaining[0].metadata.connIDPermit.valid() {
+	if len(remaining) < 2 || !remaining[0].batchable() {
 		return nil
 	}
 	if route != nil {
@@ -483,9 +488,8 @@ func (h *sendQueue) eligibleBatchPrefix(remaining []queueEntry, route *remoteAdd
 	gen := remaining[0].metadata.pathGeneration
 	end := 1
 	for end < len(remaining) {
-		e := remaining[end]
-		if e.gsoSize != 0 || e.ecn != ecn || e.metadata.target != nil || e.metadata.hasTerminalReceipt() || !e.metadata.connIDPermit.valid() ||
-			(route != nil && e.metadata.pathGeneration != gen) {
+		e := &remaining[end]
+		if !e.batchable() || e.ecn != ecn || (route != nil && e.metadata.pathGeneration != gen) {
 			break
 		}
 		end++
@@ -626,8 +630,8 @@ func (h *sendQueue) Close() {
 	}
 }
 
-// An error without a progress count cannot prove non-submission unless
-// authority or network policy explicitly refused the write.
+// An error without a progress count cannot prove non-submission unless the
+// submission permit or network policy explicitly refused the write.
 func uncertainWrite(err error) bool {
 	return err != nil && !errors.Is(err, errSubmissionDenied) && !errors.Is(err, errNetworkAdmissionDenied)
 }

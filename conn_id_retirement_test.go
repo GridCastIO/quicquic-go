@@ -328,6 +328,27 @@ func TestOrdinaryConnIDRetirementRevokesQueuedPackets(t *testing.T) {
 			})
 		})
 
+		t.Run(sender.name+"/replaced before closing", func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := sender.new(t)
+				before, _ := hold(t, f)
+				f.announce(t, 2, 2, retirementCIDB)
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					f.c.destroy(nil)
+				}()
+				synctest.Wait()
+				require.NotNil(t, f.c.closeErr.Load(), "the connection closes while the worker is inside the socket")
+				built := f.built()
+				f.release()
+				<-closed
+				f.settle()
+				require.Len(t, packetsUsing(f.packets(t, before), retirementCIDA), 1, "draining submits none of the revoked packets")
+				require.Equal(t, built, f.built(), "a closed connection builds nothing from what they carried")
+			})
+		})
+
 		t.Run(sender.name+"/still valid", func(t *testing.T) {
 			nativeOrdinaryTest(t, func(t *testing.T) {
 				f := sender.new(t)
@@ -350,7 +371,7 @@ func TestOrdinaryConnIDRetirementRevokesQueuedPackets(t *testing.T) {
 	}
 }
 
-// A path MTU probe that never left the host says nothing about the size it tested.
+// A path MTU probe refused for its connection ID says nothing about the size it tested.
 func TestOrdinaryConnIDRetirementRevokesMTUProbe(t *testing.T) {
 	for _, sender := range retirementSenders {
 		t.Run(sender.name, func(t *testing.T) {
@@ -415,9 +436,9 @@ func TestOrdinaryConnIDRetirementRevokesPathResponses(t *testing.T) {
 				sent := f.packets(t, before)
 				require.Len(t, packetsUsing(sent, retirementCIDA), 1)
 				require.Empty(t, packetsUsing(sent, retirementCIDB))
-				last := sent[len(sent)-1].pn
-				require.LessOrEqual(t, len(sent), 3, "the held packet is within the packet threshold of what was submitted")
-				f.receive(t, f.active, &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: last, Largest: last}}})
+				require.GreaterOrEqual(t, len(sent), 2)
+				next := sent[1].pn // directly after the held packet, except for the responses
+				f.receive(t, f.active, &wire.AckFrame{AckRanges: []wire.AckRange{{Smallest: next, Largest: next}}})
 				require.Zero(t, f.c.ConnectionStats().PacketsLost)
 			})
 		})
@@ -489,6 +510,7 @@ func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
 	t.Setenv(disableShortGSOSegmentsEnv, "false")
 	// Each fixture returns the buffers its sender holds, which must not be submitted.
 	native := func(t *testing.T, controller string) (*testConnection, func() []segmentedBuffer) {
+		t.Helper()
 		tc, sender, socket := nativeProbeRecoveryConnection(t, controller)
 		conn := tc.conn.conn.(*nativeOrdinaryConn)
 		conn.sendConn = gsoCapableConn{conn.sendConn}
@@ -505,6 +527,7 @@ func TestSegmentedBuffersCarryOneConnID(t *testing.T) {
 		}
 	}
 	queue := func(t *testing.T, controller string) (*testConnection, func() []segmentedBuffer) {
+		t.Helper()
 		conf := &Config{InitialPacketSize: 1200, EnableDatagrams: true}
 		require.NoError(t, conf.SetCongestionControlV1(controller))
 		tc := newConfiguredEmissionTestConnection(t, true, conf)

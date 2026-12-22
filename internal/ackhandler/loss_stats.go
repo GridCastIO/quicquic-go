@@ -26,7 +26,7 @@ type submissionState struct {
 	generation atomic.Uint32
 	mu         sync.Mutex
 	done       bool
-	revoked    bool // everything after through was proven unsent
+	revoked    bool // everything after through was proven unsubmitted
 	through    int
 	pending    []pendingLoss
 }
@@ -63,11 +63,11 @@ func TrackSubmission(handler SentPacketHandler, path protocol.PathID, level prot
 		return
 	}
 	p := space.history.packets[i]
-	// Only an outstanding packet has loss statistics. A revocation also applies to
-	// every other packet, because its number would count toward packet distance.
-	if p == nil || (!p.Outstanding() && h.revocations == nil) {
+	if p == nil {
 		return
 	}
+	// A packet that isn't outstanding has no loss statistics, but a revocation still
+	// applies to it, because its number would count toward packet distance.
 	p.position = receipt.position(end)
 	receipt.notice = h.revocations
 }

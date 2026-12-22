@@ -80,9 +80,7 @@ func (r *localPacketRanks) startAt(pn protocol.PacketNumber) {
 }
 
 func (r *localPacketRanks) exclude(pn protocol.PacketNumber) {
-	if len(r.words) == 0 {
-		r.base = pn &^ 63
-	}
+	r.startAt(pn)
 	i := int((pn - r.base) / 64)
 	if pn < r.base {
 		panic("unqualified packet precedes retained rank base")

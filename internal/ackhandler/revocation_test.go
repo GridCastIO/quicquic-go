@@ -147,6 +147,41 @@ func TestRevokedSubmissionSettlesBeforeRecoveryDecisions(t *testing.T) {
 	}
 }
 
+// If nothing was submitted, there is nothing left to time out.
+func TestRevokedSubmissionCancelsProbeTimeout(t *testing.T) {
+	forEachController(t, func(t *testing.T, f *revocationFixture) {
+		f.h.DropPackets(protocol.EncryptionInitial, f.start)
+		f.h.DropPackets(protocol.EncryptionHandshake, f.start)
+		receipt, revoked := f.track(0, protocol.Encryption1RTT, 2)
+		deadline := f.h.GetLossDetectionTimeout()
+		require.False(t, deadline.IsZero())
+		receipt.Revoke(0)
+		outcome, err := f.h.OnLossDetectionTimeout(deadline)
+		require.NoError(t, err)
+		require.Zero(t, outcome)
+		require.Zero(t, f.h.ptoCount)
+		require.Equal(t, revoked, f.packets.Lost)
+		require.True(t, f.h.GetLossDetectionTimeout().IsZero())
+	})
+}
+
+// The worker can revoke a write while the connection is settling another one, after
+// the scan passed its packets. The next settlement must return them.
+func TestRevokedSubmissionDuringSettlement(t *testing.T) {
+	f := newRevocationFixture("Reno")
+	first, passed := f.track(0, protocol.Encryption1RTT, 1)
+	pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
+	revokeFirst := &customFrameHandler{onLost: func(wire.Frame) { first.Revoke(0) }}
+	f.h.SentPacket(f.start, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}, Handler: revokeFirst}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
+	var second LossSubmission
+	TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, 1200, &second)
+	second.Revoke(0)
+	f.settle(time.Millisecond)
+	require.Empty(t, f.packets.Lost, "the scan had already passed the first packet")
+	f.settle(2 * time.Millisecond)
+	require.Equal(t, passed, f.packets.Lost)
+}
+
 // Something else can settle a packet while its write is still pending. The late
 // revocation then has nothing to return.
 func TestRevokedSubmissionAfterSettlement(t *testing.T) {
@@ -282,17 +317,17 @@ func TestRevokedSubmissionLeavesECNUnvalidated(t *testing.T) {
 	}
 }
 
-type unsentRecorder struct {
+type unsubmittedRecorder struct {
 	customFrameHandler
 	calls []string
 }
 
-func (h *unsentRecorder) OnUnsent() { h.calls = append(h.calls, "unsent") }
+func (h *unsubmittedRecorder) OnUnsubmitted() { h.calls = append(h.calls, "unsubmitted") }
 
 // An owner that draws conclusions from loss first learns that nothing was lost.
 func TestRevokedSubmissionTellsFrameOwner(t *testing.T) {
 	f := newRevocationFixture("Reno")
-	owner := &unsentRecorder{}
+	owner := &unsubmittedRecorder{}
 	owner.onLost = func(wire.Frame) { owner.calls = append(owner.calls, "lost") }
 	pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
 	f.h.SentPacket(f.start, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}, Handler: owner}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
@@ -300,5 +335,5 @@ func TestRevokedSubmissionTellsFrameOwner(t *testing.T) {
 	TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, 1200, &receipt)
 	receipt.Revoke(0)
 	f.settle(time.Millisecond)
-	require.Equal(t, []string{"unsent", "lost"}, owner.calls)
+	require.Equal(t, []string{"unsubmitted", "lost"}, owner.calls)
 }

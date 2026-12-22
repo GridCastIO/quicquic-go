@@ -611,7 +611,7 @@ func TestJumboFallbackProbeDeadlineAndLaterAck(t *testing.T) {
 	require.NoError(t, q.Run())
 }
 
-// A recovery probe that never left the host can't show that its size fails, and
+// A recovery probe refused for its connection ID can't show that its size fails, and
 // nothing but its replacement would produce that evidence on an idle connection.
 func TestJumboFallbackProbeUnderRetiredConnID(t *testing.T) {
 	for _, followup := range []bool{false, true} {

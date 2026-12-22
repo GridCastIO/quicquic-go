@@ -325,8 +325,8 @@ func (h *mtuFinderAckHandler) disposeLocal() {
 	h.inFlight = protocol.InvalidByteCount
 }
 
-// OnUnsent ends a probe that the default sender's recovery took back.
-func (h *mtuFinderAckHandler) OnUnsent() { h.disposeLocal() }
+// OnUnsubmitted ends a probe that the default sender's recovery took back.
+func (h *mtuFinderAckHandler) OnUnsubmitted() { h.disposeLocal() }
 
 // markLocalUncertain keeps the probe outstanding, so an ACK still raises the size.
 // A later loss proves nothing about the path if the probe never left the host.

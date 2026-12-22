@@ -28,11 +28,11 @@ func (n *revocationNotice) take() bool {
 	return n != nil && n.pending.Load() && n.pending.Swap(false)
 }
 
-// unsentFrameHandler is an optional FrameHandler capability for owners that must
-// tell a frame that never left the host from one the network lost. OnUnsent runs
-// immediately before OnLost.
-type unsentFrameHandler interface {
-	OnUnsent()
+// unsubmittedFrameHandler is an optional FrameHandler capability for owners that must
+// tell a frame that never entered the socket from one the network lost.
+// OnUnsubmitted runs immediately before OnLost.
+type unsubmittedFrameHandler interface {
+	OnUnsubmitted()
 }
 
 // ObserveRevokedSubmissions makes the handler take back packets whose
@@ -44,8 +44,8 @@ func ObserveRevokedSubmissions(handler SentPacketHandler, wake chan<- struct{}) 
 	}
 }
 
-// SettleRevokedSubmissions returns what revoked packets carried to their owners. Every
-// recovery decision that interprets outstanding packets settles them first as well.
+// SettleRevokedSubmissions returns what revoked packets carried to their owners. An
+// ACK, a recovery timer and a request for a probe packet settle them first as well.
 func SettleRevokedSubmissions(handler SentPacketHandler, now monotime.Time) {
 	if h, ok := handler.(*sentPacketHandler); ok {
 		h.settleRevoked(now)
@@ -55,9 +55,9 @@ func SettleRevokedSubmissions(handler SentPacketHandler, now monotime.Time) {
 // settleRevoked retires packets that provably never entered the socket. Unlike a
 // loss, that is no evidence about the network: it leaves congestion control, loss
 // statistics, MTU search and ECN validation alone, and the spent packet numbers
-// don't count toward packet distance. An ECN mark stays counted as sent, which can
-// leave the path unvalidated but never fails it. The probe timer of older packets may
-// still run from the revoked registration, so one probe can be late by its age.
+// don't count toward packet distance. An ECN mark stays counted as sent but never as
+// lost, so the path can stay unvalidated. The probe timer of older packets may still
+// run from the revoked registration, so one probe can be late by its age.
 func (h *sentPacketHandler) settleRevoked(now monotime.Time) {
 	if !h.revocations.take() {
 		return
@@ -88,8 +88,8 @@ func (h *sentPacketHandler) retireRevoked(ps *packetNumberSpace, pn protocol.Pac
 	ps.history.DeclareLost(pn)
 	h.removeFromBytesInFlight(p)
 	for _, f := range p.Frames {
-		if u, ok := f.Handler.(unsentFrameHandler); ok {
-			u.OnUnsent()
+		if u, ok := f.Handler.(unsubmittedFrameHandler); ok {
+			u.OnUnsubmitted()
 		}
 	}
 	if p.IsAckEliciting() {

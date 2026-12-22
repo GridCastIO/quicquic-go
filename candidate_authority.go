@@ -15,7 +15,7 @@ import (
 var (
 	errCandidateFenced  = errors.New("quic: candidate group no longer admits connections")
 	errCandidateRevoked = errors.New("quic: candidate authority revoked")
-	errSubmissionDenied = errors.New("quic: candidate authority denied socket submission")
+	errSubmissionDenied = errors.New("quic: socket submission denied")
 )
 
 // Connection authority states. Only candidateGroup transitions them.
