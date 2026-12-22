@@ -222,6 +222,63 @@ func TestRevokedSubmissionAfterSettlement(t *testing.T) {
 	}
 }
 
+// A blocked writer can outlast several probe timeouts. Each one takes a packet out of
+// history while BBR still holds its outcome open, until a later ACK decides it.
+func TestRevokedSubmissionAfterProbeTimeouts(t *testing.T) {
+	forEachController(t, func(t *testing.T, f *revocationFixture) {
+		f.h.DropPackets(protocol.EncryptionInitial, f.start)
+		f.h.DropPackets(protocol.EncryptionHandshake, f.start)
+		f.ack(t, 100*time.Millisecond, f.send(0, protocol.Encryption1RTT)) // measures the RTT
+		window := f.h.congestion.GetCongestionWindow()
+		var receipt LossSubmission
+		var probed []protocol.PacketNumber
+		at := time.Second
+		for i := range 5 {
+			pn := f.send(at, protocol.Encryption1RTT)
+			TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, 1200*(i+1), &receipt)
+			probed = append(probed, pn)
+			at += time.Second
+			require.True(t, f.h.QueueProbePacketAt(protocol.Encryption1RTT, f.start.Add(at)))
+		}
+		require.Equal(t, probed, f.packets.Lost)
+		receipt.Revoke(0)
+		f.settle(at)
+		f.requireNoLoss(t, window)
+
+		f.ack(t, at+100*time.Millisecond, f.send(at, protocol.Encryption1RTT))
+		require.GreaterOrEqual(t, f.h.congestion.GetCongestionWindow(), window)
+		if d := f.h.congestionEvents; d != nil {
+			require.Zero(t, d.recovery.reported, "revoked packets can't show persistent congestion")
+		}
+		require.Equal(t, probed, f.packets.Lost)
+	})
+}
+
+// One write can stay blocked while many later ones finish on another route. Recovery
+// keeps only the blocked one, which it can no longer compare with any packet.
+func TestRevokedSubmissionForgetsFinishedWrites(t *testing.T) {
+	forEachController(t, func(t *testing.T, f *revocationFixture) {
+		giveUp := func(receipt *LossSubmission) {
+			f.trackOn(receipt, 0, protocol.Encryption1RTT, 1)
+			require.True(t, f.h.QueueProbePacketAt(protocol.Encryption1RTT, f.start.Add(time.Second)))
+		}
+		var blocked, finished LossSubmission
+		giveUp(&blocked)
+		for range 100 {
+			giveUp(&finished)
+			finished.Complete(1200)
+		}
+		require.LessOrEqual(t, len(f.h.appDataPackets.history.unsettled), 2)
+
+		later := f.send(time.Second, protocol.Encryption1RTT)
+		blocked.Revoke(0)
+		f.settle(time.Second)
+		require.Empty(t, f.h.appDataPackets.history.unsettled)
+		f.ack(t, 1100*time.Millisecond, later)
+		require.Equal(t, []protocol.PacketNumber{later}, f.packets.Acked)
+	})
+}
+
 // Buffers are pooled, so one receipt serves many writes.
 func TestRevokedSubmissionReceiptReuse(t *testing.T) {
 	forEachController(t, func(t *testing.T, f *revocationFixture) {
@@ -237,42 +294,50 @@ func TestRevokedSubmissionReceiptReuse(t *testing.T) {
 	})
 }
 
+func sendPathProbe(f *revocationFixture, r *LossSubmission, end int) {
+	pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
+	f.h.SentPacket(f.start, pn, protocol.InvalidPacketNumber, nil, []Frame{f.packets.NewPingFrame(pn)}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+	TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, end, r)
+}
+
 // A revoked packet number was never on the wire, so it can't be evidence that an
 // older packet was reordered.
 func TestRevokedSubmissionPacketDistance(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		send func(f *revocationFixture, receipt *LossSubmission, end int) // registers one packet
+		name    string
+		expires time.Duration
+		send    func(f *revocationFixture, receipt *LossSubmission, end int) // registers one packet
 	}{
-		{"data", func(f *revocationFixture, r *LossSubmission, end int) {
+		{"data", 0, func(f *revocationFixture, r *LossSubmission, end int) {
 			pn := f.send(0, protocol.Encryption1RTT)
 			TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, end, r)
 		}},
-		{"ACK only", func(f *revocationFixture, r *LossSubmission, end int) {
+		{"ACK only", 0, func(f *revocationFixture, r *LossSubmission, end int) {
 			pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
 			f.h.SentPacket(f.start, pn, 1, nil, nil, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
 			TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, end, r)
 		}},
-		{"path probe", func(f *revocationFixture, r *LossSubmission, end int) {
-			pn := f.h.PopPacketNumber(protocol.Encryption1RTT)
-			f.h.SentPacket(f.start, pn, protocol.InvalidPacketNumber, nil, []Frame{f.packets.NewPingFrame(pn)}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
-			TrackSubmission(f.h, 0, protocol.Encryption1RTT, pn, end, r)
-		}},
+		{"path probe", 0, sendPathProbe},
+		{"expired path probe", pathProbePacketLossTimeout, sendPathProbe},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			forEachController(t, func(t *testing.T, f *revocationFixture) {
+				f.h.DropPackets(protocol.EncryptionInitial, f.start)
+				f.h.DropPackets(protocol.EncryptionHandshake, f.start)
+				f.h.rttStats.UpdateRTT(2*test.expires, 0) // the oldest packet must not time out
 				oldest := f.send(0, protocol.Encryption1RTT)
 				var receipt LossSubmission
 				for i := range 4 {
 					test.send(f, &receipt, i+1)
 				}
 				newest := f.send(0, protocol.Encryption1RTT)
+				f.h.ExpirePathProbes(f.start.Add(test.expires))
 				receipt.Revoke(0)
-				f.settle(time.Millisecond)
+				f.settle(test.expires + time.Millisecond)
 				f.packets.Reset()
-				f.ack(t, 50*time.Millisecond, newest)
+				f.ack(t, test.expires+50*time.Millisecond, newest)
 				require.NotContains(t, f.packets.Lost, oldest)
-				f.ack(t, 60*time.Millisecond, oldest, newest)
+				f.ack(t, test.expires+60*time.Millisecond, oldest, newest)
 				require.Contains(t, f.packets.Acked, oldest)
 			})
 		})

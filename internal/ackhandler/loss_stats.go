@@ -149,16 +149,20 @@ func (r *LossSubmission) settle(through int, revoked bool) bool {
 	return revoked && !full
 }
 
-// revoked reports that the packet's own write was revoked before reaching it. A
-// revoked state is never reused, so an earlier write's packets have another generation.
-func (pos lossPosition) revoked() bool {
+// unsubmitted reports that the packet's own write hasn't reached it yet, and whether
+// the write was revoked before it could. A revoked state is never reused, so an
+// earlier write's packets have another generation.
+func (pos lossPosition) unsubmitted() (pending, revoked bool) {
 	s := pos.submission
-	if s == nil {
-		return false
+	if s == nil || s.generation.Load()&^1 != pos.generation {
+		return false, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.revoked && s.generation.Load()&^1 == pos.generation && int(pos.end) > s.through
+	if s.generation.Load()&^1 != pos.generation || int(pos.end) <= s.through {
+		return false, false
+	}
+	return !s.done, s.revoked
 }
 
 func (pos lossPosition) adjust(stats *utils.ConnectionStats, length protocol.ByteCount) {

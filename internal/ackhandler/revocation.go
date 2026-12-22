@@ -55,9 +55,10 @@ func SettleRevokedSubmissions(handler SentPacketHandler, now monotime.Time) {
 // settleRevoked retires packets that provably never entered the socket. Unlike a
 // loss, that is no evidence about the network: it leaves congestion control, loss
 // statistics, MTU search and ECN validation alone, and the spent packet numbers
-// don't count toward packet distance. An ECN mark stays counted as sent but never as
-// lost, so the path can stay unvalidated. The probe timer of older packets may still
-// run from the revoked registration, so one probe can be late by its age.
+// don't count toward packet distance. The same goes for a packet that recovery has
+// already given up on, whose frames and flight went back then. An ECN mark stays
+// counted as sent, so the path can stay unvalidated. A timer may still run from the
+// revoked registration, so one probe can be late by its age.
 func (h *sentPacketHandler) settleRevoked(now monotime.Time) {
 	if !h.revocations.take() {
 		return
@@ -69,22 +70,23 @@ func (h *sentPacketHandler) settleRevoked(now monotime.Time) {
 		}
 		h.beginCongestionFeedback(now, level, h.bytesInFlight, nil, protocol.InvalidPacketNumber)
 		for pn, p := range ps.history.Packets() {
-			if p.position.revoked() {
-				h.retireRevoked(ps, pn, p)
+			if _, revoked := p.position.unsubmitted(); revoked {
+				h.returnRevoked(ps, pn, p)
 			}
 		}
+		ps.history.takeRevoked(func(pn protocol.PacketNumber) {
+			ps.history.excludeFromDistance(pn)
+			h.discardCongestionPacket(level, pn)
+		})
 		h.finishCongestionFeedback()
 	}
 	h.setLossDetectionTimer(now)
 }
 
-func (h *sentPacketHandler) retireRevoked(ps *packetNumberSpace, pn protocol.PacketNumber, p *packet) {
-	ps.history.excludeFromDistance(pn)
-	if p.isPathProbePacket {
-		p.position = lossPosition{}
-		return // a path probe holds no flight and expires on its own timer
-	}
-	h.discardCongestionPacket(p.EncryptionLevel, pn)
+// returnRevoked gives back what a packet in history holds. DeclareLost moves its number
+// to the unsettled list, which the caller then settles. A path probe holds nothing
+// here and expires on its own timer.
+func (h *sentPacketHandler) returnRevoked(ps *packetNumberSpace, pn protocol.PacketNumber, p *packet) {
 	ps.history.DeclareLost(pn)
 	h.removeFromBytesInFlight(p)
 	for _, f := range p.Frames {
