@@ -13,6 +13,7 @@ import (
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
+	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -220,6 +221,60 @@ func TestRetiredPathCIDReturnsQueuedDataBehindBlockedWrite(t *testing.T) {
 		require.Empty(t, f.socket.writes, "the path stays silent")
 		require.Equal(t, 3000, f.targetBytes(t, survivor, 1), "the survivor also repairs the held packet")
 	})
+}
+
+// The connection ends when its last path has no room to store another CID. The refused
+// announcement still retires what it covers, so the shutdown can't use those CIDs either.
+func TestRetiredPathCIDStopsShutdownWritesWithFullStore(t *testing.T) {
+	const full = maxPathCIDRecords // the first sequence number without room
+	for _, test := range []struct {
+		name        string
+		retirePrior uint64
+		closeFirst  bool // the connection closes before the held write returns
+		writes      int
+	}{
+		{"kept, writer first", full - 1, false, 6}, // five data packets and the close
+		{"kept, close first", full - 1, true, 1},   // the close alone, as it ends queued data
+		{"retired, writer first", full, false, 0},
+		{"retired, close first", full, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			nativeOrdinaryTest(t, func(t *testing.T) {
+				f := &reliableFixture{admissionFixture: newAdmissionFixture(t, protocol.PerspectiveClient)}
+				f.stream = reliableStream(t, f.c)
+				for seq := uint64(1); seq < full; seq++ {
+					require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(0, seq, seq)))
+				}
+				f.settle(t)
+				last := f.destination(t, 0)
+				f.socket.writes = nil
+				f.socket.hold = nativeProbeHoldAll
+				f.write(t, 6000)
+				f.admissionFixture.pass(t)
+				require.Len(t, f.socket.writes, 1, "only the first write has entered the socket")
+				f.socket.writes = nil
+
+				err := creditIngress(t, f.tc, monotime.Now(), f.newCID(0, full, test.retirePrior))
+				var transportErr *qerr.TransportError
+				require.ErrorAs(t, err, &transportErr)
+				require.Equal(t, qerr.InternalError, transportErr.ErrorCode)
+				require.Len(t, f.c.connIDManager.pathCIDs[0].records, full, "the store stays bounded")
+
+				if !test.closeFirst {
+					f.socket.unblock()
+				}
+				f.c.sentFirstPacket = true // the fixture has no Initial flight
+				f.c.handleCloseError(&closeError{err: err})
+				f.c.emission.local.Close()
+				if test.closeFirst {
+					f.socket.unblock()
+				}
+				synctest.Wait()
+				require.Equal(t, test.writes, addressedTo(f.socket.writes, last))
+				require.Len(t, f.socket.writes, test.writes)
+			})
+		})
+	}
 }
 
 // Both paths use one endpoint and CIDs with the same sequence number. Retiring path

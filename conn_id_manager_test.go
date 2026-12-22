@@ -1758,6 +1758,31 @@ func TestConnIDManagerPermits(t *testing.T) {
 		require.False(t, m.pathPermitFor(1, cid(9)).valid(), "an ID the path doesn't hold counts as the oldest")
 	})
 
+	// A server's preferred address can repeat its first ID, which then has two sequence
+	// numbers on path zero.
+	t.Run("multipath keeps an ID issued twice until both retire", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		require.NoError(t, m.AddFromPreferredAddress(cid(0), protocol.StatelessResetToken{1}))
+		m.enablePathCIDs(func(wire.Frame) {})
+		add := func(seq, retirePriorTo uint64) {
+			require.NoError(t, m.addPathCID(&wire.PathNewConnectionIDFrame{SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(byte(seq))}, 0))
+		}
+		var permits [32]connIDPermit // enough lookups to see any dependence on map order
+		requireAll := func(valid bool) {
+			for i := range permits {
+				require.Equal(t, valid, permits[i].valid())
+				require.Equal(t, valid, m.pathPermitFor(0, cid(0)).valid())
+			}
+		}
+		for i := range permits {
+			permits[i] = m.pathPermitFor(0, cid(0))
+		}
+		add(2, 1)
+		requireAll(true)
+		add(3, 2)
+		requireAll(false)
+	})
+
 	// A peer must not reissue an ID under another sequence number, but the manager accepts it.
 	t.Run("a reserved ID outlives an active ID with the same bytes", func(t *testing.T) {
 		m := newConnIDManager(cid(0), noToken, noToken, nil)

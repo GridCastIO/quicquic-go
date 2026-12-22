@@ -50,9 +50,10 @@ func (h *connIDManager) pathPermit(id protocol.PathID) connIDPermit {
 	return connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
 }
 
-// pathPermitFor returns the permit for a packet built with any CID a path holds. A
-// probe's need not be the path's current one. A CID the path doesn't hold counts as the
-// oldest sequence number, as in permitForPath.
+// pathPermitFor returns the permit for a packet built with any live CID a path holds. A
+// probe's need not be the path's current one. Path zero can hold one CID under two
+// sequence numbers since before activation, and it stays usable until both retire. A CID
+// without a live record counts as the oldest sequence number, as in permitForPath.
 func (h *connIDManager) pathPermitFor(id protocol.PathID, connID protocol.ConnectionID) connIDPermit {
 	set := h.pathCIDs[id]
 	if set == nil {
@@ -60,8 +61,8 @@ func (h *connIDManager) pathPermitFor(id protocol.PathID, connID protocol.Connec
 	}
 	permit := connIDPermit{retirePriorTo: set.retirePrior}
 	for seq, entry := range set.records {
-		if entry.ConnectionID == connID {
-			permit.sequence = seq
+		if entry.ConnectionID == connID && !entry.retired {
+			permit.sequence = max(permit.sequence, seq)
 		}
 	}
 	return permit
@@ -117,9 +118,6 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	if active > 4 {
 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
 	}
-	if admit && len(set.records) == maxPathCIDRecords {
-		return errPathCIDCapacity
-	}
 	if !exists && f.SequenceNumber >= floor { // declined announcements included
 		for _, other := range h.pathCIDs {
 			for _, entry := range other.records {
@@ -129,7 +127,9 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			}
 		}
 	}
-	if admit {
+	// A full store refuses the new CID, but the announcement still retires what it covers.
+	full := admit && len(set.records) == maxPathCIDRecords
+	if admit && !full {
 		set.records[f.SequenceNumber] = receivedPathCID{newConnID: newConnID{SequenceNumber: f.SequenceNumber, ConnectionID: f.ConnectionID, StatelessResetToken: f.StatelessResetToken}, hasToken: true}
 	} else if exists && !old.hasToken {
 		old.hasToken, old.StatelessResetToken = true, f.StatelessResetToken
@@ -166,6 +166,9 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 				h.onActiveConnIDChange(active.ConnectionID)
 			}
 		}
+	}
+	if full {
+		return errPathCIDCapacity
 	}
 	return nil
 }
