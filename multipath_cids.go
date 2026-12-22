@@ -4,6 +4,7 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"sync/atomic"
 
 	"github.com/GridCastIO/quicquic-go/internal/monotime"
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
@@ -29,11 +30,36 @@ type receivedPathCID struct {
 func (c receivedPathCID) detectsReset() bool { return c.hasToken && c.used && !c.retired }
 
 type receivedPathCIDs struct {
-	records     map[uint64]receivedPathCID
-	active      uint64
-	retirePrior uint64 // the peer's threshold, or the ordinary owner's at activation: every live record below it retires
+	records map[uint64]receivedPathCID
+	active  uint64
+	// retirePrior is the peer's threshold, or the ordinary owner's at activation: every
+	// live record below it retires. Writers read it through connIDPermit. Path zero keeps
+	// the ordinary owner's, so packets queued before activation stay covered.
+	retirePrior *atomic.Uint64
 	horizon     uint64 // exclusive cutoff from local retirement, below which unheld sequences are declined
 	terminal    bool
+}
+
+// pathPermit returns the permit for a packet built with a path's current CID.
+func (h *connIDManager) pathPermit(id protocol.PathID) connIDPermit {
+	set := h.pathCIDs[id]
+	if set == nil {
+		return connIDPermit{}
+	}
+	return connIDPermit{retirePriorTo: set.retirePrior, sequence: set.active}
+}
+
+// pathPermitFor returns the permit for a packet built with any CID a path holds. A
+// probe's need not be the path's current one.
+func (h *connIDManager) pathPermitFor(id protocol.PathID, connID protocol.ConnectionID) connIDPermit {
+	if set := h.pathCIDs[id]; set != nil {
+		for seq, entry := range set.records {
+			if entry.ConnectionID == connID {
+				return connIDPermit{retirePriorTo: set.retirePrior, sequence: seq}
+			}
+		}
+	}
+	return connIDPermit{}
 }
 
 func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
@@ -45,7 +71,8 @@ func (h *connIDManager) enablePathCIDs(queueControlFrame func(wire.Frame)) {
 			h.removeStatelessResetToken(initial.StatelessResetToken)
 		}
 	}
-	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: max(h.activeSequenceNumber, h.peerRetirePriorTo.Load(), h.horizon)}
+	set := &receivedPathCIDs{records: map[uint64]receivedPathCID{h.activeSequenceNumber: initial}, active: h.activeSequenceNumber, retirePrior: &h.peerRetirePriorTo}
+	set.retirePrior.Store(max(h.activeSequenceNumber, h.peerRetirePriorTo.Load(), h.horizon))
 	for _, entry := range h.queue {
 		set.records[entry.SequenceNumber] = receivedPathCID{newConnID: entry, hasToken: true}
 	}
@@ -58,7 +85,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	h.assertNotClosed()
 	set := h.pathCIDs[f.PathID]
 	if set == nil {
-		set = &receivedPathCIDs{records: make(map[uint64]receivedPathCID)}
+		set = &receivedPathCIDs{records: make(map[uint64]receivedPathCID), retirePrior: new(atomic.Uint64)}
 		h.pathCIDs[f.PathID] = set
 	}
 	if set.terminal {
@@ -68,7 +95,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 	if exists && (old.ConnectionID != f.ConnectionID || (old.hasToken && old.StatelessResetToken != f.StatelessResetToken)) {
 		return &qerr.TransportError{ErrorCode: qerr.ProtocolViolation, ErrorMessage: "conflicting path connection ID"}
 	}
-	floor := max(set.retirePrior, f.RetirePriorTo)
+	floor := max(set.retirePrior.Load(), f.RetirePriorTo)
 	// Expiry forgets a retired record, so the cutoff alone tells that a sequence may
 	// already have been retired here. Live records below it are held and stay usable.
 	admit := !exists && f.SequenceNumber >= max(floor, set.horizon)
@@ -116,7 +143,7 @@ func (h *connIDManager) addPathCID(f *wire.PathNewConnectionIDFrame, expiry mono
 			h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: seq})
 		}
 	}
-	set.retirePrior = floor
+	set.retirePrior.Store(floor)
 	if f.SequenceNumber < floor || (!exists && !admit) {
 		h.queuePathControlFrame(&wire.PathRetireConnectionIDFrame{PathID: f.PathID, SequenceNumber: f.SequenceNumber})
 	}

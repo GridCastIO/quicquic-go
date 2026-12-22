@@ -1138,7 +1138,7 @@ func (e *packetEmission) sendCoalesced(packet *coalescedPacket, ecn protocol.ECN
 // private endpoint route, every commitment still precedes the offer, but storage
 // transfers to the endpoint and the connection loop never waits for the write.
 func (e *packetEmission) serverProbe(connID protocol.ConnectionID, frames []ackhandler.Frame, path *path, addr net.Addr, info packetInfo, checksum qlog.DatagramPayloadChecksum, now monotime.Time) error {
-	return e.validationProbe(e.packer.pathZeroContext(), nil, connID, frames, path, addr, info, checksum, now)
+	return e.validationProbe(e.packer.pathZeroContext(), nil, connID, e.policy.pathConnIDPermit(path.id), frames, path, addr, info, checksum, now)
 }
 
 // admissionProbe sends the registry's selected frames on their own path and tuple.
@@ -1155,7 +1155,8 @@ func (e *packetEmission) admissionProbe(intent *pathProbeIntent, now monotime.Ti
 		}
 	}
 	before := intent.probe.bytesSent
-	err := e.validationProbe(intent.context, intent.transport, intent.connID, intent.frames, intent.probe, intent.addr, intent.info, 0, now)
+	permit := e.pathCredit.conn.connIDManager.pathPermitFor(intent.context.PathID, intent.connID)
+	err := e.validationProbe(intent.context, intent.transport, intent.connID, permit, intent.frames, intent.probe, intent.addr, intent.info, 0, now)
 	sent := intent.probe.bytesSent != before
 	if sent {
 		intent.sent()
@@ -1163,7 +1164,7 @@ func (e *packetEmission) admissionProbe(intent *pathProbeIntent, now monotime.Ti
 	return sent, err
 }
 
-func (e *packetEmission) validationProbe(context ackhandler.PacketContext, target *Transport, connID protocol.ConnectionID, frames []ackhandler.Frame, path *path, addr net.Addr, info packetInfo, checksum qlog.DatagramPayloadChecksum, now monotime.Time) error {
+func (e *packetEmission) validationProbe(context ackhandler.PacketContext, target *Transport, connID protocol.ConnectionID, permit connIDPermit, frames []ackhandler.Frame, path *path, addr net.Addr, info packetInfo, checksum qlog.DatagramPayloadChecksum, now monotime.Time) error {
 	isChallenge := func(f ackhandler.Frame) bool {
 		_, ok := f.Frame.(*wire.PathChallengeFrame)
 		return ok
@@ -1219,7 +1220,7 @@ func (e *packetEmission) validationProbe(context ackhandler.PacketContext, targe
 		}
 		if e.local != nil {
 			transferred = true
-			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, e.policy.pathConnIDPermit(path.id))
+			return e.local.sendProbe(buf, target, addr, info, &path.probeEpoch, permit)
 		}
 		return e.queue.SendProbe(buf, addr, info)
 	}

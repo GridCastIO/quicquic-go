@@ -280,6 +280,7 @@ func (p *pathCreditRegistry) selectRoute(now monotime.Time) (route, steerTo *pat
 func (p *pathCreditRegistry) refreshRoute(m *pathMember) protocol.ConnectionID {
 	connID, _ := p.conn.connIDManager.pathDestination(m.id, false)
 	m.route.context, m.route.connID, m.route.recovery = ackhandler.PacketContext{PathID: m.id, TupleGeneration: m.tuple}, connID, p.recoveryOn(m.id)
+	m.route.permit = p.conn.connIDManager.pathPermit(m.id)
 	m.route.addr, m.route.info, m.route.transport, m.route.epoch = m.addr, m.info, m.transport, &m.established.probeEpoch
 	return connID
 }
