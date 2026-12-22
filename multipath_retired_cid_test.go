@@ -207,6 +207,8 @@ func TestRetiredPathCIDReturnsQueuedDataBehindBlockedWrite(t *testing.T) {
 		}
 		require.Len(t, f.socket.writes, 1, "only the first write has entered the socket")
 		require.Equal(t, 1000, reliableBytes(f.parseWrites(t, 0)))
+		sender := f.c.emission.local.(*nativeOrdinarySender)
+		require.Nil(t, sender.stagedHead(sender.participant), "the endpoint owns the later requests")
 
 		f.passWhileWoken(t) // leaves no earlier wake to credit
 		f.exhaust(t, 0)
@@ -315,8 +317,7 @@ func TestRetiredPathCIDStopsQueuedProbe(t *testing.T) {
 				require.Len(t, f.socket.writes, 1)
 
 				// A validation retry needs a CID the path has not used, so the peer adds a spare.
-				spare := f.newCID(1, 3, 0)
-				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), spare))
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(1, 3, 0)))
 				f.replaceCID(t, retired)
 				f.socket.writes = nil
 				f.socket.unblock()
@@ -327,7 +328,7 @@ func TestRetiredPathCIDStopsQueuedProbe(t *testing.T) {
 					time.Sleep(250 * time.Millisecond) // past the retry interval, short of the validation deadline
 					f.pass(t)
 					require.Zero(t, addressedTo(f.socket.writes, old))
-					require.Equal(t, 1, addressedTo(f.socket.writes, spare.ConnectionID), "validation retries on a live CID")
+					require.Len(t, admissionChallenges(f.peerWrites(t, 1)), 1, "validation retries on a live CID")
 				}
 				cancel()
 				f.pass(t)

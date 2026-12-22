@@ -1743,6 +1743,21 @@ func TestConnIDManagerPermits(t *testing.T) {
 		require.Equal(t, [4]bool{false, false, false, true}, valid())
 	})
 
+	t.Run("multipath looks an ID up on its own path", func(t *testing.T) {
+		m := newConnIDManager(cid(0), noToken, noToken, nil)
+		m.enablePathCIDs(func(wire.Frame) {})
+		addPath := func(seq, retirePriorTo uint64) {
+			require.NoError(t, m.addPathCID(&wire.PathNewConnectionIDFrame{PathID: 1, SequenceNumber: seq, RetirePriorTo: retirePriorTo, ConnectionID: cid(byte(seq))}, 0))
+		}
+		addPath(1, 0)
+		addPath(2, 0)
+		addPath(3, 2)
+		require.False(t, m.pathPermitFor(1, cid(1)).valid())
+		require.True(t, m.pathPermitFor(1, cid(2)).valid())
+		require.True(t, m.pathPermitFor(0, cid(0)).valid(), "path one retired nothing here")
+		require.False(t, m.pathPermitFor(1, cid(9)).valid(), "an ID the path doesn't hold counts as the oldest")
+	})
+
 	// A peer must not reissue an ID under another sequence number, but the manager accepts it.
 	t.Run("a reserved ID outlives an active ID with the same bytes", func(t *testing.T) {
 		m := newConnIDManager(cid(0), noToken, noToken, nil)
