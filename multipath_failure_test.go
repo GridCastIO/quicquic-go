@@ -361,14 +361,21 @@ func TestPathFailureWithoutCIDWaits(t *testing.T) {
 					f.socket = targetSocket
 				}
 				f.pass(t)
+				require.Error(t, f.c.pathCredit.failures.cause(), "the failure left its cause")
 
 				f.exhaust(t, id)
-				require.NoError(t, f.c.emission.consumeLocal(), "the failure was survived")
-
-				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), f.newCID(id, 3, 2)))
 				f.write(t, 1000)
+				// The pass leaves no path selected, then decides survival again.
+				f.pass(t)
+				require.Empty(t, f.socket.writes)
+
+				next := f.newCID(id, 3, 2)
+				require.NoError(t, creditIngress(t, f.tc, monotime.Now(), next))
 				f.pass(t)
 				require.NotZero(t, reliableBytes(f.parseWrites(t, id)))
+				for _, write := range f.socket.writes {
+					require.Equal(t, next.ConnectionID.Bytes(), write.data[1:1+next.ConnectionID.Len()])
+				}
 			})
 		})
 	}
