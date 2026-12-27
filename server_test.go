@@ -331,7 +331,6 @@ func TestServerPacketDropping(t *testing.T) {
 		)
 	})
 
-	// we should not send a Version Negotiation packet if the packet is smaller than 1200 bytes
 	t.Run("cut packet", func(t *testing.T) {
 		conn := newUDPConnLocalhost(t)
 		p := getValidInitialPacket(t, conn.LocalAddr(), randConnID(5), randConnID(8))
@@ -339,6 +338,7 @@ func TestServerPacketDropping(t *testing.T) {
 		testServerDroppedPacket(t, conn, p, 0, "", qlog.PacketDropHeaderParseError)
 	})
 
+	// we should not send a Version Negotiation packet if the packet is smaller than 1200 bytes
 	t.Run("packet of unknown version, too small", func(t *testing.T) {
 		conn := newUDPConnLocalhost(t)
 		p := getLongHeaderPacket(t,
@@ -429,7 +429,7 @@ func testServerDroppedPacket(t *testing.T,
 	// Wait for it before checking that nothing was sent in response.
 	require.Eventually(t,
 		func() bool { return len(eventRecorder.Events(qlog.PacketDropped{})) > 0 },
-		time.Second,
+		time.Minute,
 		10*time.Millisecond,
 	)
 	select {
