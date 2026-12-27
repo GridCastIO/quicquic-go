@@ -14,8 +14,9 @@ type InitialPacketStatusV1 uint8
 
 const (
 	// InitialPacketInvalidV1 reports that a server would not start a connection for the datagram.
-	// This includes a Retry token that is too old or names another address: a server answers it with
-	// INVALID_TOKEN.
+	// This includes an Initial with a Retry token that is too old or names another address, which a server
+	// answers with INVALID_TOKEN if at all. The datagram can still belong to a connection, for example as
+	// a 0-RTT packet.
 	InitialPacketInvalidV1 InitialPacketStatusV1 = iota
 	// InitialPacketWithoutTokenV1 reports a valid first packet that doesn't prove the client's address.
 	// It has no token, or one that a server ignores: a token that doesn't decode with the key, or one from
@@ -29,19 +30,20 @@ const (
 // CheckInitialPacketV1 says what a server would find in a client's first packet.
 // It is for programs that read datagrams from a socket of their own and have to decide about one
 // before a [Transport] sees it, for example whether to open a connected socket for the client.
-// It keeps no state, sends nothing and doesn't change the packet.
+// It keeps no state, sends nothing and doesn't change the datagram.
 //
 // The key and maxTokenAge are the server's [Transport.TokenGeneratorKey] and [Transport.MaxTokenAge],
 // and conf is the config that it listens with. A zero maxTokenAge and a nil conf mean the defaults.
 //
-// The packet is one whole datagram, and remote is the address that it came from. Pass a [*net.UDPAddr]
-// with the IP address in the form that the server's socket reports: to a token, an IPv4 address and the
-// same address mapped to IPv6 are different.
+// The datagram has to be whole, and remote is the address that it came from. Pass a [*net.UDPAddr] with
+// the IP address in the form that the server's socket reports: to a token, an IPv4 address and the same
+// address mapped to IPv6 are different. It must not be nil.
 //
-// The result covers the packet's header and its token. A server can still ask for a Retry or refuse the
-// connection for other reasons, such as its setup limits or [Config.GetConfigForClient].
-func CheckInitialPacketV1(key TokenGeneratorKey, conf *Config, maxTokenAge time.Duration, packet []byte, remote net.Addr) InitialPacketStatusV1 {
-	kind, hdr, _ := classifyFirstPacket(packet, conf.acceptedVersions())
+// The result covers the header of the first packet and its token. A server can still ask for a Retry or
+// refuse the connection for other reasons, such as its setup limits or [Config.GetConfigForClient].
+// A Transport may read only the first 1452 bytes of a datagram, and a server then drops a longer Initial.
+func CheckInitialPacketV1(key TokenGeneratorKey, conf *Config, maxTokenAge time.Duration, datagram []byte, remote net.Addr) InitialPacketStatusV1 {
+	kind, hdr, _ := classifyFirstPacket(datagram, conf.acceptedVersions())
 	if kind != firstPacketInitial {
 		return InitialPacketInvalidV1
 	}
@@ -118,8 +120,8 @@ func classifyFirstPacket(data []byte, versions []Version) (firstPacketKind, *wir
 // checkInitialToken holds the rules for the token of an Initial.
 // The server and [CheckInitialPacketV1] share them.
 // It returns the token if it proves the remote address, and nil if the packet counts as one without a token.
-// Only a Retry token is refused, if it is too old or names another address: the server answers it with
-// INVALID_TOKEN. Other tokens that prove nothing are ignored.
+// Only a Retry token is refused, if it is too old or names another address: the server starts no
+// connection and may answer with INVALID_TOKEN. Other tokens that prove nothing are ignored.
 func checkInitialToken(
 	generator *handshake.TokenGenerator,
 	encoded []byte,

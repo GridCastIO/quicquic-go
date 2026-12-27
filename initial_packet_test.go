@@ -16,7 +16,6 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/testdata"
 	"github.com/GridCastIO/quicquic-go/internal/wire"
 
-	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,7 +36,9 @@ func (c *inspectedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func TestCheckInitialPacketAcrossRetry(t *testing.T) {
 	key := TokenGeneratorKey{1, 2, 3}
-	conf := &Config{}
+	// Only a hung test may reach a limit, so a paused process doesn't fail.
+	conf := &Config{HandshakeIdleTimeout: time.Minute}
+	clientTLS := candidateClientTLS()
 	var mu sync.Mutex
 	var found []InitialPacketStatusV1
 	tr := &Transport{
@@ -57,9 +58,9 @@ func TestCheckInitialPacketAcrossRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer ln.Close()
 
-	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(10*time.Second))
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Minute))
 	defer cancel()
-	client, err := Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), candidateClientTLS(), nil)
+	client, err := Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), clientTLS, conf)
 	require.NoError(t, err)
 	defer client.CloseWithError(0, "")
 	server, err := ln.Accept(ctx)
@@ -125,7 +126,7 @@ func TestCheckInitialPacketToken(t *testing.T) {
 		// The token proves the IP address and not the port.
 		{name: "another port", remote: &net.UDPAddr{IP: ip, Port: 4321}, wantRetry: withToken, wantEarlier: withToken},
 
-		// A server answers a Retry token that proves nothing with INVALID_TOKEN, and ignores the other one.
+		// A server starts no connection for a Retry token that proves nothing, and ignores the other one.
 		{name: "another address", remote: &net.UDPAddr{IP: net.IP{192, 0, 2, 2}, Port: 1234}, wantRetry: invalid, wantEarlier: withoutToken},
 		{name: "address mapped to IPv6", remote: &net.UDPAddr{IP: ip.To16(), Port: 1234}, wantRetry: invalid, wantEarlier: withoutToken},
 		{name: "expired", age: 24*time.Hour + 1, wantRetry: invalid, wantEarlier: withoutToken},
@@ -135,6 +136,7 @@ func TestCheckInitialPacketToken(t *testing.T) {
 		{name: "above Retry's default age", age: 10*time.Second + 1, wantRetry: invalid, wantEarlier: withToken},
 		{name: "above Retry's configured age", conf: &Config{HandshakeIdleTimeout: time.Second}, age: 2*time.Second + 1, wantRetry: invalid, wantEarlier: withToken},
 		{name: "default age", age: 24 * time.Hour, wantRetry: invalid, wantEarlier: withToken},
+		{name: "configured age", maxTokenAge: 48 * time.Hour, age: 24*time.Hour + 1, wantRetry: invalid, wantEarlier: withToken},
 		{name: "above the configured age", maxTokenAge: time.Second, age: time.Second + 1, wantRetry: withToken, wantEarlier: withoutToken},
 
 		// A token that doesn't decode is ignored, whatever it was.
@@ -262,12 +264,11 @@ func FuzzCheckInitialPacketV1(f *testing.F) {
 	earlierToken, err := generator.NewToken(remote, 10*time.Millisecond)
 	require.NoError(f, err)
 
-	corpus := ossfuzzseeds.New(f)
 	for _, version := range []protocol.Version{protocol.Version1, protocol.Version2} {
 		for _, token := range [][]byte{nil, retryToken, earlierToken, []byte("made up")} {
 			hdr := initialHeader(token)
 			hdr.Version = version
-			corpus.Add(longHeaderDatagram(f, hdr, protocol.MinInitialPacketSize))
+			f.Add(longHeaderDatagram(f, hdr, protocol.MinInitialPacketSize))
 		}
 	}
 

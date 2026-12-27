@@ -332,6 +332,13 @@ func TestServerPacketDropping(t *testing.T) {
 	})
 
 	// we should not send a Version Negotiation packet if the packet is smaller than 1200 bytes
+	t.Run("cut packet", func(t *testing.T) {
+		conn := newUDPConnLocalhost(t)
+		p := getValidInitialPacket(t, conn.LocalAddr(), randConnID(5), randConnID(8))
+		p.data = p.data[:protocol.MinInitialPacketSize]
+		testServerDroppedPacket(t, conn, p, 0, "", qlog.PacketDropHeaderParseError)
+	})
+
 	t.Run("packet of unknown version, too small", func(t *testing.T) {
 		conn := newUDPConnLocalhost(t)
 		p := getLongHeaderPacket(t,

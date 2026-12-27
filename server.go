@@ -558,8 +558,11 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		defer s.cleanupZeroRTTQueues(p.rcvTime)
 	}
 
+	// If we're creating a new connection, the packet will be passed to the connection.
+	// The header will then be parsed again.
 	kind, hdr, err := classifyFirstPacket(p.data, s.config.Versions)
-	if kind == firstPacketVersionNegotiation {
+	switch kind {
+	case firstPacketVersionNegotiation:
 		s.logger.Debugf("Dropping Version Negotiation packet.")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -569,13 +572,11 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			})
 		}
 		return false
-	}
 	// Short header packets should never end up here in the first place
-	if kind == firstPacketShortHeader {
+	case firstPacketShortHeader:
 		panic(fmt.Sprintf("misrouted packet: %#v", p.data))
-	}
 	// drop the packet if we failed to parse the protocol version
-	if kind == firstPacketVersionCut {
+	case firstPacketVersionCut:
 		s.logger.Debugf("Dropping a packet with an unknown version")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -584,9 +585,8 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			})
 		}
 		return false
-	}
 	// send a Version Negotiation Packet if the client is speaking a different protocol version
-	if kind == firstPacketVersionUnsupported {
+	case firstPacketVersionUnsupported:
 		v, _ := wire.ParseVersion(p.data)
 		if s.disableVersionNegotiation {
 			if s.qlogger != nil {
@@ -611,9 +611,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			return false
 		}
 		return s.enqueueVersionNegotiationPacket(p)
-	}
-
-	if kind == firstPacket0RTT {
+	case firstPacket0RTT:
 		if !s.acceptEarlyConns {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -628,11 +626,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			return false
 		}
 		return s.handle0RTTPacket(p)
-	}
-
-	// If we're creating a new connection, the packet will be passed to the connection.
-	// The header will then be parsed again.
-	if kind == firstPacketMalformed {
+	case firstPacketMalformed:
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
 				Raw:     qlog.RawInfo{Length: int(p.Size())},
@@ -641,8 +635,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		}
 		s.logger.Debugf("Error parsing packet: %s", err)
 		return false
-	}
-	if kind == firstPacketInitialTooSmall {
+	case firstPacketInitialTooSmall:
 		s.logger.Debugf("Dropping a packet that is too small to be a valid Initial (%d bytes)", p.Size())
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -656,9 +649,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			})
 		}
 		return false
-	}
-
-	if kind == firstPacketOtherType {
+	case firstPacketOtherType:
 		// Drop long header packets.
 		// There's little point in sending a Stateless Reset, since the client
 		// might not have received the token yet.
@@ -686,11 +677,8 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			})
 		}
 		return false
-	}
-
-	s.logger.Debugf("<- Received Initial packet.")
-
-	if kind == firstPacketInitialConnIDTooShort {
+	case firstPacketInitialConnIDTooShort:
+		s.logger.Debugf("<- Received Initial packet.")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
 				Header: qlog.PacketHeader{
@@ -704,7 +692,10 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		}
 		s.logger.Errorf("Error occurred handling initial packet: too short connection ID")
 		return false
+	case firstPacketInitial:
 	}
+
+	s.logger.Debugf("<- Received Initial packet.")
 
 	if err := s.handleInitialImpl(p, hdr); err != nil {
 		s.logger.Errorf("Error occurred handling initial packet: %s", err)
