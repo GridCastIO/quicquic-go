@@ -60,7 +60,9 @@ func TestCheckInitialPacketAcrossRetry(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Minute))
 	defer cancel()
-	client, err := Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), clientTLS, conf)
+	clientTr := &Transport{Conn: newUDPConnLocalhost(t)}
+	defer clientTr.Close()
+	client, err := clientTr.Dial(ctx, ln.Addr(), clientTLS, conf)
 	require.NoError(t, err)
 	defer client.CloseWithError(0, "")
 	server, err := ln.Accept(ctx)
