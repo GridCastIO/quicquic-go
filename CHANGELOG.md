@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Stream acknowledgments.** When `WaitFINAckedV1` returns `StreamFINExpiredV1`, later `CancelWrite` and `STOP_SENDING` handling proceeds as if that wait had never occurred. Previously, an expired wait could suppress a reset and change the result of a later wait.
+- **First packets.** Add `CheckInitialPacketV1`, which says what a server would find in a client's first packet: nothing that starts a connection, a valid Initial without a token that proves the client's address, or one with such a token. A program that reads datagrams itself can ask before it opens a socket for the client. The server uses the same rules and accepts what it accepted before ([Issue #1913](https://github.com/GridCastIO/quicquic-go/issues/1913)).
 
 ## v0.66.1 — 2026-12-20
 

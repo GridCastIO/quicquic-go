@@ -269,10 +269,6 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 	if err := t.init(false); err != nil {
 		return nil, err
 	}
-	maxTokenAge := t.MaxTokenAge
-	if maxTokenAge == 0 {
-		maxTokenAge = 24 * time.Hour
-	}
 	s := newServer(
 		t.conn,
 		(*packetHandlerMap)(t),
@@ -284,7 +280,7 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 		t.Tracer,
 		t.closeServer,
 		*t.TokenGeneratorKey,
-		maxTokenAge,
+		maxTokenAgeOrDefault(t.MaxTokenAge),
 		t.VerifySourceAddress,
 		t.DisableVersionNegotiationPackets,
 		allow0RTT,
@@ -293,6 +289,14 @@ func (t *Transport) createServer(tlsConf *tls.Config, conf *Config, allow0RTT bo
 	)
 	t.server = s
 	return s, nil
+}
+
+// maxTokenAgeOrDefault applies the default of [Transport.MaxTokenAge].
+func maxTokenAgeOrDefault(age time.Duration) time.Duration {
+	if age == 0 {
+		return 24 * time.Hour
+	}
+	return age
 }
 
 // Dial dials a new connection to a remote host (not using 0-RTT).

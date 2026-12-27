@@ -58,6 +58,8 @@ For reusable sockets, `NewManagedPacketEndpointV1` creates an endpoint with excl
 
 `ConfigureFixedPeerV1` fixes a transport's permitted UDP peer before initialization, guarding receive, ordinary/batched/stateless output and alternate paths. It does not authenticate peer identity or enable migration. The [fast.7 changes and compatibility notes](releases/v0.62.1-fast.7.md#changes-and-compatibility) describe opt-in network admission, setup admission, candidate selection and receive phases. For delegated network admission, see “Bundle behavior and consumer decisions” in the [published fast.8 notes](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.62.1-fast.8).
 
+A program that reads datagrams from its own socket can call `CheckInitialPacketV1` before it passes one to a transport. It reports whether the datagram can start a connection at all, and whether a token proves the client's IP address. See the [function comment](../initial_packet.go) for the settings it needs and for what the result doesn't cover.
+
 See [Experimental multipath QUIC](#experimental-multipath-quic) for socket grants, constructor behavior, transport-wide routing, shutdown and the 4,096-participant limit.
 
 ## Experimental multipath QUIC

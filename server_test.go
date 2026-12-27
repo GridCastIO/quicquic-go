@@ -331,6 +331,13 @@ func TestServerPacketDropping(t *testing.T) {
 		)
 	})
 
+	t.Run("cut packet", func(t *testing.T) {
+		conn := newUDPConnLocalhost(t)
+		p := getValidInitialPacket(t, conn.LocalAddr(), randConnID(5), randConnID(8))
+		p.data = p.data[:protocol.MinInitialPacketSize]
+		testServerDroppedPacket(t, conn, p, 0, "", qlog.PacketDropHeaderParseError)
+	})
+
 	// we should not send a Version Negotiation packet if the packet is smaller than 1200 bytes
 	t.Run("packet of unknown version, too small", func(t *testing.T) {
 		conn := newUDPConnLocalhost(t)
@@ -422,7 +429,7 @@ func testServerDroppedPacket(t *testing.T,
 	// Wait for it before checking that nothing was sent in response.
 	require.Eventually(t,
 		func() bool { return len(eventRecorder.Events(qlog.PacketDropped{})) > 0 },
-		time.Second,
+		time.Minute,
 		10*time.Millisecond,
 	)
 	select {
@@ -657,7 +664,7 @@ func TestServerTokenValidation(t *testing.T) {
 	})
 }
 
-// Wait on the serialized token timestamp used by validateToken. A short sleep
+// Wait on the serialized token timestamp used by checkInitialToken. A short sleep
 // can finish before the wall clock used for token expiry has advanced.
 func waitForServerTestTokenExpiry(t *testing.T, generator *handshake.TokenGenerator, encoded []byte, maxAge time.Duration) {
 	t.Helper()

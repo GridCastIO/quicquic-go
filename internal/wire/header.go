@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/GridCastIO/quicquic-go/internal/protocol"
 	"github.com/GridCastIO/quicquic-go/quicvarint"
@@ -132,6 +133,16 @@ type Header struct {
 // If we understand the version, the packet is parsed up unto the packet number.
 // Otherwise, only the invariant part of the header is parsed.
 func ParsePacket(data []byte) (*Header, []byte, []byte, error) {
+	hdr, packet, rest, err := ParsePacketNoCopy(data)
+	if hdr != nil {
+		hdr.Token = slices.Clone(hdr.Token)
+	}
+	return hdr, packet, rest, err
+}
+
+// ParsePacketNoCopy is like [ParsePacket], but the header's Token is a part of data.
+// It is for packets that nobody has accepted yet, so that they don't cost a copy of their token.
+func ParsePacketNoCopy(data []byte) (*Header, []byte, []byte, error) {
 	if len(data) == 0 || !IsLongHeaderPacket(data[0]) {
 		return nil, nil, nil, errors.New("not a long header packet")
 	}
@@ -229,8 +240,7 @@ func (h *Header) parseLongHeader(b []byte) (int, error) {
 		if tokenLen <= 0 {
 			return startLen - len(b), io.EOF
 		}
-		h.Token = make([]byte, tokenLen)
-		copy(h.Token, b[:tokenLen])
+		h.Token = b[:tokenLen:tokenLen]
 		return startLen - len(b) + tokenLen + 16, nil
 	}
 
@@ -243,8 +253,7 @@ func (h *Header) parseLongHeader(b []byte) (int, error) {
 		if tokenLen > uint64(len(b)) {
 			return startLen - len(b), io.EOF
 		}
-		h.Token = make([]byte, tokenLen)
-		copy(h.Token, b[:tokenLen])
+		h.Token = b[:tokenLen:tokenLen]
 		b = b[tokenLen:]
 	}
 
