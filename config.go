@@ -14,8 +14,24 @@ func (c *Config) Clone() *Config {
 	return &copy
 }
 
+// acceptedVersions returns the versions that a server accepts. The config may be nil.
+func (c *Config) acceptedVersions() []Version {
+	if c == nil || len(c.Versions) == 0 {
+		return protocol.SupportedVersions
+	}
+	return c.Versions
+}
+
+// handshakeIdleTimeout returns the effective HandshakeIdleTimeout. The config may be nil.
+func (c *Config) handshakeIdleTimeout() time.Duration {
+	if c == nil || c.HandshakeIdleTimeout == 0 {
+		return protocol.DefaultHandshakeIdleTimeout
+	}
+	return c.HandshakeIdleTimeout
+}
+
 func (c *Config) handshakeTimeout() time.Duration {
-	return 2 * c.HandshakeIdleTimeout
+	return 2 * c.handshakeIdleTimeout()
 }
 
 func (c *Config) maxRetryTokenAge() time.Duration {
@@ -92,14 +108,6 @@ func populateConfig(config *Config) *Config {
 	if config == nil {
 		config = &Config{}
 	}
-	versions := config.Versions
-	if len(versions) == 0 {
-		versions = protocol.SupportedVersions
-	}
-	handshakeIdleTimeout := protocol.DefaultHandshakeIdleTimeout
-	if config.HandshakeIdleTimeout != 0 {
-		handshakeIdleTimeout = config.HandshakeIdleTimeout
-	}
 	idleTimeout := protocol.DefaultIdleTimeout
 	if config.MaxIdleTimeout != 0 {
 		idleTimeout = config.MaxIdleTimeout
@@ -136,8 +144,8 @@ func populateConfig(config *Config) *Config {
 		congestionControl:                config.congestionControl,
 		ackFrequency:                     config.ackFrequency,
 		GetConfigForClient:               config.GetConfigForClient,
-		Versions:                         versions,
-		HandshakeIdleTimeout:             handshakeIdleTimeout,
+		Versions:                         config.acceptedVersions(),
+		HandshakeIdleTimeout:             config.handshakeIdleTimeout(),
 		MaxIdleTimeout:                   idleTimeout,
 		KeepAlivePeriod:                  config.KeepAlivePeriod,
 		InitialStreamReceiveWindow:       initialStreamReceiveWindow,

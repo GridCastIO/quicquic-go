@@ -296,6 +296,9 @@ func TestParseRetryPacket(t *testing.T) {
 			require.Equal(t, []byte("foobar"), hdr.Token)
 			require.Equal(t, data, pdata)
 			require.Empty(t, rest)
+			// A client keeps the token after the receive buffer is reused.
+			clear(data)
+			require.Equal(t, []byte("foobar"), hdr.Token)
 		})
 	}
 }

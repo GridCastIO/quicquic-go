@@ -46,6 +46,7 @@ build_native_go_fuzzer github.com/GridCastIO/quicquic-go/http3 FuzzFrameParser h
 build_native_go_fuzzer github.com/GridCastIO/quicquic-go/internal/wire FuzzHeaderParser header_fuzzer_v2
 build_native_go_fuzzer github.com/GridCastIO/quicquic-go/internal/handshake FuzzHandshake handshake_fuzzer_v2
 build_native_go_fuzzer github.com/GridCastIO/quicquic-go FuzzFrameSorter frame_sorter_fuzzer
+build_native_go_fuzzer github.com/GridCastIO/quicquic-go FuzzCheckInitialPacketV1 initial_packet_fuzzer
 build_native_go_fuzzer github.com/GridCastIO/quicquic-go/http3 FuzzHeaderParsing http3_header_parsing_fuzzer
 
 # for debugging

@@ -657,7 +657,7 @@ func TestServerTokenValidation(t *testing.T) {
 	})
 }
 
-// Wait on the serialized token timestamp used by validateToken. A short sleep
+// Wait on the serialized token timestamp used by checkInitialToken. A short sleep
 // can finish before the wall clock used for token expiry has advanced.
 func waitForServerTestTokenExpiry(t *testing.T, generator *handshake.TokenGenerator, encoded []byte, maxAge time.Duration) {
 	t.Helper()

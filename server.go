@@ -558,7 +558,8 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		defer s.cleanupZeroRTTQueues(p.rcvTime)
 	}
 
-	if wire.IsVersionNegotiationPacket(p.data) {
+	kind, hdr, err := classifyFirstPacket(p.data, s.config.Versions)
+	if kind == firstPacketVersionNegotiation {
 		s.logger.Debugf("Dropping Version Negotiation packet.")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -570,12 +571,11 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		return false
 	}
 	// Short header packets should never end up here in the first place
-	if !wire.IsLongHeaderPacket(p.data[0]) {
+	if kind == firstPacketShortHeader {
 		panic(fmt.Sprintf("misrouted packet: %#v", p.data))
 	}
-	v, err := wire.ParseVersion(p.data)
 	// drop the packet if we failed to parse the protocol version
-	if err != nil {
+	if kind == firstPacketVersionCut {
 		s.logger.Debugf("Dropping a packet with an unknown version")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -586,7 +586,8 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		return false
 	}
 	// send a Version Negotiation Packet if the client is speaking a different protocol version
-	if !protocol.IsSupportedVersion(s.config.Versions, v) {
+	if kind == firstPacketVersionUnsupported {
+		v, _ := wire.ParseVersion(p.data)
 		if s.disableVersionNegotiation {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -612,7 +613,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		return s.enqueueVersionNegotiationPacket(p)
 	}
 
-	if wire.Is0RTTPacket(p.data) {
+	if kind == firstPacket0RTT {
 		if !s.acceptEarlyConns {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -631,8 +632,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 
 	// If we're creating a new connection, the packet will be passed to the connection.
 	// The header will then be parsed again.
-	hdr, _, _, err := wire.ParsePacket(p.data)
-	if err != nil {
+	if kind == firstPacketMalformed {
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
 				Raw:     qlog.RawInfo{Length: int(p.Size())},
@@ -642,14 +642,14 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		s.logger.Debugf("Error parsing packet: %s", err)
 		return false
 	}
-	if hdr.Type == protocol.PacketTypeInitial && p.Size() < protocol.MinInitialPacketSize {
+	if kind == firstPacketInitialTooSmall {
 		s.logger.Debugf("Dropping a packet that is too small to be a valid Initial (%d bytes)", p.Size())
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
 				Header: qlog.PacketHeader{
 					PacketType:   qlog.PacketTypeInitial,
 					PacketNumber: protocol.InvalidPacketNumber,
-					Version:      v,
+					Version:      hdr.Version,
 				},
 				Raw:     qlog.RawInfo{Length: int(p.Size())},
 				Trigger: qlog.PacketDropUnexpectedPacket,
@@ -658,7 +658,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		return false
 	}
 
-	if hdr.Type != protocol.PacketTypeInitial {
+	if kind == firstPacketOtherType {
 		// Drop long header packets.
 		// There's little point in sending a Stateless Reset, since the client
 		// might not have received the token yet.
@@ -679,7 +679,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 				Header: qlog.PacketHeader{
 					PacketType:   pt,
 					PacketNumber: protocol.InvalidPacketNumber,
-					Version:      v,
+					Version:      hdr.Version,
 				},
 				Raw:     qlog.RawInfo{Length: int(p.Size())},
 				Trigger: qlog.PacketDropUnexpectedPacket,
@@ -689,6 +689,22 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 	}
 
 	s.logger.Debugf("<- Received Initial packet.")
+
+	if kind == firstPacketInitialConnIDTooShort {
+		if s.qlogger != nil {
+			s.qlogger.RecordEvent(qlog.PacketDropped{
+				Header: qlog.PacketHeader{
+					PacketType:   qlog.PacketTypeInitial,
+					PacketNumber: protocol.InvalidPacketNumber,
+					Version:      hdr.Version,
+				},
+				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Trigger: qlog.PacketDropUnexpectedPacket,
+			})
+		}
+		s.logger.Errorf("Error occurred handling initial packet: too short connection ID")
+		return false
+	}
 
 	if err := s.handleInitialImpl(p, hdr); err != nil {
 		s.logger.Errorf("Error occurred handling initial packet: %s", err)
@@ -819,43 +835,7 @@ func (s *baseServer) cleanupZeroRTTQueues(now monotime.Time) {
 	s.nextZeroRTTCleanup = nextCleanup
 }
 
-// validateToken returns false if:
-//   - address is invalid
-//   - token is expired
-//   - token is null
-func (s *baseServer) validateToken(token *handshake.Token, addr net.Addr) bool {
-	if token == nil {
-		return false
-	}
-	if !token.ValidateRemoteAddr(addr) {
-		return false
-	}
-	if !token.IsRetryToken && time.Since(token.SentTime) > s.maxTokenAge {
-		return false
-	}
-	if token.IsRetryToken && time.Since(token.SentTime) > s.config.maxRetryTokenAge() {
-		return false
-	}
-	return true
-}
-
 func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error {
-	if len(hdr.Token) == 0 && hdr.DestConnectionID.Len() < protocol.MinConnectionIDLenInitial {
-		if s.qlogger != nil {
-			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Header: qlog.PacketHeader{
-					PacketType:   qlog.PacketTypeInitial,
-					PacketNumber: protocol.InvalidPacketNumber,
-					Version:      hdr.Version,
-				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
-				Trigger: qlog.PacketDropUnexpectedPacket,
-			})
-		}
-		p.buffer.Release()
-		return errors.New("too short connection ID")
-	}
-
 	// The server queues packets for a while, and we might already have established a connection by now.
 	// This results in a second check in the connection map.
 	// That's ok since it's not the hot path (it's only taken by some Initial and 0-RTT packets).
@@ -871,43 +851,22 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		return nil
 	}
 
-	var (
-		token              *handshake.Token
-		retrySrcConnID     *protocol.ConnectionID
-		clientAddrVerified bool
-	)
-	origDestConnID := hdr.DestConnectionID
-	if len(hdr.Token) > 0 {
-		tok, err := s.tokenGenerator.DecodeToken(hdr.Token)
-		if err == nil {
-			if tok.IsRetryToken {
-				origDestConnID = tok.OriginalDestConnectionID
-				retrySrcConnID = &tok.RetrySrcConnectionID
-			}
-			token = tok
+	token, refused := checkInitialToken(s.tokenGenerator, hdr.Token, p.remoteAddr, s.config.maxRetryTokenAge(), s.maxTokenAge)
+	if refused {
+		select {
+		case s.invalidTokenQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
+		default:
+			// drop packet if we can't send out the  INVALID_TOKEN packets fast enough
+			p.buffer.Release()
 		}
+		return nil
 	}
-	if token != nil {
-		clientAddrVerified = s.validateToken(token, p.remoteAddr)
-		if !clientAddrVerified {
-			// For invalid and expired non-retry tokens, we don't send an INVALID_TOKEN error.
-			// We just ignore them, and act as if there was no token on this packet at all.
-			// This also means we might send a Retry later.
-			if !token.IsRetryToken {
-				token = nil
-			} else {
-				// For Retry tokens, we send an INVALID_ERROR if
-				// * the token is too old, or
-				// * the token is invalid, in case of a retry token.
-				select {
-				case s.invalidTokenQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
-				default:
-					// drop packet if we can't send out the  INVALID_TOKEN packets fast enough
-					p.buffer.Release()
-				}
-				return nil
-			}
-		}
+	clientAddrVerified := token != nil
+	origDestConnID := hdr.DestConnectionID
+	var retrySrcConnID *protocol.ConnectionID
+	if token != nil && token.IsRetryToken {
+		origDestConnID = token.OriginalDestConnectionID
+		retrySrcConnID = &token.RetrySrcConnectionID
 	}
 
 	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
