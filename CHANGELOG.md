@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.67.0 — in preparation
+## v0.67.0 — 2026-12-28
 
-Stable minor release with one new public function and fixes for connection IDs, streams and HTTP/3. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.67.0.md).
+Published [v0.67.0](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.67.0) at 14:33 UTC as a stable minor release with one new public function and fixes for connection IDs, streams and HTTP/3. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.67.0.md).
 
 - **First packets.** Add `CheckInitialPacketV1`, which says what a server would find in a client's first packet: nothing that starts a connection, a valid Initial without a token that proves the client's address, or one with such a token. A program that reads datagrams itself can ask before it opens a socket for the client. The server uses the same rules and accepts what it accepted before ([Issue #1913](https://github.com/GridCastIO/quicquic-go/issues/1913), [PR #1914](https://github.com/GridCastIO/quicquic-go/pull/1914)).
 - **Retired connection IDs.** When the peer retires a connection ID, packets still queued under it are no longer sent. Reliable frames go out again under a usable ID. DATAGRAMs are dropped and do not count as network loss. This covers the default sender ([PR #1907](https://github.com/GridCastIO/quicquic-go/pull/1907)), the native sender ([PR #1905](https://github.com/GridCastIO/quicquic-go/pull/1905)) and multipath ([PR #1906](https://github.com/GridCastIO/quicquic-go/pull/1906)).
