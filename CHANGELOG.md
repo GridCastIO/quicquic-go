@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## v0.67.0 — in preparation
 
-- **Stream acknowledgments.** When `WaitFINAckedV1` returns `StreamFINExpiredV1`, later `CancelWrite` and `STOP_SENDING` handling proceeds as if that wait had never occurred. Previously, an expired wait could suppress a reset and change the result of a later wait.
-- **First packets.** Add `CheckInitialPacketV1`, which says what a server would find in a client's first packet: nothing that starts a connection, a valid Initial without a token that proves the client's address, or one with such a token. A program that reads datagrams itself can ask before it opens a socket for the client. The server uses the same rules and accepts what it accepted before ([Issue #1913](https://github.com/GridCastIO/quicquic-go/issues/1913)).
+Stable minor release with one new public function and fixes for connection IDs, streams and HTTP/3. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.67.0.md).
+
+- **First packets.** Add `CheckInitialPacketV1`, which says what a server would find in a client's first packet: nothing that starts a connection, a valid Initial without a token that proves the client's address, or one with such a token. A program that reads datagrams itself can ask before it opens a socket for the client. The server uses the same rules and accepts what it accepted before ([Issue #1913](https://github.com/GridCastIO/quicquic-go/issues/1913), [PR #1914](https://github.com/GridCastIO/quicquic-go/pull/1914)).
+- **Retired connection IDs.** When the peer retires a connection ID, packets still queued under it are no longer sent. Reliable frames go out again under a usable ID. DATAGRAMs are dropped and do not count as network loss. This covers the default sender ([PR #1907](https://github.com/GridCastIO/quicquic-go/pull/1907)), the native sender ([PR #1905](https://github.com/GridCastIO/quicquic-go/pull/1905)) and multipath ([PR #1906](https://github.com/GridCastIO/quicquic-go/pull/1906)).
+- **Multipath.** A connection ID that a path has retired stays retired when the peer announces it again. A path without a usable ID waits for one while another path carries its data ([PR #1901](https://github.com/GridCastIO/quicquic-go/pull/1901)).
+- **Stream acknowledgments.** When `WaitFINAckedV1` returns `StreamFINExpiredV1`, later `CancelWrite` and `STOP_SENDING` handling proceeds as if that wait had never occurred. Previously, an expired wait could suppress a reset and change the result of a later wait ([PR #1894](https://github.com/GridCastIO/quicquic-go/pull/1894)).
+- **Stream memory.** Connection shutdown now releases send data that a stream still holds after `Close` ([PR #1895](https://github.com/GridCastIO/quicquic-go/pull/1895)).
+- **HTTP Datagrams.** Once the peer's SETTINGS have arrived, `SendDatagram` returns an error unless both sides enabled HTTP Datagrams ([PR #1893](https://github.com/GridCastIO/quicquic-go/pull/1893)). Concurrent `ReceiveDatagram` calls on one stream keep returning while data is queued ([PR #1899](https://github.com/GridCastIO/quicquic-go/pull/1899)), and all of them return when the receive side closes ([PR #1897](https://github.com/GridCastIO/quicquic-go/pull/1897)).
+- **HTTP/3 client.** A request with invalid headers, such as a malformed Host, returns that error at once instead of waiting for a response ([PR #1891](https://github.com/GridCastIO/quicquic-go/pull/1891)). `CloseIdleConnections` no longer waits for a blocked write on a connection that has timed out ([PR #1892](https://github.com/GridCastIO/quicquic-go/pull/1892)).
 
 ## v0.66.1 — 2026-12-20
 
