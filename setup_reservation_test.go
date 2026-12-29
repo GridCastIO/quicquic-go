@@ -900,6 +900,7 @@ func TestSetupAdmissionRetriedAttemptReservesOnce(t *testing.T) {
 	verify.Store(true)
 	var verifications atomic.Int32
 	server := newRefusalServer(t, &serverOpts{
+		config:         &Config{HandshakeIdleTimeout: time.Minute}, // also the age limit of the Retry's token
 		setupAdmission: budget.acquire,
 		verifySourceAddress: func(net.Addr) bool {
 			verifications.Add(1)
@@ -967,9 +968,9 @@ func TestSetupAdmissionDroppedRetryNotRemembered(t *testing.T) {
 }
 
 // Retries are remembered up to a bound of their own: when full, the oldest is
-// forgotten and its attempt reaches admission as before. However many there are,
-// they do not displace refusals. The budget has no capacity, so every Initial
-// that reaches admission is answered with CONNECTION_REFUSED.
+// forgotten and its attempt reaches admission as before. Retries and refusals do
+// not displace each other. The budget has no capacity, so every Initial that
+// reaches admission is answered with CONNECTION_REFUSED.
 func TestSetupAdmissionRetryMemoryCapacity(t *testing.T) {
 	budget := newSetupBudget(0, 1, time.Minute)
 	var verify atomic.Bool
@@ -993,6 +994,9 @@ func TestSetupAdmissionRetryMemoryCapacity(t *testing.T) {
 	require.Equal(t, 1, budget.state(t).rejected, "b, c and the refusal are still remembered")
 	server.requireRefused(t, a)
 	require.Equal(t, 2, budget.state(t).rejected, "the evicted a reaches admission")
+	server.requireRetry(t, b)
+	server.requireRetry(t, c)
+	require.Equal(t, 2, budget.state(t).rejected, "the refusals did not displace b or c")
 }
 
 // A Retry is remembered for 5 seconds from the receive time of the Initial that

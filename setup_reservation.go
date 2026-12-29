@@ -94,8 +94,8 @@ type setupReservation struct {
 //
 // An attempt that was sent a Retry is remembered separately, for 5 seconds from
 // receipt of the Initial that was answered first, among the 1024 most recent such
-// attempts. While it is remembered, its Initials without a valid token are
-// answered with another Retry and do not reach acquire, even if
+// attempts. While it is remembered, its Initials without a valid token that would
+// otherwise reach acquire are answered with another Retry instead, even if
 // VerifySourceAddress now returns false. The client continues under the
 // connection ID and token of one Retry, so the attempt takes one reservation. An
 // attempt forgotten earlier reaches acquire again.
