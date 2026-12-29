@@ -36,11 +36,12 @@ type serverOpts struct {
 	tokenGeneratorKey         TokenGeneratorKey
 	maxTokenAge               time.Duration
 	useRetry                  bool
+	verifySourceAddress       func(net.Addr) bool // replaces useRetry when set
 	disableVersionNegotiation bool
 	acceptEarly               bool
 	setupAdmission            setupAdmission
 	connContext               func(context.Context, *ClientInfo) (context.Context, error)
-	refusedInitialsCapacity   int // replaces the default capacity when set
+	rememberedCapacity        int // replaces the default capacity of both memories when set
 	newConn                   func(
 		context.Context,
 		context.CancelCauseFunc,
@@ -69,7 +70,10 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 	t.Helper()
 	c, err := wrapConn(newUDPConnLocalhost(t), true)
 	require.NoError(t, err)
-	verifySourceAddress := func(net.Addr) bool { return serverOpts.useRetry }
+	verifySourceAddress := serverOpts.verifySourceAddress
+	if verifySourceAddress == nil {
+		verifySourceAddress = func(net.Addr) bool { return serverOpts.useRetry }
+	}
 	config := populateConfig(serverOpts.config)
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
 	require.NoError(t, tr.init(false))
@@ -96,9 +100,10 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 		0,
 	)
 	s.newConn = serverOpts.newConn
-	if serverOpts.refusedInitialsCapacity > 0 && s.refusedInitials != nil {
+	if serverOpts.rememberedCapacity > 0 && s.refusedInitials != nil {
 		// No packet has reached the server goroutine yet.
-		s.refusedInitials = newRefusedInitials(serverOpts.refusedInitialsCapacity)
+		s.refusedInitials = newRememberedInitials(serverOpts.rememberedCapacity)
+		s.retriedInitials = newRememberedInitials(serverOpts.rememberedCapacity)
 	}
 	t.Cleanup(func() {
 		s.Close()
@@ -162,7 +167,7 @@ func checkConnectionClose(
 ) {
 	t.Helper()
 
-	conn.SetReadDeadline(time.Now().Add(time.Second))
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second)) // only ends a hung test
 	b := make([]byte, 1500)
 	n, _, err := conn.ReadFromUDP(b)
 	require.NoError(t, err)
@@ -198,7 +203,7 @@ func checkRetry(t *testing.T,
 ) {
 	t.Helper()
 
-	conn.SetReadDeadline(time.Now().Add(time.Second))
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second)) // only ends a hung test
 	b := make([]byte, 1500)
 	n, _, err := conn.ReadFromUDP(b)
 	require.NoError(t, err)

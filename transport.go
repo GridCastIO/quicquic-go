@@ -128,6 +128,9 @@ type Transport struct {
 	// implementation of this callback (negating its return value).
 	// Without ConfigureSetupAdmissionV1, the default setup budget also requires
 	// Retry under pressure, even when this callback is nil or returns false.
+	// With it, an attempt that was sent a Retry can be sent another one for a later
+	// Initial without a valid token, even when this callback then returns false.
+	// ConfigureSetupAdmissionV1 documents the limits.
 	VerifySourceAddress func(net.Addr) bool
 
 	// ConnContext is called when the server accepts a new connection. To reject a connection return

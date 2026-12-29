@@ -8,6 +8,7 @@ import (
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -387,6 +388,57 @@ func TestHandshakeWithPacketLoss(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A server with setup admission sends another Retry to an attempt whose earlier
+// ones were lost, even if the application no longer asks for one: the attempt
+// still completes, and takes one reservation.
+func TestHandshakeSetupAdmissionLostRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The hybrid ClientHello spans two datagrams, each answered with a
+		// Retry. Losing both makes the client repeat its Initials.
+		const lostRetries = 2
+
+		var retries atomic.Int32
+		clientConn, serverConn, closeFn := newSimnetLinkWithRouter(t, 20*time.Millisecond, &droppingRouter{
+			Drop: func(p simnet.Packet) bool {
+				return containsPacketType(p.Data, protocol.PacketTypeRetry) && retries.Add(1) <= lostRetries
+			},
+		})
+		defer closeFn(t)
+
+		var verifications, reservations atomic.Int32
+		tr := &quic.Transport{
+			Conn:                serverConn,
+			VerifySourceAddress: func(net.Addr) bool { return verifications.Add(1) == 1 },
+		}
+		defer tr.Close()
+		require.NoError(t, tr.ConfigureSetupAdmissionV1(
+			func(netip.AddrPort) (time.Time, func() bool, func(), func(bool), bool) {
+				reservations.Add(1)
+				return time.Now().Add(time.Minute), func() bool { return true }, func() {}, func(bool) {}, true
+			},
+		))
+		ln, err := tr.Listen(getTLSConfig(), getQuicConfig(nil))
+		require.NoError(t, err)
+		defer ln.Close()
+
+		clientTLS := getTLSClientConfig()
+		clientTLS.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		// The attempt is remembered for 5 seconds. A shorter deadline ensures that
+		// it completes because of another Retry, and not because it was forgotten.
+		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+		defer cancel()
+		conn, err := quic.Dial(ctx, clientConn, ln.Addr(), clientTLS, getQuicConfig(nil))
+		require.NoError(t, err)
+		defer conn.CloseWithError(0, "")
+		serverSide, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		defer serverSide.CloseWithError(0, "")
+
+		require.Greater(t, retries.Load(), int32(lostRetries), "the client must have received a repeated Retry")
+		require.EqualValues(t, 1, reservations.Load())
+	})
 }
 
 func TestHandshakePacketBuffering(t *testing.T) {
