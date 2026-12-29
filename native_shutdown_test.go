@@ -933,24 +933,16 @@ func TestNativeParticipantLimit(t *testing.T) {
 		}
 	}
 	// The transport keeps its real socket for reading and the scripted writer for
-	// sending, so the refusal is observed at the native boundary.
+	// sending, so the refusal is observed at the native boundary. The write budget
+	// outlasts any wait below, because a writer that exceeds it loses the refusal
+	// and faults the endpoint for good.
 	start := func(t *testing.T, native endpointNativeIO) (*nativeEndpoint, *Transport) {
 		t.Helper()
-		e := startNativeEndpoint(native, time.Second, nil)
+		e := startNativeEndpoint(native, time.Minute, nil)
 		t.Cleanup(func() { <-e.stop() })
 		tr := &Transport{Conn: newUDPConnLocalhost(t), responses: newEndpointResponses(e)}
 		t.Cleanup(func() { tr.Close() })
 		return e, tr
-	}
-	// sendInitial makes an ungranted client send one Initial to the listener.
-	sendInitial := func(t *testing.T, server *Transport) {
-		t.Helper()
-		client := &Transport{Conn: newUDPConnLocalhost(t)}
-		t.Cleanup(func() { client.Close() })
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-		defer cancel()
-		_, err := client.Dial(ctx, server.Conn.LocalAddr(), nativeClientTLS(), nil)
-		require.Error(t, err)
 	}
 	t.Run("dial", func(t *testing.T) {
 		e, tr := start(t, endpointTestNative{})
@@ -973,15 +965,32 @@ func TestNativeParticipantLimit(t *testing.T) {
 		listener, err := tr.Listen(nativeServerTLS(), nil)
 		require.NoError(t, err)
 		defer listener.Close()
-		sendInitial(t, tr)
+
+		// The scripted writer keeps the refusal from the ungranted client, so the
+		// client dials until the refusal was observed. The limit only ends a hung test.
+		const limit = 30 * time.Second
+		client := &Transport{Conn: newUDPConnLocalhost(t)}
+		defer client.Close()
+		clientTLS := nativeClientTLS()
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		defer cancel()
+		dialed := make(chan error, 1)
+		go func() {
+			_, err := client.Dial(ctx, listener.Addr(), clientTLS, &Config{HandshakeIdleTimeout: limit})
+			dialed <- err
+		}()
+		var refusal []byte
 		select {
-		case data := <-written:
-			header, _, _, err := wire.ParsePacket(data)
-			require.NoError(t, err)
-			require.Equal(t, protocol.PacketTypeInitial, header.Type, "CONNECTION_REFUSED, through the stateless class")
-		case <-time.After(time.Second):
-			t.Fatal("no refusal reached the endpoint")
+		case refusal = <-written:
+		case <-ctx.Done():
 		}
+		cancel()
+		dialErr := <-dialed
+		require.NotNil(t, refusal, "no refusal reached the endpoint, the client reported: %v", dialErr)
+		require.ErrorIs(t, dialErr, context.Canceled)
+		header, _, _, err := wire.ParsePacket(refusal)
+		require.NoError(t, err)
+		require.Equal(t, protocol.PacketTypeInitial, header.Type, "CONNECTION_REFUSED, through the stateless class")
 	})
 	t.Run("server refusal with full response class", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

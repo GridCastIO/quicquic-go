@@ -236,8 +236,10 @@ func TestServerPathResponseNativeSameBatchRebind(t *testing.T) {
 			),
 		)
 
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 
 		require.Equal(t, peerB, tc.conn.RemoteAddr())
@@ -428,8 +430,10 @@ func TestServerPathResponseNativeEmptyInfoPreservesActiveSource(t *testing.T) {
 				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerA, packetInfo{}, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: packetInfo{}, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localA, size: 100},
+		)
 		synctest.Wait()
 
 		responses := socket.findPathResponses(t, connIDLen)
@@ -603,8 +607,10 @@ func TestServerPathResponseNativePromotionKeepsResponse(t *testing.T) {
 					protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, promoPayload, nil,
 				),
 			)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+			)
 			synctest.Wait()
 			require.Equal(t, localB, sender.routeInfo(), "second-IP candidate must have promoted")
 
@@ -710,8 +716,10 @@ func TestServerPathResponseNativeBackpressureRetry(t *testing.T) {
 				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 
 		// Participant retained slots are full: the old-tuple response stages on lane 0
@@ -1123,8 +1131,10 @@ func TestServerPathResponseNativeCandidateAndPromotedCID(t *testing.T) {
 					makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
 				),
 			)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+			)
 			synctest.Wait()
 			require.Equal(t, localB, sender.routeInfo())
 
@@ -1182,8 +1192,10 @@ func TestServerPathResponseNativeSameBatchPromotionPreservesPriorTupleCID(t *tes
 			),
 		)
 		beforeBatch := len(socket.snapshot())
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 
 		require.Equal(t, localB, sender.routeInfo())
@@ -1307,8 +1319,10 @@ func TestServerPathResponseNativeCandidateRetirePriorToExhaustion(t *testing.T) 
 					),
 				)
 				beforeExhausted := len(socket.snapshot())
-				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
-				enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+				enqueueServerShortPacketBatch(tc.conn,
+					serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+					serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+				)
 				synctest.Wait()
 
 				require.Equal(t, localA, sender.routeInfo(), "exhausted candidate must not promote on native sender")
