@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.67.1 — in preparation
+## v0.67.1 — 2026-12-29
 
-Stable patch of v0.67.0 with one fix for servers that use setup admission. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.67.1.md).
+Published [v0.67.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.67.1) at 16:26 UTC as a stable patch of v0.67.0 with one fix for servers that use setup admission. The Go minimum remains 1.26.0. See the [release record and upgrade guidance](docs/releases/v0.67.1.md).
 
 - **Setup admission.** With `ConfigureSetupAdmissionV1`, a client that was sent a Retry takes one reservation. Previously, another Initial that it had sent before it processed the Retry, usually the second datagram of its ClientHello, could take a second one for a connection that can never complete, if `VerifySourceAddress` returned false for it. The server now remembers attempts that were sent a Retry, for 5 seconds and up to 1024 of them, and answers their Initials without a valid token that would otherwise reach setup admission with another Retry ([Issue #1918](https://github.com/GridCastIO/quicquic-go/issues/1918), [PR #1919](https://github.com/GridCastIO/quicquic-go/pull/1919)).
 
