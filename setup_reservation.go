@@ -92,6 +92,13 @@ type setupReservation struct {
 // attempt's later refused Initials extend neither. An attempt forgotten earlier
 // reaches acquire again.
 //
+// An attempt that was sent a Retry is remembered in a separate memory of the
+// same size, for 5 seconds from receipt of the Initial that was answered first.
+// Until then, its Initials without a valid token are sent another Retry and do
+// not reach acquire, even once VerifySourceAddress returns false. The client
+// continues under the connection ID and token of one Retry, so acquire sees that
+// attempt once.
+//
 // A reservation is held, without release and reacquisition, through the
 // handshake, the completed-unclaimed accept queue and acceptance:
 //   - complete moves it to the accept queue when the handshake completes (or,
@@ -231,56 +238,59 @@ func (a setupAdmission) acquire(remote net.Addr, validated bool) (_ *setupReserv
 	return r, false, ok
 }
 
-// A refused attempt is remembered for its client's trailing datagrams and early
-// retransmissions, among the most recent refusals. ConfigureSetupAdmissionV1
-// documents these values.
+// An attempt that was refused or sent a Retry is remembered for its client's
+// trailing datagrams and early retransmissions, among the most recent of its
+// kind. ConfigureSetupAdmissionV1 documents these values.
 const (
-	maxRefusedInitials = 1024
-	refusedInitialTTL  = protocol.DefaultHandshakeIdleTimeout
+	maxRememberedInitials = 1024
+	rememberedInitialTTL  = protocol.DefaultHandshakeIdleTimeout
 )
 
-// refusedInitials remembers the Initial destination connection IDs of attempts
-// refused before construction. A ClientHello spanning several Initials reaches
-// admission once per datagram; without this, a trailing datagram could acquire
-// capacity freed after the refusal and hold it for a connection that cannot
-// complete. Only the server's packet goroutine uses it. Entries expire after
-// refusedInitialTTL from their receive time, and the oldest is evicted when
-// full; either falls back to ordinary admission.
-type refusedInitials struct {
+// rememberedInitials remembers the Initial destination connection IDs of
+// attempts that the server answered without constructing a connection. A
+// ClientHello spanning several Initials reaches the server once per datagram;
+// without this, a trailing datagram could acquire capacity and hold it for a
+// connection that cannot complete, because its client was refused or has
+// answered the Retry under another connection ID. Refusals and Retries have a
+// memory each, so that many Retries do not evict refusals. Only the server's
+// packet goroutine uses it. Entries expire after rememberedInitialTTL from their
+// receive time, and the oldest is evicted when full; either falls back to
+// ordinary handling.
+type rememberedInitials struct {
 	capacity int
-	byID     map[protocol.ConnectionID]*list.Element // of *refusal
-	order    list.List                               // oldest refusal first
+	byID     map[protocol.ConnectionID]*list.Element // of *rememberedInitial
+	order    list.List                               // oldest first
 }
 
-type refusal struct {
+type rememberedInitial struct {
 	id protocol.ConnectionID
-	at monotime.Time // receive time of the refused Initial
+	at monotime.Time // receive time of the answered Initial
 }
 
-func newRefusedInitials(capacity int) *refusedInitials {
-	return &refusedInitials{capacity: capacity}
+func newRememberedInitials(capacity int) *rememberedInitials {
+	return &rememberedInitials{capacity: capacity}
 }
 
-// refused reports whether id belongs to an attempt refused within the TTL.
-func (r *refusedInitials) refused(id protocol.ConnectionID, now monotime.Time) bool {
+// contains reports whether id belongs to an attempt recorded within the TTL.
+func (r *rememberedInitials) contains(id protocol.ConnectionID, now monotime.Time) bool {
 	if r == nil {
 		return false
 	}
 	e, ok := r.byID[id]
-	return ok && now.Before(e.Value.(*refusal).at.Add(refusedInitialTTL))
+	return ok && now.Before(e.Value.(*rememberedInitial).at.Add(rememberedInitialTTL))
 }
 
-// record remembers a refusal as the newest entry. Refusing a remembered
+// record remembers an attempt as the newest entry. Recording a remembered
 // attempt again changes neither its TTL nor its eviction order; an expired
-// entry refused again is renewed as the newest. A full memory reuses its
+// entry recorded again is renewed as the newest. A full memory reuses its
 // oldest entry.
-func (r *refusedInitials) record(id protocol.ConnectionID, now monotime.Time) {
+func (r *rememberedInitials) record(id protocol.ConnectionID, now monotime.Time) {
 	if r == nil {
 		return
 	}
 	if e, ok := r.byID[id]; ok {
-		if !r.refused(id, now) {
-			e.Value.(*refusal).at = now
+		if !r.contains(id, now) {
+			e.Value.(*rememberedInitial).at = now
 			r.order.MoveToBack(e)
 		}
 		return
@@ -290,12 +300,12 @@ func (r *refusedInitials) record(id protocol.ConnectionID, now monotime.Time) {
 	}
 	var e *list.Element
 	if r.order.Len() < r.capacity {
-		e = r.order.PushBack(&refusal{id: id, at: now})
+		e = r.order.PushBack(&rememberedInitial{id: id, at: now})
 	} else {
 		e = r.order.Front()
-		oldest := e.Value.(*refusal)
+		oldest := e.Value.(*rememberedInitial)
 		delete(r.byID, oldest.id)
-		*oldest = refusal{id: id, at: now}
+		*oldest = rememberedInitial{id: id, at: now}
 		r.order.MoveToBack(e)
 	}
 	r.byID[id] = e

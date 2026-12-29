@@ -19,6 +19,8 @@ import (
 	"github.com/GridCastIO/quicquic-go/internal/qerr"
 	"github.com/GridCastIO/quicquic-go/internal/testdata"
 	"github.com/GridCastIO/quicquic-go/internal/utils"
+	"github.com/GridCastIO/quicquic-go/internal/wire"
+	"github.com/GridCastIO/quicquic-go/qlog"
 	"github.com/GridCastIO/quicquic-go/qlogwriter"
 	"github.com/GridCastIO/quicquic-go/testutils/events"
 
@@ -667,8 +669,8 @@ func TestSetupAdmissionStageRace(t *testing.T) {
 }
 
 // refusalServer drives Initials into a server one at a time: each Initial's
-// CONNECTION_REFUSED is read before the next is sent, so the server goroutine
-// has finished with it without any sleep.
+// CONNECTION_REFUSED or Retry is read before the next is sent, so the server
+// goroutine has finished with it, and with every earlier one, without any sleep.
 type refusalServer struct {
 	*testServer
 	recorder    *events.Recorder
@@ -721,6 +723,48 @@ func (s *refusalServer) requireRefusedAt(t *testing.T, destID protocol.Connectio
 func (s *refusalServer) requireRefused(t *testing.T, destID protocol.ConnectionID) {
 	t.Helper()
 	s.requireRefusedAt(t, destID, 0)
+}
+
+// requireRetryAt sends an Initial without a token for destID received at the
+// given offset from the server's base time and requires a Retry in response. It
+// returns what the client answers with: the Retry's connection ID and token.
+func (s *refusalServer) requireRetryAt(t *testing.T, destID protocol.ConnectionID, offset time.Duration) (protocol.ConnectionID, []byte) {
+	t.Helper()
+	p := getValidInitialPacket(t, s.conn.LocalAddr(), s.srcID, destID)
+	p.rcvTime = s.rcvTime.Add(offset)
+	s.handlePacket(p)
+	checkRetry(t, s.conn, s.recorder, s.srcID)
+	sent := s.recorder.Events(qlog.PacketSent{})[0].(qlog.PacketSent)
+	s.recorder.Clear()
+	return sent.Header.SrcConnectionID, sent.Header.Token.Raw
+}
+
+func (s *refusalServer) requireRetry(t *testing.T, destID protocol.ConnectionID) (protocol.ConnectionID, []byte) {
+	t.Helper()
+	return s.requireRetryAt(t, destID, 0)
+}
+
+// answerRetry sends the Initial with which a client answers a Retry. A
+// constructed connection is inert, so an admitted Initial gets no response.
+func (s *refusalServer) answerRetry(t *testing.T, retrySrcID protocol.ConnectionID, token []byte) {
+	t.Helper()
+	p := getLongHeaderPacket(t,
+		s.conn.LocalAddr(),
+		&wire.ExtendedHeader{
+			Header: wire.Header{
+				Type:             protocol.PacketTypeInitial,
+				SrcConnectionID:  s.srcID,
+				DestConnectionID: retrySrcID,
+				Token:            token,
+				Length:           protocol.MinInitialPacketSize,
+				Version:          protocol.Version1,
+			},
+			PacketNumberLen: protocol.PacketNumberLen4,
+		},
+		make([]byte, protocol.MinInitialPacketSize),
+	)
+	p.rcvTime = s.rcvTime
+	s.handlePacket(p)
 }
 
 // A refused attempt's later Initials are refused without reaching admission,
@@ -797,7 +841,7 @@ func TestSetupAdmissionCallbackRefusalRemembered(t *testing.T) {
 // attempt reaches admission again.
 func TestSetupAdmissionRefusalMemoryCapacity(t *testing.T) {
 	budget := newSetupBudget(0, 1, time.Minute)
-	server := newRefusalServer(t, &serverOpts{setupAdmission: budget.acquire, refusedInitialsCapacity: 2})
+	server := newRefusalServer(t, &serverOpts{setupAdmission: budget.acquire, rememberedCapacity: 2})
 	a, b, c := randConnID(8), randConnID(8), randConnID(8)
 
 	server.requireRefused(t, a)
@@ -816,22 +860,22 @@ func TestSetupAdmissionRefusalMemoryCapacity(t *testing.T) {
 // older refusals before it.
 func TestSetupAdmissionRefusalMemoryRenewal(t *testing.T) {
 	budget := newSetupBudget(0, 1, time.Minute)
-	server := newRefusalServer(t, &serverOpts{setupAdmission: budget.acquire, refusedInitialsCapacity: 2})
+	server := newRefusalServer(t, &serverOpts{setupAdmission: budget.acquire, rememberedCapacity: 2})
 	a, b, c := randConnID(8), randConnID(8), randConnID(8)
 
 	server.requireRefusedAt(t, a, 0)
 	server.requireRefusedAt(t, b, 4*time.Second)
-	server.requireRefusedAt(t, a, refusedInitialTTL)                      // a expired and is refused afresh
-	server.requireRefusedAt(t, c, refusedInitialTTL+100*time.Millisecond) // evicts b
+	server.requireRefusedAt(t, a, rememberedInitialTTL)                      // a expired and is refused afresh
+	server.requireRefusedAt(t, c, rememberedInitialTTL+100*time.Millisecond) // evicts b
 	require.Equal(t, 4, budget.state(t).rejected)
-	server.requireRefusedAt(t, a, refusedInitialTTL+200*time.Millisecond)
+	server.requireRefusedAt(t, a, rememberedInitialTTL+200*time.Millisecond)
 	require.Equal(t, 4, budget.state(t).rejected, "the renewed a is newer than b")
-	server.requireRefusedAt(t, b, refusedInitialTTL+300*time.Millisecond)
+	server.requireRefusedAt(t, b, rememberedInitialTTL+300*time.Millisecond)
 	require.Equal(t, 5, budget.state(t).rejected, "the evicted b reaches admission again")
 	require.Zero(t, server.constructed.Load())
 }
 
-// A refusal is remembered for refusedInitialTTL from the refused Initial's
+// A refusal is remembered for rememberedInitialTTL from the refused Initial's
 // receive time.
 func TestSetupAdmissionRefusalMemoryTTL(t *testing.T) {
 	budget := newSetupBudget(0, 1, time.Minute)
@@ -839,24 +883,107 @@ func TestSetupAdmissionRefusalMemoryTTL(t *testing.T) {
 	destID := randConnID(8)
 
 	server.requireRefusedAt(t, destID, 0)
-	server.requireRefusedAt(t, destID, refusedInitialTTL-time.Nanosecond)
+	server.requireRefusedAt(t, destID, rememberedInitialTTL-time.Nanosecond)
 	require.Equal(t, 1, budget.state(t).rejected, "remembered within the TTL")
-	server.requireRefusedAt(t, destID, refusedInitialTTL)
+	server.requireRefusedAt(t, destID, rememberedInitialTTL)
 	require.Equal(t, 2, budget.state(t).rejected, "an expired refusal reaches admission again")
+}
+
+// A client that answers a Retry abandons the connection ID of its first
+// Initials. One of them handled only after the application stopped asking for
+// proof, such as the rest of a ClientHello spanning several datagrams, belongs
+// to no connection that can complete and takes no second reservation.
+func TestSetupAdmissionRetriedAttemptReservesOnce(t *testing.T) {
+	budget := newSetupBudget(2, 1, time.Hour)
+	var verify atomic.Bool
+	verify.Store(true)
+	server := newRefusalServer(t, &serverOpts{
+		setupAdmission:      budget.acquire,
+		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+	})
+	destID := randConnID(8)
+
+	retrySrcID, token := server.requireRetry(t, destID)
+	verify.Store(false)
+	server.answerRetry(t, retrySrcID, token)
+	server.requireRetry(t, destID) // the trailing datagram
+	require.Equal(t, 1, budget.state(t).acquired, "one attempt holds one reservation")
+	require.EqualValues(t, 1, server.constructed.Load())
+}
+
+// Retries are remembered up to a bound of their own: when full, the oldest is
+// forgotten and its attempt reaches admission as before. However many there are,
+// they do not displace refusals. The budget has no capacity, so every Initial
+// that reaches admission is answered with CONNECTION_REFUSED.
+func TestSetupAdmissionRetryMemoryCapacity(t *testing.T) {
+	budget := newSetupBudget(0, 1, time.Minute)
+	var verify atomic.Bool
+	server := newRefusalServer(t, &serverOpts{
+		setupAdmission:      budget.acquire,
+		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+		rememberedCapacity:  2,
+	})
+	a, b, c, refused := randConnID(8), randConnID(8), randConnID(8), randConnID(8)
+
+	server.requireRefused(t, refused)
+	verify.Store(true)
+	server.requireRetry(t, a)
+	server.requireRetry(t, b)
+	server.requireRetry(t, c) // evicts a
+	verify.Store(false)
+
+	server.requireRetry(t, b)
+	server.requireRetry(t, c)
+	server.requireRefused(t, refused)
+	require.Equal(t, 1, budget.state(t).rejected, "b, c and the refusal are still remembered")
+	server.requireRefused(t, a)
+	require.Equal(t, 2, budget.state(t).rejected, "the evicted a reaches admission")
+}
+
+// A Retry is remembered for 5 seconds from the receive time of the Initial that
+// it answered first; repeating it does not extend that.
+func TestSetupAdmissionRetryMemoryTTL(t *testing.T) {
+	budget := newSetupBudget(0, 1, time.Minute)
+	var verify atomic.Bool
+	verify.Store(true)
+	server := newRefusalServer(t, &serverOpts{
+		setupAdmission:      budget.acquire,
+		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+	})
+	destID := randConnID(8)
+
+	server.requireRetryAt(t, destID, 0)
+	verify.Store(false)
+	server.requireRetryAt(t, destID, 5*time.Second-time.Nanosecond)
+	require.Zero(t, budget.state(t).rejected, "remembered within the TTL")
+	server.requireRefusedAt(t, destID, 5*time.Second)
+	require.Equal(t, 1, budget.state(t).rejected, "an expired attempt reaches admission")
 }
 
 // Without setup admission nothing is remembered: the ordinary server consults
 // its callbacks for every Initial, as upstream does.
 func TestSetupAdmissionUnconfiguredRemembersNothing(t *testing.T) {
 	var calls atomic.Int32
-	server := newRefusalServer(t, &serverOpts{config: &Config{GetConfigForClient: func(*ClientInfo) (*Config, error) {
-		calls.Add(1)
-		return nil, errors.New("application refused")
-	}}})
+	var verify atomic.Bool
+	server := newRefusalServer(t, &serverOpts{
+		config: &Config{GetConfigForClient: func(*ClientInfo) (*Config, error) {
+			calls.Add(1)
+			return nil, errors.New("application refused")
+		}},
+		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+	})
 	destID := randConnID(8)
 
 	server.requireRefused(t, destID)
 	server.requireRefused(t, destID)
 	require.EqualValues(t, 2, calls.Load())
 	require.Nil(t, server.refusedInitials)
+
+	retried := randConnID(8)
+	verify.Store(true)
+	server.requireRetry(t, retried)
+	verify.Store(false)
+	server.requireRefused(t, retried)
+	require.EqualValues(t, 3, calls.Load(), "an attempt that was sent a Retry is not remembered either")
+	require.Nil(t, server.retriedInitials)
 }

@@ -77,9 +77,11 @@ type baseServer struct {
 
 	// setupAdmission reserves caller capacity before a connection is constructed.
 	setupAdmission setupAdmission
-	// refusedInitials remembers attempts refused before construction; nil
-	// unless setup admission is configured.
-	refusedInitials *refusedInitials
+	// refusedInitials remembers attempts refused before construction, and
+	// retriedInitials attempts that were sent a Retry; nil unless setup
+	// admission is configured.
+	refusedInitials *rememberedInitials
+	retriedInitials *rememberedInitials
 
 	// set as a member, so they can be set in the tests
 	newConn func(
@@ -318,7 +320,8 @@ func newServer(
 		s.responses = (*Transport)(tr).responses.child()
 	}
 	if setupAdmission != nil {
-		s.refusedInitials = newRefusedInitials(maxRefusedInitials)
+		s.refusedInitials = newRememberedInitials(maxRememberedInitials)
+		s.retriedInitials = newRememberedInitials(maxRememberedInitials)
 	}
 	go s.run()
 	go s.runSendQueue()
@@ -860,13 +863,18 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		retrySrcConnID = &token.RetrySrcConnectionID
 	}
 
-	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
+	// An attempt that was sent a Retry has to answer it, even if the application
+	// no longer asks for proof. Its Initial is not dropped, because the client
+	// repeats it when the Retry was lost; a client that has processed a Retry
+	// ignores another one.
+	if token == nil && (s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) ||
+		s.retriedInitials.contains(hdr.DestConnectionID, p.rcvTime)) {
 		s.enqueueRetry(p, hdr)
 		return nil
 	}
 
 	// A refused attempt's later Initials are refused again without admission.
-	if s.refusedInitials.refused(hdr.DestConnectionID, p.rcvTime) {
+	if s.refusedInitials.contains(hdr.DestConnectionID, p.rcvTime) {
 		s.logger.Debugf("Rejecting Initial of a refused connection attempt")
 		s.refuseNewConn(p, hdr)
 		return nil
@@ -1028,6 +1036,9 @@ func (s *baseServer) enqueueRetry(p receivedPacket, hdr *wire.Header) {
 	s.retireZeroRTTQueue(hdr.DestConnectionID)
 	select {
 	case s.retryQueue <- rejectedPacket{receivedPacket: p, hdr: hdr}:
+		// Remember only queued Retries. A client that is sent none keeps its
+		// connection ID, and must not evict an attempt that was sent one.
+		s.retriedInitials.record(hdr.DestConnectionID, p.rcvTime)
 	default:
 		// Drop packets if we can't send Retry fast enough.
 		p.buffer.Release()
