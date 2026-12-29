@@ -947,8 +947,10 @@ func TestSetupAdmissionDroppedRetryNotRemembered(t *testing.T) {
 	server.setupAdmission = budget.acquire
 	server.retriedInitials = newRememberedInitials(2)
 	server.verifySourceAddress = func(net.Addr) bool { return verify }
+	rcvTime := monotime.Now() // the same for all, so that nothing expires
 	handleInitial := func(destID protocol.ConnectionID) {
 		p := getValidInitialPacket(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42}, randConnID(5), destID)
+		p.rcvTime = rcvTime
 		require.True(t, server.handlePacketImpl(p))
 	}
 	queued, dropped := randConnID(8), randConnID(8)
