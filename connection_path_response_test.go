@@ -309,8 +309,10 @@ func TestServerPathResponseLegacySameBatchRebind(t *testing.T) {
 		)
 
 		// Enqueue both packets before yielding so handlePackets drains both in one batch.
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 
 		require.Equal(t, peerB, tc.conn.RemoteAddr(), "connection should have rebound to peerB")
@@ -513,8 +515,10 @@ func TestServerPathResponseLegacyBBRSameBatchRebind(t *testing.T) {
 			),
 		)
 
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 
 		responses := raw.findPathResponses(t, connIDLen)
@@ -719,8 +723,10 @@ func TestServerPathResponseLegacyEmptyInfoPreservesActiveSource(t *testing.T) {
 				protocol.PacketNumber(13), protocol.PacketNumberLen2, protocol.KeyPhaseZero, rebindPayload, nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerA, packetInfo{}, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localA, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: packetInfo{}, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localA, size: 100},
+		)
 		synctest.Wait()
 
 		responses := raw.findPathResponses(t, connIDLen)
@@ -1246,8 +1252,10 @@ func TestServerPathResponseLegacySameBatchPromotionPreservesPriorTupleCID(t *tes
 					),
 				)
 				beforeBatch := len(raw.snapshot())
-				enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-				enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+				enqueueServerShortPacketBatch(tc.conn,
+					serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+					serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+				)
 				synctest.Wait()
 
 				require.Equal(t, peerB, tc.conn.RemoteAddr())
@@ -1345,9 +1353,11 @@ func TestServerPathResponseLegacySameBatchPromotionPreservesPriorTupleCID(t *tes
 				),
 			)
 			beforeBatch := len(raw.snapshot())
-			enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-			enqueueServerShortPacket(tc.conn, peerB, localB, 100)
-			enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+				serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+				serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+			)
 			synctest.Wait()
 
 			require.Empty(t, tc.conn.emission.pendingPathResponses, "exhausted displaced response must be omitted")
@@ -1822,8 +1832,10 @@ func TestServerPathResponseZeroLengthSuccessivePromotionsPreservesResponse(t *te
 				makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
-		enqueueServerShortPacket(tc.conn, peerB, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+			serverShortPacketSpec{remote: peerB, info: localB, size: 100},
+		)
 		synctest.Wait()
 		require.Equal(t, peerB, tc.conn.RemoteAddr())
 		require.Equal(t, localB, tc.conn.activeLocalInfo())
@@ -1861,8 +1873,10 @@ func TestServerPathResponseZeroLengthSuccessivePromotionsPreservesResponse(t *te
 				makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerC, localC, 100)
-		enqueueServerShortPacket(tc.conn, peerC, localC, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerC, info: localC, size: 100},
+			serverShortPacketSpec{remote: peerC, info: localC, size: 100},
+		)
 		synctest.Wait()
 		require.Equal(t, peerC, tc.conn.RemoteAddr())
 		require.Equal(t, localC, tc.conn.activeLocalInfo())
@@ -2249,8 +2263,10 @@ func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) 
 				),
 			)
 			beforeBatch := len(raw.snapshot())
-			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localEmpty, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+			)
 			synctest.Wait()
 
 			require.Equal(t, localB, tc.conn.activeLocalInfo())
@@ -2318,8 +2334,10 @@ func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) 
 				),
 			)
 			beforeBatch := len(raw.snapshot())
-			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localEmpty, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+			)
 			synctest.Wait()
 
 			require.Equal(t, localB, tc.conn.activeLocalInfo())
@@ -2378,8 +2396,10 @@ func TestServerPathResponseEmptyLocalInfoDisplacedAcrossPromotion(t *testing.T) 
 				),
 			)
 			beforeBatch := len(raw.snapshot())
-			enqueueServerShortPacket(tc.conn, peerA, localEmpty, 100)
-			enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+			enqueueServerShortPacketBatch(tc.conn,
+				serverShortPacketSpec{remote: peerA, info: localEmpty, size: 100},
+				serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+			)
 			synctest.Wait()
 
 			require.Equal(t, localB, tc.conn.activeLocalInfo())
@@ -2721,8 +2741,10 @@ func TestServerPathResponseReturnMigrationAppliesActiveSuppression(t *testing.T)
 				makeShortHeaderPayload(t, &wire.PingFrame{}), nil,
 			),
 		)
-		enqueueServerShortPacket(tc.conn, peerA, localA, 100)
-		enqueueServerShortPacket(tc.conn, peerA, localB, 100)
+		enqueueServerShortPacketBatch(tc.conn,
+			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
+			serverShortPacketSpec{remote: peerA, info: localB, size: 100},
+		)
 		synctest.Wait()
 		require.Equal(t, localB, tc.conn.activeLocalInfo())
 		require.Equal(t, cidB, tc.conn.connIDManager.Get())
