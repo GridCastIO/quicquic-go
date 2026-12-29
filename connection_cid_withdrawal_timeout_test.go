@@ -1275,9 +1275,11 @@ func TestActiveCIDWithdrawalRearmsEarlierDeadlineWhileSendQueueFull(t *testing.T
 					}), nil,
 				)
 				pn++
-				for range maxPacketsToProcess + 1 {
-					enqueueServerShortPacket(tc.conn, peerA, localA, 100)
+				burst := make([]serverShortPacketSpec, maxPacketsToProcess+1)
+				for i := range burst {
+					burst[i] = serverShortPacketSpec{remote: peerA, info: localA, size: 100}
 				}
+				enqueueServerShortPacketBatch(tc.conn, burst...)
 				synctest.Wait()
 				withdrawAt := monotime.Now()
 				require.False(t, tc.conn.hasActiveDestConnID())
