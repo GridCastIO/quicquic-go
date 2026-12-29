@@ -900,7 +900,7 @@ func TestSetupAdmissionRetriedAttemptReservesOnce(t *testing.T) {
 	verify.Store(true)
 	var verifications atomic.Int32
 	server := newRefusalServer(t, &serverOpts{
-		config:         &Config{HandshakeIdleTimeout: time.Minute}, // also the age limit of the Retry's token
+		config:         &Config{HandshakeIdleTimeout: time.Minute}, // the Retry's token is valid for twice as long
 		setupAdmission: budget.acquire,
 		verifySourceAddress: func(net.Addr) bool {
 			verifications.Add(1)
