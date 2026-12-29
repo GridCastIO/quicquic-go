@@ -863,12 +863,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		retrySrcConnID = &token.RetrySrcConnectionID
 	}
 
-	// An attempt that was sent a Retry has to answer it, even if the application
-	// no longer asks for proof. Its Initial is not dropped, because the client
-	// repeats it when the Retry was lost; a client that has processed a Retry
-	// ignores another one.
-	if token == nil && (s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) ||
-		s.retriedInitials.contains(hdr.DestConnectionID, p.rcvTime)) {
+	if token == nil && s.verifySourceAddress != nil && s.verifySourceAddress(p.remoteAddr) {
 		s.enqueueRetry(p, hdr)
 		return nil
 	}
@@ -877,6 +872,14 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	if s.refusedInitials.contains(hdr.DestConnectionID, p.rcvTime) {
 		s.logger.Debugf("Rejecting Initial of a refused connection attempt")
 		s.refuseNewConn(p, hdr)
+		return nil
+	}
+	// A remembered attempt that was sent a Retry has to answer it, even if the
+	// application no longer asks for one. Its Initial is not dropped, because the
+	// client repeats it when the Retry was lost; a client that has processed a
+	// Retry ignores another one.
+	if token == nil && s.retriedInitials.contains(hdr.DestConnectionID, p.rcvTime) {
+		s.enqueueRetry(p, hdr)
 		return nil
 	}
 	// Admission precedes every per-connection allocation and callback.

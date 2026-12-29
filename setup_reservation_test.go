@@ -668,9 +668,10 @@ func TestSetupAdmissionStageRace(t *testing.T) {
 	require.Len(t, budget.state(t).settlements, 1)
 }
 
-// refusalServer drives Initials into a server one at a time: each Initial's
-// CONNECTION_REFUSED or Retry is read before the next is sent, so the server
-// goroutine has finished with it, and with every earlier one, without any sleep.
+// refusalServer drives Initials into a server that handles them in order. A
+// test reads the CONNECTION_REFUSED or Retry for one Initial before it sends the
+// next, so by then the server has handled every earlier Initial, including an
+// admitted one that gets no response, without any sleep.
 type refusalServer struct {
 	*testServer
 	recorder    *events.Recorder
@@ -894,12 +895,16 @@ func TestSetupAdmissionRefusalMemoryTTL(t *testing.T) {
 // proof, such as the rest of a ClientHello spanning several datagrams, belongs
 // to no connection that can complete and takes no second reservation.
 func TestSetupAdmissionRetriedAttemptReservesOnce(t *testing.T) {
-	budget := newSetupBudget(2, 1, time.Hour)
+	budget := newSetupBudget(1, 1, time.Hour)
 	var verify atomic.Bool
 	verify.Store(true)
+	var verifications atomic.Int32
 	server := newRefusalServer(t, &serverOpts{
-		setupAdmission:      budget.acquire,
-		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+		setupAdmission: budget.acquire,
+		verifySourceAddress: func(net.Addr) bool {
+			verifications.Add(1)
+			return verify.Load()
+		},
 	})
 	destID := randConnID(8)
 
@@ -907,8 +912,56 @@ func TestSetupAdmissionRetriedAttemptReservesOnce(t *testing.T) {
 	verify.Store(false)
 	server.answerRetry(t, retrySrcID, token)
 	server.requireRetry(t, destID) // the trailing datagram
-	require.Equal(t, 1, budget.state(t).acquired, "one attempt holds one reservation")
+	state := budget.state(t)
+	require.Equal(t, 1, state.acquired, "the answer to the Retry is admitted")
+	require.Zero(t, state.rejected, "the trailing datagram does not reach admission")
 	require.EqualValues(t, 1, server.constructed.Load())
+	require.EqualValues(t, 2, verifications.Load(), "the application is asked about both Initials without a token")
+}
+
+// An attempt that was refused and then sent a Retry stays refused once the
+// application no longer asks for a Retry.
+func TestSetupAdmissionRetryKeepsRefusal(t *testing.T) {
+	budget := newSetupBudget(0, 1, time.Minute)
+	var verify atomic.Bool
+	server := newRefusalServer(t, &serverOpts{
+		setupAdmission:      budget.acquire,
+		verifySourceAddress: func(net.Addr) bool { return verify.Load() },
+	})
+	destID := randConnID(8)
+
+	server.requireRefused(t, destID)
+	verify.Store(true)
+	server.requireRetry(t, destID)
+	verify.Store(false)
+	server.requireRefused(t, destID)
+	require.Equal(t, 1, budget.state(t).rejected, "the refused attempt reaches admission once")
+}
+
+// A Retry that the full send queue drops is not remembered: its client was sent
+// nothing and keeps its connection ID, so its next Initial is an ordinary one.
+func TestSetupAdmissionDroppedRetryNotRemembered(t *testing.T) {
+	budget := newSetupBudget(0, 1, time.Minute)
+	verify := true
+	server := newZeroRTTLifetimeServer(t) // synchronous, with room for one Retry
+	server.setupAdmission = budget.acquire
+	server.retriedInitials = newRememberedInitials(2)
+	server.verifySourceAddress = func(net.Addr) bool { return verify }
+	handleInitial := func(destID protocol.ConnectionID) {
+		p := getValidInitialPacket(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 42}, randConnID(5), destID)
+		require.True(t, server.handlePacketImpl(p))
+	}
+	queued, dropped := randConnID(8), randConnID(8)
+
+	handleInitial(queued)
+	handleInitial(dropped)
+	verify = false
+	handleInitial(queued)
+	require.Zero(t, budget.state(t).rejected, "the attempt with the queued Retry is remembered")
+	handleInitial(dropped)
+	require.Equal(t, 1, budget.state(t).rejected, "the attempt with the dropped Retry reaches admission")
+	(<-server.retryQueue).buffer.Release()
+	(<-server.connectionRefusedQueue).buffer.Release()
 }
 
 // Retries are remembered up to a bound of their own: when full, the oldest is

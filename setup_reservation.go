@@ -92,12 +92,13 @@ type setupReservation struct {
 // attempt's later refused Initials extend neither. An attempt forgotten earlier
 // reaches acquire again.
 //
-// An attempt that was sent a Retry is remembered in a separate memory of the
-// same size, for 5 seconds from receipt of the Initial that was answered first.
-// Until then, its Initials without a valid token are sent another Retry and do
-// not reach acquire, even once VerifySourceAddress returns false. The client
-// continues under the connection ID and token of one Retry, so acquire sees that
-// attempt once.
+// An attempt that was sent a Retry is remembered separately, for 5 seconds from
+// receipt of the Initial that was answered first, among the 1024 most recent such
+// attempts. While it is remembered, its Initials without a valid token are
+// answered with another Retry and do not reach acquire, even if
+// VerifySourceAddress now returns false. The client continues under the
+// connection ID and token of one Retry, so the attempt takes one reservation. An
+// attempt forgotten earlier reaches acquire again.
 //
 // A reservation is held, without release and reacquisition, through the
 // handshake, the completed-unclaimed accept queue and acceptance:
@@ -247,7 +248,7 @@ const (
 )
 
 // rememberedInitials remembers the Initial destination connection IDs of
-// attempts that the server answered without constructing a connection. A
+// attempts that were refused, or of attempts that were sent a Retry. A
 // ClientHello spanning several Initials reaches the server once per datagram;
 // without this, a trailing datagram could acquire capacity and hold it for a
 // connection that cannot complete, because its client was refused or has
@@ -264,7 +265,7 @@ type rememberedInitials struct {
 
 type rememberedInitial struct {
 	id protocol.ConnectionID
-	at monotime.Time // receive time of the answered Initial
+	at monotime.Time // receive time of the Initial that was recorded
 }
 
 func newRememberedInitials(capacity int) *rememberedInitials {

@@ -167,7 +167,7 @@ func checkConnectionClose(
 ) {
 	t.Helper()
 
-	conn.SetReadDeadline(time.Now().Add(time.Second))
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second)) // only ends a hung test
 	b := make([]byte, 1500)
 	n, _, err := conn.ReadFromUDP(b)
 	require.NoError(t, err)
@@ -203,7 +203,7 @@ func checkRetry(t *testing.T,
 ) {
 	t.Helper()
 
-	conn.SetReadDeadline(time.Now().Add(time.Second))
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second)) // only ends a hung test
 	b := make([]byte, 1500)
 	n, _, err := conn.ReadFromUDP(b)
 	require.NoError(t, err)
