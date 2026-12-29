@@ -308,7 +308,6 @@ func TestServerPathResponseLegacySameBatchRebind(t *testing.T) {
 			),
 		)
 
-		// Enqueue both packets before yielding so handlePackets drains both in one batch.
 		enqueueServerShortPacketBatch(tc.conn,
 			serverShortPacketSpec{remote: peerA, info: localA, size: 100},
 			serverShortPacketSpec{remote: peerB, info: localB, size: 100},

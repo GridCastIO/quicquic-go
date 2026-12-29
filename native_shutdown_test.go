@@ -933,10 +933,12 @@ func TestNativeParticipantLimit(t *testing.T) {
 		}
 	}
 	// The transport keeps its real socket for reading and the scripted writer for
-	// sending, so the refusal is observed at the native boundary.
+	// sending, so the refusal is observed at the native boundary. The write budget
+	// outlasts any wait below, because a writer that exceeds it loses the refusal
+	// and faults the endpoint for good.
 	start := func(t *testing.T, native endpointNativeIO) (*nativeEndpoint, *Transport) {
 		t.Helper()
-		e := startNativeEndpoint(native, time.Second, nil)
+		e := startNativeEndpoint(native, time.Minute, nil)
 		t.Cleanup(func() { <-e.stop() })
 		tr := &Transport{Conn: newUDPConnLocalhost(t), responses: newEndpointResponses(e)}
 		t.Cleanup(func() { tr.Close() })
@@ -969,11 +971,12 @@ func TestNativeParticipantLimit(t *testing.T) {
 		const limit = 30 * time.Second
 		client := &Transport{Conn: newUDPConnLocalhost(t)}
 		defer client.Close()
+		clientTLS := nativeClientTLS()
 		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
 		dialed := make(chan error, 1)
 		go func() {
-			_, err := client.Dial(ctx, listener.Addr(), nativeClientTLS(), &Config{HandshakeIdleTimeout: limit})
+			_, err := client.Dial(ctx, listener.Addr(), clientTLS, &Config{HandshakeIdleTimeout: limit})
 			dialed <- err
 		}()
 		var refusal []byte
@@ -983,7 +986,7 @@ func TestNativeParticipantLimit(t *testing.T) {
 		}
 		cancel()
 		dialErr := <-dialed
-		require.NotNil(t, refusal, "no refusal reached the endpoint")
+		require.NotNil(t, refusal, "no refusal reached the endpoint, the client reported: %v", dialErr)
 		require.ErrorIs(t, dialErr, context.Canceled)
 		header, _, _, err := wire.ParsePacket(refusal)
 		require.NoError(t, err)
